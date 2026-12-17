@@ -1,0 +1,376 @@
+/** @Ai.Tensor.Ops.Elementwise — broadcasting binary, unary, and comparison kernels
+ *
+ * Every operation has a scalar definition in a kind-keyed table; that definition is the
+ * reference the native lane kernels are checked against. An operation with a native lane
+ * kernel runs it over whole buffers in one pass; the rest walk elements once.
+ * Results are computed in binary64 and rounded onto the promoted dtype.
+ */
+
+@since("0.1.0")
+module Ai.Tensor.Ops.Elementwise
+
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Ai.Core.Errors.Error {AiError}
+import Ai.Core.Errors.Error as Error
+import Ai.Core.Functions.Callback {Combine, Pairwise, Projection, Transform}
+import Ai.Core.Numeric.Precision as Precision
+import Ai.Core.Types.DType {DType}
+import Ai.Core.Types.DType as Dtypes
+import Ai.Core.Types.Shape as Shape
+import Ai.Tensor.Layout.View as View
+import Ai.Tensor.Storage.Tensor {Tensor}
+import Ai.Tensor.Storage.Tensor as Tensors
+
+/** @Ai.Tensor.Ops.Elementwise.Binary — the closed set of two-operand arithmetic */
+@since("0.1.0")
+export type Binary =
+  | Add
+  | Subtract
+  | Multiply
+  | Divide
+  | Maximum
+  | Minimum
+  | Power
+
+/** @Ai.Tensor.Ops.Elementwise.Unary — the closed set of one-operand functions */
+@since("0.1.0")
+export type Unary =
+  | Negate
+  | Absolute
+  | SquareRoot
+  | Floor
+  | Exp
+  | Log
+  | Tanh
+  | Sigmoid
+  | Relu
+  | Silu
+  | GeluTanh
+  | Reciprocal
+  | Square
+  | Sine
+  | Cosine
+  | ReciprocalSquareRoot
+
+/** @Ai.Tensor.Ops.Elementwise.Compare — the closed set of comparisons; each answers a bool tensor */
+@since("0.1.0")
+export type Compare =
+  | Equal
+  | NotEqual
+  | Less
+  | LessEqual
+  | Greater
+  | GreaterEqual
+
+/** @Ai.Tensor.Ops.Elementwise.LaneKernel — a native whole-buffer kernel over two equal-length lane runs */
+@since("0.1.0")
+export type LaneKernel = Pairwise[Lanes.Lanes, Option[Lanes.Lanes]]
+
+/** @Ai.Tensor.Ops.Elementwise.Scalar2 — the reference definition of a binary operation on one pair */
+@since("0.1.0")
+export type Scalar2 = Combine[Float64]
+
+/** @Ai.Tensor.Ops.Elementwise.Scalar1 — the reference definition of a unary operation on one value */
+@since("0.1.0")
+export type Scalar1 = Transform[Float64]
+
+/// Reference definition of every binary operation.
+const BINARY: Map[Binary, Scalar2] = mapOf([
+    (Add, addPair),
+    (Subtract, subtractPair),
+    (Multiply, multiplyPair),
+    (Divide, dividePair),
+    (Maximum, maximumPair),
+    (Minimum, minimumPair),
+    (Power, powerPair)
+  ])
+
+/// Native kernels of the binary operations that have one.
+const BINARY_LANES: Map[Binary, LaneKernel] = mapOf([
+    (Add, Lanes.add),
+    (Subtract, Lanes.subtract),
+    (Multiply, Lanes.multiply),
+    (Divide, Lanes.divide),
+    (Maximum, Lanes.maximum),
+    (Minimum, Lanes.minimum)
+  ])
+
+/// Reference definition of every unary operation.
+const UNARY: Map[Unary, Scalar1] = mapOf([
+    (Negate, negateOne),
+    (Absolute, F.abs),
+    (SquareRoot, sqrtOne),
+    (Floor, F.floor),
+    (Exp, F.exp),
+    (Log, logOne),
+    (Tanh, F.tanh),
+    (Sigmoid, sigmoidOne),
+    (Relu, reluOne),
+    (Silu, siluOne),
+    (GeluTanh, geluTanhOne),
+    (Reciprocal, reciprocalOne),
+    (Square, squareOne),
+    (Sine, F.sin),
+    (Cosine, F.cos),
+    (ReciprocalSquareRoot, rsqrtOne)
+  ])
+
+/// Native kernels of the unary operations that have one.
+const UNARY_LANES: Map[Unary, Projection[Lanes.Lanes, Lanes.Lanes]] = mapOf([
+    (Negate, Lanes.negate),
+    (Absolute, Lanes.abs),
+    (SquareRoot, Lanes.sqrt),
+    (Floor, Lanes.floor),
+    (Relu, reluLanes)
+  ])
+
+/// Reference definition of every comparison, answering one or zero.
+const COMPARE: Map[Compare, Scalar2] = mapOf([
+    (Equal, equalPair),
+    (NotEqual, notEqualPair),
+    (Less, lessPair),
+    (LessEqual, lessEqualPair),
+    (Greater, greaterPair),
+    (GreaterEqual, greaterEqualPair)
+  ])
+
+/// `op` applied pairwise after broadcasting both operands to a common shape.
+@since("0.1.0")
+export fn binary(op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, AiError] {
+  let shape = Shape.broadcast(&left.shape, &right.shape)?
+  let a = operand(left, &shape)?
+  let b = operand(right, &shape)?
+  let dtype = Dtypes.promote(left.dtype, right.dtype)
+  let native = BINARY_LANES.get(op)
+
+  if let Some(kernel) = native {
+    if let Some(out) = kernel(&a, &b) { return Ok(Tensors.wrapRounded(out, shape, dtype)) }
+  }
+
+  let reference = scalar2(&BINARY, op)?
+
+  Ok(Tensors.wrapRounded(pairwise(&a, &b, reference), shape, dtype))
+}
+
+/// `op` applied to every element and the constant `value`.
+@since("0.1.0")
+export fn withScalar(op: Binary, tensor: &Tensor, value: Float64) -> Result[Tensor, AiError] {
+  let data = Tensors.lanes(tensor)
+
+  match op {
+    case Add => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, value), tensor.shape, tensor.dtype))
+    case Subtract => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, -value), tensor.shape, tensor.dtype))
+    case Multiply => Ok(Tensors.wrapRounded(Lanes.scale(&data, value), tensor.shape, tensor.dtype))
+    case _ => {
+      let reference = scalar2(&BINARY, op)?
+      let mapped = Lanes.toArray(&data).map(|element: Float64| reference(element, value))
+
+      Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, tensor.dtype))
+    }
+  }
+}
+
+/// `op` applied to every element.
+@since("0.1.0")
+export fn unary(op: Unary, tensor: &Tensor) -> Result[Tensor, AiError] {
+  let data = Tensors.lanes(tensor)
+
+  if let Some(kernel) = UNARY_LANES.get(op) { return Ok(Tensors.wrapRounded(kernel(&data), tensor.shape, tensor.dtype)) }
+
+  let Some(reference) = UNARY.get(op) else { return Error.fail(Error.UnsupportedOperation, "unary operation has no definition") }
+  let mapped = Lanes.toArray(&data).map(reference)
+
+  Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, tensor.dtype))
+}
+
+/// The reference result of `op` on one value; the oracle backends are checked against.
+@since("0.1.0")
+export fn referenceUnary(op: Unary, value: Float64) -> Result[Float64, AiError] {
+  match UNARY.get(op) {
+    case Some(found) => Ok(found(value))
+    case None => Error.fail(Error.UnsupportedOperation, "unary operation has no definition")
+  }
+}
+
+/// The reference result of `op` on one pair.
+@since("0.1.0")
+export fn referenceBinary(op: Binary, left: Float64, right: Float64) -> Result[Float64, AiError] {
+  let found = scalar2(&BINARY, op)?
+
+  Ok(found(left, right))
+}
+
+/// A bool tensor holding `op` of each broadcast pair.
+@since("0.1.0")
+export fn compare(op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, AiError] {
+  let shape = Shape.broadcast(&left.shape, &right.shape)?
+  let a = operand(left, &shape)?
+  let b = operand(right, &shape)?
+  let reference = scalar2(&COMPARE, op)?
+
+  Ok(Tensors.wrap(pairwise(&a, &b, reference), shape, Dtypes.Bool))
+}
+
+/// Elements of `whenTrue` where `mask` is non-zero and of `whenFalse` elsewhere, all three broadcast together.
+@since("0.1.0")
+export fn choose(mask: &Tensor, whenTrue: &Tensor, whenFalse: &Tensor) -> Result[Tensor, AiError] {
+  let inner = Shape.broadcast(&whenTrue.shape, &whenFalse.shape)?
+  let shape = Shape.broadcast(&mask.shape, &inner)?
+  let m = operand(mask, &shape)?
+  let a = operand(whenTrue, &shape)?
+  let b = operand(whenFalse, &shape)?
+  let dtype = Dtypes.promote(whenTrue.dtype, whenFalse.dtype)
+  let picked = pairwise3(&m, &a, &b)
+
+  Ok(Tensors.wrapRounded(picked, shape, dtype))
+}
+
+/// `tensor` with `value` written wherever `mask` is non-zero.
+@since("0.1.0")
+export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Result[Tensor, AiError] {
+  let filler = Tensors.wrap(Lanes.fromArray(&[Precision.round(tensor.dtype, value)]), [], tensor.dtype)
+
+  choose(mask, &filler, tensor)
+}
+
+/// The elements of `tensor` read as `shape`, broadcasting where needed.
+fn operand(tensor: &Tensor, shape: &Array[Int]) -> Result[Lanes.Lanes, AiError] {
+  if tensor.shape == *shape { return Ok(Tensors.lanes(tensor)) }
+
+  let stretched = View.expand(tensor, shape)?
+
+  Ok(Tensors.lanes(&stretched))
+}
+
+/// The scalar definition of `op` in `table`.
+fn scalar2[K](table: &Map[K, Scalar2], op: K) -> Result[Scalar2, AiError] {
+  match table.get(op) {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.UnsupportedOperation, "operation has no definition")
+  }
+}
+
+/// `reference` applied to each pair of two equal-length runs.
+fn pairwise(left: &Lanes.Lanes, right: &Lanes.Lanes, reference: Scalar2) -> Lanes.Lanes {
+  let a = Lanes.toArray(left)
+  let b = Lanes.toArray(right)
+  var out: Array[Float64] = []
+
+  for index in 0..a.length() { out = out.push(reference(a[index], b[index])) }
+
+  Lanes.fromArray(&out)
+}
+
+/// A pick from `a` where `mask` is non-zero, else from `b`.
+fn pairwise3(mask: &Lanes.Lanes, a: &Lanes.Lanes, b: &Lanes.Lanes) -> Lanes.Lanes {
+  let m = Lanes.toArray(mask)
+  let x = Lanes.toArray(a)
+  let y = Lanes.toArray(b)
+  var out: Array[Float64] = []
+
+  for index in 0..m.length() { out = out.push(if m[index] != 0.0 { x[index] } else { y[index] }) }
+
+  Lanes.fromArray(&out)
+}
+
+/// Lane kernel of the rectifier: clamps below at zero.
+fn reluLanes(lanes: &Lanes.Lanes) -> Lanes.Lanes { Lanes.clamp(lanes, 0.0, Precision.infinity()) }
+
+/// Sum.
+fn addPair(a: Float64, b: Float64) -> Float64 { a + b }
+
+/// Difference.
+fn subtractPair(a: Float64, b: Float64) -> Float64 { a - b }
+
+/// Product.
+fn multiplyPair(a: Float64, b: Float64) -> Float64 { a * b }
+
+/// IEEE quotient; division by zero answers an infinity or NaN.
+fn dividePair(a: Float64, b: Float64) -> Float64 { a / b }
+
+/// Larger of two, NaN propagating.
+fn maximumPair(a: Float64, b: Float64) -> Float64 {
+  if F.isNan(a) || F.isNan(b) { return a + b }
+  if a > b { a } else { b }
+}
+
+/// Smaller of two, NaN propagating.
+fn minimumPair(a: Float64, b: Float64) -> Float64 {
+  if F.isNan(a) || F.isNan(b) { return a + b }
+  if a < b { a } else { b }
+}
+
+/// `a` raised to `b`; NaN where the real power is undefined.
+fn powerPair(a: Float64, b: Float64) -> Float64 {
+  match F.powf(a, b) {
+    case Some(found) => found
+    case None => 0.0 / 0.0
+  }
+}
+
+/// One when equal.
+fn equalPair(a: Float64, b: Float64) -> Float64 { if a == b { 1.0 } else { 0.0 } }
+
+/// One when different.
+fn notEqualPair(a: Float64, b: Float64) -> Float64 { if a != b { 1.0 } else { 0.0 } }
+
+/// One when `a` is below `b`.
+fn lessPair(a: Float64, b: Float64) -> Float64 { if a < b { 1.0 } else { 0.0 } }
+
+/// One when `a` is at most `b`.
+fn lessEqualPair(a: Float64, b: Float64) -> Float64 { if a <= b { 1.0 } else { 0.0 } }
+
+/// One when `a` is above `b`.
+fn greaterPair(a: Float64, b: Float64) -> Float64 { if a > b { 1.0 } else { 0.0 } }
+
+/// One when `a` is at least `b`.
+fn greaterEqualPair(a: Float64, b: Float64) -> Float64 { if a >= b { 1.0 } else { 0.0 } }
+
+/// Negation.
+fn negateOne(x: Float64) -> Float64 { -x }
+
+/// Square root; NaN below zero.
+fn sqrtOne(x: Float64) -> Float64 {
+  match F.sqrt(x) {
+    case Some(found) => found
+    case None => 0.0 / 0.0
+  }
+}
+
+/// Natural logarithm; minus infinity at zero, NaN below.
+fn logOne(x: Float64) -> Float64 {
+  if x == 0.0 { return -Precision.infinity() }
+
+  match F.ln(x) {
+    case Some(found) => found
+    case None => 0.0 / 0.0
+  }
+}
+
+/// Logistic function, evaluated on the side that cannot overflow.
+fn sigmoidOne(x: Float64) -> Float64 {
+  if x >= 0.0 { 1.0 / (1.0 + F.exp(-x)) } else { F.exp(x) / (1.0 + F.exp(x)) }
+}
+
+/// Rectifier.
+fn reluOne(x: Float64) -> Float64 { if x > 0.0 { x } else { 0.0 } }
+
+/// Sigmoid-weighted linear unit, `x * sigmoid(x)`.
+fn siluOne(x: Float64) -> Float64 { x * sigmoidOne(x) }
+
+/// Tanh approximation of the Gaussian error linear unit.
+fn geluTanhOne(x: Float64) -> Float64 {
+  let inner = 0.7978845608028654 * (x + 0.044715 * x * x * x)
+
+  0.5 * x * (1.0 + F.tanh(inner))
+}
+
+/// One over `x`.
+fn reciprocalOne(x: Float64) -> Float64 { 1.0 / x }
+
+/// `x` times itself.
+fn squareOne(x: Float64) -> Float64 { x * x }
+
+/// One over the square root of `x`.
+fn rsqrtOne(x: Float64) -> Float64 { 1.0 / sqrtOne(x) }

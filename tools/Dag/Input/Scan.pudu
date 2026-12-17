@@ -1,0 +1,58 @@
+/** @Tools.Dag.Input.Scan — finds source files and reads each one's module declaration and import lines */
+module Dag.Input.Scan
+
+import Std.Io as Io
+import Dag.Domain.Model {Source}
+
+/// Every `.pudu` file under `directory`, sorted, descending into folders.
+export fn sources(directory: Str) -> Array[Str] {
+  var found: Array[Str] = []
+
+  match Io.listPaths(directory) {
+    case Ok(paths) => {
+      for path in paths.sortBy(|left: Str, right: Str| left < right) {
+        if path.endsWith(".pudu") {
+          found = found.push(path)
+        } else if !path.contains(".") {
+          for nested in sources(path) { found = found.push(nested) }
+        }
+      }
+    }
+    case Err(_) => {}
+  }
+
+  found
+}
+
+/// The module and imports of the file at `path` holding `text`, or `None` when it declares no module.
+export fn read(path: Str, text: Str) -> Option[Source] {
+  var declared = ""
+  var imports: Array[(Str, Int)] = []
+  var line = 0
+
+  for raw in text.split("\n") {
+    line = line + 1
+
+    let trimmed = raw.trim()
+
+    if trimmed.startsWith("module ") {
+      declared = firstWord(trimmed.drop(7))
+    } else if trimmed.startsWith("import ") {
+      imports = imports.push((firstWord(trimmed.drop(7)), line))
+    }
+  }
+
+  if declared.isEmpty() { None } else { Some(Source{path: path, declared: declared, imports: imports}) }
+}
+
+/// The text up to the first space or brace.
+fn firstWord(text: Str) -> Str {
+  var word = ""
+
+  for letter in text {
+    if letter == ' ' || letter == '{' { break }
+    word = word + letter.toText()
+  }
+
+  word
+}

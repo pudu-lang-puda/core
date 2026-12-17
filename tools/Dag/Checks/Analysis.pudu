@@ -1,0 +1,275 @@
+/** @Tools.Dag.Checks.Analysis — joins declared and imported edges into one graph and judges it
+ *
+ * Declared edges come from units.toml; observed edges come from import lines. Cycles are
+ * searched over both, so an undeclared import that closes a loop is still reported as a
+ * cycle. Layering and build order use structural declared edges only.
+ */
+
+module Dag.Checks.Analysis
+
+import Dag.Checks.Tiers as Tiers
+import Dag.Domain.Model {Edge, Finding, Layer, Source, Spec}
+import Dag.Domain.Model as Model
+import Dag.Graph.Algorithms as Algorithms
+import Dag.Input.Manifest {Manifest}
+import Dag.Input.Manifest as Manifests
+
+/** @Tools.Dag.Checks.Analysis.Report — the judged graph: units, every edge, findings, components, and build order */
+export type Report = { units: Array[Str], edges: Array[Edge], findings: Array[Finding], components: Array[Array[Str]], order: Array[Str] }
+
+/// Module roots that belong to the language and need no declaration.
+const BUILTIN_ROOTS: Set[Str] = #{"Std", "Core"}
+
+/// The path segment that marks a module private to its unit.
+const PRIVATE_SEGMENT: Str = "Internal"
+
+/// The whole judgement of `manifest` against `sources`.
+export fn analyze(manifest: &Manifest, sources: &Array[Source]) -> Report {
+  let names = manifest.units.map(|spec: Spec| spec.name)
+  let specs: Map[Str, Spec] = mapOf(manifest.units.map(|spec: Spec| (spec.name, spec)))
+  let declared = declaredEdges(manifest)
+  let (observed, importFindings) = importEdges(manifest, &specs, sources)
+  let structural = declared.filter(|edge: Edge| Model.categoryInfo(edge.category).structural)
+  let (cycleFindings, components) = cycles(&names, &structural.concat(observed))
+  var findings = Manifests.validate(manifest)
+
+  findings = findings.concat(unknownTargets(&declared, &specs))
+  findings = findings.concat(importFindings)
+  findings = findings.concat(layering(manifest, &specs, &structural))
+  findings = findings.concat(unused(&specs, &structural, &observed))
+  findings = findings.concat(cycleFindings)
+
+  Report{units: names, edges: declared.concat(observed), findings: findings, components: components, order: buildOrder(&names, &structural)}
+}
+
+/// Every dependency the manifest declares, in manifest order.
+fn declaredEdges(manifest: &Manifest) -> Array[Edge] {
+  var edges: Array[Edge] = []
+
+  for spec in manifest.units {
+    for (category, target) in spec.deps {
+      let origin = "units.toml unit `" + spec.name + "` " + Model.categoryInfo(category).key
+
+      edges = edges.push(Edge{from: spec.name, to: target, category: category, origin: origin})
+    }
+  }
+
+  edges
+}
+
+/// A finding for every declared target that is not a unit, and for every unit naming itself.
+fn unknownTargets(declared: &Array[Edge], specs: &Map[Str, Spec]) -> Array[Finding] {
+  var findings: Array[Finding] = []
+
+  for edge in declared {
+    if edge.from == edge.to {
+      findings = findings.push(Model.finding(Model.SelfLoop, "unit `" + edge.from + "` depends on itself", [edge.from], [edge.origin]))
+    } else if !specs.containsKey(edge.to) {
+      findings = findings.push(Model.finding(Model.UnknownUnit, "unit `" + edge.from + "` depends on unknown unit `" + edge.to + "`", [edge.from], [edge.origin]))
+    }
+  }
+
+  findings
+}
+
+/// The unit owning the module at `path`: the longest prefix that is the module or an ancestor; the root unit owns only the root module.
+export fn ownerOf(specs: &Map[Str, Spec], path: Str) -> Option[Spec] {
+  var best: Option[Spec] = None
+  var bestLength = -1
+
+  for (_, spec) in *specs {
+    let owns = path == spec.prefix || (spec.prefix != Manifests.ROOT && path.startsWith(spec.prefix + "."))
+
+    if owns && spec.prefix.length() > bestLength {
+      best = Some(spec)
+      bestLength = spec.prefix.length()
+    }
+  }
+
+  best
+}
+
+/// Edges observed in import lines, and every import or placement the manifest does not allow.
+fn importEdges(manifest: &Manifest, specs: &Map[Str, Spec], sources: &Array[Source]) -> (Array[Edge], Array[Finding]) {
+  var edges: Array[Edge] = []
+  var findings: Array[Finding] = []
+
+  for source in sources {
+    let Some(owner) = ownerOf(specs, source.declared) else {
+      findings = findings.push(Model.finding(Model.UnownedModule, "module `" + source.declared + "` belongs to no unit", [], [source.path]))
+      continue
+    }
+
+    if owner.status == "planned" {
+      findings = findings.push(Model.finding(Model.PlannedHasSource, "planned unit `" + owner.name + "` has source " + source.path, [owner.name], [source.path]))
+    }
+
+    findings = findings.concat(Tiers.placement(&owner, source.declared, source.path))
+
+    let allowed = allowedTargets(&owner)
+
+    for (target, line) in source.imports {
+      let origin = source.path + ":" + line.toText() + " import " + target
+      let root = target.split(".")[0]
+
+      if root in BUILTIN_ROOTS { continue }
+      if root != Manifests.ROOT {
+        if !owner.external.contains(root) {
+          findings = findings.push(Model.finding(Model.UndeclaredExternal, "unit `" + owner.name + "` imports package root `" + root + "`", [owner.name], [origin]))
+        }
+        continue
+      }
+
+      let Some(provider) = ownerOf(specs, target) else {
+        findings = findings.push(Model.finding(Model.UnknownUnit, "module `" + target + "` belongs to no unit", [owner.name], [origin]))
+        continue
+      }
+
+      if provider.name == owner.name {
+        findings = findings.concat(Tiers.crossing(&owner, source.declared, target, origin))
+        continue
+      }
+
+      edges = edges.push(Edge{from: owner.name, to: provider.name, category: Model.Requires, origin: origin})
+
+      if !(provider.name in allowed) {
+        findings = findings.push(Model.finding(Model.Undeclared, "unit `" + owner.name + "` imports unit `" + provider.name + "` without declaring it", [owner.name, provider.name], [origin]))
+      }
+      if target.split(".").contains(PRIVATE_SEGMENT) {
+        findings = findings.push(Model.finding(Model.PrivateAccess, "unit `" + owner.name + "` reaches into private module `" + target + "`", [owner.name, provider.name], [origin]))
+      }
+    }
+  }
+
+  (edges, findings)
+}
+
+/// The units a spec's structural categories let its source import.
+fn allowedTargets(spec: &Spec) -> Set[Str] {
+  var allowed: Set[Str] = #{}
+
+  for (category, target) in spec.deps {
+    if Model.categoryInfo(category).structural { allowed = allowed.insert(target) }
+  }
+
+  allowed
+}
+
+/// A finding for every structural edge pointing up a layer, or across an isolated one.
+fn layering(manifest: &Manifest, specs: &Map[Str, Spec], structural: &Array[Edge]) -> Array[Finding] {
+  let isolated: Set[Int] = setOf(manifest.layers.filter(|layer: Layer| layer.isolated).map(|layer: Layer| layer.rank))
+  var findings: Array[Finding] = []
+
+  for edge in structural {
+    match (specs.get(edge.from), specs.get(edge.to)) {
+      case (Some(from), Some(to)) => {
+        let upward = to.layer > from.layer
+        let across = to.layer == from.layer && from.layer in isolated
+
+        if upward || across {
+          let message = "unit `" + from.name + "` (layer " + from.layer.toText() + ") depends on `" + to.name + "` (layer " + to.layer.toText() + ")"
+
+          findings = findings.push(Model.finding(Model.LayerViolation, message, [from.name, to.name], [edge.origin]))
+        }
+      }
+      case _ => {}
+    }
+  }
+
+  findings
+}
+
+/// An advisory for every declared dependency of an active unit with source that no import uses.
+fn unused(specs: &Map[Str, Spec], structural: &Array[Edge], observed: &Array[Edge]) -> Array[Finding] {
+  let used: Set[(Str, Str)] = setOf(observed.map(|edge: Edge| (edge.from, edge.to)))
+  let withSource: Set[Str] = setOf(observed.map(|edge: Edge| edge.from))
+  var findings: Array[Finding] = []
+
+  for edge in structural {
+    let active = match specs.get(edge.from) {
+      case Some(spec) => spec.status == "active"
+      case None => false
+    }
+
+    if active && edge.from in withSource && !((edge.from, edge.to) in used) {
+      findings = findings.push(Model.finding(Model.UnusedDeclaration, "unit `" + edge.from + "` declares `" + edge.to + "` but imports nothing from it", [edge.from, edge.to], [edge.origin]))
+    }
+  }
+
+  findings
+}
+
+/// Integer adjacency of `edges` over `names`, ignoring edges to unknown units.
+fn adjacencyOf(names: &Array[Str], edges: &Array[Edge]) -> Array[Array[Int]] {
+  let index: Map[Str, Int] = mapOf((0..names.length()).toArray().map(|position: Int| (names[position], position)))
+  var adjacency: Array[Array[Int]] = names.map(|_name: Str| [])
+
+  for edge in edges {
+    match (index.get(edge.from), index.get(edge.to)) {
+      case (Some(from), Some(to)) => { adjacency[from] = adjacency[from].push(to) }
+      case _ => {}
+    }
+  }
+
+  adjacency
+}
+
+/// A finding per cycle, with its members, the edges inside it, and one readable path; plus every component.
+fn cycles(names: &Array[Str], edges: &Array[Edge]) -> (Array[Finding], Array[Array[Str]]) {
+  let adjacency = adjacencyOf(names, edges)
+  let components = Algorithms.tarjan(&adjacency)
+  var findings: Array[Finding] = []
+
+  for component in components {
+    if component.length() > 1 {
+      let members = component.map(|node: Int| names[node])
+      let path = Algorithms.cyclePath(&adjacency, &component, component[0]).map(|node: Int| names[node])
+      let inside: Set[Str] = setOf(members)
+      let origins = edges.filter(|edge: Edge| edge.from in inside && edge.to in inside).map(|edge: Edge| edge.from + " -> " + edge.to + " (" + edge.origin + ")")
+
+      findings = findings.push(Model.finding(Model.Cycle, "cycle " + path.reduce(|text: Str, name: Str| if text.isEmpty() { name } else { text + " -> " + name }, ""), members, origins))
+    }
+  }
+
+  (findings, components.map(|component: Array[Int]| component.map(|node: Int| names[node])))
+}
+
+/// Units ordered so that each comes after everything it depends on; units in a cycle are left out.
+fn buildOrder(names: &Array[Str], structural: &Array[Edge]) -> Array[Str] {
+  let ordering = Algorithms.kahn(&adjacencyOf(names, structural))
+
+  ordering.order.map(|node: Int| names[node])
+}
+
+/// Every unit that depends on any of `changed`, directly or transitively, the changed units included, in build order.
+export fn impact(report: &Report, changed: &Array[Str]) -> Array[Str] {
+  let structural = report.edges.filter(|edge: Edge| Model.categoryInfo(edge.category).structural)
+  let dependents = Algorithms.reverse(&adjacencyOf(&report.units, &structural))
+  var starts: Array[Int] = []
+
+  for position in 0..report.units.length() {
+    if changed.contains(report.units[position]) { starts = starts.push(position) }
+  }
+
+  let affected = Algorithms.reachable(&dependents, &starts)
+
+  report.order.filter(|name: Str| affected[indexOf(&report.units, name)])
+}
+
+/// Every unit `name` depends on, directly or transitively, in build order.
+export fn requirements(report: &Report, name: Str) -> Array[Str] {
+  let structural = report.edges.filter(|edge: Edge| Model.categoryInfo(edge.category).structural)
+  let reached = Algorithms.reachable(&adjacencyOf(&report.units, &structural), &[indexOf(&report.units, name)])
+
+  report.order.filter(|unit: Str| unit != name && reached[indexOf(&report.units, unit)])
+}
+
+/// Position of `name` in `names`, zero when absent.
+fn indexOf(names: &Array[Str], name: Str) -> Int {
+  let found = names.indexOf(name)
+
+  if found < 0 { 0 } else { found }
+}
+
+/// Whether no finding fails the gate.
+export fn passed(report: &Report) -> Bool { report.findings.filter(|found: Finding| Model.isFatal(&found)).isEmpty() }

@@ -1,0 +1,182 @@
+/** @Tools.DagTest.Suite — the gate finds cycles with their paths, refuses upward and cross-backend edges, undeclared and private imports, and orders units dependencies first */
+module DagTest
+
+import Std.Io as Io
+import Std.Test as Test
+import Ai.Core.Validation.Rules as Rules
+import Dag.Checks.Analysis as Analysis
+import Dag.Checks.Analysis {Report}
+import Dag.Domain.Model {Finding, Layer, Source, Spec}
+import Dag.Domain.Model as Model
+import Dag.Graph.Algorithms as Algorithms
+import Dag.Input.Manifest {Manifest}
+import Dag.Input.Manifest as Manifests
+import PuduLangValidator.Validator as Validator
+
+/** @Tools.DagTest.AlgorithmFacts — components, orders, and reachability over a fixed adjacency */
+type AlgorithmFacts = { components: Array[Array[Int]], order: Array[Int], blocked: Array[Int], acyclicOrder: Array[Int], path: Array[Int], reached: Array[Bool] }
+
+/** @Tools.DagTest.GateFacts — the codes each fixture graph produces */
+type GateFacts = { clean: Array[Str], cycle: Array[Str], cyclePath: Str, upward: Array[Str], across: Array[Str], undeclared: Array[Str], private: Array[Str], planned: Array[Str], unknown: Array[Str], selfLoop: Array[Str], manifest: Array[Str], impact: Array[Str] }
+
+/** @Tools.DagTest.TierFacts — the codes folder-tier fixtures produce */
+type TierFacts = { downward: Array[Str], upward: Array[Str], facade: Array[Str], unlisted: Array[Str], parsed: Array[Str] }
+
+/// Three layers, the middle one isolated.
+fn layers() -> Array[Layer] {
+  [Layer{rank: 0, name: "base", isolated: false}, Layer{rank: 1, name: "backends", isolated: true}, Layer{rank: 2, name: "top", isolated: false}]
+}
+
+/// A unit at `layer` requiring `requires`.
+fn unit(name: Str, prefix: Str, layer: Int, requires: Array[Str]) -> Spec {
+  Spec{name: name, prefix: prefix, layer: layer, status: "active", summary: "fixture", deps: requires.map(|target: Str| (Model.Requires, target)), external: [], platforms: [], tiers: []}
+}
+
+/// A source file declaring `declared` and importing `imports`, one per line.
+fn source(declared: Str, imports: Array[Str]) -> Source {
+  var numbered: Array[(Str, Int)] = []
+
+  for target in imports { numbered = numbered.push((target, numbered.length() + 3)) }
+
+  Source{path: declared + ".pudu", declared: declared, imports: numbered}
+}
+
+/// The codes of a judged fixture, in report order.
+fn codes(manifest: Manifest, sources: Array[Source]) -> Array[Str] {
+  let report = Analysis.analyze(&manifest, &sources)
+
+  report.findings.map(|found: Finding| Model.findingInfo(found.kind).code)
+}
+
+/// A clean three-layer fixture: base, one backend, and a top unit.
+fn cleanManifest() -> Manifest {
+  Manifest{layers: layers(), units: [unit("base", "Ai.Base", 0, []), unit("cpu", "Ai.Cpu", 1, ["base"]), unit("top", "Ai.Top", 2, ["base", "cpu"])]}
+}
+
+/// Sources matching the clean fixture's declarations.
+fn cleanSources() -> Array[Source] {
+  [source("Ai.Base.One", ["Std.Io"]), source("Ai.Cpu.Kernel", ["Ai.Base.One"]), source("Ai.Top.App", ["Ai.Base.One", "Ai.Cpu.Kernel"])]
+}
+
+/// Facts from the graph algorithms.
+fn algorithmFacts() -> AlgorithmFacts {
+  let cyclic = [[1], [2], [0], [0, 2], []]
+  let acyclic = [[1, 2], [2], [], [0]]
+  let ordering = Algorithms.kahn(&cyclic)
+
+  AlgorithmFacts {
+    components: Algorithms.tarjan(&cyclic),
+    order: ordering.order,
+    blocked: ordering.blocked,
+    acyclicOrder: Algorithms.kahn(&acyclic).order,
+    path: Algorithms.cyclePath(&cyclic, &[0, 1, 2], 0),
+    reached: Algorithms.reachable(&Algorithms.reverse(&acyclic), &[2])
+  }
+}
+
+/// Rules every algorithm fact must satisfy.
+fn algorithmSchema() -> Validator.Validator[AlgorithmFacts] {
+  Rules.schema([
+      Rules.check("components", |f: AlgorithmFacts| f.components, |v: Array[Array[Int]]| v == [[0, 1, 2], [3], [4]], "Tarjan", "The three-node loop is one component, dependencies first."),
+      Rules.check("order", |f: AlgorithmFacts| f.order, |v: Array[Int]| v == [4], "KahnPartial", "Only the isolated node can be placed."),
+      Rules.check("blocked", |f: AlgorithmFacts| f.blocked, |v: Array[Int]| v == [0, 1, 2, 3], "KahnBlocked", "The loop and its dependent are reported as blocked."),
+      Rules.check("acyclicOrder", |f: AlgorithmFacts| f.acyclicOrder, |v: Array[Int]| v == [2, 1, 0, 3], "KahnOrder", "Dependencies come before dependents."),
+      Rules.check("path", |f: AlgorithmFacts| f.path, |v: Array[Int]| v == [0, 1, 2, 0], "CyclePath", "The cycle path returns to its start."),
+      Rules.check("reached", |f: AlgorithmFacts| f.reached, |v: Array[Bool]| v == [true, true, true, true], "Reverse", "Every node depends on node two.")
+    ])
+}
+
+/// The codes produced by one fixture per finding kind.
+fn gateFacts() -> GateFacts {
+  let clean = cleanManifest()
+  let cyclic = Manifest{layers: layers(), units: [unit("base", "Ai.Base", 0, ["helper"]), unit("helper", "Ai.Helper", 0, ["base"])]}
+  let cycleReport = Analysis.analyze(&cyclic, &[])
+  let upward = Manifest{layers: layers(), units: [unit("base", "Ai.Base", 0, ["top"]), unit("top", "Ai.Top", 2, [])]}
+  let across = Manifest{layers: layers(), units: [unit("cpu", "Ai.Cpu", 1, ["metal"]), unit("metal", "Ai.Metal", 1, [])]}
+  let planned = Manifest{..clean, units: clean.units.push(Spec{..unit("later", "Ai.Later", 2, []), status: "planned"})}
+  let badName = Manifest{..clean, units: clean.units.push(Spec{..unit("Bad_Name", "Other.Bad", 9, []), summary: ""})}
+  let report = Analysis.analyze(&clean, &cleanSources())
+
+  GateFacts {
+    clean: codes(clean, cleanSources()),
+    cycle: cycleReport.findings.map(|found: Finding| Model.findingInfo(found.kind).code),
+    cyclePath: cycleReport.findings.map(|found: Finding| found.message).reduce(|text: Str, message: Str| text + message, ""),
+    upward: codes(upward, []),
+    across: codes(across, []),
+    undeclared: codes(clean, [source("Ai.Base.One", ["Ai.Top.App"])]),
+    private: codes(clean, [source("Ai.Top.App", ["Ai.Cpu.Internal.Pool"])]),
+    planned: codes(planned, [source("Ai.Later.Thing", [])]),
+    unknown: codes(clean, [source("Ai.Top.App", ["Ai.Ghost.Module"]), source("Ai.Nowhere", [])]),
+    selfLoop: codes(Manifest{layers: layers(), units: [unit("base", "Ai.Base", 0, ["base"])]}, []),
+    manifest: codes(badName, []),
+    impact: Analysis.impact(&report, &["cpu"])
+  }
+}
+
+/// Rules every gate fact must satisfy.
+fn gateSchema() -> Validator.Validator[GateFacts] {
+  Rules.schema([
+      Rules.check("clean", |f: GateFacts| f.clean, |v: Array[Str]| v.isEmpty(), "Clean", "A graph that matches its declarations passes."),
+      Rules.check("cycle", |f: GateFacts| f.cycle, |v: Array[Str]| v == ["DAG001"], "Cycle", "A mutual dependency is one cycle."),
+      Rules.check("cyclePath", |f: GateFacts| f.cyclePath, |v: Str| v == "cycle base -> helper -> base", "CyclePath", "The cycle is reported as a readable path."),
+      Rules.check("upward", |f: GateFacts| f.upward, |v: Array[Str]| v == ["DAG005"], "Upward", "A lower layer may not depend on a higher one."),
+      Rules.check("across", |f: GateFacts| f.across, |v: Array[Str]| v == ["DAG005"], "Across", "Backends in an isolated layer may not depend on each other."),
+      Rules.check("undeclared", |f: GateFacts| f.undeclared, |v: Array[Str]| v.contains("DAG004"), "Undeclared", "An import without a declaration is refused."),
+      Rules.check("private", |f: GateFacts| f.private, |v: Array[Str]| v.contains("DAG006"), "Private", "Internal modules are closed to other units."),
+      Rules.check("planned", |f: GateFacts| f.planned, |v: Array[Str]| v.contains("DAG007"), "Planned", "A planned unit may not have source."),
+      Rules.check("unknown", |f: GateFacts| f.unknown, |v: Array[Str]| v.contains("DAG003") && v.contains("DAG009"), "Unknown", "Unowned modules and imports are refused."),
+      Rules.check("selfLoop", |f: GateFacts| f.selfLoop, |v: Array[Str]| v.contains("DAG002"), "SelfLoop", "A unit may not depend on itself."),
+      Rules.check("manifest", |f: GateFacts| f.manifest, |v: Array[Str]| v.filter(|code: Str| code == "DAG011").length() == 4, "Manifest", "Name, module, layer, and summary rules all report."),
+      Rules.check("impact", |f: GateFacts| f.impact, |v: Array[Str]| v == ["cpu", "top"], "Impact", "A change reaches every dependent, in build order.")
+    ])
+}
+
+/// The codes folder-tier fixtures produce, with `Low` beneath `High` inside one unit.
+fn tierFacts() -> TierFacts {
+  let tiered = Manifest{layers: layers(), units: [Spec{..unit("base", "Ai.Base", 0, []), tiers: ["Low", "High"]}]}
+  let parsed = match Manifests.parse("[[layer]]\nrank = 0\nname = \"base\"\n\n[[unit]]\nname = \"base\"\nmodule = \"Ai.Base\"\nlayer = 0\nstatus = \"active\"\nsummary = \"x\"\ntiers = [\"Low\", \"High\"]\n") {
+    case Ok(manifest) => manifest.units[0].tiers
+    case Err(_) => []
+  }
+
+  TierFacts {
+    downward: codes(tiered, [source("Ai.Base.High.Two", ["Ai.Base.Low.One"]), source("Ai.Base.Low.One", [])]),
+    upward: codes(tiered, [source("Ai.Base.Low.One", ["Ai.Base.High.Two"]), source("Ai.Base.High.Two", [])]),
+    facade: codes(tiered, [source("Ai.Base.Api", ["Ai.Base.High.Two"]), source("Ai.Base.High.Two", [])]),
+    unlisted: codes(tiered, [source("Ai.Base.Odd.Three", [])]),
+    parsed: parsed
+  }
+}
+
+/// Rules every tier fact must satisfy.
+fn tierSchema() -> Validator.Validator[TierFacts] {
+  Rules.schema([
+      Rules.check("downward", |f: TierFacts| f.downward, |v: Array[Str]| v.isEmpty(), "TierDown", "A higher tier may import a lower one."),
+      Rules.check("upward", |f: TierFacts| f.upward, |v: Array[Str]| v == ["DAG012"], "TierUp", "A lower tier may not import a higher one."),
+      Rules.check("facade", |f: TierFacts| f.facade, |v: Array[Str]| v.isEmpty(), "TierFacade", "A module at the unit root sits above every tier."),
+      Rules.check("unlisted", |f: TierFacts| f.unlisted, |v: Array[Str]| v == ["DAG013"], "TierUnlisted", "A folder missing from the tiers is refused."),
+      Rules.check("parsed", |f: TierFacts| f.parsed, |v: Array[Str]| v == ["Low", "High"], "TierParse", "Manifests read tiers in order.")
+    ])
+}
+
+/// Runs the gate suite.
+fn main() -> Int {
+  let parsed = Manifests.parse("[[layer]]\nrank = 0\nname = \"base\"\n\n[[unit]]\nname = \"base\"\nmodule = \"Ai.Base\"\nlayer = 0\nstatus = \"active\"\nsummary = \"x\"\nrequires = []\ntest = [\"base\"]\n")
+  let parsedCategories = match parsed {
+    case Ok(manifest) => manifest.units[0].deps.length()
+    case Err(_) => -1
+  }
+  let checks = Test.suite("Dag", &[
+      Test.that("graph algorithms find components and orders", Rules.holds(&algorithmSchema(), algorithmFacts())),
+      Test.that("the gate reports each violation kind", Rules.holds(&gateSchema(), gateFacts())),
+      Test.that("folder tiers only point downward", Rules.holds(&tierSchema(), tierFacts())),
+      Test.equals("manifests keep dependency categories apart", &parsedCategories, &1)
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

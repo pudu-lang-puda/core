@@ -1,0 +1,166 @@
+/** @Tools.Dag.Input.Manifest — reads units.toml into layers and unit specs and validates every entry */
+module Dag.Input.Manifest
+
+import Std.Toml.Read as TomlRead
+import Std.Toml as Toml
+import Ai.Core.Validation.Predicates as Predicates
+import Ai.Core.Validation.Rules as Rules
+import Dag.Domain.Model {Layer, Spec}
+import Dag.Domain.Model as Model
+import PuduLangValidator.Validator as Validator
+
+/** @Tools.Dag.Input.Manifest.Manifest — the declared architecture: ranked layers and the units placed on them */
+export type Manifest = { layers: Array[Layer], units: Array[Spec] }
+
+/// The statuses a unit may declare.
+const STATUSES: Set[Str] = #{"active", "planned"}
+
+/// The package root every unit's module prefix must sit under.
+export const ROOT: Str = "Ai"
+
+/// The manifest in `text`, or why it cannot be read.
+export fn parse(source: Str) -> Result[Manifest, Str] {
+  let document = match TomlRead.read(source) {
+    case Ok(found) => found
+    case Err(problem) => { return Err("units.toml does not parse: " + problem.toText()) }
+  }
+
+  var layers: Array[Layer] = []
+  var units: Array[Spec] = []
+
+  for entry in listAt(&document, "layer") { layers = layers.push(layerOf(&entry)) }
+  for entry in listAt(&document, "unit") { units = units.push(specOf(&entry)) }
+
+  Ok(Manifest{layers: layers, units: units})
+}
+
+/// The tables of the array of tables named `key`.
+fn listAt(document: &Toml.Toml, key: Str) -> Array[Toml.Toml] {
+  match Toml.field(document, key) {
+    case Some(found) => match Toml.asList(&found) {
+      case Some(items) => items
+      case None => []
+    }
+    case None => []
+  }
+}
+
+/// One layer entry.
+fn layerOf(entry: &Toml.Toml) -> Layer {
+  Layer{rank: whole(entry, "rank", -1), name: text(entry, "name"), isolated: flag(entry, "isolated")}
+}
+
+/// One unit entry with every dependency category gathered.
+fn specOf(entry: &Toml.Toml) -> Spec {
+  var deps: Array[(Model.Category, Str)] = []
+
+  for category in Model.ALL_CATEGORIES {
+    for target in texts(entry, Model.categoryInfo(category).key) { deps = deps.push((category, target)) }
+  }
+
+  Spec {
+    name: text(entry, "name"),
+    prefix: text(entry, "module"),
+    layer: whole(entry, "layer", -1),
+    status: text(entry, "status"),
+    summary: text(entry, "summary"),
+    deps: deps,
+    external: texts(entry, "external"),
+    platforms: texts(entry, "platform"),
+    tiers: texts(entry, "tiers")
+  }
+}
+
+/// The text at `key`, empty when absent.
+fn text(entry: &Toml.Toml, key: Str) -> Str {
+  match Toml.field(entry, key) {
+    case Some(found) => match Toml.asText(&found) {
+      case Some(value) => value
+      case None => ""
+    }
+    case None => ""
+  }
+}
+
+/// The whole number at `key`, `fallback` when absent.
+fn whole(entry: &Toml.Toml, key: Str, fallback: Int) -> Int {
+  match Toml.field(entry, key) {
+    case Some(found) => match Toml.asWhole(&found) {
+      case Some(value) => value
+      case None => fallback
+    }
+    case None => fallback
+  }
+}
+
+/// The boolean at `key`, false when absent.
+fn flag(entry: &Toml.Toml, key: Str) -> Bool {
+  match Toml.field(entry, key) {
+    case Some(found) => match Toml.asBoolean(&found) {
+      case Some(value) => value
+      case None => false
+    }
+    case None => false
+  }
+}
+
+/// The texts of the array at `key`, empty when absent.
+fn texts(entry: &Toml.Toml, key: Str) -> Array[Str] {
+  match Toml.field(entry, key) {
+    case Some(found) => match Toml.asList(&found) {
+      case Some(items) => items.map(|item: Toml.Toml| match Toml.asText(&item) {
+          case Some(value) => value
+          case None => ""
+        })
+      case None => []
+    }
+    case None => []
+  }
+}
+
+/// Rules every unit entry must satisfy, given the ranks the manifest declares.
+export fn unitSchema(ranks: Set[Int]) -> Validator.Validator[Spec] {
+  Rules.schema([
+      Rules.check("name", |s: Spec| s.name, isUnitName, "UnitName", "A unit name is lowercase words joined by hyphens."),
+      Rules.check("module", |s: Spec| s.prefix, isUnderRoot, "UnitModule", "A unit's module prefix sits under the package root."),
+      Rules.check("layer", |s: Spec| s.layer, |rank: Int| rank in ranks, "UnitLayer", "A unit's layer must be a declared rank."),
+      Rules.check("status", |s: Spec| s.status, |status: Str| status in STATUSES, "UnitStatus", "A unit is active or planned."),
+      Rules.check("summary", |s: Spec| s.summary, Predicates.isNonEmptyText, "UnitSummary", "A unit states its responsibility.")
+    ])
+}
+
+/// Whether `name` is lowercase letters and digits in hyphen-joined words.
+fn isUnitName(name: Str) -> Bool {
+  if name.isEmpty() || name.startsWith("-") || name.endsWith("-") || name.contains("--") { return false }
+
+  for letter in name {
+    let fits = (letter >= 'a' && letter <= 'z') || (letter >= '0' && letter <= '9') || letter == '-'
+
+    if !fits { return false }
+  }
+
+  true
+}
+
+/// Whether `prefix` is the root or a module beneath it.
+fn isUnderRoot(prefix: Str) -> Bool { prefix == ROOT || prefix.startsWith(ROOT + ".") }
+
+/// One finding per rule a unit entry breaks.
+export fn validate(manifest: &Manifest) -> Array[Model.Finding] {
+  let ranks: Set[Int] = setOf(manifest.layers.map(|layer: Layer| layer.rank))
+  let schema = unitSchema(ranks)
+  var findings: Array[Model.Finding] = []
+  var seen: Set[Str] = #{}
+
+  for spec in manifest.units {
+    for problem in Rules.failures(&schema, spec) {
+      findings = findings.push(Model.finding(Model.InvalidManifest, "unit `" + spec.name + "`: " + problem, [spec.name], ["units.toml"]))
+    }
+    if spec.name in seen {
+      findings = findings.push(Model.finding(Model.InvalidManifest, "unit `" + spec.name + "` is declared twice", [spec.name], ["units.toml"]))
+    }
+    seen = seen.insert(spec.name)
+  }
+
+  findings
+}

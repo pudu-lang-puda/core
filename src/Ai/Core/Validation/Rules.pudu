@@ -1,0 +1,66 @@
+/** @Ai.Core.Validation.Rules — flat composition of fluent validator rules for manifests, configurations, and facts
+ *
+ * Every unit builds its validators from `schema` and `check`, exports a `validateX` answering
+ * the full result, and turns a refusal into an `AiError` at its boundary with `enforce`.
+ */
+
+@since("0.1.0")
+module Ai.Core.Validation.Rules
+
+import Ai.Core.Errors.Error {AiError}
+import Ai.Core.Errors.Error as Error
+import Ai.Core.Functions.Callback {Mapper}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Rule as Rule
+import PuduLangValidator.Validator as Validator
+
+/// A validator running every rule in `rules`, in order.
+@since("0.1.0")
+export fn schema[T](rules: Array[Rule.Rule[T]]) -> Validator.Validator[T] {
+  var built = Validator.create()
+
+  for rule in rules { built = Validator.add(built, rule) }
+
+  built
+}
+
+/// One coded rule: `select` reads the value under test and `predicate` accepts it.
+@since("0.1.0")
+export fn check[T, V](name: Str, select: Mapper[T, V], predicate: Mapper[V, Bool], code: Str, message: Str) -> Rule.Rule[T] {
+  let selected = Rule.ruleFor(name, select)
+  let tested = Rule.must(selected, predicate)
+  let coded = Rule.withCode(tested, code)
+  let described = Rule.withMessage(coded, message)
+
+  Rule.build(described)
+}
+
+/// Whether `subject` satisfies every rule of `validator`.
+@since("0.1.0")
+export fn holds[T](validator: &Validator.Validator[T], subject: T) -> Bool { Validator.validate(validator, subject).isValid }
+
+/// `code: message` of every rule `subject` breaks.
+@since("0.1.0")
+export fn failures[T](validator: &Validator.Validator[T], subject: T) -> Array[Str] {
+  let result = Validator.validate(validator, subject)
+
+  result.errors.map(|failure: Validation.Failure| failure.errorCode + ": " + failure.errorMessage)
+}
+
+/// `subject` when it satisfies `validator`, else an invalid-argument error naming every broken rule.
+@since("0.1.0")
+export fn enforce[T](validator: &Validator.Validator[T], subject: T) -> Result[T, AiError] {
+  let broken = failures(validator, subject)
+
+  if broken.isEmpty() { return Ok(subject) }
+
+  Error.fail(Error.InvalidArgument, broken.reduce(|text: Str, line: Str| if text.isEmpty() { line } else { text + "; " + line }, ""))
+}
+
+/// The predicate accepting `true`.
+@since("0.1.0")
+export fn isTrue(fact: Bool) -> Bool { fact }
+
+/// The predicate accepting `false`.
+@since("0.1.0")
+export fn isFalse(fact: Bool) -> Bool { !fact }

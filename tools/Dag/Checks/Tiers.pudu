@@ -1,0 +1,52 @@
+/** @Tools.Dag.Checks.Tiers — folder tiers inside one unit
+ *
+ * A unit lists its folders in `tiers`, lowest first. A module may import modules of its own
+ * tier or of tiers beneath it; a module directly under the unit prefix is the facade and sits
+ * above every tier. A folder missing from the list has no place and is reported.
+ */
+
+module Dag.Checks.Tiers
+
+import Dag.Domain.Model {Finding, Spec}
+import Dag.Domain.Model as Model
+
+/// Name a facade module's tier renders with.
+const FACADE: Str = "facade"
+
+/// The tier of the module at `path` inside `spec`, or `None` when its folder is undeclared.
+export fn tierOf(spec: &Spec, path: Str) -> Option[Int] {
+  if path == spec.prefix { return Some(spec.tiers.length()) }
+
+  let segments = path.drop(spec.prefix.length() + 1).split(".")
+
+  if segments.length() < 2 { return Some(spec.tiers.length()) }
+
+  let found = spec.tiers.indexOf(segments[0])
+
+  if found < 0 { None } else { Some(found) }
+}
+
+/// The folder name of tier `index` in `spec`.
+fn tierName(spec: &Spec, index: Int) -> Str { if index < spec.tiers.length() { spec.tiers[index] } else { FACADE } }
+
+/// A finding when the module at `path` sits in a folder `spec` does not declare.
+export fn placement(spec: &Spec, path: Str, origin: Str) -> Array[Finding] {
+  match tierOf(spec, path) {
+    case Some(_) => []
+    case None => [Model.finding(Model.UnknownTier, "module `" + path + "` sits in a folder unit `" + spec.name + "` does not list in its tiers", [spec.name], [origin])]
+  }
+}
+
+/// A finding when the module at `from` imports `target` of the same unit from a higher tier.
+export fn crossing(spec: &Spec, from: Str, target: Str, origin: Str) -> Array[Finding] {
+  match (tierOf(spec, from), tierOf(spec, target)) {
+    case (Some(own), Some(other)) => {
+      if other <= own { return [] }
+
+      let message = "module `" + from + "` (tier " + tierName(spec, own) + ") imports `" + target + "` (tier " + tierName(spec, other) + ")"
+
+      [Model.finding(Model.TierViolation, message, [spec.name], [origin])]
+    }
+    case _ => []
+  }
+}

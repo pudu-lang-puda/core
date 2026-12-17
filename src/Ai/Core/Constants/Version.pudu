@@ -1,0 +1,15 @@
+/** @Ai.Core.Constants.Version — the package release and the artifact format revision it writes */
+@since("0.1.0")
+module Ai.Core.Constants.Version
+
+/// The release this build carries.
+@since("0.1.0")
+export const VERSION: Str = "0.1.0"
+
+/// Revision of the native model artifact layout; readers refuse a newer revision.
+@since("0.1.0")
+export const ARTIFACT_REVISION: Int = 1
+
+/// The Pudu language range the package is built against.
+@since("0.1.0")
+export const LANGUAGE: Str = ">=0.1.4 <0.2.0"

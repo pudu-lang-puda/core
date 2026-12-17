@@ -1,0 +1,59 @@
+/** @Ai.Compute.Contracts.Backend — the contract every hardware backend implements, and what it reports it can do
+ *
+ * The contract names operations by kind and moves tensors in and out; it never names a concrete
+ * backend. A backend unit depends on this one, never the reverse, and backends never depend on
+ * each other: collaboration goes through the runtime that holds them as `dynamic Backend`.
+ */
+
+@since("0.1.0")
+module Ai.Compute.Contracts.Backend
+
+import Ai.Core.Errors.Error {AiError}
+import Ai.Core.Platform.Device {Device}
+import Ai.Core.Types.DType {DType}
+import Ai.Tensor.Ops.Elementwise {Binary, Compare, Unary}
+import Ai.Tensor.Ops.Reduce {Reduction}
+import Ai.Tensor.Storage.Tensor {Tensor}
+
+/** @Ai.Compute.Contracts.Backend.Operation — the closed set of operation families a backend may support */
+@since("0.1.0")
+export type Operation =
+  | Elementwise
+  | Comparison
+  | Reductions
+  | MatrixProduct
+  | Normalization
+  | Transfer
+
+/** @Ai.Compute.Contracts.Backend.Capability — what one backend reports about itself
+ *
+ * @field name       backend name, such as `cpu`
+ * @field device     the device it executes on
+ * @field available  whether the device answered when the backend was created
+ * @field dtypes     element types its kernels accept
+ * @field operations operation families it implements
+ * @field vector     native lane width in binary64 elements, one when scalar
+ */
+
+@since("0.1.0")
+export type Capability = { name: Str, device: Device, available: Bool, dtypes: Array[DType], operations: Array[Operation], vector: Int }
+
+/** @Ai.Compute.Contracts.Backend.Backend — the execution contract */
+@since("0.1.0")
+export trait Backend {
+  fn capability(self: &Self) -> Capability
+  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, AiError]
+  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Result[Tensor, AiError]
+  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, AiError]
+  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, AiError]
+  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, AiError]
+  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, AiError]
+  fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, AiError]
+  fn download(self: &Self, tensor: &Tensor) -> Result[Tensor, AiError]
+}
+
+/// Whether `capability` accepts `dtype` for `operation`.
+@since("0.1.0")
+export fn supports(capability: &Capability, operation: Operation, dtype: DType) -> Bool {
+  capability.available && capability.operations.contains(operation) && capability.dtypes.contains(dtype)
+}

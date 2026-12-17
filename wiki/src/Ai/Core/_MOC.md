@@ -1,0 +1,41 @@
+---
+type: moc
+path: "@root/wiki/src/Ai/Core/_MOC.md"
+subsystem: "[[Foundation]]"
+tags: [moc, core]
+---
+
+# Core MOC
+
+Folders inside this unit are dependency tiers, lowest first: Functions, Constants, Errors, Validation, Types, Platform, Numeric. A module imports only its own tier or lower tiers. The DAG gate (findings DAG012 and DAG013) enforces this.
+
+## Functions
+
+- [[Callback]]: the shared function type aliases (`Callback`, `CallbackOf`, `Thunk`, `Transform`, `Combine`, `Mapper`, `Equality`, `Pairwise`, `Predicate`, `Projection`, `KeyOf`, `Opener`). Every signature names its function shape through these aliases, never inline.
+
+## Constants
+
+- [[Version]]: the release string, the artifact layout revision, and the language range.
+- [[Limits]]: the element-count ceiling and the rank ceiling checked before any allocation.
+
+## Errors
+
+- [[Error]]: the closed set of failure kinds, their stable AI01xx to AI05xx codes, and the single error value.
+
+## Validation
+
+- [[Predicates]]: blank-text and inclusive-range predicates shared by every unit.
+- [[Rules]]: flat validator composition, with `enforce` converting refusals to invalid-argument errors at boundaries.
+
+## Types
+
+- [[DType]]: the closed set of element types, their widths, families, interchange names, and promotion order.
+- [[Shape]]: extents, validation, row-major strides, broadcasting, and axis normalization.
+
+## Platform
+
+- [[Device]]: device families, their memory model, and the CPU device constant.
+
+## Numeric
+
+- [[Precision]]: rounding binary64 values onto each dtype's value set, with ties to even and overflow to infinity.

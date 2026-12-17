@@ -1,0 +1,119 @@
+/** @Tools.Dag.Gate — builds the unit dependency graph from units.toml and the source tree, and judges it
+ *
+ * `pudu run tools/Dag.pudu check`          diagnostics, verdict, and build order; non-zero on any error
+ * `pudu run tools/Dag.pudu graph`          the graph as JSON
+ * `pudu run tools/Dag.pudu order`          one unit per line, dependencies first
+ * `pudu run tools/Dag.pudu impact a b`     every unit to rebuild and requalify when units a and b change
+ * `pudu run tools/Dag.pudu requires a`     every unit a depends on
+ */
+
+module Dag
+
+import Std.Env as Env
+import Std.Io as Io
+import Dag.Checks.Analysis as Analysis
+import Dag.Checks.Analysis {Report}
+import Dag.Domain.Model {Source}
+import Dag.Input.Manifest {Manifest}
+import Dag.Input.Manifest as Manifests
+import Dag.Input.Scan as Scan
+import Dag.Output.Report as Render
+
+/// The manifest describing every unit.
+const MANIFEST_PATH: Str = "units.toml"
+
+/// The source tree whose imports are judged.
+const SOURCE_ROOT: Str = "src"
+
+/// Reads the manifest and sources, judges them, and answers the command's exit status.
+fn main() -> Int {
+  let command = match Env.at(0) {
+    case Some(given) => given
+    case None => "check"
+  }
+  let text = match Io.read(MANIFEST_PATH) {
+    case Ok(found) => found
+    case Err(problem) => { return fail("cannot read " + MANIFEST_PATH + ": " + problem) }
+  }
+  let manifest = match Manifests.parse(text) {
+    case Ok(found) => found
+    case Err(problem) => { return fail(problem) }
+  }
+  let (sources, unreadable) = readSources()
+  let report = Analysis.analyze(&manifest, &sources)
+
+  for path in unreadable {
+    let _written = Io.writeErrorLine("unreadable module: " + path)
+  }
+
+  run(command, &manifest, &report)
+}
+
+/// Executes `command` against the judged graph.
+fn run(command: Str, manifest: &Manifest, report: &Report) -> Int {
+  if command == "graph" { return emit([Render.json(manifest, report)]) }
+  if command == "order" { return emit(report.order) }
+  if command == "impact" { return emit(Analysis.impact(report, &arguments())) }
+  if command == "requires" {
+    let named = arguments()
+
+    if named.isEmpty() { return fail("requires needs a unit name") }
+
+    return emit(Analysis.requirements(report, named[0]))
+  }
+  if command != "check" { return fail("unknown command `" + command + "`; use check, graph, order, impact, or requires") }
+
+  let _ = emit(Render.lines(report))
+
+  if Analysis.passed(report) { 0 } else { 1 }
+}
+
+/// The arguments after the command.
+fn arguments() -> Array[Str] {
+  var found: Array[Str] = []
+  var position = 1
+
+  loop {
+    match Env.at(position) {
+      case Some(given) => { found = found.push(given) }
+      case None => { break }
+    }
+    position = position + 1
+  }
+
+  found
+}
+
+/// Every readable source under the source root, and the paths that could not be read.
+fn readSources() -> (Array[Source], Array[Str]) {
+  var sources: Array[Source] = []
+  var unreadable: Array[Str] = []
+
+  for path in Scan.sources(SOURCE_ROOT) {
+    match Io.read(path) {
+      case Ok(text) => match Scan.read(path, text) {
+        case Some(source) => { sources = sources.push(source) }
+        case None => { unreadable = unreadable.push(path) }
+      }
+      case Err(_) => { unreadable = unreadable.push(path) }
+    }
+  }
+
+  (sources, unreadable)
+}
+
+/// Writes every line and answers success.
+fn emit(lines: Array[Str]) -> Int {
+  for line in lines {
+    let _written = Io.writeLine(line)
+  }
+
+  0
+}
+
+/// Writes `message` to standard error and answers failure.
+fn fail(message: Str) -> Int {
+  let _written = Io.writeErrorLine(message)
+
+  1
+}

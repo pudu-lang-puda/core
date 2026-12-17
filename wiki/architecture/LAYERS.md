@@ -1,0 +1,102 @@
+---
+type: architecture
+tags: [architecture, layers, gate]
+aliases: [Layer Map, Dependency Layers]
+---
+
+# Layers
+
+The package is ordered into sixteen layers, numbered 0 to 15. The table is read from `units.toml`; the manifest is the source of truth and this page must match it in the same change.
+
+A unit may depend only on units of a lower layer. Layer 3 is isolated: its units do not depend on each other, and they meet only through the runtime that holds them. Layer 15 is the entry.
+
+## The sixteen layers
+
+| Rank | Layer | Units | Status | Tiers |
+| --- | --- | --- | --- | --- |
+| 0 | Foundation | [[subsystems/Foundation|core]] (`Ai.Core`), random (`Ai.Random`), metrics (`Ai.Metrics`) | active | core: Functions, Constants, Errors, Validation, Types, Platform, Numeric. random: Sources. metrics: Accounting. |
+| 1 | Numerical primitives | tensor (`Ai.Tensor`) | active | Storage, Layout, Construct, Ops, Compose |
+| 2 | Execution abstractions | compute (`Ai.Compute`) | active | Contracts, Dispatch |
+| 3 | Hardware backends (isolated) | compute-cpu (`Ai.Cpu`), compute-metal (`Ai.Metal`) | cpu active, metal planned | cpu: Constants, Config, Backend. metal: none yet. |
+| 4 | Differentiation | autograd (`Ai.Autograd`) | planned | none yet |
+| 5 | Neural primitives | nn (`Ai.Nn`), optim (`Ai.Optim`) | planned | none yet |
+| 6 | Data | tokenizers (`Ai.Tokenizers`) | planned | none yet |
+| 7 | Model infrastructure | safetensors (`Ai.Safetensors`) | planned | none yet |
+| 8 | Training | none declared | not started | none |
+| 9 | Architectures | none declared | not started | none |
+| 10 | Inference | none declared | not started | none |
+| 11 | Fine-tuning | none declared | not started | none |
+| 12 | Distributed computing | none declared | not started | none |
+| 13 | Interoperability | none declared | not started | none |
+| 14 | Applications | none declared | not started | none |
+| 15 | Entry | entry (`Ai`) | active | facade only |
+
+Layer names are the subsystem names in [[subsystems/_MOC]]. The "Foundation" subsystem is layer 0; "Numerical primitives" is layer 1; "Execution abstractions" is layer 2; "Hardware backends" is layer 3; "Entry" is layer 15.
+
+## Units in detail
+
+| Unit | Module prefix | Requires | External | Platform | Summary |
+| --- | --- | --- | --- | --- | --- |
+| core | `Ai.Core` | none | PuduLangValidator | any | Errors, dtypes, shapes, devices, precision, versions, validation rules |
+| random | `Ai.Random` | core | none | any | Seeded, reproducible random streams |
+| metrics | `Ai.Metrics` | core | none | any | Counters, memory accounting by category, trace events |
+| tensor | `Ai.Tensor` | core, random | none | any | Strided tensors, views, broadcasting, reference kernels |
+| compute | `Ai.Compute` | core, tensor | none | any | Backend contract, capability negotiation, backend registry |
+| compute-cpu | `Ai.Cpu` | core, tensor, compute | PuduLangValidator | any | Native CPU backend over packed binary64 lanes |
+| compute-metal | `Ai.Metal` | core, tensor, compute | none | macos | Apple GPU backend (planned) |
+| autograd | `Ai.Autograd` | core, tensor | none | any | Reverse and forward differentiation (planned) |
+| nn | `Ai.Nn` | core, tensor, autograd, random | none | any | Modules, layers, parameters, state dictionaries (planned) |
+| optim | `Ai.Optim` | core, tensor, autograd | none | any | Optimizers, parameter groups, schedulers, clipping (planned) |
+| tokenizers | `Ai.Tokenizers` | core | none | any | Byte-level BPE, WordPiece, Unigram (planned) |
+| safetensors | `Ai.Safetensors` | core, tensor | none | any | Bounded, validated headers for reading and writing (planned) |
+| entry | `Ai` | core, compute, compute-cpu | none | any | Version, default runtime, capability report |
+
+## Category kinds
+
+The manifest keeps dependency categories apart so that an edge is always justified by its kind.
+
+| Kind | Meaning | Where declared |
+| --- | --- | --- |
+| `requires` | Needed always, at run time. | Every unit. |
+| `optional` | Needed only behind a feature. | Reserved; no unit uses it yet. |
+| `dev` | Needed only by development tooling. | Reserved. |
+| `test` | Needed only by the test suites. | Reserved. |
+| `build` | Needed only at build time. | Reserved. |
+| `platform` | Needed only on one operating system. | `compute-metal` declares `macos`. |
+| `backend` | Needed only for one accelerator family. | Reserved for accelerator units. |
+| `external` | A package root from the dependency list in `pudu.toml`, not a unit. | `core` and `compute-cpu` declare `PuduLangValidator`. |
+
+An undeclared import is a finding, and so is a declared edge that no import uses.
+
+## Findings of the dependency gate
+
+The gate `pudu run tools/Dag.pudu check` builds the graph from `units.toml` and from the import lines under `src/`. Each finding has a stable code, a severity, and a standing remedy. The table is the one in the gate's own finding table.
+
+| Code | Finding | Severity | Standing remedy |
+| --- | --- | --- | --- |
+| DAG001 | Cycle between units | Fatal | Move the shared contract into a lower unit both can depend on, or invert the dependency through a trait the lower unit owns. |
+| DAG002 | A unit depends on itself | Fatal | Remove the unit from its own dependency list. |
+| DAG003 | Dependency on an unknown unit | Fatal | Declare the unit in `units.toml` or correct the name. |
+| DAG004 | Import without a declared dependency | Fatal | Declare the dependency in `units.toml` under the category that justifies it. |
+| DAG005 | Layer violation | Fatal | Depend only on lower layers; lift the needed contract down or move the dependent unit up. |
+| DAG006 | Access to another unit's internal module | Fatal | Import the owning unit's public module instead of its internal modules. |
+| DAG007 | A planned unit has source | Fatal | Mark the unit active once its source exists. |
+| DAG008 | External package root not declared | Fatal | List the package root under the unit's `external` array. |
+| DAG009 | Module outside every declared unit prefix | Fatal | Place the module under a declared unit's module prefix. |
+| DAG010 | Declared dependency never imported | Advisory | Drop the dependency or use it; declared edges should mirror real imports. |
+| DAG011 | Invalid unit manifest entry | Fatal | Fix the unit entry so it satisfies the manifest rules. |
+| DAG012 | Import across folder tiers | Fatal | Import only the same folder or a lower tier; move the shared piece down a tier. |
+| DAG013 | Folder missing from the unit's tiers | Fatal | List the folder in the unit's `tiers` at the rank its imports justify. |
+
+DAG000 is the fallback finding for a kind missing from the table; it is unreachable while the table is complete. The suite `tools/DagTest.pudu` exercises DAG001 to DAG007, DAG009, DAG011, DAG012, and DAG013 on fixtures.
+
+## Referenced by
+
+- [[00-INDEX]]
+- [[architecture/_MOC]]
+- [[architecture/LANGUAGE]]
+- [[architecture/QUALITY]]
+- [[decisions/ADR-0001-single-package-internal-units]]
+- [[decisions/ADR-0003-folder-tiers]]
+- [[subsystems/Dependency gate]]
+- [[seams/Backend]]

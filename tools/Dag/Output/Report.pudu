@@ -1,0 +1,68 @@
+/** @Tools.Dag.Output.Report — renders a judged graph as readable diagnostics and as machine-readable JSON */
+module Dag.Output.Report
+
+import Std.Json as Json
+import Dag.Checks.Analysis {Report}
+import Dag.Domain.Model {Edge, Finding, Spec}
+import Dag.Domain.Model as Model
+import Dag.Input.Manifest {Manifest}
+
+/// Diagnostics for every finding, then the verdict and the build order.
+export fn lines(report: &Report) -> Array[Str] {
+  var out: Array[Str] = []
+
+  for found in report.findings {
+    let info = Model.findingInfo(found.kind)
+    let label = if Model.isFatal(&found) { "error" } else { "warning" }
+
+    out = out.push(label + "[" + info.code + "] " + found.message)
+    for origin in found.origins { out = out.push("  --> " + origin) }
+    out = out.push("  = help: " + info.remedy)
+  }
+
+  let fatal = report.findings.filter(|found: Finding| Model.isFatal(&found)).length()
+  let advisory = report.findings.length() - fatal
+
+  out = out.push(report.units.length().toText() + " units, " + report.edges.length().toText() + " edges, " + fatal.toText() + " errors, " + advisory.toText() + " warnings")
+  out.push("build order: " + joined(&report.order, " -> "))
+}
+
+/// The graph as JSON: units with layer and status, every edge with its category and origin, components, order, and findings.
+export fn json(manifest: &Manifest, report: &Report) -> Str {
+  let units = manifest.units.map(|spec: Spec| Json.object(&[
+        ("name", Json.Text(spec.name)),
+        ("module", Json.Text(spec.prefix)),
+        ("layer", Json.Number(spec.layer)),
+        ("status", Json.Text(spec.status)),
+        ("summary", Json.Text(spec.summary))
+      ]))
+  let edges = report.edges.map(|edge: Edge| Json.object(&[
+        ("from", Json.Text(edge.from)),
+        ("to", Json.Text(edge.to)),
+        ("category", Json.Text(Model.categoryInfo(edge.category).key)),
+        ("origin", Json.Text(edge.origin))
+      ]))
+  let findings = report.findings.map(|found: Finding| Json.object(&[
+        ("code", Json.Text(Model.findingInfo(found.kind).code)),
+        ("fatal", Json.Boolean(Model.isFatal(&found))),
+        ("message", Json.Text(found.message)),
+        ("units", texts(&found.units)),
+        ("origins", texts(&found.origins))
+      ]))
+
+  Json.encodePretty(&Json.object(&[
+        ("units", Json.list(&units)),
+        ("edges", Json.list(&edges)),
+        ("components", Json.list(&report.components.map(|component: Array[Str]| texts(&component)))),
+        ("order", texts(&report.order)),
+        ("findings", Json.list(&findings))
+      ]))
+}
+
+/// A JSON list of texts.
+fn texts(items: &Array[Str]) -> Json.Json { Json.list(&items.map(|item: Str| Json.Text(item))) }
+
+/// `items` joined by `separator`.
+export fn joined(items: &Array[Str], separator: Str) -> Str {
+  items.reduce(|text: Str, item: Str| if text.isEmpty() { item } else { text + separator + item }, "")
+}

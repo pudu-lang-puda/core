@@ -1,0 +1,173 @@
+/** @Tools.Dag.Graph.Algorithms — graph algorithms over integer-indexed adjacency lists
+ *
+ * Node `i`'s list holds the nodes it depends on. Tarjan finds every strongly connected
+ * component, Kahn orders nodes dependencies first, and reachability walks either direction.
+ */
+
+module Dag.Graph.Algorithms
+
+/** @Tools.Dag.Graph.Algorithms.TarjanState — the index, low-link, and stack threaded through one Tarjan walk */
+type TarjanState = { mut next: Int, mut index: Array[Int], mut low: Array[Int], mut onStack: Array[Bool], mut stack: Array[Int], mut components: Array[Array[Int]] }
+
+/** @Tools.Dag.Graph.Algorithms.Ordering — a dependencies-first order and the nodes no order could place */
+export type Ordering = { order: Array[Int], blocked: Array[Int] }
+
+/// Every strongly connected component, each listed in discovery order; components come out dependencies first.
+export fn tarjan(adjacency: &Array[Array[Int]]) -> Array[Array[Int]] {
+  let size = adjacency.length()
+  var state = TarjanState{next: 0, index: filledInts(size, -1), low: filledInts(size, 0), onStack: filledBools(size, false), stack: [], components: []}
+
+  for node in 0..size {
+    if state.index[node] < 0 { state = connect(adjacency, node, state) }
+  }
+
+  state.components
+}
+
+/// One recursive Tarjan visit rooted at `node`.
+fn connect(adjacency: &Array[Array[Int]], node: Int, start: TarjanState) -> TarjanState {
+  var state = start
+
+  state.index[node] = state.next
+  state.low[node] = state.next
+  state.next = state.next + 1
+  state.stack = state.stack.push(node)
+  state.onStack[node] = true
+
+  for target in adjacency[node] {
+    if state.index[target] < 0 {
+      state = connect(adjacency, target, state)
+      if state.low[target] < state.low[node] { state.low[node] = state.low[target] }
+    } else if state.onStack[target] && state.index[target] < state.low[node] {
+      state.low[node] = state.index[target]
+    }
+  }
+
+  if state.low[node] == state.index[node] {
+    var component: Array[Int] = []
+
+    loop {
+      let top = state.stack[state.stack.length() - 1]
+
+      state.stack = state.stack.pop()
+      state.onStack[top] = false
+      component = component.push(top)
+      if top == node { break }
+    }
+
+    state.components = state.components.push(component.reverse())
+  }
+
+  state
+}
+
+/// Kahn's algorithm: nodes whose dependencies are all placed are emitted lowest index first.
+export fn kahn(adjacency: &Array[Array[Int]]) -> Ordering {
+  let size = adjacency.length()
+  let dependents = reverse(adjacency)
+  var waiting = filledInts(size, 0)
+  var ready: Array[Int] = []
+  var order: Array[Int] = []
+
+  for node in 0..size { waiting[node] = distinct(&adjacency[node]).length() }
+  for node in 0..size {
+    if waiting[node] == 0 { ready = ready.push(node) }
+  }
+
+  while !ready.isEmpty() {
+    let node = smallest(&ready)
+
+    ready = ready.filter(|candidate: Int| candidate != node)
+    order = order.push(node)
+
+    for dependent in distinct(&dependents[node]) {
+      waiting[dependent] = waiting[dependent] - 1
+      if waiting[dependent] == 0 { ready = ready.push(dependent) }
+    }
+  }
+
+  var blocked: Array[Int] = []
+
+  for node in 0..size {
+    if waiting[node] > 0 { blocked = blocked.push(node) }
+  }
+
+  Ordering{order: order, blocked: blocked}
+}
+
+/// The adjacency with every edge turned around: node `i` lists the nodes that depend on it.
+export fn reverse(adjacency: &Array[Array[Int]]) -> Array[Array[Int]] {
+  var turned: Array[Array[Int]] = []
+
+  for _ in 0..adjacency.length() { turned = turned.push([]) }
+  for node in 0..adjacency.length() {
+    for target in adjacency[node] { turned[target] = turned[target].push(node) }
+  }
+
+  turned
+}
+
+/// Whether each node is reachable from any of `starts`, the starts included.
+export fn reachable(adjacency: &Array[Array[Int]], starts: &Array[Int]) -> Array[Bool] {
+  var seen = filledBools(adjacency.length(), false)
+  var frontier = *starts
+
+  while !frontier.isEmpty() {
+    let node = frontier[frontier.length() - 1]
+
+    frontier = frontier.pop()
+    if !seen[node] {
+      seen[node] = true
+      for target in adjacency[node] {
+        if !seen[target] { frontier = frontier.push(target) }
+      }
+    }
+  }
+
+  seen
+}
+
+/// A path from `start` back to itself using only nodes of `members`, or empty when none exists.
+export fn cyclePath(adjacency: &Array[Array[Int]], members: &Array[Int], start: Int) -> Array[Int] {
+  let inside: Set[Int] = setOf(*members)
+
+  walk(adjacency, &inside, start, start, [start], #{start})
+}
+
+/// Depth-first extension of `path` toward `goal`.
+fn walk(adjacency: &Array[Array[Int]], inside: &Set[Int], goal: Int, node: Int, path: Array[Int], visited: Set[Int]) -> Array[Int] {
+  for target in adjacency[node] {
+    if target == goal { return path.push(goal) }
+    if target in *inside && !(target in visited) {
+      let found = walk(adjacency, inside, goal, target, path.push(target), visited.insert(target))
+
+      if !found.isEmpty() { return found }
+    }
+  }
+
+  []
+}
+
+/// `size` copies of `value`.
+fn filledInts(size: Int, value: Int) -> Array[Int] {
+  var filled: Array[Int] = []
+
+  for _ in 0..size { filled = filled.push(value) }
+
+  filled
+}
+
+/// `size` copies of `value`.
+fn filledBools(size: Int, value: Bool) -> Array[Bool] {
+  var filled: Array[Bool] = []
+
+  for _ in 0..size { filled = filled.push(value) }
+
+  filled
+}
+
+/// The members of `items` with repeats removed, in ascending order.
+fn distinct(items: &Array[Int]) -> Array[Int] { setOf(*items).toArray() }
+
+/// The least member of a non-empty array.
+fn smallest(items: &Array[Int]) -> Int { items.reduce(|best: Int, item: Int| if item < best { item } else { best }, items[0]) }

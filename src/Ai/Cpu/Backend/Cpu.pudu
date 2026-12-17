@@ -1,0 +1,89 @@
+/** @Ai.Cpu.Backend.Cpu — the native CPU backend: packed binary64 lane kernels on the host processor
+ *
+ * The CPU backend runs the tensor unit's kernels, whose lane passes are vectorized by the
+ * language's native lane runtime. Storage already lives in host memory, so upload and download
+ * hand the tensor back unchanged. Complex dtypes are declared by the foundation but not yet
+ * executed here; the capability report says so and dispatch refuses them.
+ */
+
+@since("0.1.0")
+module Ai.Cpu.Backend.Cpu
+
+import Ai.Compute.Contracts.Backend {Backend, Capability}
+import Ai.Compute.Contracts.Backend as Backends
+import Ai.Core.Errors.Error {AiError}
+import Ai.Core.Platform.Device as Devices
+import Ai.Core.Types.DType as Dtypes
+import Ai.Cpu.Config.Options as Configs
+import Ai.Cpu.Config.Options {Options}
+import Ai.Cpu.Constants.Limits as Limits
+import Ai.Tensor.Ops.Elementwise {Binary, Compare, Unary}
+import Ai.Tensor.Ops.Elementwise as Elementwise
+import Ai.Tensor.Ops.Linalg as Linalg
+import Ai.Tensor.Ops.Reduce as Reduce
+import Ai.Tensor.Ops.Reduce {Reduction}
+import Ai.Tensor.Storage.Tensor {Tensor}
+
+/** @Ai.Cpu.Backend.Cpu.Cpu — the host backend; `workers` bounds parallel kernel fan-out */
+@since("0.1.0")
+export type Cpu = { workers: Int }
+
+/// The real dtypes this backend executes.
+const DTYPES: Array[Dtypes.DType] = [
+  Dtypes.Bool,
+  Dtypes.Int8,
+  Dtypes.Int16,
+  Dtypes.Int32,
+  Dtypes.Int64,
+  Dtypes.UInt8,
+  Dtypes.UInt16,
+  Dtypes.UInt32,
+  Dtypes.UInt64,
+  Dtypes.Float16,
+  Dtypes.BFloat16,
+  Dtypes.Float32,
+  Dtypes.Float64
+]
+
+/// A CPU backend honouring `options`, or why they are refused.
+@since("0.1.0")
+export fn create(options: Options) -> Result[Cpu, AiError] {
+  let accepted = Configs.checked(options)?
+
+  Ok(Cpu{workers: accepted.workers})
+}
+
+/// A single-worker CPU backend, which every host can run.
+@since("0.1.0")
+export fn host() -> Cpu { Cpu{workers: Configs.SINGLE.workers} }
+
+impl Backend for Cpu {
+  fn capability(self: &Self) -> Capability {
+    Capability {
+      name: "cpu",
+      device: Devices.CPU,
+      available: true,
+      dtypes: DTYPES,
+      operations: [Backends.Elementwise, Backends.Comparison, Backends.Reductions, Backends.MatrixProduct, Backends.Normalization, Backends.Transfer],
+      vector: Limits.LANE_WIDTH
+    }
+  }
+
+  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, AiError] { Elementwise.binary(op, left, right) }
+
+  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Result[Tensor, AiError] { Elementwise.unary(op, tensor) }
+
+  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, AiError] { Elementwise.compare(op, left, right) }
+
+  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, AiError] {
+    Reduce.along(op, tensor, axis, keep)
+  }
+
+  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, AiError] { Linalg.matmul(left, right) }
+
+  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, AiError] { Linalg.softmax(tensor, axis) }
+
+  fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, AiError] { Ok(*tensor) }
+
+  fn download(self: &Self, tensor: &Tensor) -> Result[Tensor, AiError] { Ok(*tensor) }
+}

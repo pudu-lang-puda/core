@@ -1,0 +1,19 @@
+.pudu/
+deps/
+*.o
+
+.DS_Store
+*.swp
+
+# Local governance inputs; never committed.
+fmcf.md
+spec.md
+.probe/
+
+# Local agent workspace; never committed.
+.claude/
+
+# Downloaded model artifacts and datasets; fetched by the qualification tools.
+artifacts/
+datasets/
+.research/

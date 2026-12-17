@@ -1,0 +1,187 @@
+# Unit manifests: every internal unit of the package, its layer, and what it may import.
+# `pudu run tools/Dag.pudu check` builds the dependency graph from this file and from the
+# import lines under src/, and refuses cycles, undeclared imports, and layer violations.
+#
+# Dependency categories are kept apart: `requires` (always), `optional` (behind a feature),
+# `dev`, `test`, `build`, `platform` (one operating system), and `backend` (one accelerator).
+# `tiers` lists a unit's folders, lowest first: a module imports only its own folder or the
+# ones listed before it, and a module directly under the unit prefix sits above them all.
+# `status = "planned"` reserves a unit's place in the graph before it has source.
+
+[[layer]]
+rank = 0
+name = "Foundation"
+
+[[layer]]
+rank = 1
+name = "Numerical primitives"
+
+[[layer]]
+rank = 2
+name = "Execution abstractions"
+
+[[layer]]
+rank = 3
+name = "Hardware backends"
+isolated = true
+
+[[layer]]
+rank = 4
+name = "Differentiation"
+
+[[layer]]
+rank = 5
+name = "Neural primitives"
+
+[[layer]]
+rank = 6
+name = "Data"
+
+[[layer]]
+rank = 7
+name = "Model infrastructure"
+
+[[layer]]
+rank = 8
+name = "Training"
+
+[[layer]]
+rank = 9
+name = "Architectures"
+
+[[layer]]
+rank = 10
+name = "Inference"
+
+[[layer]]
+rank = 11
+name = "Fine-tuning"
+
+[[layer]]
+rank = 12
+name = "Distributed computing"
+
+[[layer]]
+rank = 13
+name = "Interoperability"
+
+[[layer]]
+rank = 14
+name = "Applications"
+
+[[layer]]
+rank = 15
+name = "Entry"
+
+[[unit]]
+name = "core"
+module = "Ai.Core"
+layer = 0
+status = "active"
+summary = "Shared function types, errors, dtypes, shapes, devices, precision, versions, and validation rules"
+requires = []
+external = ["PuduLangValidator"]
+tiers = ["Functions", "Constants", "Errors", "Validation", "Types", "Platform", "Numeric"]
+
+[[unit]]
+name = "random"
+module = "Ai.Random"
+layer = 0
+status = "active"
+summary = "Seeded, reproducible random streams"
+requires = ["core"]
+tiers = ["Sources"]
+
+[[unit]]
+name = "metrics"
+module = "Ai.Metrics"
+layer = 0
+status = "active"
+summary = "Counters, memory accounting by category, and trace events"
+requires = ["core"]
+tiers = ["Accounting"]
+
+[[unit]]
+name = "tensor"
+module = "Ai.Tensor"
+layer = 1
+status = "active"
+summary = "Strided tensors, views, broadcasting, and the reference kernels"
+requires = ["core", "random"]
+tiers = ["Storage", "Layout", "Construct", "Ops", "Compose"]
+
+[[unit]]
+name = "compute"
+module = "Ai.Compute"
+layer = 2
+status = "active"
+summary = "Backend contract, capability negotiation, and the backend registry"
+requires = ["core", "tensor"]
+tiers = ["Contracts", "Dispatch"]
+
+[[unit]]
+name = "compute-cpu"
+module = "Ai.Cpu"
+layer = 3
+status = "active"
+summary = "Native CPU backend over packed binary64 lanes"
+requires = ["core", "tensor", "compute"]
+external = ["PuduLangValidator"]
+tiers = ["Constants", "Config", "Backend"]
+
+[[unit]]
+name = "compute-metal"
+module = "Ai.Metal"
+layer = 3
+status = "planned"
+summary = "Apple GPU backend"
+requires = ["core", "tensor", "compute"]
+platform = ["macos"]
+
+[[unit]]
+name = "autograd"
+module = "Ai.Autograd"
+layer = 4
+status = "planned"
+summary = "Reverse- and forward-mode differentiation over tensor operations"
+requires = ["core", "tensor"]
+
+[[unit]]
+name = "nn"
+module = "Ai.Nn"
+layer = 5
+status = "planned"
+summary = "Modules, layers, parameters, and state dictionaries"
+requires = ["core", "tensor", "autograd", "random"]
+
+[[unit]]
+name = "optim"
+module = "Ai.Optim"
+layer = 5
+status = "planned"
+summary = "Optimizers, parameter groups, schedulers, and gradient clipping"
+requires = ["core", "tensor", "autograd"]
+
+[[unit]]
+name = "tokenizers"
+module = "Ai.Tokenizers"
+layer = 6
+status = "planned"
+summary = "Byte-level BPE, WordPiece, and Unigram tokenizers"
+requires = ["core"]
+
+[[unit]]
+name = "safetensors"
+module = "Ai.Safetensors"
+layer = 7
+status = "planned"
+summary = "Safetensors reading and writing with bounded, validated headers"
+requires = ["core", "tensor"]
+
+[[unit]]
+name = "entry"
+module = "Ai"
+layer = 15
+status = "active"
+summary = "The package entry: version, the default runtime, and capability reports"
+requires = ["core", "compute", "compute-cpu"]

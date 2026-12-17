@@ -1,0 +1,119 @@
+/** @Ai.Random.Sources.Stream — a seeded SplitMix64 stream: the same seed yields the same values on every platform and release
+ *
+ * The algorithm is fixed by this package rather than borrowed from the standard library so that
+ * a recorded seed reproduces an initialization or a dropout mask across language releases.
+ * The stream is a value: every draw answers the next stream beside the drawn value.
+ */
+
+@since("0.1.0")
+module Ai.Random.Sources.Stream
+
+import Std.Math.Float as F
+import Ai.Core.Functions.Callback {Projection}
+
+/** @Ai.Random.Sources.Stream.Stream — the generator state; copy it to fork an identical stream */
+@since("0.1.0")
+export type Stream = { state: UInt64 }
+
+/// SplitMix64 increment, the golden-ratio constant.
+const GAMMA: UInt64 = 0x9E3779B97F4A7C15u64
+
+/// First SplitMix64 multiplier.
+const MIX_A: UInt64 = 0xBF58476D1CE4E5B9u64
+
+/// Second SplitMix64 multiplier.
+const MIX_B: UInt64 = 0x94D049BB133111EBu64
+
+/// Two to the minus fifty-three: maps a 53-bit integer onto [0, 1).
+const UNIT: Float64 = 1.1102230246251565e-16
+
+/// A stream seeded with `seed`.
+@since("0.1.0")
+export fn seeded(seed: Int) -> Stream {
+  match convertInteger[UInt64](seed) {
+    case Some(bits) => Stream{state: bits}
+    case None => Stream{state: F.toBits(F.fromInt(seed))}
+  }
+}
+
+/// The next 64 random bits and the stream after them.
+@since("0.1.0")
+export fn nextBits(stream: &Stream) -> (Stream, UInt64) {
+  let state = stream.state &+ GAMMA
+  let a = (state ^ (state >> 30)) &* MIX_A
+  let b = (a ^ (a >> 27)) &* MIX_B
+
+  (Stream{state: state}, b ^ (b >> 31))
+}
+
+/// A uniform value in [0, 1) with 53 random bits.
+@since("0.1.0")
+export fn uniform(stream: &Stream) -> (Stream, Float64) {
+  let (next, bits) = nextBits(stream)
+
+  match convertInteger[Int](bits >> 11) {
+    case Some(whole) => (next, F.fromInt(whole) * UNIT)
+    case None => (next, 0.0)
+  }
+}
+
+/// A uniform value in [low, high).
+@since("0.1.0")
+export fn between(stream: &Stream, low: Float64, high: Float64) -> (Stream, Float64) {
+  let (next, unit) = uniform(stream)
+
+  (next, low + (high - low) * unit)
+}
+
+/// A standard normal value by the Box–Muller transform.
+@since("0.1.0")
+export fn normal(stream: &Stream) -> (Stream, Float64) {
+  let (first, u1) = uniform(stream)
+  let (second, u2) = uniform(&first)
+  let radius = match F.ln(1.0 - u1) {
+    case Some(logged) => F.sqrt(-2.0 * logged)
+    case None => None
+  }
+
+  match radius {
+    case Some(length) => (second, length * F.cos(F.tau() * u2))
+    case None => (second, 0.0)
+  }
+}
+
+/// A whole number in [0, bound), or zero when the bound is not positive.
+@since("0.1.0")
+export fn below(stream: &Stream, bound: Int) -> (Stream, Int) {
+  if bound <= 0 { return (*stream, 0) }
+
+  let (next, unit) = uniform(stream)
+
+  match F.toInt(F.floor(unit * F.fromInt(bound))) {
+    case Some(drawn) => (next, if drawn >= bound { bound - 1 } else { drawn })
+    case None => (next, 0)
+  }
+}
+
+/// `count` values drawn by `draw`, and the stream after them.
+@since("0.1.0")
+export fn many(stream: &Stream, count: Int, draw: Projection[Stream, (Stream, Float64)]) -> (Stream, Array[Float64]) {
+  var current = *stream
+  var values: Array[Float64] = []
+
+  for _ in 0..count {
+    let (next, value) = draw(&current)
+
+    values = values.push(value)
+    current = next
+  }
+
+  (current, values)
+}
+
+/// An independent child stream for parallel work, derived without disturbing the parent's sequence.
+@since("0.1.0")
+export fn fork(stream: &Stream, lane: Int) -> Stream {
+  let (_, mixed) = nextBits(&seeded(lane))
+
+  Stream{state: stream.state ^ mixed}
+}

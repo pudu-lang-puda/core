@@ -1,0 +1,120 @@
+/** @Tools.Dag.Domain.Model — the vocabulary of the dependency gate: units, edge categories, sources, and findings */
+module Dag.Domain.Model
+
+/** @Tools.Dag.Domain.Model.Category — why one unit depends on another; categories are never merged */
+export type Category =
+  | Requires
+  | Optional
+  | Development
+  | Testing
+  | Building
+  | Platform
+  | Backend
+
+/** @Tools.Dag.Domain.Model.CategoryInfo — a category's manifest key and whether it shapes the build graph
+ *
+ * @field key        the array name in `units.toml`
+ * @field structural whether the edge takes part in cycles, layering, and build order
+ */
+
+export type CategoryInfo = { key: Str, structural: Bool }
+
+/// Every category's manifest key and role.
+const CATEGORIES: Map[Category, CategoryInfo] = mapOf([
+    (Requires, CategoryInfo{key: "requires", structural: true}),
+    (Optional, CategoryInfo{key: "optional", structural: true}),
+    (Development, CategoryInfo{key: "dev", structural: false}),
+    (Testing, CategoryInfo{key: "test", structural: false}),
+    (Building, CategoryInfo{key: "build", structural: true}),
+    (Platform, CategoryInfo{key: "platform-requires", structural: true}),
+    (Backend, CategoryInfo{key: "backend", structural: true})
+  ])
+
+/// Every category, in manifest order.
+export const ALL_CATEGORIES: Array[Category] = [Requires, Optional, Development, Testing, Building, Platform, Backend]
+
+/// Role of a category missing from the table; unreachable while the table is complete.
+const UNKNOWN_CATEGORY: CategoryInfo = CategoryInfo{key: "?", structural: true}
+
+/// The key and role of `category`.
+export fn categoryInfo(category: Category) -> CategoryInfo {
+  match CATEGORIES.get(category) {
+    case Some(found) => found
+    case None => UNKNOWN_CATEGORY
+  }
+}
+
+/** @Tools.Dag.Domain.Model.Layer — one rank of the architecture; an isolated layer forbids edges between its own units */
+export type Layer = { rank: Int, name: Str, isolated: Bool }
+
+/** @Tools.Dag.Domain.Model.Spec — one unit as its manifest declares it; `tiers` lists its folders, lowest first */
+export type Spec = { name: Str, prefix: Str, layer: Int, status: Str, summary: Str, deps: Array[(Category, Str)], external: Array[Str], platforms: Array[Str], tiers: Array[Str] }
+
+/** @Tools.Dag.Domain.Model.Edge — a dependency and where it came from: a manifest entry or an import line */
+export type Edge = { from: Str, to: Str, category: Category, origin: Str }
+
+/** @Tools.Dag.Domain.Model.Source — one source file's module and its imports with their lines */
+export type Source = { path: Str, declared: Str, imports: Array[(Str, Int)] }
+
+/** @Tools.Dag.Domain.Model.Severity — whether a finding fails the gate */
+export type Severity =
+  | Fatal
+  | Advisory
+
+/** @Tools.Dag.Domain.Model.FindingKind — the closed set of things the gate reports */
+export type FindingKind =
+  | Cycle
+  | SelfLoop
+  | UnknownUnit
+  | Undeclared
+  | LayerViolation
+  | PrivateAccess
+  | PlannedHasSource
+  | UndeclaredExternal
+  | UnownedModule
+  | UnusedDeclaration
+  | InvalidManifest
+  | TierViolation
+  | UnknownTier
+
+/** @Tools.Dag.Domain.Model.FindingInfo — a finding kind's code, severity, and standing remedy */
+export type FindingInfo = { code: Str, severity: Severity, remedy: Str }
+
+/// Code, severity, and remedy of every finding kind.
+const FINDINGS: Map[FindingKind, FindingInfo] = mapOf([
+    (Cycle, FindingInfo{code: "DAG001", severity: Fatal, remedy: "move the shared contract into a lower unit both can depend on, or invert the dependency through a trait the lower unit owns"}),
+    (SelfLoop, FindingInfo{code: "DAG002", severity: Fatal, remedy: "remove the unit from its own dependency list"}),
+    (UnknownUnit, FindingInfo{code: "DAG003", severity: Fatal, remedy: "declare the unit in units.toml or correct the name"}),
+    (Undeclared, FindingInfo{code: "DAG004", severity: Fatal, remedy: "declare the dependency in units.toml under the category that justifies it"}),
+    (LayerViolation, FindingInfo{code: "DAG005", severity: Fatal, remedy: "depend only on lower layers; lift the needed contract down or move the dependent unit up"}),
+    (PrivateAccess, FindingInfo{code: "DAG006", severity: Fatal, remedy: "import the owning unit's public module instead of its Internal modules"}),
+    (PlannedHasSource, FindingInfo{code: "DAG007", severity: Fatal, remedy: "mark the unit active once its source exists"}),
+    (UndeclaredExternal, FindingInfo{code: "DAG008", severity: Fatal, remedy: "list the package root under the unit's external array"}),
+    (UnownedModule, FindingInfo{code: "DAG009", severity: Fatal, remedy: "place the module under a declared unit's module prefix"}),
+    (UnusedDeclaration, FindingInfo{code: "DAG010", severity: Advisory, remedy: "drop the dependency or use it; declared edges should mirror real imports"}),
+    (InvalidManifest, FindingInfo{code: "DAG011", severity: Fatal, remedy: "fix the unit entry so it satisfies the manifest rules"}),
+    (TierViolation, FindingInfo{code: "DAG012", severity: Fatal, remedy: "import only the same folder or a lower tier; move the shared piece down a tier"}),
+    (UnknownTier, FindingInfo{code: "DAG013", severity: Fatal, remedy: "list the folder in the unit's tiers at the rank its imports justify"})
+  ])
+
+/// Info of a finding kind missing from the table; unreachable while the table is complete.
+const UNKNOWN_FINDING: FindingInfo = FindingInfo{code: "DAG000", severity: Fatal, remedy: ""}
+
+/// The code, severity, and remedy of `kind`.
+export fn findingInfo(kind: FindingKind) -> FindingInfo {
+  match FINDINGS.get(kind) {
+    case Some(found) => found
+    case None => UNKNOWN_FINDING
+  }
+}
+
+/** @Tools.Dag.Domain.Model.Finding — one reported problem with the units, edges, and origins behind it */
+export type Finding = { kind: FindingKind, message: Str, units: Array[Str], origins: Array[Str] }
+
+/// A finding of `kind`.
+export fn finding(kind: FindingKind, message: Str, units: Array[Str], origins: Array[Str]) -> Finding {
+  Finding{kind: kind, message: message, units: units, origins: origins}
+}
+
+/// Whether `found` fails the gate.
+export fn isFatal(found: &Finding) -> Bool { findingInfo(found.kind).severity == Fatal }

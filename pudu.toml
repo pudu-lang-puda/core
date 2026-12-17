@@ -1,0 +1,12 @@
+[package]
+name = "@pudu-lang-puda/core"
+version = "0.1.0"
+description = "Native AI and machine learning for Pudu: tensors, compute backends, differentiation, neural networks, data, models, training, and inference"
+license = "Apache-2.0"
+keywords = ["ai", "machine-learning", "tensor", "autograd", "neural-network", "inference"]
+language = ">=0.1.4 <0.2.0"
+source = "src"
+root = "Ai"
+
+[dependencies]
+"@chrismichaelps/pudu-lang-validator" = "^0.1.1"

@@ -1,0 +1,11 @@
+/** @Ai.Core.Constants.Limits — bounds every tensor description must stay within */
+@since("0.1.0")
+module Ai.Core.Constants.Limits
+
+/// Largest element count one tensor may describe; a shape read from untrusted metadata beyond it is refused before anything is allocated.
+@since("0.1.0")
+export const MAX_ELEMENTS: Int = 1_099_511_627_776
+
+/// Largest rank a tensor may have.
+@since("0.1.0")
+export const MAX_RANK: Int = 32
