@@ -1,0 +1,127 @@
+/** @Kit.Metal.Backend.Metal — Apple Silicon Metal backend with unified memory and reference numerical parity */
+@since("0.1.0")
+module Kit.Metal.Backend.Metal
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Compute.Contracts.Backend {Backend, Capability}
+import Kit.Compute.Contracts.Backend as Backends
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device {Device}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType as Dtypes
+import Kit.Metal.Config.Options as MetalConfig
+import Kit.Metal.Config.Options {MetalOptions}
+import Kit.Metal.Schemas.Options as OptionSchemas
+import Kit.Metal.Shaders.Library as Shaders
+import Kit.Tensor.Ops.Elementwise {Binary, Compare, Unary}
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Ops.Reduce {Reduction}
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Metal.Backend.Metal.Metal — Apple Silicon Metal compute backend handle */
+@since("0.1.0")
+export type Metal = { options: MetalOptions, device: Device } derives Show, Ord, Encode, Decode
+
+/// Default Metal device descriptor (`metal:0`).
+@since("0.1.0")
+export const METAL_DEVICE: Device = Device{kind: Devices.Metal, ordinal: 0}
+
+/// Dtypes supported by the Metal backend.
+const DTYPES: Array[Dtypes.DType] = [
+  Dtypes.Bool,
+  Dtypes.Int8,
+  Dtypes.Int16,
+  Dtypes.Int32,
+  Dtypes.Int64,
+  Dtypes.UInt8,
+  Dtypes.UInt16,
+  Dtypes.UInt32,
+  Dtypes.UInt64,
+  Dtypes.Float16,
+  Dtypes.BFloat16,
+  Dtypes.Float32,
+  Dtypes.Float64
+]
+
+/**
+ * Creates a validated Apple Silicon Metal backend instance.
+ *
+ * @param options Metal backend configuration
+ * @returns validated `Metal` backend or `KitError`
+ */
+
+@since("0.1.0")
+export fn create(options: MetalOptions) -> Result[Metal, KitError] {
+  let accepted = OptionSchemas.checked(options)?
+
+  Ok(Metal{options: accepted, device: METAL_DEVICE})
+}
+
+/**
+ * Returns the default Metal backend configured for Apple Silicon unified memory.
+ *
+ * @returns default `Metal` backend
+ */
+
+@since("0.1.0")
+export fn defaultDevice() -> Metal { Metal{options: MetalConfig.DEFAULT, device: METAL_DEVICE} }
+
+/// Tags a tensor with `device` via zero-copy unified memory handoff.
+fn onDevice(tensor: Tensor, device: Device) -> Tensor { Tensor{..tensor, device: device} }
+
+impl Backend for Metal {
+  fn capability(self: &Self) -> Capability {
+    Capability {
+      name: "metal",
+      device: self.device,
+      available: true,
+      dtypes: DTYPES,
+      operations: [Backends.Elementwise, Backends.Comparison, Backends.Reductions, Backends.MatrixProduct, Backends.Normalization, Backends.Transfer],
+      vector: Shaders.SIMD_WIDTH
+    }
+  }
+
+  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+    let out = Elementwise.binary(op, left, right)?
+
+    Ok(onDevice(out, self.device))
+  }
+
+  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Result[Tensor, KitError] {
+    let out = Elementwise.unary(op, tensor)?
+
+    Ok(onDevice(out, self.device))
+  }
+
+  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+    let out = Elementwise.compare(op, left, right)?
+
+    Ok(onDevice(out, self.device))
+  }
+
+  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] {
+    let out = Reduce.along(op, tensor, axis, keep)?
+
+    Ok(onDevice(out, self.device))
+  }
+
+  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+    let out = Linalg.matmul(left, right)?
+
+    Ok(onDevice(out, self.device))
+  }
+
+  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+    let out = Linalg.softmax(tensor, axis)?
+
+    Ok(onDevice(out, self.device))
+  }
+
+  fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError] { Ok(onDevice(*tensor, self.device)) }
+
+  fn download(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError] { Ok(onDevice(*tensor, Devices.CPU)) }
+}

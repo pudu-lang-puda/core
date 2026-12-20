@@ -1,0 +1,225 @@
+/** @Kit.Compute.Memory.Pool — page-aligned bucketed buffer cache, fragmentation metrics, and stream sync events */
+@since("0.1.0")
+module Kit.Compute.Memory.Pool
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Compute.Memory.Pool.PoolConfig — alignment and capacity limits for a device buffer pool
+ *
+ * @field pageBytes  allocation granularity in bytes (e.g. 16384 on Apple Silicon)
+ * @field limitBytes maximum combined active and cached bytes allowed
+ */
+
+@since("0.1.0")
+export type PoolConfig = { pageBytes: Int, limitBytes: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Memory.Pool.Block — one tracked device buffer allocation */
+@since("0.1.0")
+export type Block = { id: Int, requestedBytes: Int, alignedBytes: Int, inUse: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Memory.Pool.SyncEvent — monotonic stream synchronization marker */
+@since("0.1.0")
+export type SyncEvent = { id: Int, streamId: Int, sequence: Int, signaled: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Memory.Pool.MemoryPool — caching buffer pool and stream event ledger */
+@since("0.1.0")
+export type MemoryPool = { config: PoolConfig, nextId: Int, blocks: Array[Block], activeBytes: Int, cachedBytes: Int, peakBytes: Int, cacheHits: Int, allocations: Int, events: Map[Int, SyncEvent] }
+
+/// Default Apple Silicon 16KB-page, 4GB unified-memory pool configuration.
+@since("0.1.0")
+export const APPLE_DEFAULT: PoolConfig = PoolConfig{pageBytes: 16384, limitBytes: 4294967296}
+
+/**
+ * Creates an empty `MemoryPool` honoring `config`.
+ *
+ * @param config validated pool configuration
+ * @returns initialized `MemoryPool`
+ */
+
+@since("0.1.0")
+export fn empty(config: PoolConfig) -> Result[MemoryPool, KitError] {
+  if config.pageBytes <= 0 || config.limitBytes < config.pageBytes {
+    return Error.fail(Error.InvalidArgument, "pool requires positive pageBytes <= limitBytes")
+  }
+
+  Ok(MemoryPool{config: config, nextId: 1, blocks: [], activeBytes: 0, cachedBytes: 0, peakBytes: 0, cacheHits: 0, allocations: 0, events: mapOf([])})
+}
+
+/**
+ * Allocates `bytes` aligned up to `pageBytes`, reusing the smallest cached free block when available.
+ *
+ * @param pool current memory pool
+ * @param bytes positive byte request
+ * @returns updated pool and allocated block identifier
+ */
+
+@since("0.1.0")
+export fn allocate(pool: &MemoryPool, bytes: Int) -> Result[(MemoryPool, Int), KitError] {
+  if bytes <= 0 { return Error.fail(Error.InvalidArgument, "allocation size must be positive, got " + bytes.toText()) }
+
+  let aligned = alignUp(bytes, pool.config.pageBytes)
+  let reused = tryReuse(pool, bytes, aligned)
+
+  if let Some(found) = reused { return Ok(found) }
+
+  var current = *pool
+
+  if current.activeBytes + current.cachedBytes + aligned > current.config.limitBytes {
+    current = trim(&current)
+  }
+
+  if current.activeBytes + aligned > current.config.limitBytes {
+    return Error.fail(Error.ResourceExhausted, "pool limit " + current.config.limitBytes.toText() + " bytes exceeded by request of " + aligned.toText() + " bytes")
+  }
+
+  let id = current.nextId
+  let nextActive = current.activeBytes + aligned
+  let nextPeak = if nextActive > current.peakBytes { nextActive } else { current.peakBytes }
+  let block = Block{id: id, requestedBytes: bytes, alignedBytes: aligned, inUse: true}
+
+  Ok((MemoryPool{..current, nextId: id + 1, blocks: current.blocks.push(block), activeBytes: nextActive, peakBytes: nextPeak, allocations: current.allocations + 1}, id))
+}
+
+/**
+ * Releases `blockId` back into the reusable free cache.
+ *
+ * @param pool current memory pool
+ * @param blockId identifier returned by `allocate`
+ * @returns updated pool with block cached
+ */
+
+@since("0.1.0")
+export fn release(pool: &MemoryPool, blockId: Int) -> Result[MemoryPool, KitError] {
+  var updated: Array[Block] = []
+  var found = false
+  var freedBytes = 0
+
+  for block in pool.blocks {
+    if block.id == blockId && block.inUse {
+      found = true
+      freedBytes = block.alignedBytes
+      updated = updated.push(Block{..block, inUse: false})
+    } else {
+      updated = updated.push(block)
+    }
+  }
+
+  if !found { return Error.fail(Error.InvalidArgument, "block " + blockId.toText() + " is not currently active") }
+
+  Ok(MemoryPool{..*pool, blocks: updated, activeBytes: pool.activeBytes - freedBytes, cachedBytes: pool.cachedBytes + freedBytes})
+}
+
+/**
+ * Evicts all cached free blocks to relieve memory pressure.
+ *
+ * @param pool current memory pool
+ * @returns pool with zero cached bytes
+ */
+
+@since("0.1.0")
+export fn trim(pool: &MemoryPool) -> MemoryPool {
+  let kept = pool.blocks.filter(|b: Block| b.inUse)
+
+  MemoryPool{..*pool, blocks: kept, cachedBytes: 0}
+}
+
+/**
+ * Computes internal and cache fragmentation ratio in `[0.0, 1.0]`.
+ *
+ * @param pool current memory pool
+ * @returns fraction of reserved bytes not carrying requested payload
+ */
+
+@since("0.1.0")
+export fn fragmentation(pool: &MemoryPool) -> Float64 {
+  let reserved = pool.activeBytes + pool.cachedBytes
+
+  if reserved == 0 { return 0.0 }
+
+  var requested = 0
+
+  for block in pool.blocks {
+    if block.inUse { requested = requested + block.requestedBytes }
+  }
+
+  F.fromInt(reserved - requested) / F.fromInt(reserved)
+}
+
+/**
+ * Records a signaled stream synchronization event.
+ *
+ * @param pool current memory pool
+ * @param eventId unique event identifier
+ * @param streamId stream index emitting the signal
+ * @param sequence monotonic sequence number
+ * @returns updated pool
+ */
+
+@since("0.1.0")
+export fn signalEvent(pool: &MemoryPool, eventId: Int, streamId: Int, sequence: Int) -> MemoryPool {
+  let ev = SyncEvent{id: eventId, streamId: streamId, sequence: sequence, signaled: true}
+
+  MemoryPool{..*pool, events: pool.events.insert(eventId, ev)}
+}
+
+/**
+ * Checks whether `eventId` has been signaled.
+ *
+ * @param pool current memory pool
+ * @param eventId event identifier to query
+ * @returns `true` if signaled
+ */
+
+@since("0.1.0")
+export fn isSignaled(pool: &MemoryPool, eventId: Int) -> Bool {
+  match pool.events.get(eventId) {
+    case Some(ev) => ev.signaled
+    case None => false
+  }
+}
+
+/// Searches cached free blocks for the smallest fit of at least `aligned` bytes.
+fn tryReuse(pool: &MemoryPool, requested: Int, aligned: Int) -> Option[(MemoryPool, Int)] {
+  var bestIdx = -1
+  var bestSize = 0
+
+  for i in 0..pool.blocks.length() {
+    let block = pool.blocks[i]
+
+    if !block.inUse && block.alignedBytes >= aligned {
+      if bestIdx == -1 || block.alignedBytes < bestSize {
+        bestIdx = i
+        bestSize = block.alignedBytes
+      }
+    }
+  }
+
+  if bestIdx == -1 { return None }
+
+  let target = pool.blocks[bestIdx]
+  var blocks = pool.blocks
+
+  blocks[bestIdx] = Block{..target, requestedBytes: requested, inUse: true}
+
+  let nextActive = pool.activeBytes + target.alignedBytes
+  let nextPeak = if nextActive > pool.peakBytes { nextActive } else { pool.peakBytes }
+  let nextPool = MemoryPool {
+    ..*pool,
+    blocks: blocks,
+    activeBytes: nextActive,
+    cachedBytes: pool.cachedBytes - target.alignedBytes,
+    peakBytes: nextPeak,
+    cacheHits: pool.cacheHits + 1,
+    allocations: pool.allocations + 1
+  }
+
+  Some((nextPool, target.id))
+}
+
+/// Rounds `bytes` up to a multiple of `pageBytes`.
+fn alignUp(bytes: Int, pageBytes: Int) -> Int { ((bytes + pageBytes - 1) / pageBytes) * pageBytes }

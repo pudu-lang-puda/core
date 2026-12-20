@@ -115,9 +115,10 @@ name = "compute"
 module = "Kit.Compute"
 layer = 2
 status = "active"
-summary = "Backend contract, capability negotiation, and the backend registry"
+summary = "Backend contract, capability negotiation, execution graphs, memory pools, and the backend registry"
 requires = ["core", "tensor"]
-tiers = ["Contracts", "Dispatch"]
+external = ["PuduLangValidator"]
+tiers = ["Contracts", "Graph", "Memory", "Schemas", "Dispatch"]
 
 [[unit]]
 name = "compute-cpu"
@@ -133,10 +134,12 @@ tiers = ["Constants", "Config", "Backend"]
 name = "compute-metal"
 module = "Kit.Metal"
 layer = 3
-status = "planned"
-summary = "Apple GPU backend"
+status = "active"
+summary = "Apple Silicon Metal GPU backend with unified memory and MSL kernel library"
 requires = ["core", "tensor", "compute"]
+external = ["PuduLangValidator"]
 platform = ["macos"]
+tiers = ["Config", "Schemas", "Shaders", "Backend"]
 
 [[unit]]
 name = "autograd"

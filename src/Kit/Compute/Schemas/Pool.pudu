@@ -1,0 +1,52 @@
+/** @Kit.Compute.Schemas.Pool — validation schemas for compute memory pool configurations */
+@since("0.1.0")
+module Kit.Compute.Schemas.Pool
+
+import Kit.Compute.Memory.Pool {PoolConfig}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/**
+ * Builds the validation schema for `PoolConfig`.
+ *
+ * @returns validator over `PoolConfig`
+ */
+
+@since("0.1.0")
+export fn poolConfigSchema() -> Validator.Validator[PoolConfig] {
+  Rules.schema([
+      Rules.check("pageBytes", |c: PoolConfig| c.pageBytes, |p: Int| p >= 512 && p <= 67108864, "CMP0101", "Pool pageBytes must lie between 512 and 64MB."),
+      Rules.check("limitBytes", |c: PoolConfig| c, |c: PoolConfig| c.limitBytes >= c.pageBytes, "CMP0102", "Pool limitBytes must be at least pageBytes.")
+    ])
+}
+
+/**
+ * Validates `config` and returns all broken rules.
+ *
+ * @param config pool configuration to inspect
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validatePoolConfig(config: &PoolConfig) -> Validation.ValidationResult {
+  let schema = poolConfigSchema()
+
+  Provider.run(&schema, *config)
+}
+
+/**
+ * Enforces `poolConfigSchema` on `config`, returning `Ok(config)` or a `KitError`.
+ *
+ * @param config pool configuration to enforce
+ * @returns validated config or error
+ */
+
+@since("0.1.0")
+export fn enforcePoolConfig(config: PoolConfig) -> Result[PoolConfig, KitError] {
+  let schema = poolConfigSchema()
+
+  Rules.enforce(&schema, config)
+}

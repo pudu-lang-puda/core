@@ -1,0 +1,125 @@
+/** @Kit.Compute.Graph.Plan — execution graph IR, vertical elementwise fusion, and peak buffer estimation */
+@since("0.1.0")
+module Kit.Compute.Graph.Plan
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Compute.Graph.Plan.OpKind — the closed set of graph operation classes */
+@since("0.1.0")
+export type OpKind =
+  | BinaryOp
+  | UnaryOp
+  | MatmulOp
+  | ReduceOp
+  | SoftmaxOp
+  | TransferOp
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Graph.Plan.GraphNode — one scheduled operation in an execution graph
+ *
+ * @field id          unique topological node identifier
+ * @field kind        operation family
+ * @field inputs      upstream node identifiers consumed by this node
+ * @field outputBytes size in bytes of the node's output buffer
+ * @field fusible     whether this node can fuse vertically with adjacent elementwise ops
+ */
+
+@since("0.1.0")
+export type GraphNode = { id: Int, kind: OpKind, inputs: Array[Int], outputBytes: Int, fusible: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Graph.Plan.FusedGroup — one kernel launch group after vertical elementwise fusion
+ *
+ * @field id      group index in execution order
+ * @field nodeIds member node identifiers fused into this kernel
+ * @field fused   true when two or more nodes were merged
+ */
+
+@since("0.1.0")
+export type FusedGroup = { id: Int, nodeIds: Array[Int], fused: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Graph.Plan.ExecutionPlan — compiled execution plan with fusion groups and peak memory
+ *
+ * @field nodes      original topological nodes
+ * @field groups     fused kernel launch groups
+ * @field peakBytes  estimated peak materialized buffer bytes after eliminating fused intermediates
+ * @field fusedCount number of intermediate nodes eliminated by fusion
+ */
+
+@since("0.1.0")
+export type ExecutionPlan = { nodes: Array[GraphNode], groups: Array[FusedGroup], peakBytes: Int, fusedCount: Int } derives Show, Ord, Encode, Decode
+
+/// Const factory table classifying which operation kinds support vertical elementwise fusion.
+const FUSIBLE: Map[OpKind, Bool] = mapOf([
+    (BinaryOp, true),
+    (UnaryOp, true),
+    (MatmulOp, false),
+    (ReduceOp, false),
+    (SoftmaxOp, false),
+    (TransferOp, false)
+  ])
+
+/**
+ * Constructs a `GraphNode` with fusibility derived from `OpKind`.
+ *
+ * @param id node identifier
+ * @param kind operation class
+ * @param inputs upstream input node identifiers
+ * @param outputBytes output buffer size in bytes
+ * @returns initialized `GraphNode`
+ */
+
+@since("0.1.0")
+export fn node(id: Int, kind: OpKind, inputs: Array[Int], outputBytes: Int) -> GraphNode {
+  let canFuse = Option.unwrapOr(FUSIBLE.get(kind), false)
+
+  GraphNode{id: id, kind: kind, inputs: inputs, outputBytes: outputBytes, fusible: canFuse}
+}
+
+/**
+ * Compiles `nodes` into fused kernel groups and computes peak materialized buffer bytes.
+ *
+ * @param nodes topologically ordered graph nodes
+ * @returns compiled `ExecutionPlan`
+ */
+
+@since("0.1.0")
+export fn compile(nodes: &Array[GraphNode]) -> ExecutionPlan {
+  var groups: Array[FusedGroup] = []
+  var currentIds: Array[Int] = []
+  var currentFusible = false
+  var lastId = -1
+  var lastBytes = 0
+  var totalMaterialized = 0
+  var fusedCount = 0
+
+  for item in *nodes {
+    let chains = currentFusible && item.fusible && item.inputs.contains(lastId)
+
+    if chains {
+      currentIds = currentIds.push(item.id)
+      fusedCount = fusedCount + 1
+      lastId = item.id
+      lastBytes = item.outputBytes
+    } else {
+      if !currentIds.isEmpty() {
+        groups = groups.push(FusedGroup{id: groups.length(), nodeIds: currentIds, fused: currentIds.length() > 1})
+        totalMaterialized = totalMaterialized + lastBytes
+      }
+
+      currentIds = [item.id]
+      currentFusible = item.fusible
+      lastId = item.id
+      lastBytes = item.outputBytes
+    }
+  }
+
+  if !currentIds.isEmpty() {
+    groups = groups.push(FusedGroup{id: groups.length(), nodeIds: currentIds, fused: currentIds.length() > 1})
+    totalMaterialized = totalMaterialized + lastBytes
+  }
+
+  ExecutionPlan{nodes: *nodes, groups: groups, peakBytes: totalMaterialized, fusedCount: fusedCount}
+}

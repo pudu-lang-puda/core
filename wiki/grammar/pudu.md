@@ -77,6 +77,8 @@ The package pins the language with `language = ">=0.1.5 <0.2.0"` in `pudu.toml`.
 - Hand-written diagnostic strings where a code constant exists.
 - Unused declarations. Every function, constant, and type is used. See [[architecture/QUALITY]].
 - Inline `fn(...)` types in signatures, fields, or tables. Use the `Kit.Core.Functions.Callback` aliases ([[src/Kit/Core/Functions/Callback|Callback]]).
+- Deeply nested `match` chains; propagate errors with `?`, early returns, helper functions, and `const` factory tables.
+- Inline validation schemas mixed into API/implementation files; place reusable validation schemas in dedicated `Schemas` modules respecting unit folder tiers.
 
 ## Referenced by
 

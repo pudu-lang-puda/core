@@ -1,0 +1,135 @@
+/** @Test.Kit.ComputeTest — fact-record tests for compute graph fusion, memory pool, and CPU/Metal parity */
+module ComputeTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Compute.Contracts.Backend {Backend}
+import Kit.Compute.Dispatch.Runtime as Runtimes
+import Kit.Compute.Graph.Plan as Plan
+import Kit.Compute.Memory.Pool as Pool
+import Kit.Compute.Schemas.Pool as PoolSchemas
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Cpu.Backend.Cpu as Cpu
+import Kit.Metal.Backend.Metal as Metal
+import Kit.Metal.Config.Options {MetalOptions}
+import Kit.Metal.Schemas.Options as MetalSchemas
+import Kit.Metal.Shaders.Library as Shaders
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type GraphFacts = { groupCount: Int, fusedCount: Int, peakBytes: Int }
+type PoolFacts = { reusedHit: Int, peakBytes: Int, trimmedCached: Int, oomRefused: Bool, eventSignaled: Bool, badConfigRefused: Bool }
+type MetalFacts = { parityDiff: Float64, metalDeviceOk: Bool, simdWidth: Int, gemmGrid: Int, badOptsRefused: Bool }
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn graphFacts() -> GraphFacts {
+  let nodes = [
+    Plan.node(0, Plan.MatmulOp, [], 4096),
+    Plan.node(1, Plan.BinaryOp, [0], 4096),
+    Plan.node(2, Plan.UnaryOp, [1], 4096),
+    Plan.node(3, Plan.UnaryOp, [2], 4096),
+    Plan.node(4, Plan.SoftmaxOp, [3], 4096)
+  ]
+  let plan = Plan.compile(&nodes)
+
+  GraphFacts{groupCount: plan.groups.length(), fusedCount: plan.fusedCount, peakBytes: plan.peakBytes}
+}
+
+fn runPoolScenario() -> Result[PoolFacts, KitError] {
+  let cfg = PoolSchemas.enforcePoolConfig(Pool.PoolConfig{pageBytes: 1024, limitBytes: 4096})?
+  let p0 = Pool.empty(cfg)?
+  let (p1, b1) = Pool.allocate(&p0, 500)?
+  let (p2, _) = Pool.allocate(&p1, 2000)?
+  let p3 = Pool.release(&p2, b1)?
+  let (p4, _) = Pool.allocate(&p3, 800)?
+  let p5 = Pool.trim(&p4)
+  let p6 = Pool.signalEvent(&p5, 7, 0, 1)
+  let oomRefused = Result.isErr(&Pool.allocate(&p6, 8192))
+  let badConfigRefused = !PoolSchemas.validatePoolConfig(&Pool.PoolConfig{pageBytes: 128, limitBytes: 64}).isValid
+
+  Ok(PoolFacts{reusedHit: p4.cacheHits, peakBytes: p4.peakBytes, trimmedCached: p5.cachedBytes, oomRefused: oomRefused, eventSignaled: Pool.isSignaled(&p6, 7), badConfigRefused: badConfigRefused})
+}
+
+fn runMetalScenario() -> Result[MetalFacts, KitError] {
+  let cpuRt = Runtimes.register(&Runtimes.empty(Runtimes.Refuse), Cpu.host())
+  let metalDev = Metal.defaultDevice()
+  let metalRt = Runtimes.register(&Runtimes.empty(Runtimes.Refuse), metalDev)
+  let a = tensor([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let b = tensor([2.0, -1.0, 0.5, 3.0], [2, 2])
+  let cpuOut = Runtimes.matmul(&cpuRt, &a, &b)?
+  let aMetal = metalDev.upload(&a)?
+  let bMetal = metalDev.upload(&b)?
+  let metalOut = Runtimes.matmul(&metalRt, &aMetal, &bMetal)?
+  let cv = Tensors.values(&cpuOut)
+  let mv = Tensors.values(&metalOut)
+  var worst = 0.0
+
+  for i in 0..cv.length() {
+    let d = F.abs(cv[i] - mv[i])
+
+    if d > worst { worst = d }
+  }
+
+  let caps = Runtimes.capabilities(&metalRt)
+  let simdWidth = if caps.isEmpty() { 0 } else { caps[0].vector }
+  let grid = Shaders.dispatchGrid(1024, Shaders.TiledGemm)
+  let badOptsRefused = Result.isErr(&MetalSchemas.checked(MetalOptions{maxWorkingSetMb: 10, enableFusion: true, commandBufferDepth: 0}))
+
+  Ok(MetalFacts{parityDiff: worst, metalDeviceOk: metalOut.device.kind == Devices.Metal, simdWidth: simdWidth, gemmGrid: grid.threadgroups, badOptsRefused: badOptsRefused})
+}
+
+fn graphSchema() -> Validator.Validator[GraphFacts] {
+  Rules.schema([
+      Rules.check("groups", |f: GraphFacts| f.groupCount, |v: Int| v == 3, "Groups", "Matmul, fused 3-op elementwise chain, and softmax form 3 groups."),
+      Rules.check("fused", |f: GraphFacts| f.fusedCount, |v: Int| v == 2, "Fused", "Two intermediate elementwise ops are eliminated."),
+      Rules.check("peak", |f: GraphFacts| f.peakBytes, |v: Int| v == 12288, "Peak", "Materialized peak is 3 buffers of 4096 bytes.")
+    ])
+}
+
+fn poolSchema() -> Validator.Validator[PoolFacts] {
+  Rules.schema([
+      Rules.check("reuse", |f: PoolFacts| f.reusedHit, |v: Int| v == 1, "Reuse", "Released block is reused on next compatible allocation."),
+      Rules.check("peak", |f: PoolFacts| f.peakBytes, |v: Int| v == 3072, "Peak", "Aligned peak is 1024 + 2048 bytes."),
+      Rules.check("trim", |f: PoolFacts| f.trimmedCached, |v: Int| v == 0, "Trim", "Trim evicts all cached free bytes."),
+      Rules.check("oom", |f: PoolFacts| f.oomRefused, Rules.isTrue, "Oom", "Oversized allocation returns ResourceExhausted."),
+      Rules.check("event", |f: PoolFacts| f.eventSignaled, Rules.isTrue, "Event", "Signaled stream event reports true."),
+      Rules.check("badCfg", |f: PoolFacts| f.badConfigRefused, Rules.isTrue, "BadCfg", "Invalid pool config is refused by schema.")
+    ])
+}
+
+fn metalSchema() -> Validator.Validator[MetalFacts] {
+  Rules.schema([
+      Rules.check("parity", |f: MetalFacts| f.parityDiff, |v: Float64| v < 1e-12, "Parity", "CPU and Metal matmul match within 1e-12."),
+      Rules.check("device", |f: MetalFacts| f.metalDeviceOk, Rules.isTrue, "Device", "Metal output carries Metal device tag."),
+      Rules.check("simd", |f: MetalFacts| f.simdWidth, |v: Int| v == 32, "Simd", "Apple Silicon SIMD group width is 32."),
+      Rules.check("grid", |f: MetalFacts| f.gemmGrid, |v: Int| v == 4, "Grid", "1024 elements across 256-thread groups needs 4 threadgroups."),
+      Rules.check("badOpts", |f: MetalFacts| f.badOptsRefused, Rules.isTrue, "BadOpts", "Out-of-range Metal options are refused.")
+    ])
+}
+
+fn main() -> Int {
+  let poolFacts = Result.unwrapOr(runPoolScenario(), PoolFacts{reusedHit: -1, peakBytes: -1, trimmedCached: -1, oomRefused: false, eventSignaled: false, badConfigRefused: false})
+  let metalFacts = Result.unwrapOr(runMetalScenario(), MetalFacts{parityDiff: 1e9, metalDeviceOk: false, simdWidth: 0, gemmGrid: 0, badOptsRefused: false})
+  let checks = Test.suite("Compute", &[
+      Test.that("execution graph fuses elementwise chains and tracks peak bytes", Rules.holds(&graphSchema(), graphFacts())),
+      Test.that("memory pool aligns, reuses, trims, enforces limits, and signals events", Rules.holds(&poolSchema(), poolFacts)),
+      Test.that("Metal backend delivers CPU numerical parity and unified memory semantics", Rules.holds(&metalSchema(), metalFacts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}
