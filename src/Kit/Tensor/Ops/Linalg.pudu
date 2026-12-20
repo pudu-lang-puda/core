@@ -89,14 +89,29 @@ export fn matmulT(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
 
   var out: Array[Float64] = []
 
-  for r in 0..m {
-    let aRow = aRows[r]
+  if m == 1 {
+    let aRow = aRows[0]
 
     for c in 0..n {
       let bRow = run(&bLanes, c * k, k)?
       let Some(cell) = Lanes.dot(&aRow, &bRow) else { return Error.fail(Error.ShapeMismatch, "matmulT dot length mismatch") }
 
       out = out.push(cell)
+    }
+  } else {
+    var bRows: Array[Lanes.Lanes] = []
+
+    for c in 0..n { bRows = bRows.push(run(&bLanes, c * k, k)?) }
+
+    for r in 0..m {
+      let aRow = aRows[r]
+
+      for c in 0..n {
+        let bRow = bRows[c]
+        let Some(cell) = Lanes.dot(&aRow, &bRow) else { return Error.fail(Error.ShapeMismatch, "matmulT dot length mismatch") }
+
+        out = out.push(cell)
+      }
     }
   }
 
@@ -135,10 +150,11 @@ fn byDots(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int)
 }
 
 /// The product as, per output row, the sum of the right operand's rows scaled by that left row.
-/// Pre-slices right rows once per batch and pairs consecutive output rows to halve right-operand loads.
+/// Pre-slices right rows once per batch and unrolls 4 output rows at a time to amortize right-operand loads.
 fn byRows(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError] {
   let bRows = Tensors.lanes(b)
   let left = Lanes.toArray(aRows)
+  let Some(zeros) = Lanes.filled(n, 0.0) else { return Error.fail(Error.InvalidArgument, "product width " + n.toText()) }
   var pieces: Array[Lanes.Lanes] = []
 
   for batch in 0..batches {
@@ -150,12 +166,38 @@ fn byRows(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int)
 
     var row = 0
 
-    while row + 1 < m {
-      let Some(zeros0) = Lanes.filled(n, 0.0) else { return Error.fail(Error.InvalidArgument, "product width " + n.toText()) }
-      var acc0 = zeros0
-      var acc1 = zeros0
+    while row + 3 < m {
+      var acc0 = zeros
+      var acc1 = zeros
+      var acc2 = zeros
+      var acc3 = zeros
       let base0 = (batch * m + row) * k
-      let base1 = (batch * m + row + 1) * k
+      let base1 = base0 + k
+      let base2 = base1 + k
+      let base3 = base2 + k
+
+      for inner in 0..k {
+        let scaled = rowSlices[inner]
+        let Some(next0) = Lanes.axpy(&acc0, left[base0 + inner], &scaled) else { return Error.fail(Error.ShapeMismatch, "product row of " + Lanes.count(&scaled).toText() + " lanes") }
+        let Some(next1) = Lanes.axpy(&acc1, left[base1 + inner], &scaled) else { return Error.fail(Error.ShapeMismatch, "product row of " + Lanes.count(&scaled).toText() + " lanes") }
+        let Some(next2) = Lanes.axpy(&acc2, left[base2 + inner], &scaled) else { return Error.fail(Error.ShapeMismatch, "product row of " + Lanes.count(&scaled).toText() + " lanes") }
+        let Some(next3) = Lanes.axpy(&acc3, left[base3 + inner], &scaled) else { return Error.fail(Error.ShapeMismatch, "product row of " + Lanes.count(&scaled).toText() + " lanes") }
+
+        acc0 = next0
+        acc1 = next1
+        acc2 = next2
+        acc3 = next3
+      }
+
+      pieces = pieces.push(acc0).push(acc1).push(acc2).push(acc3)
+      row = row + 4
+    }
+
+    while row + 1 < m {
+      var acc0 = zeros
+      var acc1 = zeros
+      let base0 = (batch * m + row) * k
+      let base1 = base0 + k
 
       for inner in 0..k {
         let scaled = rowSlices[inner]
@@ -171,7 +213,6 @@ fn byRows(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int)
     }
 
     if row < m {
-      let Some(zeros) = Lanes.filled(n, 0.0) else { return Error.fail(Error.InvalidArgument, "product width " + n.toText()) }
       var acc = zeros
       let base = (batch * m + row) * k
 
@@ -185,6 +226,8 @@ fn byRows(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int)
       pieces = pieces.push(acc)
     }
   }
+
+  if pieces.length() == 1 { return Ok(pieces[0]) }
 
   Ok(concatAll(&pieces))
 }

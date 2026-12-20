@@ -48,9 +48,10 @@ export fn mlpStep(x: &Tensor, y: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor,
 
 ## Algorithm
 
-1. `preparedFit` precomputes `xt = Tensors.contiguous(&View.t(x)?)` and `ones = [1, m]` of `1.0`. Each step computes `pred = x @ w + b`, `res = pred - y`, `dw = 2 * (xt @ res)`, `db = 2 * (ones @ res)`, and `w = axpy(w, -lr, dw)`, `b = axpy(b, -lr, db)`.
-2. `momentumFit` updates `vel = beta * vel + grad` and `param = param - lr * vel`, advancing `state.steps`.
-3. `checkedPermutation` runs deterministic Fisher-Yates swaps seeded by `Streams.seeded(seed)` and asserts `verifyPermutation`.
+1. `linearForward` tiles `b` across `m` rows in `O(log m)` `Lanes.concat` steps and adds it in one whole-lane `Lanes.add` pass.
+2. `preparedFit` precomputes `xt = Tensors.contiguous(&View.t(x)?)` and `ones = [1, m]` of `1.0`. Each step computes `pred = x @ w + b`, `res = pred - y`, `wSum = xt @ res`, `bSum = ones @ res`, and fused `w = axpy(w, -2.0 * lr, wSum)`, `b = axpy(b, -2.0 * lr, bSum)`.
+3. `momentumFit` updates `vel = beta * vel + grad` and `param = param - lr * vel`, advancing `state.steps`.
+4. `checkedPermutation` runs deterministic Fisher-Yates swaps seeded by `Streams.seeded(seed)` and asserts `verifyPermutation`.
 
 ## Negative Logic (Prohibited Paths)
 
