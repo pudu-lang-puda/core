@@ -1,0 +1,312 @@
+/** @Kit.Arch.Language.Bert — bidirectional BERT encoder with embeddings, post-norm attention/FFN layers, padding mask, pooler, and optional MLM head */
+@since("0.1.0")
+module Kit.Arch.Language.Bert
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Arch.Language.Bert.BertConfig — bidirectional encoder architecture hyperparameters */
+@since("0.1.0")
+export type BertConfig = {
+  vocabSize: Int,
+  hiddenSize: Int,
+  numLayers: Int,
+  numHeads: Int,
+  intermediateSize: Int,
+  maxPositionEmbeddings: Int,
+  typeVocabSize: Int,
+  layerNormEps: Float64
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Arch.Language.Bert.BertOutput — embeddings, per-layer hidden states, final hidden states, optional pooler and MLM logits */
+@since("0.1.0")
+export type BertOutput = {
+  embeddings: Tensor,
+  layerHiddenStates: Array[Tensor],
+  finalHidden: Tensor,
+  pooled: Option[Tensor],
+  mlmLogits: Option[Tensor]
+}
+
+/**
+ * Executes a full bidirectional BERT encoder forward pass over `inputIds`, `tokenTypeIds`, and
+ * `attentionMask` (`1` for valid tokens, `0` for padding), returning intermediate embeddings,
+ * every encoder layer's hidden states, final hidden states, and optional pooler / MLM outputs.
+ *
+ * Checkpoint weights follow canonical `[out, in]` linear layout (`bert.embeddings.*`,
+ * `bert.encoder.layer.{i}.*`, optional `bert.pooler.*`, and optional `cls.predictions.*`).
+ *
+ * @param config encoder hyperparameters
+ * @param weights parameter store holding checkpoint tensors
+ * @param inputIds token IDs `[seqLen]`
+ * @param tokenTypeIds segment IDs `[seqLen]`
+ * @param attentionMask binary mask `[seqLen]` (`1` valid, `0` padded)
+ * @returns `BertOutput` or `KitError`
+ */
+
+@since("0.1.0")
+export fn forward(
+  config: &BertConfig,
+  weights: &Store,
+  inputIds: &Array[Int],
+  tokenTypeIds: &Array[Int],
+  attentionMask: &Array[Int]
+) -> Result[BertOutput, KitError] {
+  let seqLen = inputIds.length()
+
+  if seqLen == 0 { return Error.fail(Error.InvalidArgument, "BERT forward requires at least one token") }
+  if tokenTypeIds.length() != seqLen || attentionMask.length() != seqLen {
+    return Error.fail(Error.ShapeMismatch, "tokenTypeIds and attentionMask must match inputIds length")
+  }
+  if config.numHeads <= 0 || config.hiddenSize % config.numHeads != 0 {
+    return Error.fail(Error.InvalidArgument, "hiddenSize must be divisible by positive numHeads")
+  }
+
+  let wordEmb = Stores.get(weights, "bert.embeddings.word_embeddings.weight")?
+  let posEmb = Stores.get(weights, "bert.embeddings.position_embeddings.weight")?
+  let typeEmb = Stores.get(weights, "bert.embeddings.token_type_embeddings.weight")?
+  let embLnW = Stores.get(weights, "bert.embeddings.LayerNorm.weight")?
+  let embLnB = Stores.get(weights, "bert.embeddings.LayerNorm.bias")?
+  let posIds = (0..seqLen).toArray()
+  let wVec = gatherRows(&wordEmb, inputIds)?
+  let pVec = gatherRows(&posEmb, &posIds)?
+  let tVec = gatherRows(&typeEmb, tokenTypeIds)?
+  let sum1 = Elementwise.binary(Elementwise.Add, &wVec, &pVec)?
+  let sum2 = Elementwise.binary(Elementwise.Add, &sum1, &tVec)?
+  let embeddings = layerNorm2d(&sum2, &embLnW, &embLnB, config.layerNormEps)?
+  var hidden = embeddings
+  var layerStates: Array[Tensor] = []
+
+  for layer in 0..config.numLayers {
+    hidden = encoderLayer(config, weights, &hidden, attentionMask, layer)?
+    layerStates = layerStates.push(hidden)
+  }
+
+  let pooled = computePooler(weights, &hidden)?
+  let mlmLogits = computeMlmHead(config, weights, &hidden, &wordEmb)?
+
+  Ok(BertOutput{embeddings: embeddings, layerHiddenStates: layerStates, finalHidden: hidden, pooled: pooled, mlmLogits: mlmLogits})
+}
+
+fn encoderLayer(config: &BertConfig, weights: &Store, hidden: &Tensor, attentionMask: &Array[Int], layer: Int) -> Result[Tensor, KitError] {
+  let p = "bert.encoder.layer." + layer.toText() + "."
+  let seqLen = hidden.shape[0]
+  let d = config.hiddenSize
+  let heads = config.numHeads
+  let headDim = d / heads
+  let q = linear2d(hidden, weights, p + "attention.self.query.weight", p + "attention.self.query.bias")?
+  let k = linear2d(hidden, weights, p + "attention.self.key.weight", p + "attention.self.key.bias")?
+  let v = linear2d(hidden, weights, p + "attention.self.value.weight", p + "attention.self.value.bias")?
+  let ctx = bidirectionalAttention(&q, &k, &v, attentionMask, seqLen, heads, headDim)?
+  let attnOut = linear2d(&ctx, weights, p + "attention.output.dense.weight", p + "attention.output.dense.bias")?
+  let attnRes = Elementwise.binary(Elementwise.Add, hidden, &attnOut)?
+  let attnLnW = Stores.get(weights, p + "attention.output.LayerNorm.weight")?
+  let attnLnB = Stores.get(weights, p + "attention.output.LayerNorm.bias")?
+  let normed1 = layerNorm2d(&attnRes, &attnLnW, &attnLnB, config.layerNormEps)?
+  let interLin = linear2d(&normed1, weights, p + "intermediate.dense.weight", p + "intermediate.dense.bias")?
+  let interAct = geluExact(&interLin)?
+  let ffnOut = linear2d(&interAct, weights, p + "output.dense.weight", p + "output.dense.bias")?
+  let ffnRes = Elementwise.binary(Elementwise.Add, &normed1, &ffnOut)?
+  let outLnW = Stores.get(weights, p + "output.LayerNorm.weight")?
+  let outLnB = Stores.get(weights, p + "output.LayerNorm.bias")?
+
+  layerNorm2d(&ffnRes, &outLnW, &outLnB, config.layerNormEps)
+}
+
+fn bidirectionalAttention(
+  q: &Tensor,
+  k: &Tensor,
+  v: &Tensor,
+  attentionMask: &Array[Int],
+  seqLen: Int,
+  heads: Int,
+  headDim: Int
+) -> Result[Tensor, KitError] {
+  let d = heads * headDim
+  let qv = Tensors.values(q)
+  let kv = Tensors.values(k)
+  let vv = Tensors.values(v)
+  let scale = 1.0 / Option.unwrapOr(F.sqrt(F.fromInt(headDim)), 1.0)
+  var out: Array[Float64] = []
+
+  for _ in 0..seqLen * d { out = out.push(0.0) }
+
+  for h in 0..heads {
+    let hOff = h * headDim
+
+    for i in 0..seqLen {
+      let qBase = i * d + hOff
+      var scores: Array[Float64] = []
+      var maxScore = -1e30
+
+      for j in 0..seqLen {
+        let kBase = j * d + hOff
+        var dot = 0.0
+
+        for u in 0..headDim { dot = dot + qv[qBase + u] * kv[kBase + u] }
+
+        let bias = if attentionMask[j] == 0 { -10000.0 } else { 0.0 }
+        let s = dot * scale + bias
+
+        if s > maxScore { maxScore = s }
+        scores = scores.push(s)
+      }
+
+      var sumExp = 0.0
+      var probs: Array[Float64] = []
+
+      for j in 0..seqLen {
+        let e = F.exp(scores[j] - maxScore)
+
+        sumExp = sumExp + e
+        probs = probs.push(e)
+      }
+
+      for u in 0..headDim {
+        var acc = 0.0
+
+        for j in 0..seqLen { acc = acc + (probs[j] / sumExp) * vv[j * d + hOff + u] }
+
+        out[qBase + u] = acc
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[seqLen, d], Dtypes.Float64)
+}
+
+fn computePooler(weights: &Store, hidden: &Tensor) -> Result[Option[Tensor], KitError] {
+  let Ok(pw) = Stores.get(weights, "bert.pooler.dense.weight") else { return Ok(None) }
+  let Ok(pb) = Stores.get(weights, "bert.pooler.dense.bias") else { return Ok(None) }
+  let d = hidden.shape[1]
+  let firstRow = Tensors.values(hidden).slice(0, d)
+  let cls = Tensors.fromValues(&firstRow, &[1, d], Dtypes.Float64)?
+  let pwT = View.t(&pw)?
+  let proj = Linalg.matmul(&cls, &pwT)?
+  let biased = addBias2d(&proj, &pb)?
+  let pooled = Elementwise.unary(Elementwise.Tanh, &biased)?
+
+  Ok(Some(pooled))
+}
+
+fn computeMlmHead(config: &BertConfig, weights: &Store, hidden: &Tensor, wordEmb: &Tensor) -> Result[Option[Tensor], KitError] {
+  let Ok(tw) = Stores.get(weights, "cls.predictions.transform.dense.weight") else { return Ok(None) }
+  let Ok(tb) = Stores.get(weights, "cls.predictions.transform.dense.bias") else { return Ok(None) }
+  let Ok(lnW) = Stores.get(weights, "cls.predictions.transform.LayerNorm.weight") else { return Ok(None) }
+  let Ok(lnB) = Stores.get(weights, "cls.predictions.transform.LayerNorm.bias") else { return Ok(None) }
+  let Ok(decB) = Stores.get(weights, "cls.predictions.bias") else { return Ok(None) }
+  let twT = View.t(&tw)?
+  let lin = addBias2d(&Linalg.matmul(hidden, &twT)?, &tb)?
+  let act = geluExact(&lin)?
+  let normed = layerNorm2d(&act, &lnW, &lnB, config.layerNormEps)?
+  let decT = View.t(wordEmb)?
+  let logits = addBias2d(&Linalg.matmul(&normed, &decT)?, &decB)?
+
+  Ok(Some(logits))
+}
+
+fn linear2d(x: &Tensor, weights: &Store, wKey: Str, bKey: Str) -> Result[Tensor, KitError] {
+  let w = Stores.get(weights, wKey)?
+  let b = Stores.get(weights, bKey)?
+  let wT = View.t(&w)?
+  let prod = Linalg.matmul(x, &wT)?
+
+  addBias2d(&prod, &b)
+}
+
+fn addBias2d(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
+  let rows = x.shape[0]
+  let cols = x.shape[1]
+  let xv = Tensors.values(x)
+  let bv = Tensors.values(bias)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    let base = r * cols
+
+    for c in 0..cols { out = out.push(xv[base + c] + bv[c]) }
+  }
+
+  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float64)
+}
+
+fn layerNorm2d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  let rows = x.shape[0]
+  let cols = x.shape[1]
+  let xv = Tensors.values(x)
+  let wv = Tensors.values(weight)
+  let bv = Tensors.values(bias)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    let base = r * cols
+    var sum = 0.0
+
+    for c in 0..cols { sum = sum + xv[base + c] }
+
+    let mean = sum / F.fromInt(cols)
+    var sq = 0.0
+
+    for c in 0..cols {
+      let d = xv[base + c] - mean
+
+      sq = sq + d * d
+    }
+
+    let inv = 1.0 / Option.unwrapOr(F.sqrt(sq / F.fromInt(cols) + eps), 1.0)
+
+    for c in 0..cols { out = out.push((xv[base + c] - mean) * inv * wv[c] + bv[c]) }
+  }
+
+  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float64)
+}
+
+/// Exact Gaussian error-function GELU `0.5 * x * (1 + erf(x / sqrt(2)))` using Abramowitz & Stegun 7.1.26 (`|err| < 1.5e-7`).
+fn geluExact(x: &Tensor) -> Result[Tensor, KitError] {
+  let vals = Tensors.values(x)
+  let invSqrt2 = 0.7071067811865475244
+  var out: Array[Float64] = []
+
+  for v in vals { out = out.push(0.5 * v * (1.0 + erfApprox(v * invSqrt2))) }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+fn erfApprox(x: Float64) -> Float64 {
+  let sign = if x < 0.0 { -1.0 } else { 1.0 }
+  let ax = F.abs(x)
+  let t = 1.0 / (1.0 + 0.3275911 * ax)
+  let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+
+  sign * (1.0 - poly * F.exp(-(ax * ax)))
+}
+
+fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+  let vocab = table.shape[0]
+  let dim = table.shape[1]
+  let raw = Tensors.values(table)
+  var out: Array[Float64] = []
+
+  for id in *ids {
+    if id < 0 || id >= vocab { return Error.fail(Error.OutOfBounds, "token id " + id.toText() + " outside vocab " + vocab.toText()) }
+
+    let base = id * dim
+
+    for j in 0..dim { out = out.push(raw[base + j]) }
+  }
+
+  Tensors.fromValues(&out, &[ids.length(), dim], Dtypes.Float64)
+}

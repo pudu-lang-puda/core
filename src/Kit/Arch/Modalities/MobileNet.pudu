@@ -1,0 +1,424 @@
+/** @Kit.Arch.Modalities.MobileNet — 4D NCHW MobileNetV2 image preprocessing, grouped/depthwise Conv2D, eval BatchNorm2D, ReLU6, inverted residual blocks, and classification */
+@since("0.1.0")
+module Kit.Arch.Modalities.MobileNet
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Arch.Modalities.MobileNet.MobileNetOutput — intermediate feature maps, pooled vector, logits, and top-k class indices */
+@since("0.1.0")
+export type MobileNetOutput = {
+  stemOut: Tensor,
+  stageFeatures: Array[Tensor],
+  pooled: Tensor,
+  logits: Tensor,
+  top1Class: Int,
+  top5Classes: Array[Int]
+}
+
+/// Stride schedule for the 16 MobileNetV2 inverted residual layers (`layer.0`..`layer.15`).
+const LAYER_STRIDES: Array[Int] = [2, 1, 2, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1]
+
+/**
+ * Converts flat HWC RGB pixel values (`0..255`) into a normalized `[1, 3, H, W]` NCHW tensor
+ * using `(pixel * rescaleFactor - mean[c]) / std[c]`.
+ *
+ * @param rgbU8 flat HWC RGB pixel values of length `height * width * 3`
+ * @param height image height
+ * @param width image width
+ * @param rescaleFactor pixel rescale factor (typically `1 / 255`)
+ * @param mean 3-element channel mean
+ * @param std 3-element channel standard deviation
+ * @returns normalized `[1, 3, height, width]` tensor
+ */
+
+@since("0.1.0")
+export fn preprocessRgb(
+  rgbU8: &Array[Float64],
+  height: Int,
+  width: Int,
+  rescaleFactor: Float64,
+  mean: &Array[Float64],
+  std: &Array[Float64]
+) -> Result[Tensor, KitError] {
+  if height <= 0 || width <= 0 || rgbU8.length() != height * width * 3 || mean.length() != 3 || std.length() != 3 {
+    return Error.fail(Error.ShapeMismatch, "preprocessRgb requires valid HxWx3 RGB buffer and 3-channel mean/std")
+  }
+
+  var out: Array[Float64] = []
+
+  for c in 0..3 {
+    let m = mean[c]
+    let s = std[c]
+
+    for y in 0..height {
+      for x in 0..width {
+        let pix = rgbU8[(y * width + x) * 3 + c]
+
+        out = out.push((pix * rescaleFactor - m) / s)
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[1, 3, height, width], Dtypes.Float64)
+}
+
+/**
+ * Executes 4D NCHW Conv2D supporting standard (`groups = 1`), pointwise (`1x1`), and depthwise
+ * (`groups = inChannels`) convolutions with optional asymmetric `SAME` (`tfPadding = true`) padding.
+ *
+ * @param input rank-4 `[1, C_in, H, W]` tensor
+ * @param weight rank-4 `[C_out, C_in / groups, K_h, K_w]` kernel tensor
+ * @param stride spatial stride (`>= 1`)
+ * @param groups convolution group count (`1` or `C_in`)
+ * @param tfPadding when `true`, applies asymmetric `SAME` padding placing extra pixel on bottom/right
+ * @returns rank-4 `[1, C_out, H_out, W_out]` tensor
+ */
+
+@since("0.1.0")
+export fn conv2dNchw(input: &Tensor, weight: &Tensor, stride: Int, groups: Int, tfPadding: Bool) -> Result[Tensor, KitError] {
+  if Tensors.rank(input) != 4 || Tensors.rank(weight) != 4 || input.shape[0] != 1 {
+    return Error.fail(Error.ShapeMismatch, "conv2dNchw requires rank-4 [1, C, H, W] input and [C_out, C_in/g, Kh, Kw] weight")
+  }
+
+  let cIn = input.shape[1]
+  let hIn = input.shape[2]
+  let wIn = input.shape[3]
+  let cOut = weight.shape[0]
+  let kh = weight.shape[2]
+  let kw = weight.shape[3]
+
+  if kh == 1 && kw == 1 && stride == 1 && groups == 1 {
+    return pointwiseConv1x1(input, weight, cIn, cOut, hIn, wIn)
+  }
+
+  let hOut = if tfPadding { (hIn + stride - 1) / stride } else { (hIn + 2 * (kh / 2) - kh) / stride + 1 }
+  let wOut = if tfPadding { (wIn + stride - 1) / stride } else { (wIn + 2 * (kw / 2) - kw) / stride + 1 }
+  let padTop = if tfPadding {
+    let needed = (hOut - 1) * stride + kh - hIn
+
+    if needed > 0 { needed / 2 } else { 0 }
+  } else {
+    kh / 2
+  }
+  let padLeft = if tfPadding {
+    let needed = (wOut - 1) * stride + kw - wIn
+
+    if needed > 0 { needed / 2 } else { 0 }
+  } else {
+    kw / 2
+  }
+  let xv = Tensors.values(input)
+  let wv = Tensors.values(weight)
+
+  if groups == cIn && cOut == cIn {
+    return depthwiseConv(&xv, &wv, cIn, hIn, wIn, hOut, wOut, kh, kw, stride, padTop, padLeft)
+  }
+
+  standardConv(&xv, &wv, cIn, cOut, hIn, wIn, hOut, wOut, kh, kw, stride, padTop, padLeft)
+}
+
+/**
+ * Applies evaluation-mode 2D BatchNorm over `[1, C, H, W]` using per-channel `runningMean`,
+ * `runningVar`, `weight`, and `bias`.
+ *
+ * @param input rank-4 `[1, C, H, W]` tensor
+ * @param weight scale `[C]`
+ * @param bias shift `[C]`
+ * @param runningMean running mean `[C]`
+ * @param runningVar running variance `[C]`
+ * @param eps variance epsilon
+ * @returns normalized `[1, C, H, W]` tensor
+ */
+
+@since("0.1.0")
+export fn batchNorm2dEval(
+  input: &Tensor,
+  weight: &Tensor,
+  bias: &Tensor,
+  runningMean: &Tensor,
+  runningVar: &Tensor,
+  eps: Float64
+) -> Result[Tensor, KitError] {
+  let c = input.shape[1]
+  let hw = input.shape[2] * input.shape[3]
+  let xv = Tensors.values(input)
+  let wv = Tensors.values(weight)
+  let bv = Tensors.values(bias)
+  let mv = Tensors.values(runningMean)
+  let vv = Tensors.values(runningVar)
+  var out: Array[Float64] = []
+
+  for ch in 0..c {
+    let scale = wv[ch] / Option.unwrapOr(F.sqrt(vv[ch] + eps), 1.0)
+    let mean = mv[ch]
+    let shift = bv[ch]
+    let base = ch * hw
+
+    for i in 0..hw { out = out.push((xv[base + i] - mean) * scale + shift) }
+  }
+
+  Tensors.fromValues(&out, &input.shape, Dtypes.Float64)
+}
+
+/**
+ * Applies `ReLU6(x) = min(max(x, 0), 6)` elementwise.
+ *
+ * @param input input tensor
+ * @returns clamped tensor of identical shape
+ */
+
+@since("0.1.0")
+export fn relu6Tensor(input: &Tensor) -> Result[Tensor, KitError] {
+  let vals = Tensors.values(input)
+  var out: Array[Float64] = []
+
+  for v in vals {
+    let c = if v < 0.0 { 0.0 } else if v > 6.0 { 6.0 } else { v }
+
+    out = out.push(c)
+  }
+
+  Tensors.fromValues(&out, &input.shape, Dtypes.Float64)
+}
+
+/**
+ * Global average pooling over spatial dimensions `[1, C, H, W]` -> `[1, C]`.
+ *
+ * @param input rank-4 `[1, C, H, W]` feature tensor
+ * @returns rank-2 `[1, C]` pooled feature tensor
+ */
+
+@since("0.1.0")
+export fn globalAvgPool2d(input: &Tensor) -> Result[Tensor, KitError] {
+  let c = input.shape[1]
+  let hw = input.shape[2] * input.shape[3]
+  let xv = Tensors.values(input)
+  let inv = 1.0 / F.fromInt(hw)
+  var out: Array[Float64] = []
+
+  for ch in 0..c {
+    let base = ch * hw
+    var sum = 0.0
+
+    for i in 0..hw { sum = sum + xv[base + i] }
+
+    out = out.push(sum * inv)
+  }
+
+  Tensors.fromValues(&out, &[1, c], Dtypes.Float64)
+}
+
+/**
+ * Runs full MobileNetV2-1.0-224 inference over a preprocessed `[1, 3, H, W]` input tensor,
+ * returning stem features, stage feature maps, pooled embedding, 1001-class logits, and top-k classes.
+ *
+ * @param weights parameter store holding pretrained MobileNetV2 weights
+ * @param input preprocessed `[1, 3, H, W]` tensor
+ * @param eps batch-normalization epsilon (`1e-3` for standard MobileNetV2 checkpoints)
+ * @returns `MobileNetOutput` or `KitError`
+ */
+
+@since("0.1.0")
+export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Result[MobileNetOutput, KitError] {
+  var h = convBnAct(weights, input, "mobilenet_v2.conv_stem.first_conv", 2, 1, true, eps, true)?
+
+  h = convBnAct(weights, &h, "mobilenet_v2.conv_stem.conv_3x3", 1, h.shape[1], true, eps, true)?
+  h = convBnAct(weights, &h, "mobilenet_v2.conv_stem.reduce_1x1", 1, 1, false, eps, false)?
+
+  let stemOut = h
+  var stages: Array[Tensor] = []
+
+  for i in 0..LAYER_STRIDES.length() {
+    let p = "mobilenet_v2.layer." + i.toText()
+    let stride = LAYER_STRIDES[i]
+    let expanded = convBnAct(weights, &h, p + ".expand_1x1", 1, 1, false, eps, true)?
+    let dw = convBnAct(weights, &expanded, p + ".conv_3x3", stride, expanded.shape[1], true, eps, true)?
+    let reduced = convBnAct(weights, &dw, p + ".reduce_1x1", 1, 1, false, eps, false)?
+
+    if stride == 1 && h.shape == reduced.shape {
+      h = Elementwise.binary(Elementwise.Add, &h, &reduced)?
+    } else {
+      h = reduced
+    }
+    if i == 1 || i == 4 || i == 8 || i == 15 { stages = stages.push(h) }
+  }
+
+  h = convBnAct(weights, &h, "mobilenet_v2.conv_1x1", 1, 1, false, eps, true)?
+
+  let pooled = globalAvgPool2d(&h)?
+  let clsW = Stores.get(weights, "classifier.weight")?
+  let clsB = Stores.get(weights, "classifier.bias")?
+  let clsWT = View.t(&clsW)?
+  let prod = Linalg.matmul(&pooled, &clsWT)?
+  let logits = Elementwise.binary(Elementwise.Add, &prod, &clsB)?
+  let top5 = topKIndices(&logits, 5)
+  let top1 = if top5.isEmpty() { 0 } else { top5[0] }
+
+  Ok(MobileNetOutput{stemOut: stemOut, stageFeatures: stages, pooled: pooled, logits: logits, top1Class: top1, top5Classes: top5})
+}
+
+fn convBnAct(
+  weights: &Store,
+  input: &Tensor,
+  prefix: Str,
+  stride: Int,
+  groups: Int,
+  tfPadding: Bool,
+  eps: Float64,
+  useRelu6: Bool
+) -> Result[Tensor, KitError] {
+  let cw = Stores.get(weights, prefix + ".convolution.weight")?
+  let conv = conv2dNchw(input, &cw, stride, groups, tfPadding)?
+  let bw = Stores.get(weights, prefix + ".normalization.weight")?
+  let bb = Stores.get(weights, prefix + ".normalization.bias")?
+  let bm = Stores.get(weights, prefix + ".normalization.running_mean")?
+  let bv = Stores.get(weights, prefix + ".normalization.running_var")?
+  let normed = batchNorm2dEval(&conv, &bw, &bb, &bm, &bv, eps)?
+
+  if useRelu6 { relu6Tensor(&normed) } else { Ok(normed) }
+}
+
+fn pointwiseConv1x1(input: &Tensor, weight: &Tensor, cIn: Int, cOut: Int, h: Int, w: Int) -> Result[Tensor, KitError] {
+  let hw = h * w
+  let xMat = View.reshape(input, &[cIn, hw])?
+  let wMat = View.reshape(weight, &[cOut, cIn])?
+  let prod = Linalg.matmul(&wMat, &xMat)?
+
+  View.reshape(&prod, &[1, cOut, h, w])
+}
+
+fn depthwiseConv(
+  xv: &Array[Float64],
+  wv: &Array[Float64],
+  c: Int,
+  hIn: Int,
+  wIn: Int,
+  hOut: Int,
+  wOut: Int,
+  kh: Int,
+  kw: Int,
+  stride: Int,
+  padTop: Int,
+  padLeft: Int
+) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for ch in 0..c {
+    let xBase = ch * hIn * wIn
+    let wBase = ch * kh * kw
+
+    for oy in 0..hOut {
+      let iyBase = oy * stride - padTop
+
+      for ox in 0..wOut {
+        let ixBase = ox * stride - padLeft
+        var acc = 0.0
+
+        for ky in 0..kh {
+          let iy = iyBase + ky
+
+          if iy >= 0 && iy < hIn {
+            for kx in 0..kw {
+              let ix = ixBase + kx
+
+              if ix >= 0 && ix < wIn {
+                acc = acc + xv[xBase + iy * wIn + ix] * wv[wBase + ky * kw + kx]
+              }
+            }
+          }
+        }
+
+        out = out.push(acc)
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[1, c, hOut, wOut], Dtypes.Float64)
+}
+
+fn standardConv(
+  xv: &Array[Float64],
+  wv: &Array[Float64],
+  cIn: Int,
+  cOut: Int,
+  hIn: Int,
+  wIn: Int,
+  hOut: Int,
+  wOut: Int,
+  kh: Int,
+  kw: Int,
+  stride: Int,
+  padTop: Int,
+  padLeft: Int
+) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for oc in 0..cOut {
+    let wOutBase = oc * cIn * kh * kw
+
+    for oy in 0..hOut {
+      let iyBase = oy * stride - padTop
+
+      for ox in 0..wOut {
+        let ixBase = ox * stride - padLeft
+        var acc = 0.0
+
+        for ic in 0..cIn {
+          let xBase = ic * hIn * wIn
+          let wBase = wOutBase + ic * kh * kw
+
+          for ky in 0..kh {
+            let iy = iyBase + ky
+
+            if iy >= 0 && iy < hIn {
+              for kx in 0..kw {
+                let ix = ixBase + kx
+
+                if ix >= 0 && ix < wIn {
+                  acc = acc + xv[xBase + iy * wIn + ix] * wv[wBase + ky * kw + kx]
+                }
+              }
+            }
+          }
+        }
+
+        out = out.push(acc)
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[1, cOut, hOut, wOut], Dtypes.Float64)
+}
+
+fn topKIndices(logits: &Tensor, k: Int) -> Array[Int] {
+  let vals = Tensors.values(logits)
+  var chosen: Array[Int] = []
+  let limit = if k < vals.length() { k } else { vals.length() }
+
+  for _ in 0..limit {
+    var bestIdx = -1
+    var bestVal = -1e30
+
+    for i in 0..vals.length() {
+      if !chosen.contains(i) && vals[i] > bestVal {
+        bestVal = vals[i]
+        bestIdx = i
+      }
+    }
+
+    if bestIdx >= 0 { chosen = chosen.push(bestIdx) }
+  }
+
+  chosen
+}

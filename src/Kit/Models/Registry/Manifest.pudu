@@ -1,0 +1,260 @@
+/** @Kit.Models.Registry.Manifest — pinned pretrained model manifests, dtype provenance, license metadata, and parameter-mapping audit */
+@since("0.1.0")
+module Kit.Models.Registry.Manifest
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Models.Config.Spec {ArchFamily}
+import Kit.Models.Config.Spec as Spec
+
+/** @Kit.Models.Registry.Manifest.MappingStatus — classification of each checkpoint parameter during model import */
+@since("0.1.0")
+export type MappingStatus =
+  | Loaded
+  | Transformed
+  | Ignored
+  | Missing
+  | Unsupported
+  | Invalid
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Registry.Manifest.ParamMappingEntry — per-parameter audit record */
+@since("0.1.0")
+export type ParamMappingEntry = { sourceName: Str, targetName: Str, status: MappingStatus, detail: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Registry.Manifest.MappingReport — summary and full audit list of checkpoint parameter mapping */
+@since("0.1.0")
+export type MappingReport = {
+  entries: Array[ParamMappingEntry],
+  loadedCount: Int,
+  transformedCount: Int,
+  ignoredCount: Int,
+  missingCount: Int,
+  unsupportedCount: Int,
+  invalidCount: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Registry.Manifest.ModelManifest — pinned, version-controlled specification for a qualification model */
+@since("0.1.0")
+export type ModelManifest = {
+  id: Str,
+  repository: Str,
+  revision: Str,
+  family: ArchFamily,
+  architecture: Str,
+  configFile: Str,
+  weightFiles: Array[Str],
+  tokenizerFiles: Array[Str],
+  expectedParamCount: Int,
+  expectedTensorCount: Int,
+  checkpointDtype: Str,
+  importedDtype: Str,
+  runtimeComputeDtype: Str,
+  accumulatorDtype: Str,
+  outputDtype: Str,
+  licenseId: Str,
+  licenseRedistributable: Bool,
+  licenseNotes: Str,
+  sha256: Str,
+  inputContract: Str,
+  outputContract: Str,
+  requiredOps: Array[Str]
+} derives Show, Ord, Encode, Decode
+
+/// Const factory table mapping each `MappingStatus` to its canonical report label.
+const STATUS_LABELS: Map[MappingStatus, Str] = mapOf([
+    (Loaded, "loaded"),
+    (Transformed, "transformed"),
+    (Ignored, "ignored"),
+    (Missing, "missing"),
+    (Unsupported, "unsupported"),
+    (Invalid, "invalid")
+  ])
+
+/**
+ * Returns the canonical string label for `status`.
+ *
+ * @param status mapping classification
+ * @returns canonical lowercase status string
+ */
+
+@since("0.1.0")
+export fn statusLabel(status: MappingStatus) -> Str { Option.unwrapOr(STATUS_LABELS.get(status), "invalid") }
+
+/**
+ * Returns the pinned qualification catalog covering decoder Transformer, encoder Transformer,
+ * and convolutional image classification architectures.
+ *
+ * @returns array of pinned `ModelManifest` records
+ */
+
+@since("0.1.0")
+export fn qualificationCatalog() -> Array[ModelManifest] {
+  [
+    ModelManifest {
+      id: "bert-tiny-uncased",
+      repository: "google/bert_uncased_L-2_H-128_A-2",
+      revision: "local-pinned-7fb69ad9",
+      family: Spec.Bert,
+      architecture: "BertForPreTraining",
+      configFile: "config.json",
+      weightFiles: ["model.safetensors"],
+      tokenizerFiles: ["vocab.txt"],
+      expectedParamCount: 4433468,
+      expectedTensorCount: 46,
+      checkpointDtype: "F32",
+      importedDtype: "F32",
+      runtimeComputeDtype: "F64 (binary64 lanes, rounded to F32)",
+      accumulatorDtype: "F64",
+      outputDtype: "F32",
+      licenseId: "apache-2.0",
+      licenseRedistributable: true,
+      licenseNotes: "Apache-2.0 licensed BERT miniature release.",
+      sha256: "7fb69ad9f6866d89",
+      inputContract: "input_ids: Int[seqLen], token_type_ids: Int[seqLen], attention_mask: Int[seqLen]",
+      outputContract: "embeddings: [seqLen, 128], layers: 2x[seqLen, 128], final_hidden: [seqLen, 128], mlm_logits: [seqLen, 30522]",
+      requiredOps: ["embedding", "layernorm", "bidirectional_mha", "gelu_erf", "linear", "residual"]
+    },
+    ModelManifest {
+      id: "mobilenet-v2-1.0-224",
+      repository: "google/mobilenet_v2_1.0_224",
+      revision: "local-pinned-94f61c69",
+      family: Spec.MobileNetV2,
+      architecture: "MobileNetV2ForImageClassification",
+      configFile: "config.json",
+      weightFiles: ["model.safetensors"],
+      tokenizerFiles: ["preprocessor_config.json"],
+      expectedParamCount: 3540317,
+      expectedTensorCount: 314,
+      checkpointDtype: "F32 + I64",
+      importedDtype: "F32",
+      runtimeComputeDtype: "F64 (binary64 lanes, rounded to F32)",
+      accumulatorDtype: "F64",
+      outputDtype: "F32",
+      licenseId: "other",
+      licenseRedistributable: false,
+      licenseNotes: "Upstream model card declares license: other; do not redistribute weights in public test artifacts without legal review.",
+      sha256: "94f61c6902b411e6",
+      inputContract: "RGB image 224x224 normalized (x/255 - 0.5)/0.5 in NCHW [1, 3, 224, 224]",
+      outputContract: "logits: [1, 1001] (class 0 background + 1000 ImageNet classes)",
+      requiredOps: ["conv2d", "depthwise_conv2d", "pointwise_conv2d", "batchnorm2d_eval", "relu6", "global_avg_pool2d", "linear"]
+    },
+    ModelManifest {
+      id: "smollm2-135m-instruct",
+      repository: "HuggingFaceTB/SmolLM2-135M-Instruct",
+      revision: "local-pinned-5af571cb",
+      family: Spec.Llama,
+      architecture: "LlamaForCausalLM",
+      configFile: "config.json",
+      weightFiles: ["model.safetensors"],
+      tokenizerFiles: ["tokenizer.json", "vocab.json", "merges.txt"],
+      expectedParamCount: 134515008,
+      expectedTensorCount: 272,
+      checkpointDtype: "BF16",
+      importedDtype: "BF16 (stored in binary64 lanes)",
+      runtimeComputeDtype: "F64 (binary64 lanes, explicit BF16 checkpoint conversion)",
+      accumulatorDtype: "F64",
+      outputDtype: "F32",
+      licenseId: "apache-2.0",
+      licenseRedistributable: true,
+      licenseNotes: "Apache-2.0 licensed compact decoder-only Transformer.",
+      sha256: "5af571cbf074e6d2",
+      inputContract: "token_ids: Int[seqLen] (vocab_size=49152, max_seq_len=8192)",
+      outputContract: "logits: [seqLen, 49152], per-layer KV caches: 30x[seqLen, 3, 64]",
+      requiredOps: ["embedding", "rmsnorm", "rope", "causal_gqa", "swiglu", "kv_cache", "tied_lm_head"]
+    }
+  ]
+}
+
+/**
+ * Looks up a pinned qualification manifest by stable `id`.
+ *
+ * @param id stable manifest identifier
+ * @returns `Some(manifest)` when found, `None` otherwise
+ */
+
+@since("0.1.0")
+export fn findManifest(id: Str) -> Option[ModelManifest] {
+  for entry in qualificationCatalog() {
+    if entry.id == id { return Some(entry) }
+  }
+
+  None
+}
+
+/**
+ * Audits checkpoint parameter coverage against `expectedKeys`, explicitly classifying every
+ * parameter as `Loaded`, `Transformed`, `Ignored`, `Missing`, or `Unsupported`.
+ *
+ * @param expectedKeys keys required by the model architecture
+ * @param actualKeys keys present in the checkpoint
+ * @param ignoredKeys keys documented as intentionally ignored (e.g. batch counters or unused heads)
+ * @param transformedKeys expected keys that undergo layout transformation (e.g. transpose)
+ * @returns complete `MappingReport`
+ */
+
+@since("0.1.0")
+export fn auditMapping(
+  expectedKeys: &Array[Str],
+  actualKeys: &Array[Str],
+  ignoredKeys: &Array[Str],
+  transformedKeys: &Array[Str]
+) -> MappingReport {
+  var entries: Array[ParamMappingEntry] = []
+  var loaded = 0
+  var transformed = 0
+  var ignored = 0
+  var missing = 0
+  var unsupported = 0
+
+  for key in *expectedKeys {
+    if actualKeys.contains(key) {
+      if transformedKeys.contains(key) {
+        transformed = transformed + 1
+        entries = entries.push(ParamMappingEntry{sourceName: key, targetName: key, status: Transformed, detail: "transposed or layout-adapted"})
+      } else {
+        loaded = loaded + 1
+        entries = entries.push(ParamMappingEntry{sourceName: key, targetName: key, status: Loaded, detail: "loaded directly"})
+      }
+    } else {
+      missing = missing + 1
+      entries = entries.push(ParamMappingEntry{sourceName: key, targetName: key, status: Missing, detail: "required weight absent from checkpoint"})
+    }
+  }
+
+  for key in *actualKeys {
+    if !expectedKeys.contains(key) {
+      if ignoredKeys.contains(key) {
+        ignored = ignored + 1
+        entries = entries.push(ParamMappingEntry{sourceName: key, targetName: "", status: Ignored, detail: "ignored by documented policy"})
+      } else {
+        unsupported = unsupported + 1
+        entries = entries.push(ParamMappingEntry{sourceName: key, targetName: "", status: Unsupported, detail: "unexpected checkpoint tensor"})
+      }
+    }
+  }
+
+  MappingReport {
+    entries: entries,
+    loadedCount: loaded,
+    transformedCount: transformed,
+    ignoredCount: ignored,
+    missingCount: missing,
+    unsupportedCount: unsupported,
+    invalidCount: 0
+  }
+}
+
+/**
+ * Returns `true` when the mapping report has zero missing, unsupported, and invalid parameters.
+ *
+ * @param report parameter mapping audit report
+ * @returns whether parameter mapping succeeded cleanly
+ */
+
+@since("0.1.0")
+export fn mappingPassed(report: &MappingReport) -> Bool {
+  report.missingCount == 0 && report.unsupportedCount == 0 && report.invalidCount == 0
+}
