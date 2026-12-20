@@ -1,0 +1,83 @@
+/** @Test.Kit.InferenceTest — fact-record tests for KV-cache generation, constraints, prefix cache, beam search, and speculative decoding */
+module InferenceTest
+
+import Std.Io as Io
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Cache.Prefix as PrefixCache
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Engine.Generator as Generator
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import PuduLangValidator.Validator as Validator
+
+type InferenceFacts = {
+  greedyCount: Int,
+  specMatchesGreedy: Bool,
+  constrainedOnlyAllowed: Bool,
+  cancelledEarly: Bool,
+  beamLen: Int,
+  prefixHits: Int,
+  prefixEvictions: Int
+}
+
+fn runInferenceScenario() -> Result[InferenceFacts, KitError] {
+  let cfg = ModelConfig{family: Spec.Llama, vocabSize: 12, hiddenSize: 8, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+  let weights = Transformer.initWeights(cfg, 99)?
+  let draftWeights = Transformer.initWeights(cfg, 100)?
+  let prompt = [1, 2, 3, 4]
+  let greedyCfg = GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 4}
+  let greedyRes = Generator.generate(&cfg, &weights, &prompt, greedyCfg, &[], |tok: Int| tok >= 0)?
+  let specRes = Generator.speculativeDecode(&cfg, &weights, &cfg, &draftWeights, &prompt, 4, 2)?
+  let allowed = [5, 7]
+  let sampleCfg = GenerationConfig{..GenCfg.GREEDY_DEFAULT, strategy: GenCfg.Sample, maxNewTokens: 3, temperature: 0.8, topK: 2, topP: 0.9, repetitionPenalty: 1.2, seed: 7}
+  let constrained = Generator.generate(&cfg, &weights, &prompt, sampleCfg, &allowed, |tok: Int| tok >= 0)?
+  let onlyAllowed = constrained.tokens.filter(|t: Int| !allowed.contains(t)).isEmpty()
+  let cancelled = Generator.generate(&cfg, &weights, &prompt, greedyCfg, &[], |_tok: Int| false)?
+  let beamCfg = GenerationConfig{..GenCfg.GREEDY_DEFAULT, strategy: GenCfg.BeamSearch, maxNewTokens: 3, beamWidth: 2}
+  let beamOut = Generator.beamSearch(&cfg, &weights, &prompt, beamCfg)?
+  let pc0 = PrefixCache.create(2, 2)?
+  let (pc1, _) = PrefixCache.lookupAndInsert(&pc0, &[1, 2, 3, 4])
+  let (pc2, hitCount) = PrefixCache.lookupAndInsert(&pc1, &[1, 2, 3, 4])
+  let (pc3, _) = PrefixCache.lookupAndInsert(&pc2, &[9, 8, 7, 6])
+
+  Ok(InferenceFacts {
+      greedyCount: greedyRes.tokens.length(),
+      specMatchesGreedy: specRes.tokens == greedyRes.tokens,
+      constrainedOnlyAllowed: onlyAllowed,
+      cancelledEarly: cancelled.cancelled && cancelled.tokens.length() == 1,
+      beamLen: beamOut.length(),
+      prefixHits: hitCount,
+      prefixEvictions: pc3.evictions
+    })
+}
+
+fn inferenceSchema() -> Validator.Validator[InferenceFacts] {
+  Rules.schema([
+      Rules.check("greedy", |f: InferenceFacts| f.greedyCount, |n: Int| n == 4, "Greedy", "Greedy decoding generates 4 tokens."),
+      Rules.check("specParity", |f: InferenceFacts| f.specMatchesGreedy, Rules.isTrue, "SpecParity", "Speculative decoding matches target greedy tokens exactly."),
+      Rules.check("constrained", |f: InferenceFacts| f.constrainedOnlyAllowed, Rules.isTrue, "Constrained", "Structured output whitelist restricts emitted tokens."),
+      Rules.check("cancel", |f: InferenceFacts| f.cancelledEarly, Rules.isTrue, "Cancel", "Streaming callback returning false cancels generation immediately."),
+      Rules.check("beam", |f: InferenceFacts| f.beamLen, |n: Int| n == 3, "Beam", "Beam search generates requested length."),
+      Rules.check("prefixHits", |f: InferenceFacts| f.prefixHits, |n: Int| n == 2, "PrefixHits", "Repeated 4-token prompt hits 2 cached blocks of size 2."),
+      Rules.check("evictions", |f: InferenceFacts| f.prefixEvictions, |n: Int| n == 2, "Evictions", "New blocks evict LRU pages when maxBlocks=2 is exceeded.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runInferenceScenario(), InferenceFacts{greedyCount: 0, specMatchesGreedy: false, constrainedOnlyAllowed: false, cancelledEarly: false, beamLen: 0, prefixHits: 0, prefixEvictions: 0})
+  let checks = Test.suite("Inference", &[
+      Test.that("KV-cache generation, speculative decoding, beam search, constraints, and prefix cache hold", Rules.holds(&inferenceSchema(), facts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

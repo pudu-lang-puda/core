@@ -24,7 +24,7 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 | 7 | Model infrastructure | safetensors (`Kit.Safetensors`), quantization (`Kit.Quantization`), models (`Kit.Models`) | active | safetensors: Format, Schemas, Codec. quantization: Schemes, Schemas, Engine. models: Config, Schemas, Registry, Checkpoint. |
 | 8 | Training | training (`Kit.Training`) | active | Config, Schemas, Precision, Metrics, Callbacks, Engine |
 | 9 | Architectures | arch (`Kit.Arch`) | active | Blocks, Language, Modalities |
-| 10 | Inference | none declared | not started | none |
+| 10 | Inference | inference (`Kit.Inference`) | active | Config, Schemas, Sampling, Cache, Engine |
 | 11 | Fine-tuning | none declared | not started | none |
 | 12 | Distributed computing | none declared | not started | none |
 | 13 | Interoperability | none declared | not started | none |
