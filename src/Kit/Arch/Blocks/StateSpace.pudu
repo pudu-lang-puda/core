@@ -1,0 +1,175 @@
+/** @Kit.Arch.Blocks.StateSpace — Mamba-2 State Space Duality (SSD) and Gated DeltaNet linear-time sequence blocks */
+@since("0.1.0")
+module Kit.Arch.Blocks.StateSpace
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Arch.Blocks.StateSpace.SsdOutput — sequence output `[seqLen, dim]` and final constant-size state `[dim, stateDim]` */
+@since("0.1.0")
+export type SsdOutput = { output: Tensor, finalState: Tensor }
+
+/** @Kit.Arch.Blocks.StateSpace.DeltaNetOutput — sequence output `[seqLen, vDim]` and final associative memory `[vDim, kDim]` */
+@since("0.1.0")
+export type DeltaNetOutput = { output: Tensor, finalMemory: Tensor }
+
+/**
+ * Computes a selective State Space Duality (Mamba-2 SSD) forward pass in `O(seqLen * dim * stateDim)` time
+ * and constant `O(dim * stateDim)` recurrent memory:
+ * `h_t = exp(decay_t) * h_{t-1} + B_t * x_t`, `y_t = sum_n(C_t[n] * h_t[:, n]) + skip * x_t`.
+ *
+ * @param x input sequence `[seqLen, dim]`
+ * @param logDecay per-step negative log-decay `[seqLen]` (e.g. `-0.1`)
+ * @param bProj input-to-state projections `[seqLen, stateDim]`
+ * @param cProj state-to-output projections `[seqLen, stateDim]`
+ * @param skipGain direct residual skip scalar `D`
+ * @returns `SsdOutput` with output sequence and final recurrent state
+ */
+
+@since("0.1.0")
+export fn ssdForward(
+  x: &Tensor,
+  logDecay: &Tensor,
+  bProj: &Tensor,
+  cProj: &Tensor,
+  skipGain: Float64
+) -> Result[SsdOutput, KitError] {
+  if Tensors.rank(x) != 2 || Tensors.rank(bProj) != 2 || Tensors.rank(cProj) != 2 {
+    return Error.fail(Error.ShapeMismatch, "ssdForward requires rank-2 x, bProj, and cProj")
+  }
+
+  let seqLen = x.shape[0]
+  let dim = x.shape[1]
+  let stateDim = bProj.shape[1]
+
+  if Tensors.count(logDecay) != seqLen || bProj.shape[0] != seqLen || cProj.shape != [seqLen, stateDim] {
+    return Error.fail(Error.ShapeMismatch, "incompatible sequence lengths or stateDim in ssdForward")
+  }
+
+  let xVals = Tensors.values(x)
+  let aVals = Tensors.values(logDecay)
+  let bVals = Tensors.values(bProj)
+  let cVals = Tensors.values(cProj)
+  var state: Array[Float64] = []
+
+  for _ in 0..dim * stateDim { state = state.push(0.0) }
+
+  var out: Array[Float64] = []
+
+  for t in 0..seqLen {
+    let decay = F.exp(aVals[t])
+    let xBase = t * dim
+    let bcBase = t * stateDim
+
+    for d in 0..dim {
+      let xv = xVals[xBase + d]
+      let sBase = d * stateDim
+      var y = skipGain * xv
+
+      for n in 0..stateDim {
+        let nextS = decay * state[sBase + n] + bVals[bcBase + n] * xv
+
+        state[sBase + n] = nextS
+        y = y + cVals[bcBase + n] * nextS
+      }
+
+      out = out.push(y)
+    }
+  }
+
+  let outT = Tensors.fromValues(&out, &[seqLen, dim], Dtypes.Float64)?
+  let stateT = Tensors.fromValues(&state, &[dim, stateDim], Dtypes.Float64)?
+
+  Ok(SsdOutput{output: outT, finalState: stateT})
+}
+
+/**
+ * Computes a Gated DeltaNet forward pass combining exponential decay gating `alpha_t` with targeted
+ * delta-rule associative memory updates `beta_t`:
+ * `S_dec = alpha_t * S_{t-1}`
+ * `v_pred = S_dec @ k_t`
+ * `S_t = S_dec + beta_t * (v_t - v_pred) @ k_t^T`
+ * `o_t = S_t @ q_t`
+ *
+ * When `alpha_t = 1`, `beta_t = 1`, and `||k_t||_2 = 1`, writing a new value for an existing key
+ * exactly overwrites the previous association without interference.
+ *
+ * @param queries query sequence `[seqLen, kDim]`
+ * @param keys unit-norm (or scaled) key sequence `[seqLen, kDim]`
+ * @param values value sequence `[seqLen, vDim]`
+ * @param alphaGates decay gates in `(0, 1]` `[seqLen]`
+ * @param betaGates delta write step sizes in `[0, 2]` `[seqLen]`
+ * @returns `DeltaNetOutput` with outputs `[seqLen, vDim]` and final memory matrix `[vDim, kDim]`
+ */
+
+@since("0.1.0")
+export fn gatedDeltaNetForward(
+  queries: &Tensor,
+  keys: &Tensor,
+  values: &Tensor,
+  alphaGates: &Tensor,
+  betaGates: &Tensor
+) -> Result[DeltaNetOutput, KitError] {
+  if Tensors.rank(queries) != 2 || Tensors.rank(keys) != 2 || Tensors.rank(values) != 2 {
+    return Error.fail(Error.ShapeMismatch, "gatedDeltaNetForward requires rank-2 Q, K, V")
+  }
+
+  let seqLen = queries.shape[0]
+  let kDim = queries.shape[1]
+  let vDim = values.shape[1]
+
+  if keys.shape != [seqLen, kDim] || values.shape[0] != seqLen || Tensors.count(alphaGates) != seqLen || Tensors.count(betaGates) != seqLen {
+    return Error.fail(Error.ShapeMismatch, "incompatible sequence dimensions in gatedDeltaNetForward")
+  }
+
+  let qVals = Tensors.values(queries)
+  let kVals = Tensors.values(keys)
+  let vVals = Tensors.values(values)
+  let alphas = Tensors.values(alphaGates)
+  let betas = Tensors.values(betaGates)
+  var mem: Array[Float64] = []
+
+  for _ in 0..vDim * kDim { mem = mem.push(0.0) }
+
+  var out: Array[Float64] = []
+
+  for t in 0..seqLen {
+    let alpha = alphas[t]
+    let beta = betas[t]
+    let kBase = t * kDim
+    let vBase = t * vDim
+
+    for r in 0..vDim {
+      let mBase = r * kDim
+      var vPred = 0.0
+
+      for c in 0..kDim {
+        let decayed = alpha * mem[mBase + c]
+
+        mem[mBase + c] = decayed
+        vPred = vPred + decayed * kVals[kBase + c]
+      }
+
+      let delta = beta * (vVals[vBase + r] - vPred)
+      var oVal = 0.0
+
+      for c in 0..kDim {
+        let updated = mem[mBase + c] + delta * kVals[kBase + c]
+
+        mem[mBase + c] = updated
+        oVal = oVal + updated * qVals[kBase + c]
+      }
+
+      out = out.push(oVal)
+    }
+  }
+
+  let outT = Tensors.fromValues(&out, &[seqLen, vDim], Dtypes.Float64)?
+  let memT = Tensors.fromValues(&mem, &[vDim, kDim], Dtypes.Float64)?
+
+  Ok(DeltaNetOutput{output: outT, finalMemory: memT})
+}
