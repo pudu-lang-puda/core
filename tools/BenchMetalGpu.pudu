@@ -1,0 +1,119 @@
+/** @Tools.BenchMetalGpu — live Apple Silicon Metal GPU qualification & benchmark (MPS GEMM, MSL binary/unary/softmax/RMSNorm parity & throughput vs CPU) */
+module BenchMetalGpu
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Time as Time
+import Kit.Compute.Contracts.Backend {Backend}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Cpu.Backend.Cpu as CpuBackend
+import Kit.Metal.Backend.Metal as Metal
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+fn maxDiff(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var worst = 0.0
+
+  for i in 0..av.length() {
+    let d = F.abs(av[i] - bv[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn benchMatmul(gpu: &Metal.Metal, cpu: &CpuBackend.Cpu, dim: Int, iters: Int) -> Result[Str, KitError] {
+  var aVals: Array[Float64] = []
+  var bVals: Array[Float64] = []
+
+  for i in 0..dim * dim {
+    aVals = aVals.push(F.sin(0.01 * F.fromInt(i)))
+    bVals = bVals.push(F.cos(0.013 * F.fromInt(i)))
+  }
+
+  let a = Tensors.fromValues(&aVals, &[dim, dim], Dtypes.Float32)?
+  let b = Tensors.fromValues(&bVals, &[dim, dim], Dtypes.Float32)?
+  let cpuOut = cpu.matmul(&a, &b)?
+  let gpuOut = gpu.matmul(&a, &b)?
+  let diff = maxDiff(&cpuOut, &gpuOut)
+
+  for _ in 0..3 { let _w = gpu.matmul(&a, &b)? }
+
+  let tGpu = Time.monotonicNanos()
+
+  for _ in 0..iters { let _r = gpu.matmul(&a, &b)? }
+
+  let gpuUs = F.fromInt(Time.monotonicNanos() - tGpu) / (F.fromInt(iters) * 1000.0)
+  let tCpu = Time.monotonicNanos()
+
+  for _ in 0..iters { let _r = cpu.matmul(&a, &b)? }
+
+  let cpuUs = F.fromInt(Time.monotonicNanos() - tCpu) / (F.fromInt(iters) * 1000.0)
+  let flops = 2.0 * F.fromInt(dim) * F.fromInt(dim) * F.fromInt(dim)
+  let gflops = if gpuUs > 0.0 { flops / (gpuUs * 1000.0) } else { 0.0 }
+  let speedup = if gpuUs > 0.0 { cpuUs / gpuUs } else { 0.0 }
+
+  Ok("metal.matmul_" + dim.toText() + "x" + dim.toText() + ": gpuUs=" + gpuUs.toText() + " cpuUs=" + cpuUs.toText() + " speedup=" + speedup.toText() + "x gpuGflops=" + gflops.toText() + " maxAbsDiff=" + diff.toText())
+}
+
+fn runBench() -> Result[Array[Str], KitError] {
+  let gpu = Metal.defaultDevice()
+  let cpu = CpuBackend.host()
+  let hw = Metal.hardwareInfo()
+  let modeStr = if Metal.executionMode(&gpu) == Metal.NativeGpu { "NativeGpu" } else { "ReferenceSimulation" }
+  var lines = [
+    "=== Apple Silicon Metal GPU Qualification ===",
+    "mode=" + modeStr + " available=" + hw.available.toText() + " unifiedMemory=" + hw.unifiedMemory.toText() + " workingSetMB=" + (hw.workingSetBytes / (1024 * 1024)).toText() + " maxThreadsPerGroup=" + hw.maxThreadsPerGroup.toText()
+  ]
+
+  lines = lines.push(benchMatmul(&gpu, &cpu, 64, 20)?)
+  lines = lines.push(benchMatmul(&gpu, &cpu, 128, 10)?)
+  lines = lines.push(benchMatmul(&gpu, &cpu, 256, 5)?)
+  lines = lines.push(benchMatmul(&gpu, &cpu, 512, 3)?)
+
+  // Parity checks for MSL binary, unary, softmax, and fused RMSNorm
+  var xVals: Array[Float64] = []
+  var yVals: Array[Float64] = []
+  var wVals: Array[Float64] = []
+
+  for i in 0..1024 {
+    xVals = xVals.push(F.sin(0.05 * F.fromInt(i)))
+    yVals = yVals.push(F.cos(0.03 * F.fromInt(i)))
+  }
+  for i in 0..64 { wVals = wVals.push(0.8 + 0.01 * F.fromInt(i)) }
+
+  let x = Tensors.fromValues(&xVals, &[16, 64], Dtypes.Float32)?
+  let y = Tensors.fromValues(&yVals, &[16, 64], Dtypes.Float32)?
+  let w = Tensors.fromValues(&wVals, &[64], Dtypes.Float32)?
+  let addDiff = maxDiff(&cpu.binary(Elementwise.Add, &x, &y)?, &gpu.binary(Elementwise.Add, &x, &y)?)
+  let siluDiff = maxDiff(&cpu.unary(Elementwise.Silu, &x)?, &gpu.unary(Elementwise.Silu, &x)?)
+  let smDiff = maxDiff(&cpu.softmax(&x, 1)?, &gpu.softmax(&x, 1)?)
+  let rmsGpu = Metal.rmsNorm(&gpu, &x, &w, 1e-5)?
+  let rmsCpu = Metal.rmsNorm(&Metal.Metal{..gpu, mode: Metal.ReferenceSimulation}, &x, &w, 1e-5)?
+  let rmsDiff = maxDiff(&rmsCpu, &rmsGpu)
+  let ok = addDiff < 1e-5 && siluDiff < 1e-5 && smDiff < 1e-5 && rmsDiff < 1e-5
+  let tag = if ok { "[PASS]" } else { "[FAIL]" }
+
+  lines = lines.push(tag + " msl_kernels_parity: add=" + addDiff.toText() + " silu=" + siluDiff.toText() + " softmax=" + smDiff.toText() + " rmsNorm=" + rmsDiff.toText())
+  Ok(lines)
+}
+
+fn main() -> Int {
+  match runBench() {
+    case Ok(lines) => {
+      for line in lines { let _w = Io.writeLine(line) }
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      1
+    }
+  }
+}

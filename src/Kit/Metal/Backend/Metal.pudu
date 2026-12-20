@@ -1,16 +1,20 @@
-/** @Kit.Metal.Backend.Metal — Apple Silicon Metal backend with unified memory and reference numerical parity */
+/** @Kit.Metal.Backend.Metal — Apple Silicon Metal GPU backend with unified memory, MPS GEMM, and MSL compute shaders */
 @since("0.1.0")
 module Kit.Metal.Backend.Metal
 
 import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Compute.Contracts.Backend {Backend, Capability}
 import Kit.Compute.Contracts.Backend as Backends
+import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Platform.Device {Device}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Metal.Backend.Bridge as Bridge
 import Kit.Metal.Config.Options as MetalConfig
 import Kit.Metal.Config.Options {MetalOptions}
 import Kit.Metal.Schemas.Options as OptionSchemas
@@ -21,8 +25,9 @@ import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.Reduce as Reduce
 import Kit.Tensor.Ops.Reduce {Reduction}
 import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
 
-/** @Kit.Metal.Backend.Metal.ExecutionMode — distinguishes reference parity execution from native GPU FFI */
+/** @Kit.Metal.Backend.Metal.ExecutionMode — distinguishes live Apple Silicon GPU FFI execution from CPU reference fallback */
 @since("0.1.0")
 export type ExecutionMode =
   | ReferenceSimulation
@@ -37,9 +42,13 @@ export type Metal = { options: MetalOptions, device: Device, mode: ExecutionMode
 @since("0.1.0")
 export const METAL_DEVICE: Device = Device{kind: Devices.Metal, ordinal: 0}
 
-/// Reports the current execution mode of the Metal backend (`ReferenceSimulation` until native GPU FFI is wired).
+/// Reports the active execution mode (`NativeGpu` when Apple Metal hardware is available, else `ReferenceSimulation`).
 @since("0.1.0")
 export fn executionMode(backend: &Metal) -> ExecutionMode { backend.mode }
+
+/// Queries live hardware capabilities from `MTLCreateSystemDefaultDevice`.
+@since("0.1.0")
+export fn hardwareInfo() -> Bridge.GpuHardwareInfo { Bridge.hardwareInfo() }
 
 /// Dtypes supported by the Metal backend.
 const DTYPES: Array[Dtypes.DType] = [
@@ -58,8 +67,36 @@ const DTYPES: Array[Dtypes.DType] = [
   Dtypes.Float64
 ]
 
+/// Const selector table mapping `Elementwise.Binary` kinds to MSL `kit_ewise_binary` op codes.
+const BINARY_OP_CODES: Map[Binary, Int] = mapOf([
+    (Elementwise.Add, 0),
+    (Elementwise.Subtract, 1),
+    (Elementwise.Multiply, 2),
+    (Elementwise.Divide, 3),
+    (Elementwise.Maximum, 4),
+    (Elementwise.Minimum, 5)
+  ])
+
+/// Const selector table mapping `Elementwise.Unary` kinds to MSL `kit_ewise_unary` op codes.
+const UNARY_OP_CODES: Map[Unary, Int] = mapOf([
+    (Elementwise.Negate, 0),
+    (Elementwise.Absolute, 1),
+    (Elementwise.SquareRoot, 2),
+    (Elementwise.Exp, 3),
+    (Elementwise.Tanh, 4),
+    (Elementwise.Sigmoid, 5),
+    (Elementwise.Relu, 6),
+    (Elementwise.Silu, 7),
+    (Elementwise.GeluTanh, 8)
+  ])
+
+fn detectMode() -> ExecutionMode {
+  if Bridge.isGpuAvailable() { NativeGpu } else { ReferenceSimulation }
+}
+
 /**
- * Creates a validated Apple Silicon Metal backend instance.
+ * Creates a validated Apple Silicon Metal backend instance, automatically enabling `NativeGpu`
+ * when a Metal GPU device and `libkit_metal.dylib` are available.
  *
  * @param options Metal backend configuration
  * @returns validated `Metal` backend or `KitError`
@@ -69,7 +106,7 @@ const DTYPES: Array[Dtypes.DType] = [
 export fn create(options: MetalOptions) -> Result[Metal, KitError] {
   let accepted = OptionSchemas.checked(options)?
 
-  Ok(Metal{options: accepted, device: METAL_DEVICE, mode: ReferenceSimulation})
+  Ok(Metal{options: accepted, device: METAL_DEVICE, mode: detectMode()})
 }
 
 /**
@@ -79,10 +116,57 @@ export fn create(options: MetalOptions) -> Result[Metal, KitError] {
  */
 
 @since("0.1.0")
-export fn defaultDevice() -> Metal { Metal{options: MetalConfig.DEFAULT, device: METAL_DEVICE, mode: ReferenceSimulation} }
+export fn defaultDevice() -> Metal { Metal{options: MetalConfig.DEFAULT, device: METAL_DEVICE, mode: detectMode()} }
+
+/**
+ * Executes fused row-wise RMSNorm on `[rows, cols]` directly on the Apple Silicon GPU when
+ * `mode == NativeGpu`, or computes the exact reference on CPU otherwise.
+ *
+ * @param backend Metal backend instance
+ * @param input rank-2 `[rows, cols]` input tensor
+ * @param weight rank-1 `[cols]` weight tensor
+ * @param eps numerical stability epsilon
+ * @returns normalized tensor on `backend.device`
+ */
+
+@since("0.1.0")
+export fn rmsNorm(backend: &Metal, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(input) != 2 || Tensors.rank(weight) != 1 || input.shape[1] != weight.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "Metal.rmsNorm expects [rows, cols] input and [cols] weight")
+  }
+
+  let rows = input.shape[0]
+  let cols = input.shape[1]
+
+  if backend.mode == NativeGpu {
+    let outLanes = Bridge.rmsNormRowsGpu(&Tensors.lanes(input), &Tensors.lanes(weight), rows, cols, eps)?
+
+    return Ok(wrapGpuOutput(outLanes, input.shape, input.dtype, backend.device))
+  }
+
+  let sq = Elementwise.unary(Elementwise.Square, input)?
+  let meanSq = Reduce.along(Reduce.Mean, &sq, 1, true)?
+  let shifted = Elementwise.withScalar(Elementwise.Add, &meanSq, eps)?
+  let invRms = Elementwise.unary(Elementwise.ReciprocalSquareRoot, &shifted)?
+  let normed = Elementwise.binary(Elementwise.Multiply, input, &invRms)?
+  let scaled = Elementwise.binary(Elementwise.Multiply, &normed, weight)?
+
+  Ok(onDevice(scaled, backend.device))
+}
 
 /// Tags a tensor with `device` via zero-copy unified memory handoff.
 fn onDevice(tensor: Tensor, device: Device) -> Tensor { Tensor{..tensor, device: device} }
+
+/// Wraps Metal GPU `float32`-widened lanes without redundant scalar rounding for Float32/Float64.
+fn wrapGpuOutput(lanes: Lanes.Lanes, shape: Array[Int], dtype: Dtypes.DType, device: Device) -> Tensor {
+  let wrapped = if dtype == Dtypes.Float32 || dtype == Dtypes.Float64 {
+    Tensors.wrap(lanes, shape, dtype)
+  } else {
+    Tensors.wrapRounded(lanes, shape, dtype)
+  }
+
+  onDevice(wrapped, device)
+}
 
 impl Backend for Metal {
   fn capability(self: &Self) -> Capability {
@@ -97,12 +181,28 @@ impl Backend for Metal {
   }
 
   fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+    if self.mode == NativeGpu && left.shape == right.shape && Shape.count(&left.shape) > 0 {
+      if let Some(opCode) = BINARY_OP_CODES.get(op) {
+        let outLanes = Bridge.binaryGpu(opCode, &Tensors.lanes(left), &Tensors.lanes(right))?
+
+        return Ok(wrapGpuOutput(outLanes, left.shape, Dtypes.promote(left.dtype, right.dtype), self.device))
+      }
+    }
+
     let out = Elementwise.binary(op, left, right)?
 
     Ok(onDevice(out, self.device))
   }
 
   fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Result[Tensor, KitError] {
+    if self.mode == NativeGpu && Shape.count(&tensor.shape) > 0 {
+      if let Some(opCode) = UNARY_OP_CODES.get(op) {
+        let outLanes = Bridge.unaryGpu(opCode, &Tensors.lanes(tensor))?
+
+        return Ok(wrapGpuOutput(outLanes, tensor.shape, tensor.dtype, self.device))
+      }
+    }
+
     let out = Elementwise.unary(op, tensor)?
 
     Ok(onDevice(out, self.device))
@@ -121,12 +221,38 @@ impl Backend for Metal {
   }
 
   fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+    if self.mode == NativeGpu && Tensors.rank(left) == 2 && Tensors.rank(right) == 2 {
+      let m = left.shape[0]
+      let k = left.shape[1]
+      let n = right.shape[1]
+
+      if right.shape[0] != k {
+        return Error.fail(Error.ShapeMismatch, "cannot multiply " + Shape.render(&left.shape) + " by " + Shape.render(&right.shape))
+      }
+
+      if m > 0 && k > 0 && n > 0 {
+        let outLanes = Bridge.matmulGpu(&Tensors.lanes(left), &Tensors.lanes(right), 1, m, k, n)?
+
+        return Ok(wrapGpuOutput(outLanes, [m, n], Dtypes.promote(left.dtype, right.dtype), self.device))
+      }
+    }
+
     let out = Linalg.matmul(left, right)?
 
     Ok(onDevice(out, self.device))
   }
 
   fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+    if self.mode == NativeGpu && Tensors.rank(tensor) == 2 {
+      let normAxis = Shape.normalizeAxis(axis, 2)?
+
+      if normAxis == 1 && tensor.shape[0] > 0 && tensor.shape[1] > 0 {
+        let outLanes = Bridge.softmaxRowsGpu(&Tensors.lanes(tensor), tensor.shape[0], tensor.shape[1])?
+
+        return Ok(wrapGpuOutput(outLanes, tensor.shape, tensor.dtype, self.device))
+      }
+    }
+
     let out = Linalg.softmax(tensor, axis)?
 
     Ok(onDevice(out, self.device))

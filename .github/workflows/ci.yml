@@ -48,6 +48,10 @@ jobs:
       - run: pudu version
       - name: Install package dependencies
         run: pudu install --locked
+      - name: Build macOS Metal FFI library
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash native/metal/build.sh
       - name: Check
         run: pudu check $(find src test tools examples -name '*.pudu')
       - name: Format

@@ -11,7 +11,7 @@ aliases: [Metal, MetalBackend]
 
 # Metal
 
-> `@Kit.Metal.Backend.Metal`: Apple Silicon Metal backend implementing `Kit.Compute.Contracts.Backend.Backend`.
+> `@Kit.Metal.Backend.Metal`: Apple Silicon Metal GPU backend implementing `Kit.Compute.Contracts.Backend.Backend` with live `NativeGpu` FFI dispatch via [[Bridge]] (`MPSMatrixMultiplication` + compiled MSL compute shaders) and honest `ReferenceSimulation` fallback when no Metal GPU is accessible.
 
 ## Purpose
 
