@@ -74,10 +74,27 @@ fn refusal(operation: Operation, dtype: DType, place: Str) -> Str {
   "no backend runs " + operation.toText() + " on " + Dtypes.name(dtype) + " tensors on " + place
 }
 
-/// Pairwise `op` on the backend selected for `left`.
+/// Validates that both operands of a binary operation reside on the same device and that the
+/// selected backend supports `right.dtype`.
+fn validateBinaryOperands(runtime: &Runtime, operation: Operation, left: &Tensor, right: &Tensor) -> Result[dynamic Backend, KitError] {
+  if left.device != right.device {
+    return Error.fail(Error.InvalidArgument, "cross-device " + operation.toText() + ": " + Devices.render(&left.device) + " vs " + Devices.render(&right.device))
+  }
+
+  let backend = select(runtime, operation, left)?
+  let cap = backend.capability()
+
+  if !Backends.supports(&cap, operation, right.dtype) {
+    return Error.fail(Error.UnsupportedDType, refusal(operation, right.dtype, Devices.render(&right.device)))
+  }
+
+  Ok(backend)
+}
+
+/// Pairwise `op` on the backend selected for `left` and `right`.
 @since("0.1.0")
 export fn binary(runtime: &Runtime, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
-  let backend = select(runtime, Backends.Elementwise, left)?
+  let backend = validateBinaryOperands(runtime, Backends.Elementwise, left, right)?
 
   backend.binary(op, left, right)
 }
@@ -90,10 +107,10 @@ export fn unary(runtime: &Runtime, op: Unary, tensor: &Tensor) -> Result[Tensor,
   backend.unary(op, tensor)
 }
 
-/// Comparison `op`, on the backend selected for `left`.
+/// Comparison `op`, on the backend selected for `left` and `right`.
 @since("0.1.0")
 export fn compare(runtime: &Runtime, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
-  let backend = select(runtime, Backends.Comparison, left)?
+  let backend = validateBinaryOperands(runtime, Backends.Comparison, left, right)?
 
   backend.compare(op, left, right)
 }
@@ -106,10 +123,10 @@ export fn reduce(runtime: &Runtime, op: Reduction, tensor: &Tensor, axis: Int, k
   backend.reduce(op, tensor, axis, keep)
 }
 
-/// The matrix product, on the backend selected for `left`.
+/// The matrix product, on the backend selected for `left` and `right`.
 @since("0.1.0")
 export fn matmul(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
-  let backend = select(runtime, Backends.MatrixProduct, left)?
+  let backend = validateBinaryOperands(runtime, Backends.MatrixProduct, left, right)?
 
   backend.matmul(left, right)
 }

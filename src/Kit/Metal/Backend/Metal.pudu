@@ -22,13 +22,24 @@ import Kit.Tensor.Ops.Reduce as Reduce
 import Kit.Tensor.Ops.Reduce {Reduction}
 import Kit.Tensor.Storage.Tensor {Tensor}
 
+/** @Kit.Metal.Backend.Metal.ExecutionMode — distinguishes reference parity execution from native GPU FFI */
+@since("0.1.0")
+export type ExecutionMode =
+  | ReferenceSimulation
+  | NativeGpu
+derives Show, Ord, Encode, Decode
+
 /** @Kit.Metal.Backend.Metal.Metal — Apple Silicon Metal compute backend handle */
 @since("0.1.0")
-export type Metal = { options: MetalOptions, device: Device } derives Show, Ord, Encode, Decode
+export type Metal = { options: MetalOptions, device: Device, mode: ExecutionMode } derives Show, Ord, Encode, Decode
 
 /// Default Metal device descriptor (`metal:0`).
 @since("0.1.0")
 export const METAL_DEVICE: Device = Device{kind: Devices.Metal, ordinal: 0}
+
+/// Reports the current execution mode of the Metal backend (`ReferenceSimulation` until native GPU FFI is wired).
+@since("0.1.0")
+export fn executionMode(backend: &Metal) -> ExecutionMode { backend.mode }
 
 /// Dtypes supported by the Metal backend.
 const DTYPES: Array[Dtypes.DType] = [
@@ -58,7 +69,7 @@ const DTYPES: Array[Dtypes.DType] = [
 export fn create(options: MetalOptions) -> Result[Metal, KitError] {
   let accepted = OptionSchemas.checked(options)?
 
-  Ok(Metal{options: accepted, device: METAL_DEVICE})
+  Ok(Metal{options: accepted, device: METAL_DEVICE, mode: ReferenceSimulation})
 }
 
 /**
@@ -68,7 +79,7 @@ export fn create(options: MetalOptions) -> Result[Metal, KitError] {
  */
 
 @since("0.1.0")
-export fn defaultDevice() -> Metal { Metal{options: MetalConfig.DEFAULT, device: METAL_DEVICE} }
+export fn defaultDevice() -> Metal { Metal{options: MetalConfig.DEFAULT, device: METAL_DEVICE, mode: ReferenceSimulation} }
 
 /// Tags a tensor with `device` via zero-copy unified memory handoff.
 fn onDevice(tensor: Tensor, device: Device) -> Tensor { Tensor{..tensor, device: device} }

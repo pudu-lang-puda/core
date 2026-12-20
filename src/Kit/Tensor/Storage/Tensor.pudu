@@ -9,6 +9,7 @@
 module Kit.Tensor.Storage.Tensor
 
 import Std.Lanes as Lanes
+import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Numeric.Precision as Precision
@@ -223,4 +224,85 @@ export fn cast(tensor: &Tensor, dtype: DType) -> Tensor {
 @since("0.1.0")
 export fn describe(tensor: &Tensor) -> Str {
   Dtypes.name(tensor.dtype) + Shape.render(&tensor.shape) + " on " + Devices.render(&tensor.device)
+}
+
+/**
+ * Returns the actual physical backing storage size in bytes (`Lanes.length(data) * 8`), reflecting
+ * the underlying packed `binary64` lane allocation (distinct from logical `byteSize`).
+ *
+ * @param tensor target tensor
+ * @returns physical lane storage bytes
+ */
+
+@since("0.1.0")
+export fn physicalByteSize(tensor: &Tensor) -> Int { Lanes.toArray(&tensor.data).length() * 8 }
+
+/**
+ * Returns the ratio `physicalByteSize / logicalByteSize` (`>= 1.0`) quantifying backing-storage
+ * overhead relative to the declared logical dtype.
+ *
+ * @param tensor target tensor
+ * @returns physical-to-logical byte ratio
+ */
+
+@since("0.1.0")
+export fn storageOverheadRatio(tensor: &Tensor) -> Float64 {
+  let logical = count(tensor) * Dtypes.info(tensor.dtype).bytes
+
+  if logical <= 0 { return 1.0 }
+
+  F.fromInt(physicalByteSize(tensor)) / F.fromInt(logical)
+}
+
+/** @Kit.Tensor.Storage.Tensor.ComplexTensor — explicit split-buffer complex tensor `(real, imag)` */
+@since("0.1.0")
+export type ComplexTensor = { real: Tensor, imag: Tensor }
+
+/**
+ * Constructs a validated `ComplexTensor` from equal-shape `real` and `imag` component tensors.
+ *
+ * @param real real-part tensor
+ * @param imag imaginary-part tensor
+ * @returns `ComplexTensor` or `ShapeMismatch`
+ */
+
+@since("0.1.0")
+export fn complexFromParts(real: Tensor, imag: Tensor) -> Result[ComplexTensor, KitError] {
+  if real.shape != imag.shape {
+    return Error.fail(Error.ShapeMismatch, "ComplexTensor requires identical real and imag shapes")
+  }
+
+  Ok(ComplexTensor{real: real, imag: imag})
+}
+
+/**
+ * Multiplies two `ComplexTensor` values elementwise: `(a + bi)(c + di) = (ac - bd) + (ad + bc)i`.
+ *
+ * @param left first complex tensor
+ * @param right second complex tensor (same shape as `left`)
+ * @returns product `ComplexTensor`
+ */
+
+@since("0.1.0")
+export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Result[ComplexTensor, KitError] {
+  if left.real.shape != right.real.shape {
+    return Error.fail(Error.ShapeMismatch, "complexMul requires matching shapes")
+  }
+
+  let ar = values(&left.real)
+  let ai = values(&left.imag)
+  let br = values(&right.real)
+  let bi = values(&right.imag)
+  var outR: Array[Float64] = []
+  var outI: Array[Float64] = []
+
+  for i in 0..ar.length() {
+    outR = outR.push(ar[i] * br[i] - ai[i] * bi[i])
+    outI = outI.push(ar[i] * bi[i] + ai[i] * br[i])
+  }
+
+  let rT = fromValues(&outR, &left.real.shape, Dtypes.Float64)?
+  let iT = fromValues(&outI, &left.real.shape, Dtypes.Float64)?
+
+  Ok(ComplexTensor{real: rT, imag: iT})
 }
