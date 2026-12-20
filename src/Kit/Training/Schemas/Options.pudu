@@ -1,0 +1,55 @@
+/** @Kit.Training.Schemas.Options — dedicated validation schema for `TrainerConfig` */
+@since("0.1.0")
+module Kit.Training.Schemas.Options
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Training.Config.Options {TrainerConfig}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/**
+ * Builds the validation schema for `TrainerConfig`.
+ *
+ * @returns validator over `TrainerConfig`
+ */
+
+@since("0.1.0")
+export fn trainerConfigSchema() -> Validator.Validator[TrainerConfig] {
+  Rules.schema([
+      Rules.check("epochs", |c: TrainerConfig| c.epochs, |e: Int| e >= 1, "TRN0101", "Trainer epochs must be at least 1."),
+      Rules.check("gradAccumSteps", |c: TrainerConfig| c.gradAccumSteps, |g: Int| g >= 1, "TRN0102", "Gradient accumulation steps must be at least 1."),
+      Rules.check("patience", |c: TrainerConfig| c.earlyStopPatience, |p: Int| p >= 0, "TRN0103", "Early stopping patience must be non-negative."),
+      Rules.check("minDelta", |c: TrainerConfig| c.earlyStopMinDelta, |d: Float64| F.isFinite(d) && d >= 0.0, "TRN0104", "Early stopping minDelta must be finite and non-negative.")
+    ])
+}
+
+/**
+ * Validates `config` against `trainerConfigSchema`.
+ *
+ * @param config trainer configuration
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateConfig(config: &TrainerConfig) -> Validation.ValidationResult {
+  let schema = trainerConfigSchema()
+
+  Provider.run(&schema, *config)
+}
+
+/**
+ * Enforces `trainerConfigSchema` at the trainer boundary.
+ *
+ * @param config trainer configuration
+ * @returns validated config or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceConfig(config: TrainerConfig) -> Result[TrainerConfig, KitError] {
+  let schema = trainerConfigSchema()
+
+  Rules.enforce(&schema, config)
+}

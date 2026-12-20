@@ -1,0 +1,337 @@
+/** @Kit.Training.Engine.FastLinear — explicit-gradient prepared Linear trainer, stateful momentum SGD, checked epoch permutations, and column-split matmul */
+@since("0.1.0")
+module Kit.Training.Engine.FastLinear
+
+import Std.Lanes as Lanes
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Training.Engine.FastLinear.MomentumState — full persistent momentum SGD state for a Linear layer */
+@since("0.1.0")
+export type MomentumState = {
+  weight: Tensor,
+  bias: Tensor,
+  velWeight: Tensor,
+  velBias: Tensor,
+  steps: Int,
+  learningRate: Float64,
+  beta: Float64
+}
+
+/**
+ * Computes `x @ w + b` with row-broadcast bias over `x [m, k]`, `w [k, n]`, `b [1, n]`.
+ *
+ * @param x input batch `[m, k]`
+ * @param w weight matrix `[k, n]`
+ * @param b bias row `[1, n]`
+ * @returns predictions `[m, n]`
+ */
+
+/// Tiles a single bias row `bLanes` across `rows` rows in `O(log rows)` concatenations.
+fn tileBias(bLanes: &Lanes.Lanes, rows: Int) -> Lanes.Lanes {
+  if rows <= 0 { return Lanes.fromArray(&[]) }
+  if rows == 1 { return *bLanes }
+
+  var acc = Lanes.fromArray(&[])
+  var chunk = *bLanes
+  var rem = rows
+
+  while rem > 0 {
+    if rem % 2 == 1 {
+      acc = if Lanes.count(&acc) == 0 { chunk } else { Lanes.concat(&acc, &chunk) }
+    }
+    rem = rem / 2
+    if rem > 0 { chunk = Lanes.concat(&chunk, &chunk) }
+  }
+
+  acc
+}
+
+@since("0.1.0")
+export fn linearForward(x: &Tensor, w: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  let prod = Linalg.matmul(x, w)?
+  let m = prod.shape[0]
+  let n = prod.shape[1]
+  let pLanes = Tensors.lanes(&prod)
+  let bTiled = tileBias(&Tensors.lanes(b), m)
+  let Some(summed) = Lanes.add(&pLanes, &bTiled) else {
+    return Error.fail(Error.ShapeMismatch, "linearForward bias width mismatch")
+  }
+
+  Ok(Tensors.wrap(summed, [m, n], Dtypes.Float64))
+}
+
+/**
+ * Computes summed squared error `sum((x @ w + b - y)^2)` using a single SIMD dot reduction.
+ *
+ * @param x input batch `[m, k]`
+ * @param y target batch `[m, n]`
+ * @param w weight matrix `[k, n]`
+ * @param b bias row `[1, n]`
+ * @returns scalar SSE loss
+ */
+
+@since("0.1.0")
+export fn linearSse(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor) -> Result[Float64, KitError] {
+  let pred = linearForward(x, w, b)?
+  let diff = Elementwise.binary(Elementwise.Subtract, &pred, y)?
+  let dLanes = Tensors.lanes(&diff)
+
+  Ok(Option.unwrapOr(Lanes.dot(&dLanes, &dLanes), 0.0))
+}
+
+/**
+ * Runs `steps` full-batch explicit-gradient SGD updates on SSE loss `sum((x @ w + b - y)^2)`,
+ * hoisting `X^T` and `ones[1, m]` once outside the loop with zero autograd tape allocation.
+ *
+ * @param x input batch `[m, k]`
+ * @param y target batch `[m, n]`
+ * @param w initial weight `[k, n]`
+ * @param b initial bias `[1, n]`
+ * @param lr non-negative learning rate
+ * @param steps number of SGD updates
+ * @returns `(updatedW, updatedB)`
+ */
+
+@since("0.1.0")
+export fn preparedFit(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor, lr: Float64, steps: Int) -> Result[(Tensor, Tensor), KitError] {
+  if !(lr >= 0.0) || steps < 0 {
+    return Error.fail(Error.InvalidArgument, "preparedFit requires non-negative lr and steps")
+  }
+  if !Tensors.allFinite(x) || !Tensors.allFinite(y) || !Tensors.allFinite(w) || !Tensors.allFinite(b) {
+    return Error.fail(Error.InvalidArgument, "preparedFit rejects non-finite inputs")
+  }
+  if steps == 0 { return Ok((*w, *b)) }
+
+  let m = x.shape[0]
+  let xt = Tensors.contiguous(&View.t(x)?)
+  let Some(onesLanes) = Lanes.filled(m, 1.0) else { return Error.fail(Error.InvalidArgument, "invalid batch size") }
+  let ones = Tensors.wrap(onesLanes, [1, m], Dtypes.Float64)
+  var curW = *w
+  var curB = *b
+
+  let negTwoLr = -2.0 * lr
+
+  for _ in 0..steps {
+    let pred = linearForward(x, &curW, &curB)?
+    let res = Elementwise.binary(Elementwise.Subtract, &pred, y)?
+    let wSum = Linalg.matmul(&xt, &res)?
+    let bSum = Linalg.matmul(&ones, &res)?
+    let Some(nextWL) = Lanes.axpy(&Tensors.lanes(&curW), negTwoLr, &Tensors.lanes(&wSum)) else { return Error.fail(Error.ShapeMismatch, "weight update mismatch") }
+    let Some(nextBL) = Lanes.axpy(&Tensors.lanes(&curB), negTwoLr, &Tensors.lanes(&bSum)) else { return Error.fail(Error.ShapeMismatch, "bias update mismatch") }
+
+    curW = Tensors.wrap(nextWL, curW.shape, Dtypes.Float64)
+    curB = Tensors.wrap(nextBL, curB.shape, Dtypes.Float64)
+  }
+
+  Ok((curW, curB))
+}
+
+/**
+ * Runs `steps` full-batch momentum SGD updates (`v = beta * v + grad; p = p - lr * v`),
+ * preserving velocity and step counter in the returned `MomentumState`.
+ *
+ * @param state initial `MomentumState`
+ * @param x input batch `[m, k]`
+ * @param y target batch `[m, n]`
+ * @param steps number of updates
+ * @returns updated `MomentumState`
+ */
+
+@since("0.1.0")
+export fn momentumFit(state: &MomentumState, x: &Tensor, y: &Tensor, steps: Int) -> Result[MomentumState, KitError] {
+  if !(state.learningRate >= 0.0) || !(state.beta >= 0.0 && state.beta < 1.0) || steps < 0 {
+    return Error.fail(Error.InvalidArgument, "momentumFit requires lr >= 0, beta in [0, 1), steps >= 0")
+  }
+  if steps == 0 { return Ok(*state) }
+
+  let m = x.shape[0]
+  let xt = Tensors.contiguous(&View.t(x)?)
+  let Some(onesLanes) = Lanes.filled(m, 1.0) else { return Error.fail(Error.InvalidArgument, "invalid batch size") }
+  let ones = Tensors.wrap(onesLanes, [1, m], Dtypes.Float64)
+  var w = state.weight
+  var b = state.bias
+  var vw = state.velWeight
+  var vb = state.velBias
+
+  for _ in 0..steps {
+    let pred = linearForward(x, &w, &b)?
+    let res = Elementwise.binary(Elementwise.Subtract, &pred, y)?
+    let dw = Lanes.scale(&Tensors.lanes(&Linalg.matmul(&xt, &res)?), 2.0)
+    let db = Lanes.scale(&Tensors.lanes(&Linalg.matmul(&ones, &res)?), 2.0)
+    let Some(nextVw) = Lanes.axpy(&dw, state.beta, &Tensors.lanes(&vw)) else { return Error.fail(Error.ShapeMismatch, "velWeight mismatch") }
+    let Some(nextVb) = Lanes.axpy(&db, state.beta, &Tensors.lanes(&vb)) else { return Error.fail(Error.ShapeMismatch, "velBias mismatch") }
+    let Some(nextW) = Lanes.axpy(&Tensors.lanes(&w), -state.learningRate, &nextVw) else { return Error.fail(Error.ShapeMismatch, "weight mismatch") }
+    let Some(nextB) = Lanes.axpy(&Tensors.lanes(&b), -state.learningRate, &nextVb) else { return Error.fail(Error.ShapeMismatch, "bias mismatch") }
+
+    vw = Tensors.wrap(nextVw, vw.shape, Dtypes.Float64)
+    vb = Tensors.wrap(nextVb, vb.shape, Dtypes.Float64)
+    w = Tensors.wrap(nextW, w.shape, Dtypes.Float64)
+    b = Tensors.wrap(nextB, b.shape, Dtypes.Float64)
+  }
+
+  Ok(MomentumState{weight: w, bias: b, velWeight: vw, velBias: vb, steps: state.steps + steps, learningRate: state.learningRate, beta: state.beta})
+}
+
+/**
+ * Generates a deterministic Fisher-Yates permutation of `0..n-1` and verifies bijection before returning.
+ *
+ * @param n number of items (`>= 0`)
+ * @param seed deterministic RNG seed
+ * @returns verified permutation array of length `n`
+ */
+
+@since("0.1.0")
+export fn checkedPermutation(n: Int, seed: Int) -> Result[Array[Int], KitError] {
+  if n < 0 { return Error.fail(Error.InvalidArgument, "checkedPermutation requires non-negative length") }
+
+  var perm = (0..n).toArray()
+  var stream = Streams.seeded(seed)
+  var i = n - 1
+
+  while i > 0 {
+    let (nextStream, j) = Streams.below(&stream, i + 1)
+
+    stream = nextStream
+
+    let tmp = perm[i]
+
+    perm[i] = perm[j]
+    perm[j] = tmp
+    i = i - 1
+  }
+
+  if !verifyPermutation(&perm, n) {
+    return Error.fail(Error.InvalidArgument, "permutation bijection check failed")
+  }
+
+  Ok(perm)
+}
+
+/**
+ * Verifies that `perm` has length `n` and contains every integer `0..n-1` exactly once.
+ *
+ * @param perm candidate index array
+ * @param n expected domain size
+ * @returns `true` if `perm` is a valid bijection on `0..n-1`
+ */
+
+@since("0.1.0")
+export fn verifyPermutation(perm: &Array[Int], n: Int) -> Bool {
+  if n < 0 || perm.length() != n { return false }
+
+  var seen: Array[Bool] = []
+
+  for _ in 0..n { seen = seen.push(false) }
+
+  for idx in *perm {
+    if idx < 0 || idx >= n || seen[idx] { return false }
+    seen[idx] = true
+  }
+
+  true
+}
+
+/**
+ * Computes disjoint output column blocks `(x @ left, x @ right)` preserving exact ordered results.
+ *
+ * @param x shared input `[m, k]`
+ * @param left left column block `[k, n1]`
+ * @param right right column block `[k, n2]`
+ * @returns `(x @ left, x @ right)`
+ */
+
+@since("0.1.0")
+export fn columnSplitMatmul(x: &Tensor, left: &Tensor, right: &Tensor) -> Result[(Tensor, Tensor), KitError] {
+  let a = Linalg.matmul(x, left)?
+  let b = Linalg.matmul(x, right)?
+
+  Ok((a, b))
+}
+
+/**
+ * Evaluates a two-layer ReLU MLP `relu(x @ w1 + b1) @ w2 + b2` without autograd tape allocation.
+ *
+ * @param x input batch `[m, k]`
+ * @param w1 first weight `[k, h]`
+ * @param b1 first bias `[1, h]`
+ * @param w2 second weight `[h, n]`
+ * @param b2 second bias `[1, n]`
+ * @returns output `[m, n]`
+ */
+
+@since("0.1.0")
+export fn mlpForward(x: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor) -> Result[Tensor, KitError] {
+  let pre = linearForward(x, w1, b1)?
+  let hidden = Elementwise.unary(Elementwise.Relu, &pre)?
+
+  linearForward(&hidden, w2, b2)
+}
+
+/**
+ * Executes one explicit-gradient SGD step on SSE loss `sum((mlpForward(x) - y)^2)` for a two-layer
+ * ReLU MLP (`0.0 < pre` gate at zero), updating both layers simultaneously from one forward pass.
+ *
+ * @param x input `[m, k]`
+ * @param y target `[m, n]`
+ * @param w1 first weight `[k, h]`
+ * @param b1 first bias `[1, h]`
+ * @param w2 second weight `[h, n]`
+ * @param b2 second bias `[1, n]`
+ * @param lr non-negative learning rate
+ * @returns `(newW1, newB1, newW2, newB2)`
+ */
+
+@since("0.1.0")
+export fn mlpStep(
+  x: &Tensor,
+  y: &Tensor,
+  w1: &Tensor,
+  b1: &Tensor,
+  w2: &Tensor,
+  b2: &Tensor,
+  lr: Float64
+) -> Result[(Tensor, Tensor, Tensor, Tensor), KitError] {
+  if !(lr >= 0.0) { return Error.fail(Error.InvalidArgument, "mlpStep requires non-negative lr") }
+
+  let m = x.shape[0]
+  let pre = linearForward(x, w1, b1)?
+  let hidden = Elementwise.unary(Elementwise.Relu, &pre)?
+  let pred = linearForward(&hidden, w2, b2)?
+  let err = Elementwise.binary(Elementwise.Subtract, &pred, y)?
+  let w2T = Tensors.contiguous(&View.t(w2)?)
+  let backHidden = Linalg.matmul(&err, &w2T)?
+  let preMask = Lanes.above(&Tensors.lanes(&pre), 0.0)
+  let Some(gatedL) = Lanes.multiply(&Tensors.lanes(&backHidden), &preMask) else {
+    return Error.fail(Error.ShapeMismatch, "mlpStep ReLU gate mismatch")
+  }
+  let gated = Tensors.wrap(gatedL, pre.shape, Dtypes.Float64)
+  let xt = Tensors.contiguous(&View.t(x)?)
+  let hiddenT = Tensors.contiguous(&View.t(&hidden)?)
+  let Some(onesL) = Lanes.filled(m, 1.0) else { return Error.fail(Error.InvalidArgument, "invalid batch size") }
+  let ones = Tensors.wrap(onesL, [1, m], Dtypes.Float64)
+  let negTwoLr = -2.0 * lr
+  let dw1 = Linalg.matmul(&xt, &gated)?
+  let db1 = Linalg.matmul(&ones, &gated)?
+  let dw2 = Linalg.matmul(&hiddenT, &err)?
+  let db2 = Linalg.matmul(&ones, &err)?
+  let Some(nw1) = Lanes.axpy(&Tensors.lanes(w1), negTwoLr, &Tensors.lanes(&dw1)) else { return Error.fail(Error.ShapeMismatch, "w1 update mismatch") }
+  let Some(nb1) = Lanes.axpy(&Tensors.lanes(b1), negTwoLr, &Tensors.lanes(&db1)) else { return Error.fail(Error.ShapeMismatch, "b1 update mismatch") }
+  let Some(nw2) = Lanes.axpy(&Tensors.lanes(w2), negTwoLr, &Tensors.lanes(&dw2)) else { return Error.fail(Error.ShapeMismatch, "w2 update mismatch") }
+  let Some(nb2) = Lanes.axpy(&Tensors.lanes(b2), negTwoLr, &Tensors.lanes(&db2)) else { return Error.fail(Error.ShapeMismatch, "b2 update mismatch") }
+
+  Ok((
+      Tensors.wrap(nw1, w1.shape, Dtypes.Float64),
+      Tensors.wrap(nb1, b1.shape, Dtypes.Float64),
+      Tensors.wrap(nw2, w2.shape, Dtypes.Float64),
+      Tensors.wrap(nb2, b2.shape, Dtypes.Float64)
+    ))
+}

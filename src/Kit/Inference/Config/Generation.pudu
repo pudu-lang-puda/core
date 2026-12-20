@@ -1,0 +1,43 @@
+/** @Kit.Inference.Config.Generation — decoding strategies and generation hyperparameters */
+@since("0.1.0")
+module Kit.Inference.Config.Generation
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Inference.Config.Generation.DecodeStrategy — closed set of token selection strategies */
+@since("0.1.0")
+export type DecodeStrategy =
+  | Greedy
+  | Sample
+  | BeamSearch
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Config.Generation.GenerationConfig — decoding, sampling, and stopping parameters */
+@since("0.1.0")
+export type GenerationConfig = {
+  strategy: DecodeStrategy,
+  maxNewTokens: Int,
+  temperature: Float64,
+  topK: Int,
+  topP: Float64,
+  repetitionPenalty: Float64,
+  eosTokenId: Int,
+  beamWidth: Int,
+  seed: Int
+} derives Show, Ord, Encode, Decode
+
+/// Deterministic greedy decoding defaults.
+@since("0.1.0")
+export const GREEDY_DEFAULT: GenerationConfig = GenerationConfig {
+  strategy: Greedy,
+  maxNewTokens: 32,
+  temperature: 1.0,
+  topK: 0,
+  topP: 1.0,
+  repetitionPenalty: 1.0,
+  eosTokenId: -1,
+  beamWidth: 1,
+  seed: 0
+}

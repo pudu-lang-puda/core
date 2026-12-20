@@ -1,0 +1,236 @@
+/** @Kit.Peft.Adapters.Provider — generic trait-keyed PEFT adapter provider and type-level companions
+ *
+ * Every adapter family implements `ParameterAdapter`, while `apply`, `merge`, `unmerge`,
+ * `mergeAll`, `unmergeAll`, `exportAll`, `verifyMergeParity`, and `statsFor` provide one
+ * scalable generic runtime path over any `[A: ParameterAdapter]`.
+ */
+
+@since("0.1.0")
+module Kit.Peft.Adapters.Provider
+
+import Std.Math.Float as F
+import Std.Types.Record {FormErrors, ResultFields}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Peft.Adapters.Lora {AdapterRecord, LoraAdapter, ParameterStats}
+import Kit.Peft.Adapters.Lora as Lora
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** Per-field adapter validation error bag: every field of `T` mapped to an optional message. */
+@since("0.1.0")
+export template AdapterErrors[T] {
+  FormErrors[T]
+}
+
+/** Per-field adapter operation result surface for `T`, with error type `E`. */
+@since("0.1.0")
+export template AdapterResults[T, E = KitError] {
+  ResultFields[T, E]
+}
+
+/**
+ * Contract for nominal PEFT adapter types (LoRA, QLoRA, and future low-rank/prefix families).
+ */
+
+@since("0.1.0")
+export trait ParameterAdapter {
+  fn adapterName(self: &Self) -> Str
+  fn parameterCount(self: &Self) -> Int
+  fn applyForward(self: &Self, x: &Tensor, baseWeight: &Tensor) -> Result[Tensor, KitError]
+  fn mergeInto(self: &Self, baseWeight: &Tensor) -> Result[Tensor, KitError]
+  fn unmergeFrom(self: &Self, mergedWeight: &Tensor) -> Result[Tensor, KitError]
+  fn exportRecord(self: &Self) -> AdapterRecord
+}
+
+impl ParameterAdapter for LoraAdapter {
+  fn adapterName(self: &Self) -> Str { self.name }
+
+  fn parameterCount(self: &Self) -> Int { Shape.count(&self.a.shape) + Shape.count(&self.b.shape) }
+
+  fn applyForward(self: &Self, x: &Tensor, baseWeight: &Tensor) -> Result[Tensor, KitError] {
+    Lora.forwardLora(x, baseWeight, self)
+  }
+
+  fn mergeInto(self: &Self, baseWeight: &Tensor) -> Result[Tensor, KitError] {
+    Lora.merge(baseWeight, self)
+  }
+
+  fn unmergeFrom(self: &Self, mergedWeight: &Tensor) -> Result[Tensor, KitError] {
+    Lora.unmerge(mergedWeight, self)
+  }
+
+  fn exportRecord(self: &Self) -> AdapterRecord {
+    Lora.saveAdapter(self)
+  }
+}
+
+/**
+ * Dispatches adapted forward pass through any `ParameterAdapter`.
+ *
+ * @param adapter parameter adapter implementing `ParameterAdapter`
+ * @param x input activation `[N, inDim]`
+ * @param baseWeight frozen base weight `[inDim, outDim]`
+ * @returns adapted output activation `[N, outDim]`
+ */
+
+@since("0.1.0")
+export fn apply[A: ParameterAdapter](adapter: &A, x: &Tensor, baseWeight: &Tensor) -> Result[Tensor, KitError] {
+  adapter.applyForward(x, baseWeight)
+}
+
+/**
+ * Merges any `ParameterAdapter` into `baseWeight`.
+ *
+ * @param adapter parameter adapter
+ * @param baseWeight base weight matrix
+ * @returns merged weight matrix
+ */
+
+@since("0.1.0")
+export fn merge[A: ParameterAdapter](adapter: &A, baseWeight: &Tensor) -> Result[Tensor, KitError] {
+  adapter.mergeInto(baseWeight)
+}
+
+/**
+ * Unmerges any `ParameterAdapter` from `mergedWeight`.
+ *
+ * @param adapter parameter adapter
+ * @param mergedWeight previously merged weight matrix
+ * @returns restored base weight matrix
+ */
+
+@since("0.1.0")
+export fn unmerge[A: ParameterAdapter](adapter: &A, mergedWeight: &Tensor) -> Result[Tensor, KitError] {
+  adapter.unmergeFrom(mergedWeight)
+}
+
+/**
+ * Merges every adapter in `adapters` into its matching parameter inside `baseStore`.
+ *
+ * @param adapters array of adapters implementing `ParameterAdapter`
+ * @param baseStore base parameter store
+ * @returns updated store with all matching weights merged
+ */
+
+@since("0.1.0")
+export fn mergeAll[A: ParameterAdapter](adapters: &Array[A], baseStore: &Store) -> Result[Store, KitError] {
+  var store = *baseStore
+
+  for item in *adapters {
+    let key = item.adapterName()
+    let baseW = Stores.get(&store, key)?
+    let mergedW = item.mergeInto(&baseW)?
+
+    store = Stores.replace(&store, key, mergedW)?
+  }
+
+  Ok(store)
+}
+
+/**
+ * Unmerges every adapter in `adapters` from its matching parameter inside `mergedStore`.
+ *
+ * @param adapters array of adapters implementing `ParameterAdapter`
+ * @param mergedStore merged parameter store
+ * @returns restored base parameter store
+ */
+
+@since("0.1.0")
+export fn unmergeAll[A: ParameterAdapter](adapters: &Array[A], mergedStore: &Store) -> Result[Store, KitError] {
+  var store = *mergedStore
+
+  for item in *adapters {
+    let key = item.adapterName()
+    let mergedW = Stores.get(&store, key)?
+    let restoredW = item.unmergeFrom(&mergedW)?
+
+    store = Stores.replace(&store, key, restoredW)?
+  }
+
+  Ok(store)
+}
+
+/**
+ * Serializes every adapter in `adapters` into standalone `AdapterRecord` entries.
+ *
+ * @param adapters array of adapters implementing `ParameterAdapter`
+ * @returns ordered array of `AdapterRecord`
+ */
+
+@since("0.1.0")
+export fn exportAll[A: ParameterAdapter](adapters: &Array[A]) -> Array[AdapterRecord] {
+  var out: Array[AdapterRecord] = []
+
+  for item in *adapters { out = out.push(item.exportRecord()) }
+
+  out
+}
+
+/**
+ * Verifies that `apply(adapter, x, baseWeight)` matches `x @ merge(adapter, baseWeight)` within `tol`.
+ *
+ * @param adapter parameter adapter
+ * @param x probe activation `[N, inDim]`
+ * @param baseWeight frozen base weight `[inDim, outDim]`
+ * @param tol maximum allowed elementwise absolute difference (`>= 0`)
+ * @returns observed maximum absolute difference or `NumericalInstability` if `> tol`
+ */
+
+@since("0.1.0")
+export fn verifyMergeParity[A: ParameterAdapter](adapter: &A, x: &Tensor, baseWeight: &Tensor, tol: Float64) -> Result[Float64, KitError] {
+  let unmergedOut = adapter.applyForward(x, baseWeight)?
+  let mergedW = adapter.mergeInto(baseWeight)?
+  let mergedOut = Linalg.matmul(x, &mergedW)?
+  let uVals = Tensors.values(&unmergedOut)
+  let mVals = Tensors.values(&mergedOut)
+  var worst = 0.0
+
+  for i in 0..uVals.length() {
+    let d = F.abs(uVals[i] - mVals[i])
+
+    if d > worst { worst = d }
+  }
+
+  if worst > tol {
+    return Error.fail(Error.InvalidArgument, "adapter merge parity diff " + worst.toText() + " exceeds tol " + tol.toText())
+  }
+
+  Ok(worst)
+}
+
+/**
+ * Computes total, frozen, trainable, and adapter-only parameter counts over any `[A: ParameterAdapter]`.
+ *
+ * @param baseStore base parameter store
+ * @param adapters attached adapters
+ * @returns `ParameterStats` breakdown
+ */
+
+@since("0.1.0")
+export fn statsFor[A: ParameterAdapter](baseStore: &Store, adapters: &Array[A]) -> ParameterStats {
+  var baseFrozen = 0
+  var baseTrainable = 0
+
+  for name in baseStore.order {
+    if let Ok(t) = Stores.get(baseStore, name) {
+      let n = Shape.count(&t.shape)
+
+      if Stores.isFrozen(baseStore, name) { baseFrozen = baseFrozen + n } else { baseTrainable = baseTrainable + n }
+    }
+  }
+
+  var adapterParams = 0
+
+  for item in *adapters { adapterParams = adapterParams + item.parameterCount() }
+
+  let trainable = baseTrainable + adapterParams
+  let total = baseFrozen + trainable
+  let pct = if total > 0 { 100.0 * F.fromInt(trainable) / F.fromInt(total) } else { 0.0 }
+
+  ParameterStats{totalParams: total, frozenParams: baseFrozen, trainableParams: trainable, adapterParams: adapterParams, trainablePercent: pct}
+}

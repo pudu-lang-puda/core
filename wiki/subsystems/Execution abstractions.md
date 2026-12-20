@@ -16,8 +16,8 @@ Contracts, Dispatch, lowest first. Contracts holds the `Backend` trait, the `Cap
 
 ## Key pages
 
-- [[src/Ai/Compute/Contracts/Backend]] is the seam; see [[seams/Backend]].
-- [[src/Ai/Compute/Dispatch/Runtime]] registers backends and selects one per operation under the refusal policy.
+- [[src/Kit/Compute/Contracts/Backend]] is the seam; see [[seams/Backend]].
+- [[src/Kit/Compute/Dispatch/Runtime]] registers backends and selects one per operation under the refusal policy.
 
 ## Behaviour
 

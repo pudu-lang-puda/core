@@ -8,7 +8,7 @@ Model and data file readers are security boundaries. Every artifact read from ou
 
 - Headers are bounded in length before they are parsed.
 - Sizes and offsets are computed with overflow checks before any allocation.
-- Element counts stay within the limits in `Ai.Core.Constants.Limits`.
+- Element counts stay within the limits in `Kit.Core.Constants.Limits`.
 - Artifacts never cause code execution. Loading a model reads data and never runs embedded instructions.
 - Validation failures are refused with a stable error code; a partially read artifact is never returned.
 

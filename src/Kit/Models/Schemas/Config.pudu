@@ -1,0 +1,57 @@
+/** @Kit.Models.Schemas.Config — dedicated validation schema for `ModelConfig` */
+@since("0.1.0")
+module Kit.Models.Schemas.Config
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Models.Config.Spec {ModelConfig}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/**
+ * Builds the validation schema for `ModelConfig`.
+ *
+ * @returns validator over `ModelConfig`
+ */
+
+@since("0.1.0")
+export fn modelConfigSchema() -> Validator.Validator[ModelConfig] {
+  Rules.schema([
+      Rules.check("vocabSize", |c: ModelConfig| c.vocabSize, |v: Int| v > 0, "MDL0101", "Model vocabSize must be positive."),
+      Rules.check("hiddenSize", |c: ModelConfig| c.hiddenSize, |v: Int| v > 0, "MDL0102", "Model hiddenSize must be positive."),
+      Rules.check("numLayers", |c: ModelConfig| c.numLayers, |v: Int| v > 0, "MDL0103", "Model numLayers must be positive."),
+      Rules.check("headDiv", |c: ModelConfig| c, |c: ModelConfig| c.numHeads > 0 && c.hiddenSize % c.numHeads == 0, "MDL0104", "hiddenSize must be divisible by positive numHeads."),
+      Rules.check("kvDiv", |c: ModelConfig| c, |c: ModelConfig| c.numKvHeads > 0 && c.numHeads % c.numKvHeads == 0, "MDL0105", "numHeads must be divisible by positive numKvHeads."),
+      Rules.check("eps", |c: ModelConfig| c.rmsNormEps, |e: Float64| F.isFinite(e) && e > 0.0, "MDL0106", "Normalization epsilon must be finite and positive.")
+    ])
+}
+
+/**
+ * Validates `config` against `modelConfigSchema`.
+ *
+ * @param config model configuration
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateConfig(config: &ModelConfig) -> Validation.ValidationResult {
+  let schema = modelConfigSchema()
+
+  Provider.run(&schema, *config)
+}
+
+/**
+ * Enforces `modelConfigSchema` at the model construction boundary.
+ *
+ * @param config model configuration
+ * @returns validated config or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceConfig(config: ModelConfig) -> Result[ModelConfig, KitError] {
+  let schema = modelConfigSchema()
+
+  Rules.enforce(&schema, config)
+}

@@ -1,0 +1,88 @@
+/** @Kit.Nn.Losses.Metric — triplet margin and contrastive losses over recorded operations
+ *
+ * Both losses reduce pairwise Euclidean distances over the last feature axis with a small
+ * constant smoothing term so the square root stays differentiable at zero.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Losses.Metric
+
+import Std.Math.Float as F
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Smoothing term inside the squared distance so zero separation has a finite gradient.
+const SMOOTHING: Float64 = 1e-12
+
+/// Triplet margin loss: the mean of `relu(d(anchor, positive) - d(anchor, negative) + margin)`.
+@since("0.1.0")
+export fn triplet(tape: &Tape, anchor: &Var, positive: &Var, negative: &Var, margin: Float64) -> Result[(Tape, Var), KitError] {
+  let shape = anchor.value.shape
+
+  if shape != positive.value.shape || shape != negative.value.shape {
+    return Error.fail(Error.ShapeMismatch, "triplet embeddings need identical shapes")
+  }
+  if shape.length() < 2 {
+    return Error.fail(Error.InvalidArgument, "triplet embeddings need rank two or more")
+  }
+  if F.isNan(margin) || F.isInfinite(margin) || margin < 0.0 {
+    return Error.fail(Error.InvalidArgument, "triplet margin must be non-negative and finite")
+  }
+
+  let (first, positiveDistance) = distance(tape, anchor, positive)?
+  let (second, negativeDistance) = distance(&first, anchor, negative)?
+  let (third, difference) = Arith.subtract(&second, &positiveDistance, &negativeDistance)?
+  let (fourth, shifted) = Arith.shift(&third, &difference, margin)?
+  let (fifth, hinge) = Arith.relu(&fourth, &shifted)?
+
+  Structure.mean(&fifth, &hinge)
+}
+
+/// Contrastive loss over pair embeddings with labels shaped like the embeddings without their feature axis.
+@since("0.1.0")
+export fn contrastive(tape: &Tape, first: &Var, second: &Var, labels: &Var, margin: Float64) -> Result[(Tape, Var), KitError] {
+  let shape = first.value.shape
+
+  if shape != second.value.shape {
+    return Error.fail(Error.ShapeMismatch, "contrastive embeddings need identical shapes")
+  }
+  if shape.length() < 2 {
+    return Error.fail(Error.InvalidArgument, "contrastive embeddings need rank two or more")
+  }
+  if labels.value.shape != shape.slice(0, shape.length() - 1) {
+    return Error.fail(Error.ShapeMismatch, "contrastive labels " + Shape.render(&labels.value.shape) + " must match " + Shape.render(&shape.slice(0, shape.length() - 1)))
+  }
+  if F.isNan(margin) || F.isInfinite(margin) || margin < 0.0 {
+    return Error.fail(Error.InvalidArgument, "contrastive margin must be non-negative and finite")
+  }
+
+  let (firstTape, separator) = distance(tape, first, second)?
+  let (secondTape, square) = Arith.multiply(&firstTape, &separator, &separator)?
+  let (thirdTape, similar) = Arith.multiply(&secondTape, labels, &square)?
+  let (fourthTape, minusDistance) = Arith.scale(&thirdTape, &separator, -1.0)?
+  let (fifthTape, hingeInput) = Arith.shift(&fourthTape, &minusDistance, margin)?
+  let (sixthTape, hinge) = Arith.relu(&fifthTape, &hingeInput)?
+  let (seventhTape, hingeSquare) = Arith.multiply(&sixthTape, &hinge, &hinge)?
+  let (eighthTape, negatedLabels) = Arith.scale(&seventhTape, labels, -1.0)?
+  let (ninthTape, complement) = Arith.shift(&eighthTape, &negatedLabels, 1.0)?
+  let (tenthTape, dissimilar) = Arith.multiply(&ninthTape, &complement, &hingeSquare)?
+  let (eleventhTape, combined) = Arith.add(&tenthTape, &similar, &dissimilar)?
+  let (twelfthTape, scaled) = Arith.scale(&eleventhTape, &combined, 0.5)?
+
+  Structure.mean(&twelfthTape, &scaled)
+}
+
+/// `sqrt(sum((left - right)^2, last axis) + smoothing)`.
+fn distance(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError] {
+  let (first, difference) = Arith.subtract(tape, left, right)?
+  let (second, squared) = Arith.multiply(&first, &difference, &difference)?
+  let (third, reduced) = Structure.sumAlong(&second, &squared, -1, false)?
+  let (fourth, smoothed) = Arith.shift(&third, &reduced, SMOOTHING)?
+
+  Arith.power(&fourth, &smoothed, 0.5)
+}

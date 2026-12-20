@@ -1,0 +1,183 @@
+/** @Kit.Tensor.Sparse.Csr — Compressed Sparse Row (CSR) 2D sparse matrix representation and products */
+@since("0.1.0")
+module Kit.Tensor.Sparse.Csr
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Sparse.Csr.CsrMatrix — Compressed Sparse Row matrix
+ *
+ * @field rows       number of rows
+ * @field cols       number of columns
+ * @field values     non-zero values in row-major order
+ * @field colIndices column index of each non-zero value
+ * @field rowPtrs    offsets into `values`/`colIndices` of length `rows + 1`
+ * @field dtype      element dtype of stored values
+ */
+
+@since("0.1.0")
+export type CsrMatrix = { rows: Int, cols: Int, values: Array[Float64], colIndices: Array[Int], rowPtrs: Array[Int], dtype: DType } derives Show, Ord, Encode, Decode
+
+/**
+ * Compresses a rank-2 dense tensor into CSR format, dropping entries with `|v| <= tolerance`.
+ *
+ * @param tensor rank-2 dense tensor `[rows, cols]`
+ * @param tolerance non-negative magnitude threshold
+ * @returns compressed sparse matrix
+ */
+
+@since("0.1.0")
+export fn fromDense(tensor: &Tensor, tolerance: Float64) -> Result[CsrMatrix, KitError] {
+  if Tensors.rank(tensor) != 2 {
+    return Error.fail(Error.ShapeMismatch, "CSR fromDense requires a rank-2 tensor, got " + Shape.render(&tensor.shape))
+  }
+  if !F.isFinite(tolerance) || tolerance < 0.0 {
+    return Error.fail(Error.InvalidArgument, "CSR tolerance must be finite and non-negative")
+  }
+
+  let rows = tensor.shape[0]
+  let cols = tensor.shape[1]
+  let raw = Tensors.values(tensor)
+  var values: Array[Float64] = []
+  var colIndices: Array[Int] = []
+  var rowPtrs: Array[Int] = [0]
+
+  for r in 0..rows {
+    for c in 0..cols {
+      let v = raw[r * cols + c]
+
+      if F.abs(v) > tolerance {
+        values = values.push(v)
+        colIndices = colIndices.push(c)
+      }
+    }
+
+    rowPtrs = rowPtrs.push(values.length())
+  }
+
+  Ok(CsrMatrix{rows: rows, cols: cols, values: values, colIndices: colIndices, rowPtrs: rowPtrs, dtype: tensor.dtype})
+}
+
+/**
+ * Materializes a CSR matrix back into a dense rank-2 tensor `[rows, cols]`.
+ *
+ * @param matrix CSR sparse matrix
+ * @returns dense rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn toDense(matrix: &CsrMatrix) -> Result[Tensor, KitError] {
+  let total = matrix.rows * matrix.cols
+  var out: Array[Float64] = []
+
+  for _ in 0..total { out = out.push(0.0) }
+
+  for r in 0..matrix.rows {
+    let start = matrix.rowPtrs[r]
+    let stop = matrix.rowPtrs[r + 1]
+
+    for idx in start..stop { out[r * matrix.cols + matrix.colIndices[idx]] = matrix.values[idx] }
+  }
+
+  Tensors.fromValues(&out, &[matrix.rows, matrix.cols], matrix.dtype)
+}
+
+/**
+ * Returns the number of stored non-zero entries.
+ *
+ * @param matrix CSR sparse matrix
+ * @returns count of stored entries
+ */
+
+@since("0.1.0")
+export fn nnz(matrix: &CsrMatrix) -> Int { matrix.values.length() }
+
+/**
+ * Returns the fraction of non-zero entries in `[0.0, 1.0]`.
+ *
+ * @param matrix CSR sparse matrix
+ * @returns density ratio
+ */
+
+@since("0.1.0")
+export fn density(matrix: &CsrMatrix) -> Float64 {
+  let total = matrix.rows * matrix.cols
+
+  if total == 0 { return 0.0 }
+
+  F.fromInt(nnz(matrix)) / F.fromInt(total)
+}
+
+/**
+ * Computes the sparse matrix-vector product `matrix * vector`.
+ *
+ * @param matrix CSR sparse matrix `[rows, cols]`
+ * @param vector rank-1 dense tensor `[cols]`
+ * @returns rank-1 dense tensor `[rows]`
+ */
+
+@since("0.1.0")
+export fn spmv(matrix: &CsrMatrix, vector: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(vector) != 1 || vector.shape[0] != matrix.cols {
+    return Error.fail(Error.ShapeMismatch, "spmv expects vector of length " + matrix.cols.toText() + ", got " + Shape.render(&vector.shape))
+  }
+
+  let x = Tensors.values(vector)
+  var y: Array[Float64] = []
+
+  for r in 0..matrix.rows {
+    var acc = 0.0
+    let start = matrix.rowPtrs[r]
+    let stop = matrix.rowPtrs[r + 1]
+
+    for idx in start..stop { acc = acc + matrix.values[idx] * x[matrix.colIndices[idx]] }
+
+    y = y.push(acc)
+  }
+
+  Tensors.fromValues(&y, &[matrix.rows], Dtypes.promote(matrix.dtype, vector.dtype))
+}
+
+/**
+ * Computes the sparse-dense matrix product `matrix * dense`.
+ *
+ * @param matrix CSR sparse matrix `[m, k]`
+ * @param dense rank-2 dense tensor `[k, n]`
+ * @returns rank-2 dense tensor `[m, n]`
+ */
+
+@since("0.1.0")
+export fn spmm(matrix: &CsrMatrix, dense: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(dense) != 2 || dense.shape[0] != matrix.cols {
+    return Error.fail(Error.ShapeMismatch, "spmm expects dense matrix [" + matrix.cols.toText() + ", n], got " + Shape.render(&dense.shape))
+  }
+
+  let n = dense.shape[1]
+  let b = Tensors.values(dense)
+  var out: Array[Float64] = []
+
+  for _ in 0..matrix.rows * n { out = out.push(0.0) }
+
+  for r in 0..matrix.rows {
+    let start = matrix.rowPtrs[r]
+    let stop = matrix.rowPtrs[r + 1]
+
+    for idx in start..stop {
+      let aVal = matrix.values[idx]
+      let k = matrix.colIndices[idx]
+
+      for col in 0..n { out[r * n + col] = out[r * n + col] + aVal * b[k * n + col] }
+    }
+  }
+
+  Tensors.fromValues(&out, &[matrix.rows, n], Dtypes.promote(matrix.dtype, dense.dtype))
+}

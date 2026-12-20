@@ -1,0 +1,83 @@
+/** @Kit.Apps.Pipelines.Runner — end-to-end text-generation and retrieval-augmented generation (RAG) pipelines */
+@since("0.1.0")
+module Kit.Apps.Pipelines.Runner
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Apps.Retrieval.VectorStore {SearchHit, VectorIndex}
+import Kit.Apps.Retrieval.VectorStore as VectorStore
+import Kit.Core.Errors.Error {KitError}
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Engine.Generator as Generator
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Nn.State.Store {Store}
+import Kit.Tokenizers.Pipeline.Tokenizer {Tokenizer}
+import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
+
+/** @Kit.Apps.Pipelines.Runner.RagResult — retrieved context hits alongside generated answer and token IDs */
+@since("0.1.0")
+export type RagResult = { query: Str, contextHits: Array[SearchHit], generatedText: Str, tokenIds: Array[Int] } derives Show, Ord, Encode, Decode
+
+/**
+ * Runs a complete text-generation pipeline: encode `prompt` -> KV-cached autoregressive decode -> decode to text.
+ *
+ * @param tokenizer active tokenizer
+ * @param modelCfg language model config
+ * @param weights language model weights
+ * @param prompt input prompt string
+ * @param genCfg generation hyperparameters
+ * @returns `(decodedText, generatedTokenIds)` pair
+ */
+
+@since("0.1.0")
+export fn textGeneration(
+  tokenizer: &Tokenizer,
+  modelCfg: &ModelConfig,
+  weights: &Store,
+  prompt: Str,
+  genCfg: GenerationConfig
+) -> Result[(Str, Array[Int]), KitError] {
+  let encoded = Tokenizers.encode(tokenizer, prompt, Tokenizers.DEFAULT_OPTIONS)
+  let result = Generator.generate(modelCfg, weights, &encoded.ids, genCfg, &[], |tok: Int| tok >= 0)?
+  let text = Tokenizers.decode(tokenizer, &result.tokens, true)
+
+  Ok((text, result.tokens))
+}
+
+/**
+ * Runs a native retrieval-augmented generation (RAG) pipeline: retrieves top-`topK` context chunks
+ * from `index`, builds an augmented prompt, generates tokens, and decodes the response.
+ *
+ * @param index dense vector store
+ * @param tokenizer active tokenizer
+ * @param modelCfg language model config
+ * @param weights language model weights
+ * @param query user question
+ * @param queryEmbedding dense embedding of `query`
+ * @param topK number of context passages to retrieve
+ * @param genCfg generation hyperparameters
+ * @returns `RagResult`
+ */
+
+@since("0.1.0")
+export fn ragAnswer(
+  index: &VectorIndex,
+  tokenizer: &Tokenizer,
+  modelCfg: &ModelConfig,
+  weights: &Store,
+  query: Str,
+  queryEmbedding: &Array[Float64],
+  topK: Int,
+  genCfg: GenerationConfig
+) -> Result[RagResult, KitError] {
+  let hits = VectorStore.search(index, queryEmbedding, topK, VectorStore.Cosine)?
+  var context = ""
+
+  for hit in hits { context = context + hit.text + " " }
+
+  let fullPrompt = context + query
+  let (answer, ids) = textGeneration(tokenizer, modelCfg, weights, fullPrompt, genCfg)?
+
+  Ok(RagResult{query: query, contextHits: hits, generatedText: answer, tokenIds: ids})
+}

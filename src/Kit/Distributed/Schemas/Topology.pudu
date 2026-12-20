@@ -1,0 +1,53 @@
+/** @Kit.Distributed.Schemas.Topology — dedicated validation schema for `ProcessGrid` */
+@since("0.1.0")
+module Kit.Distributed.Schemas.Topology
+
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Distributed.Config.Topology {ProcessGrid}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/**
+ * Builds the validation schema for `ProcessGrid`.
+ *
+ * @returns validator over `ProcessGrid`
+ */
+
+@since("0.1.0")
+export fn processGridSchema() -> Validator.Validator[ProcessGrid] {
+  Rules.schema([
+      Rules.check("dp", |g: ProcessGrid| g.dataParallel, |n: Int| n >= 1, "DIST0101", "dataParallel must be at least 1."),
+      Rules.check("tp", |g: ProcessGrid| g.tensorParallel, |n: Int| n >= 1, "DIST0102", "tensorParallel must be at least 1."),
+      Rules.check("pp", |g: ProcessGrid| g.pipelineParallel, |n: Int| n >= 1, "DIST0103", "pipelineParallel must be at least 1.")
+    ])
+}
+
+/**
+ * Validates `grid` against `processGridSchema`.
+ *
+ * @param grid process grid
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateGrid(grid: &ProcessGrid) -> Validation.ValidationResult {
+  let schema = processGridSchema()
+
+  Provider.run(&schema, *grid)
+}
+
+/**
+ * Enforces `processGridSchema` at the distributed boundary.
+ *
+ * @param grid process grid
+ * @returns validated grid or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceGrid(grid: ProcessGrid) -> Result[ProcessGrid, KitError] {
+  let schema = processGridSchema()
+
+  Rules.enforce(&schema, grid)
+}

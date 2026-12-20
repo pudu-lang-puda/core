@@ -1,0 +1,146 @@
+/** @Kit.Quantization.Engine.Gptq — Hessian-aware column-wise GPTQ weight quantization */
+@since("0.1.0")
+module Kit.Quantization.Engine.Gptq
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Quantization.Engine.Gptq.GptqResult — quantized weight matrix, per-row scales, and activation-weighted error */
+@since("0.1.0")
+export type GptqResult = { quantized: Tensor, scales: Array[Float64], bits: Int, quantError: Float64 }
+
+/**
+ * Quantizes weight matrix `weights` (`[outFeatures, inFeatures]`) to `bits`-bit symmetric integers
+ * using calibration activations `calibrationInputs` (`[numSamples, inFeatures]`) via the GPTQ
+ * damped inverse-Hessian column-compensation algorithm.
+ *
+ * @param weights rank-2 weight matrix `[outFeatures, inFeatures]`
+ * @param calibrationInputs rank-2 calibration activations `[numSamples, inFeatures]`
+ * @param bits quantization bit-width in `[2, 8]`
+ * @param dampPercent relative diagonal Hessian damping factor (e.g. `0.01`)
+ * @returns `GptqResult` with dequantized weights on the `bits`-bit grid, per-row scales, and proxy error
+ */
+
+@since("0.1.0")
+export fn quantizeGptq(
+  weights: &Tensor,
+  calibrationInputs: &Tensor,
+  bits: Int,
+  dampPercent: Float64
+) -> Result[GptqResult, KitError] {
+  if Tensors.rank(weights) != 2 || Tensors.rank(calibrationInputs) != 2 {
+    return Error.fail(Error.ShapeMismatch, "quantizeGptq requires rank-2 weights and calibrationInputs")
+  }
+  if bits < 2 || bits > 8 {
+    return Error.fail(Error.InvalidArgument, "quantizeGptq bits must be in [2, 8], got " + bits.toText())
+  }
+  if dampPercent <= 0.0 || !F.isFinite(dampPercent) {
+    return Error.fail(Error.InvalidArgument, "quantizeGptq dampPercent must be finite and positive")
+  }
+
+  let outF = weights.shape[0]
+  let inF = weights.shape[1]
+  let nSamples = calibrationInputs.shape[0]
+
+  if calibrationInputs.shape[1] != inF || nSamples < 1 {
+    return Error.fail(Error.ShapeMismatch, "calibrationInputs shape " + Shape.render(&calibrationInputs.shape) + " incompatible with inFeatures " + inF.toText())
+  }
+
+  let xVals = Tensors.values(calibrationInputs)
+  let hScale = 2.0 / F.fromInt(nSamples)
+  var hessian: Array[Float64] = []
+
+  for i in 0..inF {
+    for j in 0..inF {
+      var acc = 0.0
+
+      for s in 0..nSamples { acc = acc + xVals[s * inF + i] * xVals[s * inF + j] }
+
+      hessian = hessian.push(acc * hScale)
+    }
+  }
+
+  var diagSum = 0.0
+
+  for i in 0..inF { diagSum = diagSum + hessian[i * inF + i] }
+
+  let rawDamp = dampPercent * (diagSum / F.fromInt(inF))
+  let damp = if rawDamp > 1e-6 { rawDamp } else { 1e-6 }
+
+  for i in 0..inF { hessian[i * inF + i] = hessian[i * inF + i] + damp }
+
+  let hTensor = Tensors.fromValues(&hessian, &[inF, inF], Dtypes.Float64)?
+  let hInvTensor = Decomp.inv(&hTensor)?
+  let hInv = Tensors.values(&hInvTensor)
+  let qMax = F.fromInt(pow2(bits - 1) - 1)
+  var w = Tensors.values(weights)
+  var qOut: Array[Float64] = []
+
+  for _ in 0..outF * inF { qOut = qOut.push(0.0) }
+
+  var scales: Array[Float64] = []
+
+  for r in 0..outF {
+    var maxAbs = 0.0
+
+    for c in 0..inF {
+      let a = F.abs(w[r * inF + c])
+
+      if a > maxAbs { maxAbs = a }
+    }
+
+    let scale = if maxAbs > 0.0 { maxAbs / qMax } else { 1.0 }
+
+    scales = scales.push(scale)
+  }
+
+  var totalErr = 0.0
+
+  for col in 0..inF {
+    let hDiag = hInv[col * inF + col]
+    let invDiag = if F.abs(hDiag) > 1e-12 { 1.0 / hDiag } else { 0.0 }
+
+    for r in 0..outF {
+      let orig = w[r * inF + col]
+      let scale = scales[r]
+      let qInt = clamp(F.round(orig / scale), -qMax, qMax)
+      let deq = qInt * scale
+
+      qOut[r * inF + col] = deq
+
+      let diff = orig - deq
+      let scaledErr = diff * invDiag
+
+      totalErr = totalErr + diff * diff * invDiag
+
+      for k in col + 1..inF {
+        w[r * inF + k] = w[r * inF + k] - scaledErr * hInv[col * inF + k]
+      }
+    }
+  }
+
+  let qTensor = Tensors.fromValues(&qOut, &[outF, inF], Dtypes.Float64)?
+
+  Ok(GptqResult{quantized: qTensor, scales: scales, bits: bits, quantError: 0.5 * totalErr})
+}
+
+fn pow2(exp: Int) -> Int {
+  var acc = 1
+
+  for _ in 0..exp { acc = acc * 2 }
+
+  acc
+}
+
+fn clamp(x: Float64, lo: Float64, hi: Float64) -> Float64 {
+  if x < lo { return lo }
+  if x > hi { return hi }
+
+  x
+}

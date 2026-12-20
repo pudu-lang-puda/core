@@ -1,0 +1,152 @@
+/** @Kit.Apps.Retrieval.VectorStore — dense vector index with Cosine, DotProduct, and L2 similarity search */
+@since("0.1.0")
+module Kit.Apps.Retrieval.VectorStore
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+
+/** @Kit.Apps.Retrieval.VectorStore.MetricKind — closed set of vector similarity metrics */
+@since("0.1.0")
+export type MetricKind =
+  | Cosine
+  | DotProduct
+  | L2Distance
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Retrieval.VectorStore.Document — indexed text chunk paired with its dense embedding */
+@since("0.1.0")
+export type Document = { id: Str, text: Str, embedding: Array[Float64] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Retrieval.VectorStore.SearchHit — ranked retrieval match */
+@since("0.1.0")
+export type SearchHit = { id: Str, text: Str, score: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Retrieval.VectorStore.VectorIndex — in-memory flat vector store */
+@since("0.1.0")
+export type VectorIndex = { dim: Int, docs: Array[Document] } derives Show, Ord, Encode, Decode
+
+type ScorePair = { a: Array[Float64], b: Array[Float64] }
+
+/// Const factory table dispatching `MetricKind` to its similarity scorer (higher is better).
+const SCORERS: Map[MetricKind, Mapper[ScorePair, Float64]] = mapOf([
+    (Cosine, cosineScore),
+    (DotProduct, dotScore),
+    (L2Distance, negL2Score)
+  ])
+
+/**
+ * Creates an empty `VectorIndex` for embeddings of dimension `dim`.
+ *
+ * @param dim positive embedding dimensionality
+ * @returns empty `VectorIndex` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn empty(dim: Int) -> Result[VectorIndex, KitError] {
+  if dim <= 0 { return Error.fail(Error.InvalidArgument, "VectorIndex requires positive dimension") }
+
+  Ok(VectorIndex{dim: dim, docs: []})
+}
+
+/**
+ * Appends `doc` to `index` after verifying matching embedding dimensionality.
+ *
+ * @param index existing index
+ * @param doc document to insert
+ * @returns updated `VectorIndex` or `ShapeMismatch`
+ */
+
+@since("0.1.0")
+export fn add(index: &VectorIndex, doc: Document) -> Result[VectorIndex, KitError] {
+  if doc.embedding.length() != index.dim {
+    return Error.fail(Error.ShapeMismatch, "document embedding dim " + doc.embedding.length().toText() + " does not match index dim " + index.dim.toText())
+  }
+
+  Ok(VectorIndex{..*index, docs: index.docs.push(doc)})
+}
+
+/**
+ * Retrieves the top-`topK` documents ranked descending by `metric`.
+ *
+ * @param index vector store
+ * @param query query embedding vector
+ * @param topK maximum results to return
+ * @param metric similarity metric kind
+ * @returns ordered array of `SearchHit` values
+ */
+
+@since("0.1.0")
+export fn search(index: &VectorIndex, query: &Array[Float64], topK: Int, metric: MetricKind) -> Result[Array[SearchHit], KitError] {
+  if query.length() != index.dim {
+    return Error.fail(Error.ShapeMismatch, "query dim " + query.length().toText() + " does not match index dim " + index.dim.toText())
+  }
+  if topK <= 0 || index.docs.isEmpty() { return Ok([]) }
+
+  let Some(scorer) = SCORERS.get(metric) else {
+    return Error.fail(Error.UnsupportedOperation, "metric kind has no scorer")
+  }
+  var hits: Array[SearchHit] = []
+
+  for doc in index.docs {
+    let score = scorer(ScorePair{a: *query, b: doc.embedding})
+
+    hits = hits.push(SearchHit{id: doc.id, text: doc.text, score: score})
+  }
+
+  for i in 1..hits.length() {
+    let key = hits[i]
+    var j = i - 1
+
+    while j >= 0 && hits[j].score < key.score {
+      hits[j + 1] = hits[j]
+      j = j - 1
+    }
+
+    hits[j + 1] = key
+  }
+
+  let limit = if topK < hits.length() { topK } else { hits.length() }
+
+  Ok(hits.slice(0, limit))
+}
+
+fn dotScore(pair: ScorePair) -> Float64 {
+  var acc = 0.0
+
+  for i in 0..pair.a.length() { acc = acc + pair.a[i] * pair.b[i] }
+
+  acc
+}
+
+fn cosineScore(pair: ScorePair) -> Float64 {
+  let dot = dotScore(pair)
+  var na = 0.0
+  var nb = 0.0
+
+  for i in 0..pair.a.length() {
+    na = na + pair.a[i] * pair.a[i]
+    nb = nb + pair.b[i] * pair.b[i]
+  }
+
+  let denom = Option.unwrapOr(F.sqrt(na), 0.0) * Option.unwrapOr(F.sqrt(nb), 0.0)
+
+  if denom == 0.0 { 0.0 } else { dot / denom }
+}
+
+fn negL2Score(pair: ScorePair) -> Float64 {
+  var sq = 0.0
+
+  for i in 0..pair.a.length() {
+    let d = pair.a[i] - pair.b[i]
+
+    sq = sq + d * d
+  }
+
+  -Option.unwrapOr(F.sqrt(sq), 0.0)
+}

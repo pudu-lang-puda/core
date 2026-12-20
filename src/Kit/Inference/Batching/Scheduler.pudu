@@ -1,0 +1,279 @@
+/** @Kit.Inference.Batching.Scheduler — continuous dynamic batching scheduler with preemption */
+@since("0.1.0")
+module Kit.Inference.Batching.Scheduler
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Inference.Batching.Scheduler.RequestState — lifecycle state of one inference request */
+@since("0.1.0")
+export type RequestState =
+  | Waiting
+  | Running
+  | Preempted
+  | Completed
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Batching.Scheduler.Request — queued or active generation request with chunked-prefill cursor */
+@since("0.1.0")
+export type Request = {
+  id: Str,
+  promptLen: Int,
+  prefillProgress: Int,
+  generated: Int,
+  maxNewTokens: Int,
+  priority: Int,
+  state: RequestState
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Batching.Scheduler.SchedulerConfig — batch concurrency and token-budget caps */
+@since("0.1.0")
+export type SchedulerConfig = { maxBatchSize: Int, maxBatchTokens: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Batching.Scheduler.BatchStep — summary of one continuous-batching iteration */
+@since("0.1.0")
+export type BatchStep = {
+  scheduledIds: Array[Str],
+  preemptedIds: Array[Str],
+  completedIds: Array[Str],
+  tokenBudgetUsed: Int,
+  utilization: Float64
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Batching.Scheduler.Scheduler — continuous dynamic batching scheduler state */
+@since("0.1.0")
+export type Scheduler = {
+  config: SchedulerConfig,
+  requests: Array[Request],
+  totalSteps: Int,
+  totalPreemptions: Int
+} derives Show, Ord, Encode, Decode
+
+/**
+ * Creates a continuous dynamic batching `Scheduler` with bounded batch size and token budget.
+ *
+ * @param config batch concurrency and per-step token budget limits
+ * @returns initialized `Scheduler` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn create(config: SchedulerConfig) -> Result[Scheduler, KitError] {
+  if config.maxBatchSize < 1 || config.maxBatchTokens < 1 {
+    return Error.fail(Error.InvalidArgument, "Scheduler requires positive maxBatchSize and maxBatchTokens")
+  }
+
+  Ok(Scheduler{config: config, requests: [], totalSteps: 0, totalPreemptions: 0})
+}
+
+/**
+ * Enqueues a new generation request into the `Waiting` queue.
+ *
+ * @param sched current scheduler state
+ * @param id unique request identifier
+ * @param promptLen number of prompt tokens to prefill
+ * @param maxNewTokens maximum decode tokens to generate
+ * @param priority higher values are admitted first and preempted last
+ * @returns updated `Scheduler` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn enqueue(sched: &Scheduler, id: Str, promptLen: Int, maxNewTokens: Int, priority: Int) -> Result[Scheduler, KitError] {
+  if id.isEmpty() || promptLen < 1 || maxNewTokens < 1 {
+    return Error.fail(Error.InvalidArgument, "Request requires non-empty id and positive promptLen/maxNewTokens")
+  }
+
+  for req in sched.requests {
+    if req.id == id { return Error.fail(Error.InvalidArgument, "duplicate request id `" + id + "`") }
+  }
+
+  let nextReq = Request{id: id, promptLen: promptLen, prefillProgress: 0, generated: 0, maxNewTokens: maxNewTokens, priority: priority, state: Waiting}
+
+  Ok(Scheduler{..*sched, requests: sched.requests.push(nextReq)})
+}
+
+/**
+ * Executes one iteration-level continuous-batching step:
+ * 1. Reserves 1 decode token for each `Running` request, preempting lowest-priority running requests
+ *    only if the active set exceeds `maxBatchSize` or `maxBatchTokens`.
+ * 2. Admits `Preempted` and `Waiting` requests in descending priority order while within both caps.
+ * 3. Advances every scheduled request by 1 generated token and transitions finished requests to `Completed`.
+ *
+ * @param sched current scheduler state
+ * @returns `(nextScheduler, batchStep)` pair
+ */
+
+@since("0.1.0")
+export fn scheduleStep(sched: &Scheduler) -> (Scheduler, BatchStep) {
+  var reqs = sched.requests
+  var runningIndices: Array[Int] = []
+
+  for i in 0..reqs.length() {
+    if reqs[i].state == Running { runningIndices = runningIndices.push(i) }
+  }
+
+  var preemptedIds: Array[Str] = []
+  var preemptCount = 0
+
+  while runningIndices.length() > sched.config.maxBatchSize || runningIndices.length() > sched.config.maxBatchTokens {
+    let victimPos = lowestPriorityPos(&reqs, &runningIndices)
+    let victimIdx = runningIndices[victimPos]
+
+    reqs[victimIdx] = Request{..reqs[victimIdx], state: Preempted}
+    preemptedIds = preemptedIds.push(reqs[victimIdx].id)
+    preemptCount = preemptCount + 1
+    runningIndices = removeAt(&runningIndices, victimPos)
+  }
+
+  var activeCount = runningIndices.length()
+  var tokensUsed = 0
+  var scheduledIndices: Array[Int] = []
+  var chunkTokens: Array[Int] = []
+
+  // First charge running requests (1 decode token if prefill complete, or remaining prefill chunk).
+  for idx in runningIndices {
+    let remPrefill = reqs[idx].promptLen - reqs[idx].prefillProgress
+    let avail = sched.config.maxBatchTokens - tokensUsed
+
+    if remPrefill > 0 {
+      let chunk = if remPrefill < avail { remPrefill } else { avail }
+
+      if chunk > 0 {
+        tokensUsed = tokensUsed + chunk
+        scheduledIndices = scheduledIndices.push(idx)
+        chunkTokens = chunkTokens.push(chunk)
+      }
+    } else if avail >= 1 {
+      tokensUsed = tokensUsed + 1
+      scheduledIndices = scheduledIndices.push(idx)
+      chunkTokens = chunkTokens.push(0)
+    }
+  }
+
+  var candidates: Array[Int] = []
+
+  for i in 0..reqs.length() {
+    if reqs[i].state == Preempted || reqs[i].state == Waiting { candidates = candidates.push(i) }
+  }
+
+  candidates = sortByPriorityDesc(&reqs, candidates)
+
+  // Admit preempted/waiting requests with automatic chunked prefill when promptLen > remaining budget.
+  for idx in candidates {
+    let avail = sched.config.maxBatchTokens - tokensUsed
+
+    if activeCount < sched.config.maxBatchSize && avail > 0 {
+      let remPrefill = reqs[idx].promptLen - reqs[idx].prefillProgress
+
+      if remPrefill > 0 {
+        let chunk = if remPrefill < avail { remPrefill } else { avail }
+
+        reqs[idx] = Request{..reqs[idx], state: Running}
+        scheduledIndices = scheduledIndices.push(idx)
+        chunkTokens = chunkTokens.push(chunk)
+        activeCount = activeCount + 1
+        tokensUsed = tokensUsed + chunk
+      } else {
+        reqs[idx] = Request{..reqs[idx], state: Running}
+        scheduledIndices = scheduledIndices.push(idx)
+        chunkTokens = chunkTokens.push(0)
+        activeCount = activeCount + 1
+        tokensUsed = tokensUsed + 1
+      }
+    }
+  }
+
+  var scheduledIds: Array[Str] = []
+  var completedIds: Array[Str] = []
+
+  for pos in 0..scheduledIndices.length() {
+    let idx = scheduledIndices[pos]
+    let cur = reqs[idx]
+    let chunk = chunkTokens[pos]
+    let nextPrefill = cur.prefillProgress + chunk
+    let finishedPrefillNow = chunk > 0 && nextPrefill >= cur.promptLen
+    let nextGen = if chunk == 0 || finishedPrefillNow { cur.generated + 1 } else { cur.generated }
+    let nextState = if nextGen >= cur.maxNewTokens { Completed } else { Running }
+
+    reqs[idx] = Request{..cur, prefillProgress: nextPrefill, generated: nextGen, state: nextState}
+    scheduledIds = scheduledIds.push(cur.id)
+
+    if nextState == Completed { completedIds = completedIds.push(cur.id) }
+  }
+
+  let util = F.fromInt(tokensUsed) / F.fromInt(sched.config.maxBatchTokens)
+  let nextSched = Scheduler {
+    ..*sched,
+    requests: reqs,
+    totalSteps: sched.totalSteps + 1,
+    totalPreemptions: sched.totalPreemptions + preemptCount
+  }
+  let step = BatchStep {
+    scheduledIds: scheduledIds,
+    preemptedIds: preemptedIds,
+    completedIds: completedIds,
+    tokenBudgetUsed: tokensUsed,
+    utilization: util
+  }
+
+  (nextSched, step)
+}
+
+/**
+ * Counts requests currently in `Completed` state.
+ *
+ * @param sched scheduler state
+ * @returns completed request count
+ */
+
+@since("0.1.0")
+export fn completedCount(sched: &Scheduler) -> Int {
+  var count = 0
+
+  for req in sched.requests {
+    if req.state == Completed { count = count + 1 }
+  }
+
+  count
+}
+
+fn lowestPriorityPos(reqs: &Array[Request], indices: &Array[Int]) -> Int {
+  var worst = 0
+
+  for i in 1..indices.length() {
+    if reqs[indices[i]].priority < reqs[indices[worst]].priority { worst = i }
+  }
+
+  worst
+}
+
+fn removeAt(items: &Array[Int], pos: Int) -> Array[Int] {
+  var out: Array[Int] = []
+
+  for i in 0..items.length() {
+    if i != pos { out = out.push(items[i]) }
+  }
+
+  out
+}
+
+fn sortByPriorityDesc(reqs: &Array[Request], indices: Array[Int]) -> Array[Int] {
+  var arr = indices
+
+  for i in 1..arr.length() {
+    let key = arr[i]
+    var j = i - 1
+
+    while j >= 0 && reqs[arr[j]].priority < reqs[key].priority {
+      arr[j + 1] = arr[j]
+      j = j - 1
+    }
+
+    arr[j + 1] = key
+  }
+
+  arr
+}

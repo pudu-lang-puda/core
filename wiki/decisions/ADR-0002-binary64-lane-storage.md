@@ -14,14 +14,14 @@ Tensors declare a dtype that may be narrower than binary64, such as float32, flo
 
 ## Decision
 
-Every tensor stores its elements as packed binary64 lanes. The declared dtype governs the value set. When a value is written into a narrower dtype, it is rounded onto that dtype's value set with round-half-even by [[src/Ai/Core/Numeric/Precision]]. Reads return binary64 lanes.
+Every tensor stores its elements as packed binary64 lanes. The declared dtype governs the value set. When a value is written into a narrower dtype, it is rounded onto that dtype's value set with round-half-even by [[src/Kit/Core/Numeric/Precision]]. Reads return binary64 lanes.
 
 ## Consequences
 
 - One kernel set serves every dtype; the dtype is a property of rounding, not of layout.
 - The stored value of a float32 tensor is always a binary32-representable binary64 value, which the fact tests check exactly.
 - Memory use for narrow dtypes is larger than their native width. Compact storage is a later decision and would supersede this record.
-- The CPU backend's lane width is a constant in [[src/Ai/Cpu/Constants/Limits]].
+- The CPU backend's lane width is a constant in [[src/Kit/Cpu/Constants/Limits]].
 
 ## Alternatives considered
 

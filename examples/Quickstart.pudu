@@ -2,11 +2,11 @@
 module Quickstart
 
 import Std.Io as Io
-import Ai
-import Ai.Core.Types.DType as Dtypes
-import Ai.Tensor.Construct.Create as Create
-import Ai.Tensor.Ops.Linalg as Linalg
-import Ai.Tensor.Storage.Tensor as Tensors
+import Kit
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor as Tensors
 
 /// Builds an identity and a 2x2 matrix, multiplies them, and prints the release and the result description.
 fn main() -> Int {
@@ -15,7 +15,7 @@ fn main() -> Int {
   let Ok(square) = Tensors.fromValues(&Tensors.values(&right), &[2, 2], Dtypes.Float32) else { return 1 }
   let Ok(product) = Linalg.matmul(&left, &square) else { return 1 }
 
-  Io.writeLine("release " + Ai.version() + ", " + Ai.capabilities().length().toText() + " backend")
+  Io.writeLine("release " + Kit.version() + ", " + Kit.capabilities().length().toText() + " backend")
   Io.writeLine(Tensors.describe(&product))
   0
 }

@@ -1,0 +1,106 @@
+/** @Kit.Safetensors.Format.Header — bounded Safetensors header types, shard index, and exact offset tiling validation */
+@since("0.1.0")
+module Kit.Safetensors.Format.Header
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+
+/// Maximum permitted JSON header length in bytes (100 MB security cap).
+@since("0.1.0")
+export const MAX_HEADER_BYTES: Int = 100_000_000
+
+/** @Kit.Safetensors.Format.Header.MetaPair — one flat string key-value metadata entry */
+@since("0.1.0")
+export type MetaPair = { key: Str, value: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Safetensors.Format.Header.TensorEntry — one tensor's interchange metadata and relative byte offsets */
+@since("0.1.0")
+export type TensorEntry = { name: Str, dtype: Str, shape: Array[Int], beginOffset: Int, endOffset: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Safetensors.Format.Header.HeaderMeta — parsed header entries, user metadata, and payload byte size */
+@since("0.1.0")
+export type HeaderMeta = { entries: Array[TensorEntry], metadata: Array[MetaPair], dataBytes: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Safetensors.Format.Header.ShardIndex — sharded safetensors index mapping tensor names to shard filenames */
+@since("0.1.0")
+export type ShardIndex = { totalSize: Int, weightMap: Array[MetaPair] } derives Show, Ord, Encode, Decode
+
+/**
+ * Validates that `entries` tile `0..dataBytes` exactly with no gaps, no overlaps, no duplicate
+ * names, valid dtypes, and exact `count(shape) * dtypeBytes == endOffset - beginOffset`.
+ *
+ * @param entries tensor header entries
+ * @param dataBytes total payload byte count
+ * @returns `Ok(())` when tiling is exact, else `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn validateTiling(entries: &Array[TensorEntry], dataBytes: Int) -> Result[(), KitError] {
+  if dataBytes < 0 { return Error.fail(Error.CorruptArtifact, "safetensors payload size cannot be negative") }
+
+  var seen: Set[Str] = #{}
+
+  for entry in *entries {
+    if entry.name.isEmpty() || seen.contains(entry.name) {
+      return Error.fail(Error.CorruptArtifact, "duplicate or empty safetensors key `" + entry.name + "`")
+    }
+
+    seen = seen.insert(entry.name)
+  }
+
+  let sorted = sortByBegin(entries)
+  var cursor = 0
+
+  for entry in sorted {
+    if entry.beginOffset != cursor {
+      return Error.fail(Error.CorruptArtifact, "safetensors offset gap or overlap at `" + entry.name + "`: expected " + cursor.toText() + ", got " + entry.beginOffset.toText())
+    }
+    if entry.endOffset < entry.beginOffset {
+      return Error.fail(Error.CorruptArtifact, "safetensors inverted offsets at `" + entry.name + "`")
+    }
+
+    let Some(dt) = Dtypes.fromInterchange(entry.dtype) else {
+      return Error.fail(Error.UnsupportedDType, "unknown safetensors dtype `" + entry.dtype + "`")
+    }
+    let elements = Shape.validate(&entry.shape)?
+    let expectedBytes = elements * Dtypes.bytes(dt)
+    let span = entry.endOffset - entry.beginOffset
+
+    if expectedBytes != span {
+      return Error.fail(Error.CorruptArtifact, "safetensors span mismatch for `" + entry.name + "`: expected " + expectedBytes.toText() + ", got " + span.toText())
+    }
+
+    cursor = entry.endOffset
+  }
+
+  if cursor != dataBytes {
+    return Error.fail(Error.CorruptArtifact, "safetensors payload trailing bytes: tiled " + cursor.toText() + " of " + dataBytes.toText())
+  }
+
+  Ok(())
+}
+
+/// Insertion-sorts entries by `beginOffset` ascending.
+fn sortByBegin(entries: &Array[TensorEntry]) -> Array[TensorEntry] {
+  var out = *entries
+  let n = out.length()
+
+  for i in 1..n {
+    let key = out[i]
+    var j = i - 1
+
+    while j >= 0 && out[j].beginOffset > key.beginOffset {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+
+    out[j + 1] = key
+  }
+
+  out
+}

@@ -1,0 +1,428 @@
+/** @Kit.Tensor.Ops.Decomp — dense linear algebra decompositions, norms, determinants, solvers, and outer products */
+@since("0.1.0")
+module Kit.Tensor.Ops.Decomp
+
+import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Projection}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.Decomp.NormKind — the closed set of vector and matrix norm orders */
+@since("0.1.0")
+export type NormKind =
+  | L1
+  | L2
+  | Inf
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Tensor.Ops.Decomp.LuFactor — partial-pivoting LU factorization `P * A = L * U`
+ *
+ * @field l     unit lower-triangular factor `[n, n]`
+ * @field u     upper-triangular factor `[n, n]`
+ * @field pivot row permutation indices
+ * @field sign  permutation parity (+1.0 or -1.0)
+ */
+
+@since("0.1.0")
+export type LuFactor = { l: Tensor, u: Tensor, pivot: Array[Int], sign: Float64 }
+
+/** @Kit.Tensor.Ops.Decomp.QrFactor — thin QR factorization `A = Q * R`
+ *
+ * @field q orthonormal columns `[m, k]`
+ * @field r upper-triangular factor `[k, n]`
+ */
+
+@since("0.1.0")
+export type QrFactor = { q: Tensor, r: Tensor }
+
+/// Const factory table dispatching each `NormKind` to its native lane evaluator.
+const NORM_RULES: Map[NormKind, Projection[Lanes.Lanes, Float64]] = mapOf([
+    (L1, l1Norm),
+    (L2, l2Norm),
+    (Inf, infNorm)
+  ])
+
+/// Pivot singularity guard.
+const PIVOT_EPS: Float64 = 1e-12
+
+/**
+ * Computes the trace (sum of main diagonal entries) of a square 2D matrix.
+ *
+ * @param matrix square rank-2 tensor `[n, n]`
+ * @returns sum of diagonal elements
+ */
+
+@since("0.1.0")
+export fn trace(matrix: &Tensor) -> Result[Float64, KitError] {
+  let n = requireSquare(matrix, "trace")?
+  let vals = Tensors.values(matrix)
+  var sum = 0.0
+
+  for i in 0..n { sum = sum + vals[i * n + i] }
+
+  Ok(sum)
+}
+
+/**
+ * Computes the `L1`, `L2` (Euclidean/Frobenius), or `Inf` norm of `tensor`.
+ *
+ * @param tensor input tensor of any rank
+ * @param kind norm order to compute
+ * @returns non-negative scalar norm
+ */
+
+@since("0.1.0")
+export fn norm(tensor: &Tensor, kind: NormKind) -> Result[Float64, KitError] {
+  let Some(evaluator) = NORM_RULES.get(kind) else {
+    return Error.fail(Error.UnsupportedOperation, "norm kind has no evaluator")
+  }
+  let data = Tensors.lanes(tensor)
+
+  Ok(evaluator(&data))
+}
+
+/**
+ * Computes the outer product of two 1D vectors `[m]` and `[n]` yielding `[m, n]`.
+ *
+ * @param left rank-1 tensor `[m]`
+ * @param right rank-1 tensor `[n]`
+ * @returns rank-2 tensor `[m, n]`
+ */
+
+@since("0.1.0")
+export fn outer(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(left) != 1 || Tensors.rank(right) != 1 {
+    return Error.fail(Error.ShapeMismatch, "outer requires two rank-1 tensors, got " + Shape.render(&left.shape) + " and " + Shape.render(&right.shape))
+  }
+
+  let m = left.shape[0]
+  let n = right.shape[0]
+  let a = Tensors.values(left)
+  let b = Tensors.values(right)
+  var out: Array[Float64] = []
+
+  for i in 0..m {
+    let ai = a[i]
+
+    for j in 0..n { out = out.push(ai * b[j]) }
+  }
+
+  Tensors.fromValues(&out, &[m, n], Dtypes.promote(left.dtype, right.dtype))
+}
+
+/**
+ * Computes the lower-triangular Cholesky factor `L` such that `A = L * L^T`.
+ *
+ * @param matrix symmetric positive-definite square tensor `[n, n]`
+ * @returns lower-triangular factor `[n, n]`
+ */
+
+@since("0.1.0")
+export fn cholesky(matrix: &Tensor) -> Result[Tensor, KitError] {
+  let n = requireSquare(matrix, "cholesky")?
+  let a = Tensors.values(matrix)
+  var l = filledArray(n * n, 0.0)
+
+  for i in 0..n {
+    for j in 0..i + 1 {
+      var sum = 0.0
+
+      for k in 0..j { sum = sum + l[i * n + k] * l[j * n + k] }
+
+      if i == j {
+        let diag = a[i * n + i] - sum
+
+        if !F.isFinite(diag) || diag <= 0.0 {
+          return Error.fail(Error.InvalidArgument, "cholesky requires a positive-definite matrix; non-positive pivot at row " + i.toText())
+        }
+
+        l[i * n + j] = Option.unwrapOr(F.sqrt(diag), 0.0)
+      } else {
+        l[i * n + j] = (a[i * n + j] - sum) / l[j * n + j]
+      }
+    }
+  }
+
+  Tensors.fromValues(&l, &[n, n], matrix.dtype)
+}
+
+/**
+ * Computes the partial-pivoting LU factorization `P * A = L * U`.
+ *
+ * @param matrix square rank-2 tensor `[n, n]`
+ * @returns `LuFactor` holding `l`, `u`, row `pivot`, and parity `sign`
+ */
+
+@since("0.1.0")
+export fn lu(matrix: &Tensor) -> Result[LuFactor, KitError] {
+  let n = requireSquare(matrix, "lu")?
+  var u = Tensors.values(matrix)
+  var l = filledArray(n * n, 0.0)
+  var pivot: Array[Int] = []
+  var sign = 1.0
+
+  for i in 0..n {
+    pivot = pivot.push(i)
+    l[i * n + i] = 1.0
+  }
+
+  for k in 0..n {
+    var maxRow = k
+    var maxVal = F.abs(u[k * n + k])
+
+    for i in k + 1..n {
+      let candidate = F.abs(u[i * n + k])
+
+      if candidate > maxVal {
+        maxVal = candidate
+        maxRow = i
+      }
+    }
+
+    if maxRow != k {
+      sign = -sign
+
+      let tmpP = pivot[k]
+
+      pivot[k] = pivot[maxRow]
+      pivot[maxRow] = tmpP
+
+      for col in 0..n {
+        let tmpU = u[k * n + col]
+
+        u[k * n + col] = u[maxRow * n + col]
+        u[maxRow * n + col] = tmpU
+      }
+
+      for col in 0..k {
+        let tmpL = l[k * n + col]
+
+        l[k * n + col] = l[maxRow * n + col]
+        l[maxRow * n + col] = tmpL
+      }
+    }
+
+    let pivotVal = u[k * n + k]
+
+    if F.abs(pivotVal) > PIVOT_EPS {
+      for i in k + 1..n {
+        let factor = u[i * n + k] / pivotVal
+
+        l[i * n + k] = factor
+        u[i * n + k] = 0.0
+
+        for j in k + 1..n { u[i * n + j] = u[i * n + j] - factor * u[k * n + j] }
+      }
+    }
+  }
+
+  let lTensor = Tensors.fromValues(&l, &[n, n], matrix.dtype)?
+  let uTensor = Tensors.fromValues(&u, &[n, n], matrix.dtype)?
+
+  Ok(LuFactor{l: lTensor, u: uTensor, pivot: pivot, sign: sign})
+}
+
+/**
+ * Computes the modified Gram-Schmidt QR factorization `A = Q * R`.
+ *
+ * @param matrix rank-2 tensor `[m, n]` with `m >= n`
+ * @returns `QrFactor` with orthonormal `q` `[m, n]` and upper-triangular `r` `[n, n]`
+ */
+
+@since("0.1.0")
+export fn qr(matrix: &Tensor) -> Result[QrFactor, KitError] {
+  if Tensors.rank(matrix) != 2 {
+    return Error.fail(Error.ShapeMismatch, "qr requires a rank-2 matrix, got " + Shape.render(&matrix.shape))
+  }
+
+  let m = matrix.shape[0]
+  let n = matrix.shape[1]
+
+  if m < n || n == 0 {
+    return Error.fail(Error.ShapeMismatch, "qr requires m >= n > 0, got " + Shape.render(&matrix.shape))
+  }
+
+  let a = Tensors.values(matrix)
+  var v = a
+  var q = filledArray(m * n, 0.0)
+  var r = filledArray(n * n, 0.0)
+
+  for k in 0..n {
+    var colNormSq = 0.0
+
+    for i in 0..m {
+      let val = v[i * n + k]
+
+      colNormSq = colNormSq + val * val
+    }
+
+    let colNorm = Option.unwrapOr(F.sqrt(colNormSq), 0.0)
+
+    r[k * n + k] = colNorm
+
+    if colNorm > PIVOT_EPS {
+      for i in 0..m { q[i * n + k] = v[i * n + k] / colNorm }
+    }
+
+    for j in k + 1..n {
+      var dot = 0.0
+
+      for i in 0..m { dot = dot + q[i * n + k] * v[i * n + j] }
+
+      r[k * n + j] = dot
+
+      for i in 0..m { v[i * n + j] = v[i * n + j] - dot * q[i * n + k] }
+    }
+  }
+
+  let qTensor = Tensors.fromValues(&q, &[m, n], matrix.dtype)?
+  let rTensor = Tensors.fromValues(&r, &[n, n], matrix.dtype)?
+
+  Ok(QrFactor{q: qTensor, r: rTensor})
+}
+
+/**
+ * Solves the linear system `A * X = B` for a non-singular square matrix `A`.
+ *
+ * @param matrix non-singular square tensor `[n, n]`
+ * @param rhs right-hand side tensor `[n]` or `[n, k]`
+ * @returns solution tensor matching `rhs` shape
+ */
+
+@since("0.1.0")
+export fn solve(matrix: &Tensor, rhs: &Tensor) -> Result[Tensor, KitError] {
+  let n = requireSquare(matrix, "solve")?
+  let rhsRank = Tensors.rank(rhs)
+
+  if (rhsRank != 1 && rhsRank != 2) || rhs.shape[0] != n {
+    return Error.fail(Error.ShapeMismatch, "solve rhs must have shape [" + n.toText() + "] or [" + n.toText() + ", k], got " + Shape.render(&rhs.shape))
+  }
+
+  let cols = if rhsRank == 1 { 1 } else { rhs.shape[1] }
+  let factor = lu(matrix)?
+  let l = Tensors.values(&factor.l)
+  let u = Tensors.values(&factor.u)
+  let b = Tensors.values(rhs)
+
+  for i in 0..n {
+    if F.abs(u[i * n + i]) <= PIVOT_EPS {
+      return Error.fail(Error.InvalidArgument, "solve encountered a singular matrix at pivot " + i.toText())
+    }
+  }
+
+  var x = filledArray(n * cols, 0.0)
+
+  for col in 0..cols {
+    var y = filledArray(n, 0.0)
+
+    for i in 0..n {
+      var sum = b[factor.pivot[i] * cols + col]
+
+      for j in 0..i { sum = sum - l[i * n + j] * y[j] }
+
+      y[i] = sum
+    }
+
+    var row = n - 1
+
+    while row >= 0 {
+      var sum = y[row]
+
+      for j in row + 1..n { sum = sum - u[row * n + j] * x[j * cols + col] }
+
+      x[row * cols + col] = sum / u[row * n + row]
+      row = row - 1
+    }
+  }
+
+  let outShape = if rhsRank == 1 { [n] } else { [n, cols] }
+
+  Tensors.fromValues(&x, &outShape, Dtypes.promote(matrix.dtype, rhs.dtype))
+}
+
+/**
+ * Computes the determinant of a square 2D matrix via LU factorization.
+ *
+ * @param matrix square rank-2 tensor `[n, n]`
+ * @returns scalar determinant
+ */
+
+@since("0.1.0")
+export fn det(matrix: &Tensor) -> Result[Float64, KitError] {
+  let n = requireSquare(matrix, "det")?
+  let factor = lu(matrix)?
+  let u = Tensors.values(&factor.u)
+  var prod = factor.sign
+
+  for i in 0..n { prod = prod * u[i * n + i] }
+
+  Ok(prod)
+}
+
+/**
+ * Computes the matrix inverse `A^-1` of a non-singular square 2D matrix.
+ *
+ * @param matrix non-singular square tensor `[n, n]`
+ * @returns inverse matrix `[n, n]`
+ */
+
+@since("0.1.0")
+export fn inv(matrix: &Tensor) -> Result[Tensor, KitError] {
+  let n = requireSquare(matrix, "inv")?
+  var eye = filledArray(n * n, 0.0)
+
+  for i in 0..n { eye[i * n + i] = 1.0 }
+
+  let identity = Tensors.fromValues(&eye, &[n, n], matrix.dtype)?
+
+  solve(matrix, &identity)
+}
+
+/// Validates that `matrix` is rank-2 square with positive extent and returns `n`.
+fn requireSquare(matrix: &Tensor, opName: Str) -> Result[Int, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] == 0 {
+    return Error.fail(Error.ShapeMismatch, opName + " requires a non-empty square matrix, got " + Shape.render(&matrix.shape))
+  }
+
+  Ok(matrix.shape[0])
+}
+
+/// Allocates a float array of `count` copies of `value`.
+fn filledArray(count: Int, value: Float64) -> Array[Float64] {
+  var out: Array[Float64] = []
+
+  for _ in 0..count { out = out.push(value) }
+
+  out
+}
+
+/// L1 norm over packed lanes.
+fn l1Norm(data: &Lanes.Lanes) -> Float64 { Lanes.sum(&Lanes.abs(data)) }
+
+/// L2 (Euclidean/Frobenius) norm over packed lanes.
+fn l2Norm(data: &Lanes.Lanes) -> Float64 {
+  let sumSq = Option.unwrapOr(Lanes.dot(data, data), 0.0)
+
+  Option.unwrapOr(F.sqrt(sumSq), 0.0)
+}
+
+/// Infinity (maximum magnitude) norm over packed lanes.
+fn infNorm(data: &Lanes.Lanes) -> Float64 {
+  let magnitudes = Lanes.toArray(&Lanes.abs(data))
+  var best = 0.0
+
+  for value in magnitudes {
+    if value > best { best = value }
+  }
+
+  best
+}

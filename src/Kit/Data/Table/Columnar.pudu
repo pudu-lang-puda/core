@@ -1,0 +1,191 @@
+/** @Kit.Data.Table.Columnar — columnar arrays with LSB-first validity bitmaps and string offset buffers */
+@since("0.1.0")
+module Kit.Data.Table.Columnar
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Data.Table.Columnar.FloatColumn — contiguous float64 column paired with LSB-first validity bitmap */
+@since("0.1.0")
+export type FloatColumn = { name: Str, values: Array[Float64], validity: Array[Int] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Data.Table.Columnar.StringColumn — contiguous string payload with monotonic offsets and validity bitmap */
+@since("0.1.0")
+export type StringColumn = { name: Str, data: Str, offsets: Array[Int], validity: Array[Int] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Data.Table.Columnar.ColumnarTable — named collection of equal-length columnar arrays */
+@since("0.1.0")
+export type ColumnarTable = { rowCount: Int, floats: Array[FloatColumn], strings: Array[StringColumn] } derives Show, Ord, Encode, Decode
+
+/**
+ * Builds a `FloatColumn` from optional values, packing validity bits LSB-first.
+ *
+ * @param name column name
+ * @param items array of optional float64 entries
+ * @returns packed `FloatColumn`
+ */
+
+@since("0.1.0")
+export fn floatColumn(name: Str, items: &Array[Option[Float64]]) -> FloatColumn {
+  var values: Array[Float64] = []
+  var flags: Array[Bool] = []
+
+  for item in *items {
+    match item {
+      case Some(v) => {
+        values = values.push(v)
+        flags = flags.push(true)
+      }
+      case None => {
+        values = values.push(0.0)
+        flags = flags.push(false)
+      }
+    }
+  }
+
+  FloatColumn{name: name, values: values, validity: packBitmap(&flags)}
+}
+
+/**
+ * Builds a `StringColumn` with contiguous text payload, monotonic offsets, and LSB-first validity bitmap.
+ *
+ * @param name column name
+ * @param items array of optional string entries
+ * @returns packed `StringColumn`
+ */
+
+@since("0.1.0")
+export fn stringColumn(name: Str, items: &Array[Option[Str]]) -> StringColumn {
+  var data = ""
+  var offsets: Array[Int] = [0]
+  var flags: Array[Bool] = []
+
+  for item in *items {
+    match item {
+      case Some(s) => {
+        data = data + s
+        offsets = offsets.push(data.length())
+        flags = flags.push(true)
+      }
+      case None => {
+        offsets = offsets.push(data.length())
+        flags = flags.push(false)
+      }
+    }
+  }
+
+  StringColumn{name: name, data: data, offsets: offsets, validity: packBitmap(&flags)}
+}
+
+/**
+ * Tests whether row `index` is valid (non-null) in an LSB-first validity bitmap.
+ *
+ * @param bitmap packed byte bitmap
+ * @param index zero-based row index
+ * @returns `true` if valid, `false` if null
+ */
+
+@since("0.1.0")
+export fn isValidAt(bitmap: &Array[Int], index: Int) -> Bool {
+  let byteIdx = index / 8
+  let bitIdx = index % 8
+
+  if byteIdx < 0 || byteIdx >= bitmap.length() { return false }
+
+  ((bitmap[byteIdx] / pow2(bitIdx)) % 2) == 1
+}
+
+/**
+ * Counts the number of null entries across `length` rows in `bitmap`.
+ *
+ * @param bitmap packed validity bitmap
+ * @param length total row count
+ * @returns count of null slots
+ */
+
+@since("0.1.0")
+export fn nullCount(bitmap: &Array[Int], length: Int) -> Int {
+  var nulls = 0
+
+  for i in 0..length {
+    if !isValidAt(bitmap, i) { nulls = nulls + 1 }
+  }
+
+  nulls
+}
+
+/**
+ * Reads row `index` of a `StringColumn`, returning `None` when null.
+ *
+ * @param col target string column
+ * @param index zero-based row index
+ * @returns `Ok(Some(text))`, `Ok(None)` when null, or `OutOfBounds`
+ */
+
+@since("0.1.0")
+export fn stringAt(col: &StringColumn, index: Int) -> Result[Option[Str], KitError] {
+  let rows = col.offsets.length() - 1
+
+  if index < 0 || index >= rows { return Error.fail(Error.OutOfBounds, "string column index " + index.toText() + " out of bounds") }
+  if !isValidAt(&col.validity, index) { return Ok(None) }
+
+  Ok(Some(col.data.slice(col.offsets[index], col.offsets[index + 1])))
+}
+
+/**
+ * Gathers selected row indices from a `FloatColumn`, preserving validity flags.
+ *
+ * @param col source float column
+ * @param indices row indices to gather
+ * @returns new `FloatColumn`
+ */
+
+@since("0.1.0")
+export fn selectFloatRows(col: &FloatColumn, indices: &Array[Int]) -> Result[FloatColumn, KitError] {
+  var items: Array[Option[Float64]] = []
+
+  for idx in *indices {
+    if idx < 0 || idx >= col.values.length() {
+      return Error.fail(Error.OutOfBounds, "float column index " + idx.toText() + " out of bounds")
+    }
+
+    if isValidAt(&col.validity, idx) {
+      items = items.push(Some(col.values[idx]))
+    } else {
+      items = items.push(None)
+    }
+  }
+
+  Ok(floatColumn(col.name, &items))
+}
+
+fn packBitmap(flags: &Array[Bool]) -> Array[Int] {
+  let n = flags.length()
+  let byteCount = (n + 7) / 8
+  var out: Array[Int] = []
+
+  for b in 0..byteCount {
+    var mask = 0
+
+    for bit in 0..8 {
+      let idx = b * 8 + bit
+
+      if idx < n && flags[idx] { mask = mask + pow2(bit) }
+    }
+
+    out = out.push(mask)
+  }
+
+  out
+}
+
+fn pow2(exp: Int) -> Int {
+  var acc = 1
+
+  for _ in 0..exp { acc = acc * 2 }
+
+  acc
+}

@@ -38,8 +38,8 @@ No implementation file may be created or changed before its mirrored page exists
 
 ## Validation pattern
 
-- Each unit exports `validateX` for inspection and enforces at its boundary to `AiError`.
-- Rules are built with `schema` and `check` from `Ai.Core.Validation.Rules`.
+- Each unit exports `validateX` for inspection and enforces at its boundary to `KitError`.
+- Rules are built with `schema` and `check` from `Kit.Core.Validation.Rules`.
 - Failing values are refused. A validator never supplies a default.
 
 ## Quality

@@ -1,70 +1,137 @@
 # @pudu-lang-puda/core
 
-Native AI and machine learning for Pudu: tensors, compute backends, differentiation, neural networks, data, models, training, and inference. The package is written in Pudu, with one module root, `Ai`.
+A numerical computing and machine learning library written in Pudu. It provides strided tensors, reverse- and forward-mode differentiation, neural network modules, optimizers, tokenizers, data pipelines, model serialization, quantization, training, inference, and parameter-efficient fine-tuning, together with CPU and Apple Silicon execution backends.
 
-The repository's design vault lives in [`wiki/`](wiki/00-INDEX.md). Read it before changing code.
+All public interfaces are exposed under the `Kit` module root. Design records and per-module specifications are kept in [`wiki/`](wiki/00-INDEX.md).
 
-## Install
-
-Add the package to `pudu.toml` and install it:
+## 1. Installation
 
 ```bash
 pudu add @pudu-lang-puda/core
 ```
 
-The package requires Pudu `>=0.1.4 <0.2.0`.
+Requires Pudu `>=0.1.5 <0.2.0`.
 
-## Usage
+### 1.1 Apple Silicon acceleration (optional)
+
+The Metal and Accelerate backend calls a small native library through Pudu's `foreign` interface. Build it once on macOS:
+
+```bash
+bash native/metal/build.sh
+```
+
+At run time `Kit.Metal.Backend.Metal` selects an execution mode from a constant factory table, in order of preference: `NativeGpu`, `AccelerateAmx`, `ReferenceSimulation`. When the library or a GPU is unavailable, for example inside a sandbox or on Linux, execution falls back to the next mode without code changes.
+
+## 2. Measurements
+
+Measured on an Apple M1 (8 GB unified memory) with `pudu build --native`. The CPU baseline is the `Std.Lanes` implementation in `Kit.Tensor`. Parity is the maximum absolute difference between accelerated and baseline outputs.
+
+| Workload | Accelerated | CPU baseline | Ratio | Parity |
+|---|---:|---:|---:|---:|
+| matmul 64 × 64 | 0.072 ms | 2.983 ms | 41.5 | 5.7e-8 |
+| matmul 128 × 128 | 0.243 ms | 12.132 ms | 49.9 | 3.0e-8 |
+| matmul 256 × 256 | 1.005 ms | 49.113 ms | 48.9 | 1.5e-8 |
+| matmul 512 × 512, resident FP16 | 0.638 ms | 222.561 ms | 349.0 | 6.9e-6 |
+| SmolLM2 FFN, [4, 576] × [576, 1536] | 0.294 ms | 5.048 ms | 17.1 | 5.9e-8 |
+| SmolLM2 LM head, [4, 576] × [576, 49152], resident FP16 | 1.988 ms | 161.810 ms | 81.4 | 1.7e-6 |
+
+Notes on interpretation:
+
+- "Resident" means the weight matrix is uploaded to device memory once and reused, which removes the dominant transfer cost for repeated inference.
+- Only matrix multiplication and a set of fused kernels (softmax, RMSNorm, SwiGLU, RoPE) are accelerated. End-to-end generation throughput has not yet been measured on the GPU path.
+- Small matrices are dispatched to the Accelerate path, and large ones to the GPU, using a threshold determined empirically.
+
+Reproduce with `pudu build tools/BenchMetalGpu.pudu --native`. GPU access is blocked in macOS sandboxes, so the benchmark must run in a normal user session.
+
+## 3. Scope and limitations
+
+Supported execution targets:
+
+- CPU on macOS and Linux, through vectorized `Std.Lanes` kernels.
+- Apple Silicon GPU and AMX on macOS, through `native/metal/kit_metal.m`.
+
+Known limitations:
+
+- **No CUDA support.** NVIDIA GPUs are not supported. A CUDA backend would follow the same structure as the Metal one (an isolated foreign-function library selected through a constant factory table) and requires access to NVIDIA hardware for numerical qualification.
+- **Storage width.** Reduced-precision types (`Float32`, `Float16`, `BFloat16`, `Int8`) are rounded exactly to their value sets, but host tensors are held in 64-bit lanes. Host memory use is therefore up to 2× (`Float32`) or 4× (`BFloat16`) the nominal size. Device-resident buffers use the native width.
+- **Distributed execution.** Process grids, collectives, tensor and pipeline parallel schedules, and gradient averaging run in a single process. No multi-node transport is implemented.
+- **Scale.** The reference machine has 8 GB of memory; pretrained-model validation covers models up to the order of 10^8 parameters.
+
+## 4. Quick start
 
 ```pudu
-/** @Examples.Quickstart — the package entry, tensor creation, and a matrix product through the CPU kernels */
 module Quickstart
 
 import Std.Io as Io
-import Ai
-import Ai.Core.Types.DType as Dtypes
-import Ai.Tensor.Construct.Create as Create
-import Ai.Tensor.Ops.Linalg as Linalg
-import Ai.Tensor.Storage.Tensor as Tensors
+import Kit
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor as Tensors
 
-/// Builds an identity and a 2x2 matrix, multiplies them, and prints the release and the result description.
 fn main() -> Int {
   let Ok(left) = Create.eye(2, Dtypes.Float32) else { return 1 }
   let Ok(right) = Create.arange(1.0, 5.0, 1.0, Dtypes.Float32) else { return 1 }
   let Ok(square) = Tensors.fromValues(&Tensors.values(&right), &[2, 2], Dtypes.Float32) else { return 1 }
   let Ok(product) = Linalg.matmul(&left, &square) else { return 1 }
 
-  Io.writeLine("release " + Ai.version() + ", " + Ai.capabilities().length().toText() + " backend")
+  Io.writeLine("release " + Kit.version() + ", " + Kit.capabilities().length().toText() + " backend")
   Io.writeLine(Tensors.describe(&product))
   0
 }
 ```
 
-The same program lives in `examples/Quickstart.pudu`; CI runs every example.
+## 5. Examples and tools
 
-## Units
+```bash
+pudu run examples/Quickstart.pudu               # tensors, CPU backend, capability query
+pudu run examples/MiniLlmTrainAndGenerate.pudu  # BPE, Transformer LM, checkpoint, cached decoding
+pudu run examples/IntactJepaGpt.pudu            # multimodal language model with a JEPA-style bridge
+pudu run examples/Project1ScratchLlm.pudu       # data lineage, BPE, Muon training, serving
+pudu run examples/Project2MultimodalApp.pudu    # ViT, audio stem, contrastive model, flow matching, vector store
+pudu run examples/Project3ProductionAgent.pudu  # agent memory, human-in-the-loop workflow, canary rollout, drift
+pudu run examples/LoadAndGenerateFromDisk.pudu  # checkpoint and Safetensors round trip, cached decoding
+pudu run tools/Bench.pudu                       # kernel, attention, optimizer, quantization, tokenizer benchmarks
+pudu build tools/BenchMetalGpu.pudu --native    # Metal and AMX qualification and benchmark
+pudu run tools/TrainTinyGpt.pudu                # from-scratch training with checkpoint resume parity
+```
 
-The package is divided into units declared in [`units.toml`](units.toml). Layers run from 0 to 15, and a unit depends only on lower layers.
+Examples under `examples/` are illustrative programs and are not part of the public API.
 
-| Layer | Unit | Module | Status | Summary |
-| --- | --- | --- | --- | --- |
-| 0 | core | `Ai.Core` | active | Errors, dtypes, shapes, devices, precision, versions, validation |
-| 0 | random | `Ai.Random` | active | Seeded, reproducible random streams |
-| 0 | metrics | `Ai.Metrics` | active | Counters, memory accounting by category, trace events |
-| 1 | tensor | `Ai.Tensor` | active | Strided tensors, views, broadcasting, reference kernels |
-| 2 | compute | `Ai.Compute` | active | Backend contract, capability negotiation, backend registry |
-| 3 | compute-cpu | `Ai.Cpu` | active | Native CPU backend over packed binary64 lanes |
-| 3 | compute-metal | `Ai.Metal` | planned | Apple GPU backend (macos) |
-| 4 | autograd | `Ai.Autograd` | planned | Reverse- and forward-mode differentiation |
-| 5 | nn | `Ai.Nn` | planned | Modules, layers, parameters, state dictionaries |
-| 5 | optim | `Ai.Optim` | planned | Optimizers, parameter groups, schedulers, gradient clipping |
-| 6 | tokenizers | `Ai.Tokenizers` | planned | Byte-level BPE, WordPiece, Unigram tokenizers |
-| 7 | safetensors | `Ai.Safetensors` | planned | Safetensors reading and writing with bounded headers |
-| 15 | entry | `Ai` | active | Version, default runtime, capability report |
+## 6. Architecture
 
-## Development
+The package contains 24 units in 16 layers (0–15), declared in [`units.toml`](units.toml). A unit may depend only on units in lower layers, and modules inside a unit may import only their own folder tier or a lower one. `pudu run tools/Dag.pudu check` verifies both rules, together with cycle freedom, against declared and observed imports. Each directory under `src/Kit/` has its own `README.md`.
 
-Run the gates before opening a pull request. They match the continuous integration workflow.
+| Layer | Unit | Module | Contents |
+| --- | --- | --- | --- |
+| 0 | core | `Kit.Core` | Function-type aliases and combinators, errors, dtypes, shapes, devices, precision, validation |
+| 0 | random | `Kit.Random` | Seeded stateless SplitMix64 streams, Box–Muller sampling |
+| 0 | metrics | `Kit.Metrics` | Counters, categorized memory ledgers, peak tracking, trace events |
+| 1 | tensor | `Kit.Tensor` | Strided tensors and views, blocked SIMD matmul, Cholesky/LU/QR/eigh/SVD, statistics, FFT, CSR sparse |
+| 2 | compute | `Kit.Compute` | Backend contract, capability negotiation, graph fusion, pooled allocator |
+| 3 | compute-cpu | `Kit.Cpu` | CPU backend over packed 64-bit SIMD lanes |
+| 3 | compute-metal | `Kit.Metal` | Metal/MPS and Accelerate backend via `foreign`, mode selection by constant factory |
+| 4 | autograd | `Kit.Autograd` | Higher-order reverse mode, forward mode (JVP), hooks, rematerialization, gradient checking |
+| 5 | nn | `Kit.Nn` | Functional modules and parameter stores, layers, attention, recurrent cells, losses |
+| 5 | optim | `Kit.Optim` | Ten vectorized optimizers, Muon, gradient clipping, learning-rate schedules |
+| 6 | tokenizers | `Kit.Tokenizers` | Byte-level BPE with trainer, WordPiece, Unigram, batching |
+| 6 | data | `Kit.Data` | Datasets, streaming, columnar tables, CSV/JSONL/Parquet, deduplication, lineage, feature store |
+| 7 | safetensors | `Kit.Safetensors` | Bounded header parsing, tiling validation, binary wire format, file persistence |
+| 7 | quantization | `Kit.Quantization` | Int8, 4-bit affine and NF4, GPTQ, blockwise FP8, MXFP4 with Hadamard rotation |
+| 7 | models | `Kit.Models` | Config parsers, pinned manifests, key remapping, tied weights, signed runs, checkpoints |
+| 8 | training | `Kit.Training` | Trainer with resumption, transfer learning, loss scaling, qualification reports, experiment tracking |
+| 9 | arch | `Kit.Arch` | GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5, MobileNet, latent attention, MoE, SSD, DeltaNet, vision, audio, diffusion, RL |
+| 9 | research | `Kit.Research` | Variational inference, graph networks, self-supervised and meta-learning, continual learning, causal models, Fourier neural operators |
+| 10 | inference | `Kit.Inference` | KV-cache decoding, prefix cache, chunked-prefill scheduling, pruning, distillation, drift detection |
+| 11 | peft | `Kit.Peft` | Trait-keyed adapter provider, LoRA/QLoRA, analytical gradients, adapter persistence |
+| 12 | distributed | `Kit.Distributed` | Collectives, data parallel averaging, tensor and pipeline parallel schedules (single process) |
+| 13 | interop | `Kit.Interop` | GGUF header and Q4_0 codec, portable graph validation, artifact bundle checks |
+| 14 | apps | `Kit.Apps` | Vector store, retrieval pipelines, agent memory, durable multi-agent workflows |
+| 15 | entry | `Kit` | `version`, `runtime`, `capabilities` |
+
+## 7. Verification
+
+Every change must pass the following before merging into `dev`:
 
 ```bash
 pudu check $(find src test tools examples -name '*.pudu')
@@ -73,11 +140,10 @@ pudu lint src test tools examples
 pudu run tools/Dag.pudu check
 pudu test tools/DagTest.pudu
 pudu test test
-pudu run examples/Quickstart.pudu
 ```
 
-Contributions go through `feature/<issue>-<slug>` branches into `dev`. See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports follow [SECURITY.md](SECURITY.md). Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributions target `dev`. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## License
 
-[Apache-2.0](LICENSE).
+[Apache-2.0](LICENSE)

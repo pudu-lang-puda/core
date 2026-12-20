@@ -1,0 +1,89 @@
+/** @Kit.Nn.Layers.Linear — the dense affine layer `y = x W + b`
+ *
+ * The weight layout is input-major `[inputs, outputs]`, so forward is a recorded matrix
+ * product of the input's last axis with the weight and a broadcast bias addition.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Linear
+
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// A dense affine module over `inputs` to `outputs`, drawing its weight from `stream`.
+@since("0.1.0")
+export fn create(stream: &Stream, name: Str, inputs: Int, outputs: Int, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+  if inputs < 1 || outputs < 1 {
+    return Error.fail(Error.InvalidArgument, "linear dimensions must be positive, got " + inputs.toText() + " to " + outputs.toText())
+  }
+  if !Dtypes.isFloating(dtype) {
+    return Error.fail(Error.UnsupportedDType, "linear parameters must have a floating dtype, got " + Dtypes.name(dtype))
+  }
+
+  let request = Schemes.Draw{stream: *stream, shape: [inputs, outputs], fanIn: inputs, fanOut: outputs, dtype: dtype}
+  let (advanced, weight) = Schemes.draw(Schemes.FanInUniform, request)?
+  var params = Stores.empty()
+  params = Stores.insert(&params, "weight", weight)?
+
+  if useBias {
+    let bias = Create.zeros(&[outputs], dtype)?
+    params = Stores.insert(&params, "bias", bias)?
+  }
+
+  let step = |call: Call| forward(call, useBias)
+
+  Ok((advanced, Modules.build(name, params, step)))
+}
+
+/// Runs the recorded product and optional bias addition, keeping rank-one inputs rank one.
+fn forward(call: Call, useBias: Bool) -> Result[(Pass, Var), KitError] {
+  let pass = call.pass
+  let weight = Stores.varOf(&pass.bound, pass.prefix + "weight")?
+  let (productTape, product, rankOne) = productInput(&pass.tape, &call.input, &weight)?
+  var tape = productTape
+  var output = product
+
+  if useBias {
+    let bias = Stores.varOf(&pass.bound, pass.prefix + "bias")?
+    let (biasedTape, biased) = Arith.add(&tape, &output, &bias)?
+
+    tape = biasedTape
+    output = biased
+  }
+
+  if rankOne {
+    let outputs = weight.value.shape[1]
+    let (restoredTape, restored) = Structure.reshape(&tape, &output, &[outputs])?
+
+    tape = restoredTape
+    output = restored
+  }
+
+  Ok((Pass{..pass, tape: tape}, output))
+}
+
+/// The matrix product, promoting a rank-one input to a single row.
+fn productInput(tape: &Tape, input: &Var, weight: &Var) -> Result[(Tape, Var, Bool), KitError] {
+  if Tensors.rank(&input.value) == 1 {
+    let (reshapedTape, row) = Structure.reshape(tape, input, &[1, input.value.shape[0]])?
+    let (productTape, product) = Structure.matmul(&reshapedTape, &row, weight)?
+
+    Ok((productTape, product, true))
+  } else {
+    let (productTape, product) = Structure.matmul(tape, input, weight)?
+
+    Ok((productTape, product, false))
+  }
+}

@@ -1,0 +1,53 @@
+/** @Kit.Metal.Schemas.Options — dedicated validation schema for Apple Silicon Metal options */
+@since("0.1.0")
+module Kit.Metal.Schemas.Options
+
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Predicates as Predicates
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Metal.Config.Options {MetalOptions}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/**
+ * Builds the validation schema for `MetalOptions`.
+ *
+ * @returns validator over `MetalOptions`
+ */
+
+@since("0.1.0")
+export fn optionsSchema() -> Validator.Validator[MetalOptions] {
+  Rules.schema([
+      Rules.check("maxWorkingSetMb", |o: MetalOptions| o.maxWorkingSetMb, |m: Int| Predicates.isWithin(m, 64, 196608), "MTL0101", "Metal working set must lie between 64 MB and 196608 MB."),
+      Rules.check("commandBufferDepth", |o: MetalOptions| o.commandBufferDepth, |d: Int| Predicates.isWithin(d, 1, 64), "MTL0102", "Metal command buffer depth must lie between 1 and 64.")
+    ])
+}
+
+/**
+ * Validates `options` against `optionsSchema`.
+ *
+ * @param options Metal backend options
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateOptions(options: &MetalOptions) -> Validation.ValidationResult {
+  let schema = optionsSchema()
+
+  Provider.run(&schema, *options)
+}
+
+/**
+ * Enforces `optionsSchema` at the Metal backend boundary.
+ *
+ * @param options Metal backend options
+ * @returns validated options or a `KitError`
+ */
+
+@since("0.1.0")
+export fn checked(options: MetalOptions) -> Result[MetalOptions, KitError] {
+  let schema = optionsSchema()
+
+  Rules.enforce(&schema, options)
+}

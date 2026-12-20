@@ -1,0 +1,54 @@
+/** @Kit.Quantization.Schemas.Config — dedicated validation schema for `QuantConfig` */
+@since("0.1.0")
+module Kit.Quantization.Schemas.Config
+
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Quantization.Schemes.Types {QuantConfig}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/// Permitted power-of-two quantization block sizes.
+const VALID_GROUPS: Array[Int] = [16, 32, 64, 128, 256]
+
+/**
+ * Builds the validation schema for `QuantConfig`.
+ *
+ * @returns validator over `QuantConfig`
+ */
+
+@since("0.1.0")
+export fn quantConfigSchema() -> Validator.Validator[QuantConfig] {
+  Rules.schema([
+      Rules.check("groupSize", |c: QuantConfig| c.groupSize, |g: Int| VALID_GROUPS.contains(g), "QNT0101", "Quantization groupSize must be one of 16, 32, 64, 128, or 256.")
+    ])
+}
+
+/**
+ * Validates `config` against `quantConfigSchema`.
+ *
+ * @param config quantization configuration
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateConfig(config: &QuantConfig) -> Validation.ValidationResult {
+  let schema = quantConfigSchema()
+
+  Provider.run(&schema, *config)
+}
+
+/**
+ * Enforces `quantConfigSchema` at the quantization codec boundary.
+ *
+ * @param config quantization configuration
+ * @returns validated config or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceConfig(config: QuantConfig) -> Result[QuantConfig, KitError] {
+  let schema = quantConfigSchema()
+
+  Rules.enforce(&schema, config)
+}

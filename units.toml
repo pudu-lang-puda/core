@@ -75,7 +75,7 @@ name = "Entry"
 
 [[unit]]
 name = "core"
-module = "Ai.Core"
+module = "Kit.Core"
 layer = 0
 status = "active"
 summary = "Shared function types, errors, dtypes, shapes, devices, precision, versions, and validation rules"
@@ -85,7 +85,7 @@ tiers = ["Functions", "Constants", "Errors", "Validation", "Types", "Platform", 
 
 [[unit]]
 name = "random"
-module = "Ai.Random"
+module = "Kit.Random"
 layer = 0
 status = "active"
 summary = "Seeded, reproducible random streams"
@@ -94,7 +94,7 @@ tiers = ["Sources"]
 
 [[unit]]
 name = "metrics"
-module = "Ai.Metrics"
+module = "Kit.Metrics"
 layer = 0
 status = "active"
 summary = "Counters, memory accounting by category, and trace events"
@@ -103,25 +103,26 @@ tiers = ["Accounting"]
 
 [[unit]]
 name = "tensor"
-module = "Ai.Tensor"
+module = "Kit.Tensor"
 layer = 1
 status = "active"
 summary = "Strided tensors, views, broadcasting, and the reference kernels"
 requires = ["core", "random"]
-tiers = ["Storage", "Layout", "Construct", "Ops", "Compose"]
+tiers = ["Storage", "Layout", "Construct", "Ops", "Compose", "Sparse"]
 
 [[unit]]
 name = "compute"
-module = "Ai.Compute"
+module = "Kit.Compute"
 layer = 2
 status = "active"
-summary = "Backend contract, capability negotiation, and the backend registry"
+summary = "Backend contract, capability negotiation, execution graphs, memory pools, and the backend registry"
 requires = ["core", "tensor"]
-tiers = ["Contracts", "Dispatch"]
+external = ["PuduLangValidator"]
+tiers = ["Contracts", "Graph", "Memory", "Schemas", "Dispatch"]
 
 [[unit]]
 name = "compute-cpu"
-module = "Ai.Cpu"
+module = "Kit.Cpu"
 layer = 3
 status = "active"
 summary = "Native CPU backend over packed binary64 lanes"
@@ -131,56 +132,173 @@ tiers = ["Constants", "Config", "Backend"]
 
 [[unit]]
 name = "compute-metal"
-module = "Ai.Metal"
+module = "Kit.Metal"
 layer = 3
-status = "planned"
-summary = "Apple GPU backend"
+status = "active"
+summary = "Apple Silicon Metal GPU backend with unified memory and MSL kernel library"
 requires = ["core", "tensor", "compute"]
+external = ["PuduLangValidator"]
 platform = ["macos"]
+tiers = ["Config", "Schemas", "Shaders", "Backend"]
 
 [[unit]]
 name = "autograd"
-module = "Ai.Autograd"
+module = "Kit.Autograd"
 layer = 4
-status = "planned"
-summary = "Reverse- and forward-mode differentiation over tensor operations"
+status = "active"
+summary = "Tape-recorded reverse-mode differentiation, differentiable to any order, with gradient checking"
 requires = ["core", "tensor"]
+tiers = ["Graph", "Ops", "Rules", "Engine", "Composite", "Check"]
 
 [[unit]]
 name = "nn"
-module = "Ai.Nn"
+module = "Kit.Nn"
 layer = 5
-status = "planned"
+status = "active"
 summary = "Modules, layers, parameters, and state dictionaries"
 requires = ["core", "tensor", "autograd", "random"]
+tiers = ["Init", "State", "Losses", "Modules", "Layers", "Attention", "Recurrent"]
 
 [[unit]]
 name = "optim"
-module = "Ai.Optim"
+module = "Kit.Optim"
 layer = 5
-status = "planned"
+status = "active"
 summary = "Optimizers, parameter groups, schedulers, and gradient clipping"
-requires = ["core", "tensor", "autograd"]
+requires = ["core", "tensor", "nn"]
+external = ["PuduLangValidator"]
+tiers = ["Schedule", "Clipping", "Groups", "Engine"]
 
 [[unit]]
 name = "tokenizers"
-module = "Ai.Tokenizers"
+module = "Kit.Tokenizers"
 layer = 6
-status = "planned"
-summary = "Byte-level BPE, WordPiece, and Unigram tokenizers"
+status = "active"
+summary = "Byte-level BPE, WordPiece, and Unigram tokenizers with normalizers, pre-tokenizers, and batching"
 requires = ["core"]
+external = ["PuduLangValidator"]
+tiers = ["Text", "Models", "Schemas", "Pipeline"]
+
+[[unit]]
+name = "data"
+module = "Kit.Data"
+layer = 6
+status = "active"
+summary = "Datasets, index-view transforms, data loaders, columnar tables, CSV/JSONL/Parquet parsing, and preprocessing"
+requires = ["core", "random", "tensor"]
+external = ["PuduLangValidator"]
+tiers = ["Formats", "Table", "Schemas", "Loader", "Pipeline"]
 
 [[unit]]
 name = "safetensors"
-module = "Ai.Safetensors"
+module = "Kit.Safetensors"
 layer = 7
-status = "planned"
-summary = "Safetensors reading and writing with bounded, validated headers"
+status = "active"
+summary = "Safetensors reading and writing with bounded, validated headers and exact offset tiling"
 requires = ["core", "tensor"]
+external = ["PuduLangValidator"]
+tiers = ["Format", "Schemas", "Codec"]
+
+[[unit]]
+name = "quantization"
+module = "Kit.Quantization"
+layer = 7
+status = "active"
+summary = "Symmetric Int8, affine 4-bit, and NF4 quantization with double quantization and quantized matmul"
+requires = ["core", "tensor"]
+external = ["PuduLangValidator"]
+tiers = ["Schemes", "Schemas", "Engine"]
+
+[[unit]]
+name = "models"
+module = "Kit.Models"
+layer = 7
+status = "active"
+summary = "Model configuration schemas, artifact catalog, weight key remapping, and checkpoint persistence"
+requires = ["core", "tensor", "nn", "optim"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Registry", "Checkpoint"]
+
+[[unit]]
+name = "training"
+module = "Kit.Training"
+layer = 8
+status = "active"
+summary = "Training and evaluation loops, gradient accumulation, dynamic GradScaler, early stopping, and metrics"
+requires = ["core", "random", "tensor", "autograd", "nn", "optim", "data"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Precision", "Metrics", "Callbacks", "Engine", "Ops"]
+
+[[unit]]
+name = "arch"
+module = "Kit.Arch"
+layer = 9
+status = "active"
+summary = "Transformer language models (GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5), Vision, Audio, Multimodal, Diffusion, and RL"
+requires = ["core", "random", "tensor", "autograd", "nn", "models"]
+tiers = ["Blocks", "Language", "Modalities"]
+
+[[unit]]
+name = "research"
+module = "Kit.Research"
+layer = 9
+status = "active"
+summary = "Probabilistic/Bayesian ML, Graph & Equivariant Neural Networks, SSL/RL/MAML/EWC/Causal ML, and Fourier Neural Operators"
+requires = ["core", "random", "tensor", "nn"]
+tiers = ["Probabilistic", "Graph", "Learning", "Operators"]
+
+[[unit]]
+name = "inference"
+module = "Kit.Inference"
+layer = 10
+status = "active"
+summary = "Autoregressive prefill/decode, KV prefix caching, top-k/top-p/beam/speculative decoding, and streaming generation"
+requires = ["core", "random", "tensor", "nn", "models", "arch"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Sampling", "Cache", "Batching", "Engine", "Serving"]
+
+[[unit]]
+name = "peft"
+module = "Kit.Peft"
+layer = 11
+status = "active"
+summary = "LoRA and QLoRA parameter-efficient fine-tuning with merge/unmerge and independent adapter persistence"
+requires = ["core", "random", "tensor", "nn", "quantization"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Adapters"]
+
+[[unit]]
+name = "distributed"
+module = "Kit.Distributed"
+layer = 12
+status = "active"
+summary = "Collectives (AllReduce, Broadcast, AllGather, ReduceScatter), data parallelism, tensor parallelism, and 1F1B pipeline schedules"
+requires = ["core", "tensor", "nn"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Collectives", "Parallel"]
+
+[[unit]]
+name = "interop"
+module = "Kit.Interop"
+layer = 13
+status = "active"
+summary = "GGUF header/Q4_0 codec, portable computation graph IR validation, and safe artifact bundle verification"
+requires = ["core"]
+external = ["PuduLangValidator"]
+tiers = ["Gguf", "Onnx", "Schemas", "Bundle"]
+
+[[unit]]
+name = "apps"
+module = "Kit.Apps"
+layer = 14
+status = "active"
+summary = "Vector retrieval, embeddings similarity, text-generation and RAG pipelines, and tool-using agent loops"
+requires = ["core", "nn", "tokenizers", "models", "inference"]
+tiers = ["Retrieval", "Pipelines", "Agents"]
 
 [[unit]]
 name = "entry"
-module = "Ai"
+module = "Kit"
 layer = 15
 status = "active"
 summary = "The package entry: version, the default runtime, and capability reports"

@@ -1,0 +1,114 @@
+/** @Kit.Training.Metrics.Eval — perplexity, classification accuracy/precision/recall/F1, MSE, and MAE metrics */
+@since("0.1.0")
+module Kit.Training.Metrics.Eval
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Training.Metrics.Eval.ClassificationMetrics — binary/macro classification evaluation summary */
+@since("0.1.0")
+export type ClassificationMetrics = { accuracy: Float64, precision: Float64, recall: Float64, f1: Float64 } derives Show, Ord, Encode, Decode
+
+/**
+ * Computes perplexity `exp(avgLoss)`, clamped at `avgLoss <= 700.0` to prevent overflow.
+ *
+ * @param avgLoss mean cross-entropy loss in nats
+ * @returns perplexity >= 1.0
+ */
+
+@since("0.1.0")
+export fn perplexity(avgLoss: Float64) -> Float64 {
+  let clamped = if avgLoss > 700.0 { 700.0 } else if avgLoss < 0.0 { 0.0 } else { avgLoss }
+
+  F.exp(clamped)
+}
+
+/**
+ * Computes accuracy, binary positive precision, recall, and F1 over integer class predictions and targets.
+ *
+ * @param preds predicted class labels (0 or 1 for binary precision/recall)
+ * @param targets ground-truth class labels
+ * @returns `ClassificationMetrics` or `ShapeMismatch`
+ */
+
+@since("0.1.0")
+export fn classificationReport(preds: &Array[Int], targets: &Array[Int]) -> Result[ClassificationMetrics, KitError] {
+  let n = preds.length()
+
+  if n == 0 || n != targets.length() {
+    return Error.fail(Error.ShapeMismatch, "classificationReport requires non-empty equal-length arrays")
+  }
+
+  var correct = 0
+  var tp = 0
+  var fp = 0
+  var fnCount = 0
+
+  for i in 0..n {
+    if preds[i] == targets[i] { correct = correct + 1 }
+    if preds[i] == 1 && targets[i] == 1 { tp = tp + 1 }
+    if preds[i] == 1 && targets[i] == 0 { fp = fp + 1 }
+    if preds[i] == 0 && targets[i] == 1 { fnCount = fnCount + 1 }
+  }
+
+  let acc = F.fromInt(correct) / F.fromInt(n)
+  let prec = if tp + fp == 0 { 0.0 } else { F.fromInt(tp) / F.fromInt(tp + fp) }
+  let rec = if tp + fnCount == 0 { 0.0 } else { F.fromInt(tp) / F.fromInt(tp + fnCount) }
+  let f1 = if prec + rec == 0.0 { 0.0 } else { 2.0 * prec * rec / (prec + rec) }
+
+  Ok(ClassificationMetrics{accuracy: acc, precision: prec, recall: rec, f1: f1})
+}
+
+/**
+ * Computes Mean Squared Error between equal-length prediction and target arrays.
+ *
+ * @param preds predicted float values
+ * @param targets ground-truth float values
+ * @returns MSE scalar
+ */
+
+@since("0.1.0")
+export fn mseMetric(preds: &Array[Float64], targets: &Array[Float64]) -> Result[Float64, KitError] {
+  let n = preds.length()
+
+  if n == 0 || n != targets.length() {
+    return Error.fail(Error.ShapeMismatch, "mseMetric requires non-empty equal-length arrays")
+  }
+
+  var sumSq = 0.0
+
+  for i in 0..n {
+    let diff = preds[i] - targets[i]
+
+    sumSq = sumSq + diff * diff
+  }
+
+  Ok(sumSq / F.fromInt(n))
+}
+
+/**
+ * Computes Mean Absolute Error between equal-length prediction and target arrays.
+ *
+ * @param preds predicted float values
+ * @param targets ground-truth float values
+ * @returns MAE scalar
+ */
+
+@since("0.1.0")
+export fn maeMetric(preds: &Array[Float64], targets: &Array[Float64]) -> Result[Float64, KitError] {
+  let n = preds.length()
+
+  if n == 0 || n != targets.length() {
+    return Error.fail(Error.ShapeMismatch, "maeMetric requires non-empty equal-length arrays")
+  }
+
+  var sumAbs = 0.0
+
+  for i in 0..n { sumAbs = sumAbs + F.abs(preds[i] - targets[i]) }
+
+  Ok(sumAbs / F.fromInt(n))
+}

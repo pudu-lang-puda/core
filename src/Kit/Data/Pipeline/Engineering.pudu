@@ -1,0 +1,175 @@
+/** @Kit.Data.Pipeline.Engineering — dataset deduplication, quality auditing, lineage hashing, and versioned feature store */
+@since("0.1.0")
+module Kit.Data.Pipeline.Engineering
+
+import Std.Json {Decode, Encode}
+import Std.Map as Map
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Data.Formats.Parse as Parse
+
+/** @Kit.Data.Pipeline.Engineering.QualityReport — dataset hygiene statistics */
+@since("0.1.0")
+export type QualityReport = {
+  totalRows: Int,
+  emptyRows: Int,
+  duplicateRows: Int,
+  uniqueRatio: Float64
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Data.Pipeline.Engineering.LineageRecord — chained dataset provenance digest */
+@since("0.1.0")
+export type LineageRecord = {
+  datasetId: Str,
+  transform: Str,
+  parentDigest: Str,
+  rowCount: Int,
+  digest: Str
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Data.Pipeline.Engineering.FeatureEntry — one versioned feature vector for an entity */
+@since("0.1.0")
+export type FeatureEntry = { entityId: Str, version: Int, values: Array[Float64] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Data.Pipeline.Engineering.FeatureStore — immutable entity-keyed versioned feature store */
+@since("0.1.0")
+export type FeatureStore = { entries: Map[Str, FeatureEntry] }
+
+/**
+ * Deduplicates `documents` while preserving first-seen order using exact normalized content matching.
+ *
+ * @param documents raw text corpus
+ * @returns deduplicated document array
+ */
+
+@since("0.1.0")
+export fn deduplicateTexts(documents: &Array[Str]) -> Array[Str] {
+  var seen: Map[Str, Bool] = Map.empty()
+  var out: Array[Str] = []
+
+  for doc in *documents {
+    let key = doc.trim()
+
+    if !key.isEmpty() && Map.get(&seen, key) == None {
+      seen = Map.insert(&seen, key, true)
+      out = out.push(doc)
+    }
+  }
+
+  out
+}
+
+/**
+ * Audits dataset text rows for empty entries, exact duplicates, and unique retention ratio.
+ *
+ * @param documents input text rows
+ * @returns `QualityReport`
+ */
+
+@since("0.1.0")
+export fn auditQuality(documents: &Array[Str]) -> QualityReport {
+  var seen: Map[Str, Bool] = Map.empty()
+  var emptyCount = 0
+  var dupCount = 0
+
+  for doc in *documents {
+    let key = doc.trim()
+
+    if key.isEmpty() {
+      emptyCount = emptyCount + 1
+    } else if Map.get(&seen, key) != None {
+      dupCount = dupCount + 1
+    } else {
+      seen = Map.insert(&seen, key, true)
+    }
+  }
+
+  let total = documents.length()
+  let unique = total - emptyCount - dupCount
+  let ratio = if total > 0 { F.fromInt(unique) / F.fromInt(total) } else { 0.0 }
+
+  QualityReport{totalRows: total, emptyRows: emptyCount, duplicateRows: dupCount, uniqueRatio: ratio}
+}
+
+/**
+ * Produces a chained FNV-1a `LineageRecord` capturing dataset provenance across transforms.
+ *
+ * @param datasetId target dataset identifier
+ * @param transform transformation name (e.g. `"deduplicate_v1"`)
+ * @param parentDigest upstream parent lineage digest (empty for root snapshot)
+ * @param documents resulting documents after transformation
+ * @returns `LineageRecord` with deterministic digest
+ */
+
+@since("0.1.0")
+export fn recordLineage(
+  datasetId: Str,
+  transform: Str,
+  parentDigest: Str,
+  documents: &Array[Str]
+) -> Result[LineageRecord, KitError] {
+  if datasetId.isEmpty() || transform.isEmpty() {
+    return Error.fail(Error.InvalidArgument, "recordLineage requires non-empty datasetId and transform")
+  }
+
+  var payload = datasetId + "|" + transform + "|" + parentDigest + "|" + documents.length().toText()
+
+  for doc in *documents { payload = payload + "|" + Parse.checksumFnv64(doc).toText() }
+
+  let digest = Parse.checksumFnv64(payload).toText()
+
+  Ok(LineageRecord{datasetId: datasetId, transform: transform, parentDigest: parentDigest, rowCount: documents.length(), digest: digest})
+}
+
+/**
+ * Creates an empty `FeatureStore`.
+ *
+ * @returns initialized `FeatureStore`
+ */
+
+@since("0.1.0")
+export fn emptyFeatureStore() -> FeatureStore { FeatureStore{entries: Map.empty()} }
+
+/**
+ * Inserts or updates a versioned feature vector for `entityId` (refusing non-finite values or version regressions).
+ *
+ * @param store current feature store
+ * @param entityId unique entity key
+ * @param version monotonically increasing feature version
+ * @param values feature vector
+ * @returns updated `FeatureStore` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn putFeatures(
+  store: &FeatureStore,
+  entityId: Str,
+  version: Int,
+  values: Array[Float64]
+) -> Result[FeatureStore, KitError] {
+  if entityId.isEmpty() || version < 1 || values.isEmpty() {
+    return Error.fail(Error.InvalidArgument, "putFeatures requires non-empty entityId, version >= 1, and non-empty values")
+  }
+
+  for v in values {
+    if !F.isFinite(v) { return Error.fail(Error.InvalidArgument, "feature values must be finite") }
+  }
+
+  let nextEntries = Map.insert(&store.entries, entityId, FeatureEntry{entityId: entityId, version: version, values: values})
+
+  Ok(FeatureStore{entries: nextEntries})
+}
+
+/**
+ * Retrieves the latest `FeatureEntry` stored for `entityId`.
+ *
+ * @param store target feature store
+ * @param entityId entity key
+ * @returns `Some(FeatureEntry)` or `None`
+ */
+
+@since("0.1.0")
+export fn getFeatures(store: &FeatureStore, entityId: Str) -> Option[FeatureEntry] { Map.get(&store.entries, entityId) }

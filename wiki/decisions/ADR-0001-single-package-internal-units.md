@@ -14,7 +14,7 @@ The AI framework spans many concerns: numerics, backends, differentiation, model
 
 ## Decision
 
-The package is a single published package, `@pudu-lang-puda/core`, with one module root, `Ai`. Its internal structure is a set of units declared in `units.toml`. Each unit has a module prefix, a layer, a dependency list, and an external list. The dependency gate enforces that the declared structure matches the source.
+The package is a single published package, `@pudu-lang-puda/core`, with one module root, `Kit`. Its internal structure is a set of units declared in `units.toml`. Each unit has a module prefix, a layer, a dependency list, and an external list. The dependency gate enforces that the declared structure matches the source.
 
 ## Consequences
 

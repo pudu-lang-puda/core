@@ -1,0 +1,153 @@
+/** @Kit.Core.Validation.Provider — generic trait-keyed validation entry point and type-level field companions
+ *
+ * A validated type owns its private schema builder beside its declaration and exposes that
+ * builder through `HasValidator`. `validate`, `validateOk`, `isValid`, `failures`, `enforce`,
+ * `validateAll`, and `enforceAll` provide one scalable generic runtime path over any type
+ * implementing `HasValidator`. `run` executes explicit validators whose schemas depend on
+ * external context or built-in containers. `Validator.validate` is called only in this module.
+ */
+
+@since("0.1.0")
+module Kit.Core.Validation.Provider
+
+import Std.Types.Record {FormErrors, ResultFields}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** Per-field form error bag: every field of `T` mapped to an optional message. */
+@since("0.1.0")
+export template FieldErrors[T] {
+  FormErrors[T]
+}
+
+/** Per-field parse or validation result surface for `T`, with error type `E`. */
+@since("0.1.0")
+export template FieldResults[T, E = Str] {
+  ResultFields[T, E]
+}
+
+/**
+ * Contract for nominal types that own a validation schema.
+ */
+
+@since("0.1.0")
+export trait HasValidator {
+  fn validator(self: &Self) -> Validator.Validator[Self]
+}
+
+/**
+ * Evaluates every validation rule owned by `value`.
+ *
+ * @param value the value to inspect
+ * @returns full validation result containing all broken rules
+ */
+
+@since("0.1.0")
+export fn validate[T: HasValidator](value: &T) -> Validation.ValidationResult {
+  let built = value.validator()
+
+  Validator.validate(&built, *value)
+}
+
+/**
+ * Returns `value` when every rule holds, otherwise the full validation failure result.
+ *
+ * @param value the value to validate
+ * @returns `Ok(*value)` on success or `Err(ValidationResult)` with all failures
+ */
+
+@since("0.1.0")
+export fn validateOk[T: HasValidator](value: &T) -> Result[T, Validation.ValidationResult] {
+  let outcome = validate(value)
+
+  if outcome.isValid { Ok(*value) } else { Err(outcome) }
+}
+
+/**
+ * Reports whether `value` satisfies every rule of its validator.
+ *
+ * @param value the value to check
+ * @returns `true` when valid, `false` otherwise
+ */
+
+@since("0.1.0")
+export fn isValid[T: HasValidator](value: &T) -> Bool { validate(value).isValid }
+
+/**
+ * Formats every broken rule of `value` as `code: message`.
+ *
+ * @param value the value to inspect
+ * @returns ordered array of formatted failure lines
+ */
+
+@since("0.1.0")
+export fn failures[T: HasValidator](value: &T) -> Array[Str] {
+  let result = validate(value)
+
+  result.errors.map(|failure: Validation.Failure| failure.errorCode + ": " + failure.errorMessage)
+}
+
+/**
+ * Enforces every rule of `value` at a unit boundary, returning a `KitError` on refusal.
+ *
+ * @param value the value to enforce
+ * @returns `Ok(*value)` when valid, or `Err(KitError)` of kind `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn enforce[T: HasValidator](value: &T) -> Result[T, KitError] {
+  let broken = failures(value)
+
+  if broken.isEmpty() { return Ok(*value) }
+
+  Error.fail(Error.InvalidArgument, broken.reduce(|text: Str, line: Str| if text.isEmpty() { line } else { text + "; " + line }, ""))
+}
+
+/**
+ * Validates every element of `values` using its `HasValidator` implementation.
+ *
+ * @param values array of validatable items
+ * @returns array of validation results in matching order
+ */
+
+@since("0.1.0")
+export fn validateAll[T: HasValidator](values: &Array[T]) -> Array[Validation.ValidationResult] {
+  var results: Array[Validation.ValidationResult] = []
+
+  for item in *values { results = results.push(validate(&item)) }
+
+  results
+}
+
+/**
+ * Enforces every element of `values` at a unit boundary, failing with all broken rules.
+ *
+ * @param values array of validatable items
+ * @returns `Ok(*values)` when every item is valid, else `Err(KitError)`
+ */
+
+@since("0.1.0")
+export fn enforceAll[T: HasValidator](values: &Array[T]) -> Result[Array[T], KitError] {
+  var broken: Array[Str] = []
+
+  for item in *values { broken = broken.concat(failures(&item)) }
+
+  if broken.isEmpty() { return Ok(*values) }
+
+  Error.fail(Error.InvalidArgument, broken.reduce(|text: Str, line: Str| if text.isEmpty() { line } else { text + "; " + line }, ""))
+}
+
+/**
+ * Executes an explicit validator for context-dependent schemas and built-in containers.
+ *
+ * @param validator pre-built validator schema
+ * @param value the subject to validate
+ * @returns full validation result
+ */
+
+@since("0.1.0")
+export fn run[T](validator: &Validator.Validator[T], value: T) -> Validation.ValidationResult {
+  Validator.validate(validator, value)
+}

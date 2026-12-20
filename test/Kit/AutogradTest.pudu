@@ -1,0 +1,357 @@
+/** @Test.Autograd.Suite — gradients match hand-derived values and central differences, accumulate across uses, and differentiate again to any order */
+module Kit.AutogradTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Autograd.Check.Gradcheck as Gradcheck
+import Kit.Autograd.Check.Gradcheck {Inputs}
+import Kit.Autograd.Composite.Functions as Functions
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Engine.Control as Control
+import Kit.Autograd.Engine.Forward {Dual}
+import Kit.Autograd.Engine.Forward as Forward
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Autograd.GradFacts — gradients computed by hand for small fixed inputs */
+type GradFacts = { broadcastLeft: Array[Float64], broadcastRight: Array[Float64], shared: Array[Float64], first: Float64, second: Float64, third: Float64, pausedNodes: Int, unreached: Array[Float64], gathered: Array[Float64], refused: Str }
+
+/** @Test.Autograd.CheckFacts — whether each operation family agrees with central differences */
+type CheckFacts = { arithmetic: Bool, pointwise: Bool, product: Bool, batched: Bool, normalized: Bool, activations: Bool, structure: Bool, gather: Bool }
+
+/// A float64 tensor; a malformed fixture becomes a zero scalar so its rule reports.
+fn tensor(values: Array[Float64], shape: Array[Int]) -> Tensor {
+  match Tensors.fromValues(&values, &shape, Dtypes.Float64) {
+    case Ok(made) => made
+    case Err(_) => Create.scalar(0.0, Dtypes.Float64)
+  }
+}
+
+/// The values of a recorded result, empty on failure.
+fn valuesOf(outcome: Result[(Tape, Array[Var]), KitError], index: Int) -> Array[Float64] {
+  match outcome {
+    case Ok((_, found)) => Tensors.values(&found[index].value)
+    case Err(_) => []
+  }
+}
+
+/// `sum(x + b)` with `b` broadcast over rows, differentiated with respect to both.
+fn broadcastGrads() -> Result[(Tape, Array[Var]), KitError] {
+  let (first, x) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]))
+  let (second, b) = Tapes.leaf(&first, tensor([1.0, 1.0, 1.0], [3]))
+  let (third, total) = Arith.add(&second, &x, &b)?
+  let (fourth, summed) = Structure.sum(&third, &total)?
+
+  Engine.grad(&fourth, &summed, &[x, b])
+}
+
+/// `sum(x * x + x)`, where `x` is used three times.
+fn sharedGrads() -> Result[(Tape, Array[Var]), KitError] {
+  let (first, x) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 2.0, 3.0], [3]))
+  let (second, squared) = Arith.multiply(&first, &x, &x)?
+  let (third, total) = Arith.add(&second, &squared, &x)?
+  let (fourth, summed) = Structure.sum(&third, &total)?
+
+  Engine.grad(&fourth, &summed, &[x])
+}
+
+/// The first three derivatives of `x * x * x` at two: 12, 12, and 6.
+fn derivatives() -> Result[Array[Float64], KitError] {
+  let (first, x) = Tapes.leaf(&Tapes.empty(), Create.scalar(2.0, Dtypes.Float64))
+  let (second, squared) = Arith.multiply(&first, &x, &x)?
+  let (third, cubed) = Arith.multiply(&second, &squared, &x)?
+  let (fourth, once) = Engine.grad(&third, &cubed, &[x])?
+  let (fifth, twice) = Engine.grad(&fourth, &once[0], &[x])?
+  let (_sixth, thrice) = Engine.grad(&fifth, &twice[0], &[x])?
+
+  Ok([Tensors.item(&once[0].value)?, Tensors.item(&twice[0].value)?, Tensors.item(&thrice[0].value)?])
+}
+
+/// Nodes recorded by an operation on a paused tape.
+fn pausedNodes() -> Int {
+  let (first, x) = Tapes.leaf(&Tapes.pause(&Tapes.empty()), tensor([1.0, 2.0], [2]))
+
+  match Arith.exp(&first, &x) {
+    case Ok((after, _)) => Tapes.length(&after)
+    case Err(_) => -1
+  }
+}
+
+/// The gradient reaching a leaf the output never used.
+fn unreachedGrads() -> Result[(Tape, Array[Var]), KitError] {
+  let (first, x) = Tapes.leaf(&Tapes.empty(), Create.scalar(3.0, Dtypes.Float64))
+  let (second, unused) = Tapes.leaf(&first, tensor([5.0, 6.0], [2]))
+  let (third, doubled) = Arith.scale(&second, &x, 2.0)?
+
+  Engine.grad(&third, &doubled, &[unused])
+}
+
+/// Embedding rows `[0, 2, 0]` of a three-row table, summed: row zero is used twice.
+fn gatherGrads() -> Result[(Tape, Array[Var]), KitError] {
+  let (first, table) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2]))
+  let (second, rows) = Structure.gather(&first, &table, &[0, 2, 0])?
+  let (third, summed) = Structure.sum(&second, &rows)?
+
+  Engine.grad(&third, &summed, &[table])
+}
+
+/// The code of the error answered for an unseeded backward from a vector.
+fn refusedCode() -> Str {
+  let (first, x) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 2.0], [2]))
+
+  match Engine.backward(&first, &x) {
+    case Ok(_) => ""
+    case Err(problem) => Error.code(&problem)
+  }
+}
+
+/// Hand-derived gradient facts.
+fn gradFacts() -> GradFacts {
+  let found = match derivatives() {
+    case Ok(values) => values
+    case Err(_) => [0.0, 0.0, 0.0]
+  }
+
+  GradFacts {
+    broadcastLeft: valuesOf(broadcastGrads(), 0),
+    broadcastRight: valuesOf(broadcastGrads(), 1),
+    shared: valuesOf(sharedGrads(), 0),
+    first: found[0],
+    second: found[1],
+    third: found[2],
+    pausedNodes: pausedNodes(),
+    unreached: valuesOf(unreachedGrads(), 0),
+    gathered: valuesOf(gatherGrads(), 0),
+    refused: refusedCode()
+  }
+}
+
+/// Rules every hand-derived fact must satisfy.
+fn gradSchema() -> Validator.Validator[GradFacts] {
+  Rules.schema([
+      Rules.check("broadcastLeft", |f: GradFacts| f.broadcastLeft, |v: Array[Float64]| v == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], "BroadcastLeft", "A summed sum passes ones back."),
+      Rules.check("broadcastRight", |f: GradFacts| f.broadcastRight, |v: Array[Float64]| v == [2.0, 2.0, 2.0], "BroadcastRight", "A broadcast operand collects one gradient per row."),
+      Rules.check("shared", |f: GradFacts| f.shared, |v: Array[Float64]| v == [3.0, 5.0, 7.0], "Shared", "Uses of one variable accumulate: 2x + 1."),
+      Rules.check("first", |f: GradFacts| f.first, |v: Float64| v == 12.0, "FirstOrder", "The first derivative of x cubed at two is twelve."),
+      Rules.check("second", |f: GradFacts| f.second, |v: Float64| v == 12.0, "SecondOrder", "The second derivative of x cubed at two is twelve."),
+      Rules.check("third", |f: GradFacts| f.third, |v: Float64| v == 6.0, "ThirdOrder", "The third derivative of x cubed is six."),
+      Rules.check("pausedNodes", |f: GradFacts| f.pausedNodes, |v: Int| v == 0, "Paused", "A paused tape records nothing."),
+      Rules.check("unreached", |f: GradFacts| f.unreached, |v: Array[Float64]| v == [0.0, 0.0], "Unreached", "An unused input gets a zero gradient."),
+      Rules.check("gathered", |f: GradFacts| f.gathered, |v: Array[Float64]| v == [2.0, 2.0, 0.0, 0.0, 1.0, 1.0], "Gather", "Gathered rows add back where they came from."),
+      Rules.check("refused", |f: GradFacts| f.refused, |v: Str| v == "AI0102", "Seed", "A multi-element output needs an explicit seed.")
+    ])
+}
+
+/// `x * y + x / y - exp(x)` over two matrices.
+fn arithmetic(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+  let x = inputs.vars[0]
+  let y = inputs.vars[1]
+  let (first, times) = Arith.multiply(&inputs.tape, &x, &y)?
+  let (second, quotient) = Arith.divide(&first, &x, &y)?
+  let (third, both) = Arith.add(&second, &times, &quotient)?
+  let (fourth, raised) = Arith.exp(&third, &x)?
+  let (fifth, difference) = Arith.subtract(&fourth, &both, &raised)?
+
+  Arith.negate(&fifth, &difference)
+}
+
+/// `tanh(x) * sigmoid(x) + log(x) + relu(x) + x^2.5 - 3x + 1`, away from relu's kink.
+fn pointwise(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+  let x = inputs.vars[0]
+  let (first, bent) = Arith.tanh(&inputs.tape, &x)?
+  let (second, gate) = Arith.sigmoid(&first, &x)?
+  let (third, gated) = Arith.multiply(&second, &bent, &gate)?
+  let (fourth, logged) = Arith.log(&third, &x)?
+  let (fifth, rectified) = Arith.relu(&fourth, &x)?
+  let (sixth, raised) = Arith.power(&fifth, &x, 2.5)?
+  let (seventh, scaled) = Arith.scale(&sixth, &x, -3.0)?
+  let (eighth, lifted) = Arith.shift(&seventh, &scaled, 1.0)?
+  let (ninth, a) = Arith.add(&eighth, &gated, &logged)?
+  let (tenth, b) = Arith.add(&ninth, &a, &rectified)?
+  let (eleventh, c) = Arith.add(&tenth, &b, &raised)?
+
+  Arith.add(&eleventh, &c, &lifted)
+}
+
+/// A plain matrix product.
+fn product(inputs: Inputs) -> Result[(Tape, Var), KitError] { Structure.matmul(&inputs.tape, &inputs.vars[0], &inputs.vars[1]) }
+
+/// `softmax(x) * logSoftmax(x)` along the last axis, squared through a product.
+fn normalized(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+  let x = inputs.vars[0]
+  let (first, soft) = Functions.softmax(&inputs.tape, &x, -1)?
+  let (second, logged) = Functions.logSoftmax(&first, &x, -1)?
+
+  Arith.multiply(&second, &soft, &logged)
+}
+
+/// `gelu(x) + silu(x)`.
+fn activations(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+  let x = inputs.vars[0]
+  let (first, a) = Functions.gelu(&inputs.tape, &x)?
+  let (second, b) = Functions.silu(&first, &x)?
+
+  Arith.add(&second, &a, &b)
+}
+
+/// A permutation, a reshape, a row mean, and a broadcast weight.
+fn structure(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+  let x = inputs.vars[0]
+  let (first, swapped) = Structure.permute(&inputs.tape, &x, &[1, 0])?
+  let (second, flat) = Structure.reshape(&first, &swapped, &[2, 3])?
+  let (third, averaged) = Structure.meanAlong(&second, &flat, 1, true)?
+  let (fourth, weighted) = Arith.multiply(&third, &flat, &averaged)?
+
+  Arith.multiply(&fourth, &weighted, &weighted)
+}
+
+/// Rows `[1, 0, 1]` of a table, squared.
+fn gathered(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+  let (first, rows) = Structure.gather(&inputs.tape, &inputs.vars[0], &[1, 0, 1])?
+
+  Arith.multiply(&first, &rows, &rows)
+}
+
+/// Whether `subject` agrees with central differences at `points`.
+fn agrees(subject: Gradcheck.Subject, points: Array[Tensor]) -> Bool {
+  match Gradcheck.check(subject, &points, Gradcheck.STEP, Gradcheck.TOLERANCE) {
+    case Ok(verdict) => {
+      if !verdict.passed { return false }
+
+      verdict.probes > 0
+    }
+    case Err(_) => false
+  }
+}
+
+/// Gradient checks over every operation family.
+fn checkFacts() -> CheckFacts {
+  let x = tensor([0.5, 1.25, 2.0, 0.75, 1.5, 0.9], [2, 3])
+  let y = tensor([1.5, 0.8, 1.1, 2.2, 0.6, 1.9], [2, 3])
+
+  CheckFacts {
+    arithmetic: agrees(arithmetic, [x, y]),
+    pointwise: agrees(pointwise, [x]),
+    product: agrees(product, [x, tensor([0.3, -1.2, 0.7, 2.0, -0.4, 1.1, 0.9, 0.2, -0.6, 1.3, 0.5, -0.8], [3, 4])]),
+    batched: agrees(product, [tensor([0.2, -0.3, 1.1, 0.4, 0.7, -1.5, 0.9, 0.1, -0.2, 0.6, 1.4, -0.7], [2, 2, 3]), tensor([0.5, -0.1, 0.8, 1.2, -0.9, 0.3], [3, 2])]),
+    normalized: agrees(normalized, [y]),
+    activations: agrees(activations, [tensor([-1.5, -0.4, 0.3, 0.9, 1.7, 2.4], [2, 3])]),
+    structure: agrees(structure, [tensor([0.4, -1.1, 0.8, 1.6, -0.3, 0.2], [3, 2])]),
+    gather: agrees(gathered, [tensor([0.7, -0.2, 1.3, 0.5], [2, 2])])
+  }
+}
+
+/// Rules every gradient check must satisfy.
+fn checkSchema() -> Validator.Validator[CheckFacts] {
+  Rules.schema([
+      Rules.check("arithmetic", |f: CheckFacts| f.arithmetic, Rules.isTrue, "Arithmetic", "Sums, products, quotients, and exponentials match central differences."),
+      Rules.check("pointwise", |f: CheckFacts| f.pointwise, Rules.isTrue, "Pointwise", "Activations, logarithms, and powers match central differences."),
+      Rules.check("product", |f: CheckFacts| f.product, Rules.isTrue, "Product", "The matrix product matches central differences."),
+      Rules.check("batched", |f: CheckFacts| f.batched, Rules.isTrue, "Batched", "A batch against a shared matrix sums the shared gradient."),
+      Rules.check("normalized", |f: CheckFacts| f.normalized, Rules.isTrue, "Normalized", "Softmax and log-softmax match central differences."),
+      Rules.check("activations", |f: CheckFacts| f.activations, Rules.isTrue, "Activations", "GELU and SiLU match central differences."),
+      Rules.check("structure", |f: CheckFacts| f.structure, Rules.isTrue, "Structure", "Permutes, reshapes, means, and broadcasts match central differences."),
+      Rules.check("gather", |f: CheckFacts| f.gather, Rules.isTrue, "Gather", "Row gathers with repeats match central differences.")
+    ])
+}
+
+type ForwardControlFacts = { jvpVal: Float64, jvpMatmul: Float64, noGradLen: Int, noGradRestored: Bool, hookVal: Float64, checkpointVal: Float64, customVal: Float64 }
+
+fn runForwardControl() -> Result[ForwardControlFacts, KitError] {
+  let x = tensor([2.0, 3.0], [2])
+  let v = tensor([1.0, -1.0], [2])
+  let jvpOut = Forward.jvp(|d: Dual| {
+      let sq = Forward.mul(&d, &d)?
+      let ex = Forward.exp(&d)?
+      let both = Forward.add(&sq, &ex)?
+      Forward.sum(&both)
+    }, x, v)?
+  let jvpVal = Tensors.item(&jvpOut.tangent)?
+  let dualA = Forward.dual(tensor([1.0, 2.0, 3.0, 4.0], [2, 2]), tensor([1.0, 0.0, 0.0, 1.0], [2, 2]))?
+  let dualB = Forward.constant(tensor([2.0, 0.0, 0.0, 2.0], [2, 2]))?
+  let prod = Forward.matmul(&dualA, &dualB)?
+  let prodSum = Forward.sum(&prod)?
+  let jvpMatmul = Tensors.item(&prodSum.tangent)?
+  let baseTape = Tapes.empty()
+  let (t1, leafX) = Tapes.leaf(&baseTape, tensor([3.0], [1]))
+  let (afterNoGrad, _) = Control.noGrad(&t1, |t: Tape| Arith.multiply(&t, &leafX, &leafX))?
+  let (t2, sq) = Arith.multiply(&t1, &leafX, &leafX)?
+  let (_, grads) = Engine.backward(&t2, &sq)?
+  let hooks = Control.registerHook(&Control.emptyHooks(), &leafX, |g: Var| {
+      let (_, scaled) = Arith.scale(&t2, &g, 2.0)?
+      Ok(scaled)
+    })
+  let hooked = Control.applyHooks(&grads, &hooks)?
+  let Some(hookGx) = Engine.gradOf(&hooked, &leafX) else { return Error.fail(Error.InvalidArgument, "missing hooked grad") }
+  let hookVal = Tensors.item(&hookGx.value)?
+  let (t3, ckOut) = Control.checkpoint(&t1, &leafX, |pair: (Tape, Var)| Arith.multiply(&pair[0], &pair[1], &pair[1]))?
+  let (_, ckGrads) = Engine.backward(&t3, &ckOut)?
+  let Some(ckGx) = Engine.gradOf(&ckGrads, &leafX) else { return Error.fail(Error.InvalidArgument, "missing checkpoint grad") }
+  let checkpointVal = Tensors.item(&ckGx.value)?
+  let (_, customOut) = Control.customBackward(&t1, &leafX, |pair: (Tape, Var)| Arith.scale(&pair[0], &pair[1], 5.0))?
+  let customVal = Tensors.item(&customOut.value)?
+
+  Ok(ForwardControlFacts {
+      jvpVal: jvpVal,
+      jvpMatmul: jvpMatmul,
+      noGradLen: Tapes.length(&afterNoGrad),
+      noGradRestored: afterNoGrad.recording,
+      hookVal: hookVal,
+      checkpointVal: checkpointVal,
+      customVal: customVal
+    })
+}
+
+fn forwardControlFacts() -> ForwardControlFacts {
+  Result.unwrapOr(runForwardControl(), ForwardControlFacts{jvpVal: -1.0, jvpMatmul: -1.0, noGradLen: -1, noGradRestored: false, hookVal: -1.0, checkpointVal: -1.0, customVal: -1.0})
+}
+
+fn forwardControlSchema() -> Validator.Validator[ForwardControlFacts] {
+  let expectedJvp = (4.0 + F.exp(2.0)) * 1.0 + (6.0 + F.exp(3.0)) * -1.0
+
+  Rules.schema([
+      Rules.check("jvp", |f: ForwardControlFacts| f.jvpVal, |v: Float64| F.abs(v - expectedJvp) < 1e-12, "Jvp", "Forward-mode JVP matches analytical directional derivative."),
+      Rules.check("jvpMatmul", |f: ForwardControlFacts| f.jvpMatmul, |v: Float64| F.abs(v - 4.0) < 1e-12, "JvpMatmul", "Dual matmul propagates tangent through matrix product."),
+      Rules.check("noGradLen", |f: ForwardControlFacts| f.noGradLen, |v: Int| v == 0, "NoGradLen", "noGrad records zero tape nodes."),
+      Rules.check("noGradRestored", |f: ForwardControlFacts| f.noGradRestored, Rules.isTrue, "NoGradRestored", "noGrad restores prior recording state."),
+      Rules.check("hook", |f: ForwardControlFacts| f.hookVal, |v: Float64| F.abs(v - 12.0) < 1e-12, "Hook", "Registered hook scales gradient by 2."),
+      Rules.check("checkpoint", |f: ForwardControlFacts| f.checkpointVal, |v: Float64| F.abs(v - 6.0) < 1e-12, "Checkpoint", "Checkpointed block preserves exact gradient."),
+      Rules.check("custom", |f: ForwardControlFacts| f.customVal, |v: Float64| F.abs(v - 15.0) < 1e-12, "CustomVjp", "Custom VJP computes custom backward output.")
+    ])
+}
+
+/// Runs the autograd suite.
+fn main() -> Int {
+  let checks = Test.suite("Autograd", &[
+      Test.that("gradients match hand-derived values", Rules.holds(&gradSchema(), gradFacts())),
+      Test.that("gradients match central differences", Rules.holds(&checkSchema(), checkFacts())),
+      Test.that("forward-mode JVP, hooks, no-grad, and checkpointing hold", Rules.holds(&forwardControlSchema(), forwardControlFacts()))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  for problem in Rules.failures(&gradSchema(), gradFacts()) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+
+  for problem in Rules.failures(&checkSchema(), checkFacts()) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+
+  Test.report(&ran)
+}

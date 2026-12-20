@@ -1,0 +1,261 @@
+/** @Kit.Inference.Engine.Generator — prefill/decode loop, streaming, beam search, and speculative decoding */
+@since("0.1.0")
+module Kit.Inference.Engine.Generator
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Arch.Language.Transformer {LayerCache}
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Gate}
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Sampling.Sampler as Sampler
+import Kit.Inference.Schemas.Generation as GenSchemas
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Nn.State.Store {Store}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Inference.Engine.Generator.GenerationMetrics — token counts and cache/speculative stats */
+@since("0.1.0")
+export type GenerationMetrics = { promptTokens: Int, generatedTokens: Int, speculativeAccepted: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Engine.Generator.GenerationResult — generated token IDs, metrics, and cancellation status */
+@since("0.1.0")
+export type GenerationResult = { tokens: Array[Int], metrics: GenerationMetrics, cancelled: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Engine.Generator.TokenCallback — streaming callback returning `false` to cancel generation */
+@since("0.1.0")
+export type TokenCallback = Gate[Int]
+
+type Beam = { tokens: Array[Int], score: Float64, caches: Array[LayerCache] }
+
+/**
+ * Generates tokens autoregressively using prefill + incremental KV-cache decoding, with optional
+ * structured-output `allowedTokens` constraints and a streaming `onToken` cancellation callback.
+ *
+ * @param modelCfg model configuration
+ * @param weights model parameter store
+ * @param promptIds input prompt token IDs
+ * @param genCfg generation hyperparameters
+ * @param allowedTokens optional token whitelist (empty = unconstrained)
+ * @param onToken streaming callback invoked for each generated token; return `false` to cancel
+ * @returns `GenerationResult`
+ */
+
+@since("0.1.0")
+export fn generate(
+  modelCfg: &ModelConfig,
+  weights: &Store,
+  promptIds: &Array[Int],
+  genCfg: GenerationConfig,
+  allowedTokens: &Array[Int],
+  onToken: TokenCallback
+) -> Result[GenerationResult, KitError] {
+  let cfg = GenSchemas.enforceConfig(genCfg)?
+
+  if promptIds.isEmpty() { return Error.fail(Error.InvalidArgument, "generate requires a non-empty prompt") }
+
+  let prefill = Transformer.forward(modelCfg, weights, promptIds, &[])?
+  var caches = prefill.caches
+  var lastLogits = lastRowLogits(&prefill.logits)
+  var stream = Streams.seeded(cfg.seed)
+  var history = *promptIds
+  var generated: Array[Int] = []
+  var cancelled = false
+
+  for _ in 0..cfg.maxNewTokens {
+    let (nextStream, nextTok) = Sampler.sampleNext(&lastLogits, &history, allowedTokens, &cfg, &stream)?
+
+    stream = nextStream
+    generated = generated.push(nextTok)
+    history = history.push(nextTok)
+
+    if !onToken(nextTok) {
+      cancelled = true
+      break
+    }
+    if cfg.eosTokenId >= 0 && nextTok == cfg.eosTokenId { break }
+
+    let step = Transformer.forward(modelCfg, weights, &[nextTok], &caches)?
+
+    caches = step.caches
+    lastLogits = lastRowLogits(&step.logits)
+  }
+
+  let metrics = GenerationMetrics{promptTokens: promptIds.length(), generatedTokens: generated.length(), speculativeAccepted: 0}
+
+  Ok(GenerationResult{tokens: generated, metrics: metrics, cancelled: cancelled})
+}
+
+/**
+ * Runs beam search of width `genCfg.beamWidth` over `maxNewTokens` steps, returning the top-scoring sequence.
+ *
+ * @param modelCfg model configuration
+ * @param weights model parameter store
+ * @param promptIds prompt token IDs
+ * @param genCfg generation config (`beamWidth`, `maxNewTokens`)
+ * @returns highest log-probability generated token sequence
+ */
+
+@since("0.1.0")
+export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig) -> Result[Array[Int], KitError] {
+  let cfg = GenSchemas.enforceConfig(genCfg)?
+
+  if promptIds.isEmpty() { return Error.fail(Error.InvalidArgument, "beamSearch requires a non-empty prompt") }
+
+  let prefill = Transformer.forward(modelCfg, weights, promptIds, &[])?
+  let firstLogProbs = Sampler.logProbs(&lastRowLogits(&prefill.logits))
+  var beams = expandTop(&Beam{tokens: [], score: 0.0, caches: prefill.caches}, &firstLogProbs, cfg.beamWidth)
+
+  for _ in 1..cfg.maxNewTokens {
+    var candidates: Array[Beam] = []
+
+    for beam in beams {
+      let lastTok = beam.tokens[beam.tokens.length() - 1]
+      let step = Transformer.forward(modelCfg, weights, &[lastTok], &beam.caches)?
+      let lp = Sampler.logProbs(&lastRowLogits(&step.logits))
+      let expanded = expandTop(&Beam{..beam, caches: step.caches}, &lp, cfg.beamWidth)
+
+      candidates = candidates.concat(expanded)
+    }
+
+    beams = keepTopBeams(&candidates, cfg.beamWidth)
+  }
+
+  Ok(beams[0].tokens)
+}
+
+/**
+ * Runs greedy speculative decoding: draft proposes `draftSteps` tokens, target verifies them in one
+ * batched forward pass, accepting the longest matching prefix plus the target's correction token.
+ *
+ * @param targetCfg target model config
+ * @param targetWeights target model weights
+ * @param draftCfg draft model config
+ * @param draftWeights draft model weights
+ * @param promptIds input prompt IDs
+ * @param maxNewTokens maximum tokens to emit
+ * @param draftSteps number of draft tokens proposed per verification round
+ * @returns `GenerationResult` with exact target-greedy parity and accepted draft count
+ */
+
+@since("0.1.0")
+export fn speculativeDecode(
+  targetCfg: &ModelConfig,
+  targetWeights: &Store,
+  draftCfg: &ModelConfig,
+  draftWeights: &Store,
+  promptIds: &Array[Int],
+  maxNewTokens: Int,
+  draftSteps: Int
+) -> Result[GenerationResult, KitError] {
+  if promptIds.isEmpty() || maxNewTokens <= 0 || draftSteps <= 0 {
+    return Error.fail(Error.InvalidArgument, "speculativeDecode requires non-empty prompt and positive limits")
+  }
+
+  var fullSeq = *promptIds
+  var generated: Array[Int] = []
+  var accepted = 0
+
+  while generated.length() < maxNewTokens {
+    let remaining = maxNewTokens - generated.length()
+    let k = if draftSteps < remaining { draftSteps } else { remaining }
+    var draftSeq = fullSeq
+    var proposed: Array[Int] = []
+
+    for _ in 0..k {
+      let dOut = Transformer.forward(draftCfg, draftWeights, &draftSeq, &[])?
+      let dTok = argmax(&lastRowLogits(&dOut.logits))
+
+      proposed = proposed.push(dTok)
+      draftSeq = draftSeq.push(dTok)
+    }
+
+    let tOut = Transformer.forward(targetCfg, targetWeights, &draftSeq, &[])?
+    let vocab = tOut.logits.shape[1]
+    let allLogits = Tensors.values(&tOut.logits)
+    let basePos = fullSeq.length() - 1
+    var allMatched = true
+
+    for i in 0..k {
+      let rowStart = (basePos + i) * vocab
+      let row = allLogits.slice(rowStart, rowStart + vocab)
+      let targetTok = argmax(&row)
+
+      if targetTok == proposed[i] {
+        generated = generated.push(targetTok)
+        fullSeq = fullSeq.push(targetTok)
+        accepted = accepted + 1
+      } else {
+        generated = generated.push(targetTok)
+        fullSeq = fullSeq.push(targetTok)
+        allMatched = false
+        break
+      }
+    }
+
+    if allMatched && generated.length() < maxNewTokens {
+      let bonusStart = (basePos + k) * vocab
+      let bonusRow = allLogits.slice(bonusStart, bonusStart + vocab)
+      let bonusTok = argmax(&bonusRow)
+
+      generated = generated.push(bonusTok)
+      fullSeq = fullSeq.push(bonusTok)
+    }
+  }
+
+  let metrics = GenerationMetrics{promptTokens: promptIds.length(), generatedTokens: generated.length(), speculativeAccepted: accepted}
+
+  Ok(GenerationResult{tokens: generated, metrics: metrics, cancelled: false})
+}
+
+fn lastRowLogits(logits: &Tensors.Tensor) -> Array[Float64] {
+  let rows = logits.shape[0]
+  let vocab = logits.shape[1]
+  let vals = Tensors.values(logits)
+
+  vals.slice((rows - 1) * vocab, rows * vocab)
+}
+
+fn argmax(row: &Array[Float64]) -> Int {
+  var best = 0
+
+  for i in 1..row.length() {
+    if row[i] > row[best] { best = i }
+  }
+
+  best
+}
+
+fn expandTop(beam: &Beam, lp: &Array[Float64], width: Int) -> Array[Beam] {
+  var out: Array[Beam] = []
+
+  for tok in 0..lp.length() {
+    out = out.push(Beam{tokens: beam.tokens.push(tok), score: beam.score + lp[tok], caches: beam.caches})
+  }
+
+  keepTopBeams(&out, width)
+}
+
+fn keepTopBeams(beams: &Array[Beam], width: Int) -> Array[Beam] {
+  var arr = *beams
+
+  for i in 1..arr.length() {
+    let key = arr[i]
+    var j = i - 1
+
+    while j >= 0 && arr[j].score < key.score {
+      arr[j + 1] = arr[j]
+      j = j - 1
+    }
+
+    arr[j + 1] = key
+  }
+
+  let take = if width < arr.length() { width } else { arr.length() }
+
+  arr.slice(0, take)
+}

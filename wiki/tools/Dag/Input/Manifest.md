@@ -24,7 +24,7 @@ Reads the architecture manifest `units.toml` into layers and unit specifications
 ```pudu
 export type Manifest = { layers: Array[Layer], units: Array[Spec] }
 
-export const ROOT: Str = "Ai"
+export const ROOT: Str = "Kit"
 
 export fn parse(source: Str) -> Result[Manifest, Str]
 export fn unitSchema(ranks: Set[Int]) -> Validator.Validator[Spec]
@@ -37,15 +37,15 @@ export fn validate(manifest: &Manifest) -> Array[Model.Finding]
 
 - Unit status is one of `active` or `planned`.
 - Unit name is lowercase letters and digits joined by single hyphens, with no leading, trailing, or doubled hyphen.
-- Module prefix is the package root `Ai` or a module beneath it.
+- Module prefix is the package root `Kit` or a module beneath it.
 - Layer is one of the ranks the manifest declares.
 - Summary is non-empty.
 - Unit names are unique; a repeated name is an invalid-manifest finding on the second entry.
-- The validation of each entry runs through the package's own fluent validation rules (`Ai.Core.Validation.Rules`), so the gate and the package share one rule vocabulary.
+- The validation of each entry runs through the package's own fluent validation rules (`Kit.Core.Validation.Rules`), so the gate and the package share one rule vocabulary.
 
 ### Linkage
 
-- **Requires:** `Std.Toml.Read`, `Std.Toml` (standard library), [[tools/Dag/Domain/Model]] (`@root/wiki/tools/Dag/Domain/Model.md`); `Ai.Core.Validation.Predicates` and `Ai.Core.Validation.Rules` (`@root/src/Ai/Core/Validation/Rules.pudu`); external root `PuduLangValidator` for the `Validator` type.
+- **Requires:** `Std.Toml.Read`, `Std.Toml` (standard library), [[tools/Dag/Domain/Model]] (`@root/wiki/tools/Dag/Domain/Model.md`); `Kit.Core.Validation.Predicates` and `Kit.Core.Validation.Rules` (`@root/src/Kit/Core/Validation/Rules.pudu`); external root `PuduLangValidator` for the `Validator` type.
 - **Consumed by:** [[tools/Dag]] (`@root/wiki/tools/Dag.md`), [[tools/Dag/Checks/Analysis]] (`@root/wiki/tools/Dag/Checks/Analysis.md`), [[tools/Dag/Output/Report]] (`@root/wiki/tools/Dag/Output/Report.md`), [[tools/DagTest]] (`@root/wiki/tools/DagTest.md`).
 
 ## Algorithm

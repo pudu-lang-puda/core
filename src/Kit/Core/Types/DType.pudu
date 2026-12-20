@@ -1,0 +1,161 @@
+/** @Kit.Core.Types.DType — element types, their widths, families, and interchange names */
+@since("0.1.0")
+module Kit.Core.Types.DType
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Core.Types.DType.DType — the closed set of tensor element types */
+@since("0.1.0")
+export type DType =
+  | Bool
+  | Int8
+  | Int16
+  | Int32
+  | Int64
+  | UInt8
+  | UInt16
+  | UInt32
+  | UInt64
+  | Float16
+  | BFloat16
+  | Float32
+  | Float64
+  | Complex64
+  | Complex128
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Core.Types.DType.Family — how a dtype's bits are read */
+@since("0.1.0")
+export type Family =
+  | Logical
+  | Signed
+  | Unsigned
+  | Floating
+  | Complex
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Core.Types.DType.Info — the facts every consumer of a dtype needs
+ *
+ * @field name        canonical lowercase name, such as `float32`
+ * @field bytes       storage width of one element
+ * @field family      how the bits are interpreted
+ * @field interchange the name used by safetensors headers, such as `F32`
+ */
+
+@since("0.1.0")
+export type Info = { name: Str, bytes: Int, family: Family, interchange: Str } derives Show, Ord, Encode, Decode
+
+/// Every dtype's facts.
+const INFOS: Map[DType, Info] = mapOf([
+    (Bool, Info{name: "bool", bytes: 1, family: Logical, interchange: "BOOL"}),
+    (Int8, Info{name: "int8", bytes: 1, family: Signed, interchange: "I8"}),
+    (Int16, Info{name: "int16", bytes: 2, family: Signed, interchange: "I16"}),
+    (Int32, Info{name: "int32", bytes: 4, family: Signed, interchange: "I32"}),
+    (Int64, Info{name: "int64", bytes: 8, family: Signed, interchange: "I64"}),
+    (UInt8, Info{name: "uint8", bytes: 1, family: Unsigned, interchange: "U8"}),
+    (UInt16, Info{name: "uint16", bytes: 2, family: Unsigned, interchange: "U16"}),
+    (UInt32, Info{name: "uint32", bytes: 4, family: Unsigned, interchange: "U32"}),
+    (UInt64, Info{name: "uint64", bytes: 8, family: Unsigned, interchange: "U64"}),
+    (Float16, Info{name: "float16", bytes: 2, family: Floating, interchange: "F16"}),
+    (BFloat16, Info{name: "bfloat16", bytes: 2, family: Floating, interchange: "BF16"}),
+    (Float32, Info{name: "float32", bytes: 4, family: Floating, interchange: "F32"}),
+    (Float64, Info{name: "float64", bytes: 8, family: Floating, interchange: "F64"}),
+    (Complex64, Info{name: "complex64", bytes: 8, family: Complex, interchange: "C64"}),
+    (Complex128, Info{name: "complex128", bytes: 16, family: Complex, interchange: "C128"})
+  ])
+
+/// Every dtype, in declaration order.
+@since("0.1.0")
+export const ALL: Array[DType] = [Bool, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, BFloat16, Float32, Float64, Complex64, Complex128]
+
+/// Facts of a dtype missing from the table; unreachable while the table is complete.
+const UNKNOWN: Info = Info{name: "unknown", bytes: 0, family: Logical, interchange: "?"}
+
+/// The facts of `dtype`.
+@since("0.1.0")
+export fn info(dtype: DType) -> Info {
+  match INFOS.get(dtype) {
+    case Some(found) => found
+    case None => UNKNOWN
+  }
+}
+
+/// Canonical name, such as `float32`.
+@since("0.1.0")
+export fn name(dtype: DType) -> Str { info(dtype).name }
+
+/// Storage width of one element in bytes.
+@since("0.1.0")
+export fn bytes(dtype: DType) -> Int { info(dtype).bytes }
+
+/// Whether `dtype` holds real floating-point values.
+@since("0.1.0")
+export fn isFloating(dtype: DType) -> Bool { info(dtype).family == Floating }
+
+/// Whether `dtype` holds whole numbers, signed or unsigned.
+@since("0.1.0")
+export fn isInteger(dtype: DType) -> Bool {
+  let family = info(dtype).family
+
+  family == Signed || family == Unsigned
+}
+
+/// The dtype whose safetensors name is `text`, such as `F32`.
+@since("0.1.0")
+export fn fromInterchange(text: Str) -> Option[DType] {
+  for candidate in ALL {
+    if info(candidate).interchange == text { return Some(candidate) }
+  }
+
+  None
+}
+
+/// The dtype named `text`, such as `float32`.
+@since("0.1.0")
+export fn fromName(text: Str) -> Option[DType] {
+  for candidate in ALL {
+    if info(candidate).name == text { return Some(candidate) }
+  }
+
+  None
+}
+
+/// The dtype two operands promote to: the wider float, else the wider integer, else bool.
+@since("0.1.0")
+export fn promote(left: DType, right: DType) -> DType {
+  if left == right { return left }
+
+  let leftRank = rank(left)
+  let rightRank = rank(right)
+
+  if leftRank >= rightRank { left } else { right }
+}
+
+/// Promotion order: logical below integers below floats below complex, wider above narrower.
+const RANKS: Map[DType, Int] = mapOf([
+    (Bool, 0),
+    (UInt8, 10),
+    (Int8, 11),
+    (UInt16, 12),
+    (Int16, 13),
+    (UInt32, 14),
+    (Int32, 15),
+    (UInt64, 16),
+    (Int64, 17),
+    (BFloat16, 20),
+    (Float16, 21),
+    (Float32, 22),
+    (Float64, 23),
+    (Complex64, 30),
+    (Complex128, 31)
+  ])
+
+/// Position of `dtype` in the promotion order.
+fn rank(dtype: DType) -> Int {
+  match RANKS.get(dtype) {
+    case Some(found) => found
+    case None => 0
+  }
+}

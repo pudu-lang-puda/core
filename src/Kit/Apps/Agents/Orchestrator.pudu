@@ -1,0 +1,198 @@
+/** @Kit.Apps.Agents.Orchestrator — short/long-term agent memory, durable stateful workflows with HITL, and multi-agent routing */
+@since("0.1.0")
+module Kit.Apps.Agents.Orchestrator
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Apps.Retrieval.VectorStore {Document, SearchHit, VectorIndex}
+import Kit.Apps.Retrieval.VectorStore as VectorStore
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryBiMapper}
+
+/** @Kit.Apps.Agents.Orchestrator.StepExecutor — fallible step callback taking `(ownerAgent, instruction)` */
+@since("0.1.0")
+export type StepExecutor = TryBiMapper[Str, Str, Str, KitError]
+
+/** @Kit.Apps.Agents.Orchestrator.MemoryItem — one episodic short-term memory turn */
+@since("0.1.0")
+export type MemoryItem = { role: Str, content: Str, turn: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Agents.Orchestrator.AgentMemory — bounded working memory paired with semantic long-term VectorIndex */
+@since("0.1.0")
+export type AgentMemory = {
+  shortTermLimit: Int,
+  shortTerm: Array[MemoryItem],
+  longTerm: VectorIndex
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Agents.Orchestrator.WorkflowStatus — lifecycle state of a durable agent workflow */
+@since("0.1.0")
+export type WorkflowStatus =
+  | Pending
+  | Running
+  | AwaitingApproval
+  | Completed
+  | Failed
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Agents.Orchestrator.PlanStep — one decomposed sub-task in a structured reasoning plan */
+@since("0.1.0")
+export type PlanStep = {
+  id: Str,
+  ownerAgent: Str,
+  instruction: Str,
+  requiresApproval: Bool,
+  done: Bool,
+  result: Str
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Agents.Orchestrator.AgentMessage — typed envelope exchanged between specialist agents */
+@since("0.1.0")
+export type AgentMessage = { fromAgent: Str, toAgent: Str, stepId: Str, payload: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Agents.Orchestrator.WorkflowState — serializable durable state of a multi-agent workflow */
+@since("0.1.0")
+export type WorkflowState = {
+  workflowId: Str,
+  status: WorkflowStatus,
+  cursor: Int,
+  steps: Array[PlanStep],
+  inbox: Array[AgentMessage],
+  trace: Array[Str]
+} derives Show, Ord, Encode, Decode
+
+/**
+ * Creates a new `AgentMemory` with bounded short-term window `shortTermLimit` and semantic long-term index of width `embedDim`.
+ *
+ * @param shortTermLimit positive maximum working-memory turns retained
+ * @param embedDim positive embedding dimension for long-term retrieval
+ * @returns initialized `AgentMemory`
+ */
+
+@since("0.1.0")
+export fn createMemory(shortTermLimit: Int, embedDim: Int) -> Result[AgentMemory, KitError] {
+  if shortTermLimit < 1 { return Error.fail(Error.InvalidArgument, "shortTermLimit must be positive") }
+
+  let idx = VectorStore.empty(embedDim)?
+
+  Ok(AgentMemory{shortTermLimit: shortTermLimit, shortTerm: [], longTerm: idx})
+}
+
+/**
+ * Records a new memory item into short-term working memory (evicting oldest turns beyond `shortTermLimit`)
+ * and indexes its semantic embedding into long-term `VectorIndex`.
+ *
+ * @param mem current agent memory
+ * @param role speaker role (e.g. `"user"`, `"assistant"`, `"tool"`)
+ * @param content text payload
+ * @param embedding dense embedding vector matching `longTerm.dim`
+ * @returns updated `AgentMemory`
+ */
+
+@since("0.1.0")
+export fn remember(mem: &AgentMemory, role: Str, content: Str, embedding: Array[Float64]) -> Result[AgentMemory, KitError] {
+  let turn = mem.longTerm.docs.length() + 1
+  var nextShort = mem.shortTerm.push(MemoryItem{role: role, content: content, turn: turn})
+
+  if nextShort.length() > mem.shortTermLimit {
+    nextShort = nextShort.slice(nextShort.length() - mem.shortTermLimit, nextShort.length())
+  }
+
+  let doc = Document{id: "mem_" + turn.toText(), text: role + ": " + content, embedding: embedding}
+  let nextLong = VectorStore.add(&mem.longTerm, doc)?
+
+  Ok(AgentMemory{..*mem, shortTerm: nextShort, longTerm: nextLong})
+}
+
+/**
+ * Recalls the top-`k` semantically closest long-term memories for `queryEmbedding`.
+ *
+ * @param mem agent memory
+ * @param queryEmbedding dense query vector
+ * @param topK maximum hits to retrieve
+ * @returns ranked `SearchHit` array
+ */
+
+@since("0.1.0")
+export fn recall(mem: &AgentMemory, queryEmbedding: &Array[Float64], topK: Int) -> Result[Array[SearchHit], KitError] {
+  VectorStore.search(&mem.longTerm, queryEmbedding, topK, VectorStore.Cosine)
+}
+
+/**
+ * Creates a durable `WorkflowState` from a decomposed sequence of `PlanStep` items.
+ *
+ * @param workflowId unique workflow identifier
+ * @param steps ordered plan steps
+ * @returns initialized `WorkflowState`
+ */
+
+@since("0.1.0")
+export fn createWorkflow(workflowId: Str, steps: Array[PlanStep]) -> Result[WorkflowState, KitError] {
+  if workflowId.isEmpty() || steps.isEmpty() {
+    return Error.fail(Error.InvalidArgument, "createWorkflow requires non-empty workflowId and at least one PlanStep")
+  }
+
+  Ok(WorkflowState{workflowId: workflowId, status: Pending, cursor: 0, steps: steps, inbox: [], trace: []})
+}
+
+/**
+ * Advances `workflow` by one durable step using `executor(ownerAgent, instruction) -> Result[Str, KitError]`.
+ *
+ * If the current step has `requiresApproval == true` and `approved == false`, transitions the workflow
+ * cleanly to `AwaitingApproval` without executing side effects so a human-in-the-loop can inspect and resume.
+ *
+ * @param workflow current workflow state
+ * @param approved whether human approval has been granted for the current step
+ * @param executor pure step execution callback
+ * @returns updated `WorkflowState`
+ */
+
+@since("0.1.0")
+export fn stepWorkflow(
+  workflow: &WorkflowState,
+  approved: Bool,
+  executor: StepExecutor
+) -> WorkflowState {
+  if workflow.status == Completed || workflow.status == Failed || workflow.cursor >= workflow.steps.length() {
+    return WorkflowState{..*workflow, status: Completed}
+  }
+
+  let curStep = workflow.steps[workflow.cursor]
+
+  if curStep.requiresApproval && !approved {
+    return WorkflowState {
+      ..*workflow,
+      status: AwaitingApproval,
+      trace: workflow.trace.push("pause:" + curStep.id + ":awaiting_approval")
+    }
+  }
+
+  match executor(curStep.ownerAgent, curStep.instruction) {
+    case Ok(output) => {
+      var nextSteps = workflow.steps
+
+      nextSteps[workflow.cursor] = PlanStep{..curStep, done: true, result: output}
+
+      let nextCursor = workflow.cursor + 1
+      let nextStatus = if nextCursor >= nextSteps.length() { Completed } else { Running }
+      let nextOwner = if nextCursor < nextSteps.length() { nextSteps[nextCursor].ownerAgent } else { "coordinator" }
+      let msg = AgentMessage{fromAgent: curStep.ownerAgent, toAgent: nextOwner, stepId: curStep.id, payload: output}
+
+      WorkflowState {
+        ..*workflow,
+        status: nextStatus,
+        cursor: nextCursor,
+        steps: nextSteps,
+        inbox: workflow.inbox.push(msg),
+        trace: workflow.trace.push("done:" + curStep.id + ":" + curStep.ownerAgent)
+      }
+    }
+    case Err(err) => WorkflowState {
+      ..*workflow,
+      status: Failed,
+      trace: workflow.trace.push("fail:" + curStep.id + ":" + err.message)
+    }
+  }
+}

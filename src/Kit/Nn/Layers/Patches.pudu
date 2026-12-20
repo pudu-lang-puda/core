@@ -1,0 +1,161 @@
+/** @Kit.Nn.Layers.Patches — output extents and index geometry for windows over spatial tensors
+ *
+ * A window indexes every spatial patch in `[N, C, *spatial]` row-major order and carries a
+ * mask of which kernel positions lie inside the input. Padded positions map to index zero
+ * with mask zero, so gathering is always in bounds and gradient through padding is zero.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Patches
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+
+/** @Kit.Nn.Layers.Patches.Window — flat input indices and validity mask for every patch position
+ *
+ * @field indices     flattened row-major input indices ordered `(n, c, position, kernelPosition)`
+ * @field mask        one for a valid kernel position and zero for padding, ordered `(position, kernelPosition)`
+ * @field channels    channel extent of the input
+ * @field positions   number of output spatial positions
+ * @field span        number of kernel positions
+ * @field spatial     output spatial extents
+ * @field inputCount  flat element count of the input tensor
+ */
+
+@since("0.1.0")
+export type Window = {
+  indices: Array[Int],
+  mask: Array[Float64],
+  channels: Int,
+  positions: Int,
+  span: Int,
+  spatial: Array[Int],
+  inputCount: Int
+}
+
+/// The output extent of one spatial axis under a sliding window.
+@since("0.1.0")
+export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Result[Int, KitError] {
+  if kernel < 1 || stride < 1 || padding < 0 || dilation < 0 || input < 0 {
+    return Error.fail(Error.InvalidArgument, "window parameters must be valid: input " + input.toText() + ", kernel " + kernel.toText() + ", stride " + stride.toText() + ", padding " + padding.toText() + ", dilation " + dilation.toText())
+  }
+
+  let covered = dilation * (kernel - 1)
+  let numerator = input + 2 * padding - covered - 1
+
+  if numerator < 0 {
+    return Error.fail(Error.ShapeMismatch, "window of kernel " + kernel.toText() + " does not fit input " + input.toText())
+  }
+
+  let extent = numerator / stride + 1
+
+  if extent < 1 {
+    return Error.fail(Error.ShapeMismatch, "window of kernel " + kernel.toText() + " does not fit input " + input.toText())
+  }
+
+  Ok(extent)
+}
+
+/// Window geometry for a spatial input of `shape` and matching parameter lists.
+@since("0.1.0")
+export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Result[Window, KitError] {
+  if shape.length() < 3 { return Error.fail(Error.InvalidArgument, "spatial tensors need shape [N, C, *spatial]") }
+
+  let spatialRank = shape.length() - 2
+
+  validateList("kernel", kernel, spatialRank, 1)?
+  validateList("stride", stride, spatialRank, 1)?
+  validateList("padding", padding, spatialRank, 0)?
+  validateList("dilation", dilation, spatialRank, 0)?
+
+  let batch = shape[0]
+  let channels = shape[1]
+  let inputSpatial = shape.slice(2, shape.length())
+  var outSpatial: Array[Int] = []
+
+  for axis in 0..spatialRank {
+    let extent = outputExtent(inputSpatial[axis], kernel[axis], stride[axis], padding[axis], dilation[axis])?
+
+    outSpatial = outSpatial.push(extent)
+  }
+
+  let positions = Shape.count(&outSpatial)
+  let span = Shape.count(kernel)
+  let inputCount = Shape.count(shape)
+  let volume = Shape.count(&inputSpatial)
+  let outStrides = Shape.rowMajor(&outSpatial)
+  let kernelStrides = Shape.rowMajor(kernel)
+  let inputStrides = Shape.rowMajor(&inputSpatial)
+  var mask: Array[Float64] = []
+  var offsets: Array[Int] = []
+
+  for position in 0..positions {
+    let outCoords = coordinates(position, &outSpatial, &outStrides)
+
+    for kernelPosition in 0..span {
+      let kernelCoords = coordinates(kernelPosition, kernel, &kernelStrides)
+      var valid = true
+      var offset = 0
+
+      for axis in 0..spatialRank {
+        let coordinate = outCoords[axis] * stride[axis] + kernelCoords[axis] * dilation[axis] - padding[axis]
+
+        if coordinate < 0 || coordinate >= inputSpatial[axis] { valid = false }
+        offset = offset + coordinate * inputStrides[axis]
+      }
+
+      if valid {
+        mask = mask.push(1.0)
+        offsets = offsets.push(offset)
+      } else {
+        mask = mask.push(0.0)
+        offsets = offsets.push(0)
+      }
+    }
+  }
+
+  var indices: Array[Int] = []
+
+  for n in 0..batch {
+    for c in 0..channels {
+      let base = (n * channels + c) * volume
+
+      for slot in 0..positions * span {
+        let paddingFree = if mask[slot] == 1.0 { base + offsets[slot] } else { 0 }
+
+        indices = indices.push(paddingFree)
+      }
+    }
+  }
+
+  Ok(Window{indices: indices, mask: mask, channels: channels, positions: positions, span: span, spatial: outSpatial, inputCount: inputCount})
+}
+
+/// Checks every extent of `values` meets `minimum` and the list length matches `wanted`.
+fn validateList(name: Str, values: &Array[Int], wanted: Int, minimum: Int) -> Result[(), KitError] {
+  if values.length() != wanted {
+    return Error.fail(Error.InvalidArgument, name + " needs " + wanted.toText() + " extents, got " + values.length().toText())
+  }
+
+  for value in values {
+    if value < minimum {
+      return Error.fail(Error.InvalidArgument, name + " extents must be at least " + minimum.toText() + ", got " + value.toText())
+    }
+  }
+
+  Ok(())
+}
+
+/// Row-major coordinates of `flat` under `shape`.
+fn coordinates(flat: Int, shape: &Array[Int], strides: &Array[Int]) -> Array[Int] {
+  var result: Array[Int] = []
+
+  for axis in 0..shape.length() {
+    let extent = shape[axis]
+
+    if extent == 0 { result = result.push(0) } else { result = result.push((flat / strides[axis]) % extent) }
+  }
+
+  result
+}

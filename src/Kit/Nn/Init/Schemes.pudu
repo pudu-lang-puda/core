@@ -1,0 +1,79 @@
+/** @Kit.Nn.Init.Schemes — parameter initialization from a seeded stream
+ *
+ * Every scheme takes the stream and answers the next one beside the tensor, so a model built
+ * twice from the same seed holds the same parameters on every platform.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Init.Schemes
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Types.DType {DType}
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Nn.Init.Schemes.Scheme — how a parameter's starting values are drawn */
+@since("0.1.0")
+export type Scheme =
+  | Zeros
+  | Ones
+  | FanInUniform
+  | GlorotUniform
+  | StandardNormal
+
+/** @Kit.Nn.Init.Schemes.Draw — the stream, the shape, the fan-in and fan-out, and the dtype a scheme draws with */
+@since("0.1.0")
+export type Draw = { stream: Stream, shape: Array[Int], fanIn: Int, fanOut: Int, dtype: DType }
+
+/// How every scheme draws.
+const DRAWERS: Map[Scheme, Mapper[Draw, Result[(Stream, Tensor), KitError]]] = mapOf([
+    (Zeros, zerosOf),
+    (Ones, onesOf),
+    (FanInUniform, fanInUniform),
+    (GlorotUniform, glorotUniform),
+    (StandardNormal, standardNormal)
+  ])
+
+/// Starting values drawn by `scheme`.
+@since("0.1.0")
+export fn draw(scheme: Scheme, request: Draw) -> Result[(Stream, Tensor), KitError] {
+  let Some(drawer) = DRAWERS.get(scheme) else { return Error.fail(Error.UnsupportedOperation, "unknown initialization scheme") }
+
+  drawer(request)
+}
+
+/// All zeros; the stream is untouched.
+fn zerosOf(request: Draw) -> Result[(Stream, Tensor), KitError] { Ok((request.stream, Create.zeros(&request.shape, request.dtype)?)) }
+
+/// All ones; the stream is untouched.
+fn onesOf(request: Draw) -> Result[(Stream, Tensor), KitError] { Ok((request.stream, Create.ones(&request.shape, request.dtype)?)) }
+
+/// Uniform in `±1/sqrt(fanIn)`, the default for affine weights and biases.
+fn fanInUniform(request: Draw) -> Result[(Stream, Tensor), KitError] {
+  let bound = 1.0 / root(F.fromInt(positive(request.fanIn)))
+
+  Create.uniform(&request.stream, &request.shape, -bound, bound, request.dtype)
+}
+
+/// Uniform in `±sqrt(6 / (fanIn + fanOut))`, which keeps activation variance level in both directions.
+fn glorotUniform(request: Draw) -> Result[(Stream, Tensor), KitError] {
+  let bound = root(6.0 / F.fromInt(positive(request.fanIn + request.fanOut)))
+
+  Create.uniform(&request.stream, &request.shape, -bound, bound, request.dtype)
+}
+
+/// Mean zero, deviation one.
+fn standardNormal(request: Draw) -> Result[(Stream, Tensor), KitError] {
+  Create.normal(&request.stream, &request.shape, 0.0, 1.0, request.dtype)
+}
+
+/// The square root of a positive `value`.
+fn root(value: Float64) -> Float64 { Option.unwrapOr(F.sqrt(value), 1.0) }
+
+/// `count`, or one when it is not positive.
+fn positive(count: Int) -> Int { if count < 1 { 1 } else { count } }

@@ -14,7 +14,7 @@ A tensor operation may be requested on a device, dtype, or operation family that
 
 ## Decision
 
-The runtime in [[src/Ai/Compute/Dispatch/Runtime]] selects only a backend that declares the operation and dtype on the tensor's device. When none does, it returns an error of the unsupported kind with a message naming the operation, dtype, and place. The default runtime created by [[src/Ai]] uses this refusal policy.
+The runtime in [[src/Kit/Compute/Dispatch/Runtime]] selects only a backend that declares the operation and dtype on the tensor's device. When none does, it returns an error of the unsupported kind with a message naming the operation, dtype, and place. The default runtime created by [[src/Kit]] uses this refusal policy.
 
 ## Consequences
 

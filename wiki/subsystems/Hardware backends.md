@@ -15,8 +15,8 @@ Layer 3. Isolated: a backend unit depends on the contract and the tensor layers 
 
 | Unit | Module | Status | Platform |
 | --- | --- | --- | --- |
-| compute-cpu | `Ai.Cpu` | active | any |
-| compute-metal | `Ai.Metal` | planned | macos |
+| compute-cpu | `Kit.Cpu` | active | any |
+| compute-metal | `Kit.Metal` | planned | macos |
 
 ## CPU tiers
 
@@ -24,9 +24,9 @@ Constants, Config, Backend, lowest first. Config holds the options record and it
 
 ## Key pages
 
-- [[src/Ai/Cpu/Backend/Cpu]] is the adapter; it implements the `Backend` contract.
-- [[src/Ai/Cpu/Config/Options]] holds the options and the validator, using [[seams/Validation]].
-- [[src/Ai/Cpu/Constants/Limits]] holds the lane width of 2 and the worker bounds from 1 to 256.
+- [[src/Kit/Cpu/Backend/Cpu]] is the adapter; it implements the `Backend` contract.
+- [[src/Kit/Cpu/Config/Options]] holds the options and the validator, using [[seams/Validation]].
+- [[src/Kit/Cpu/Constants/Limits]] holds the lane width of 2 and the worker bounds from 1 to 256.
 
 ## Planned
 

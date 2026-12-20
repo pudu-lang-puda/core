@@ -1,0 +1,54 @@
+/** @Kit.Peft.Schemas.Lora — dedicated validation schema for `LoraConfig` */
+@since("0.1.0")
+module Kit.Peft.Schemas.Lora
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Peft.Config.Lora {LoraConfig}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/**
+ * Builds the validation schema for `LoraConfig`.
+ *
+ * @returns validator over `LoraConfig`
+ */
+
+@since("0.1.0")
+export fn loraConfigSchema() -> Validator.Validator[LoraConfig] {
+  Rules.schema([
+      Rules.check("rank", |c: LoraConfig| c.rank, |r: Int| r >= 1, "PEFT0101", "LoRA rank must be at least 1."),
+      Rules.check("alpha", |c: LoraConfig| c.alpha, |a: Float64| F.isFinite(a) && a > 0.0, "PEFT0102", "LoRA alpha must be finite and positive."),
+      Rules.check("targets", |c: LoraConfig| c.targetSuffixes.length(), |n: Int| n >= 1, "PEFT0103", "LoRA targetSuffixes must name at least one target.")
+    ])
+}
+
+/**
+ * Validates `config` against `loraConfigSchema`.
+ *
+ * @param config LoRA configuration
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateConfig(config: &LoraConfig) -> Validation.ValidationResult {
+  let schema = loraConfigSchema()
+
+  Provider.run(&schema, *config)
+}
+
+/**
+ * Enforces `loraConfigSchema` at the PEFT boundary.
+ *
+ * @param config LoRA configuration
+ * @returns validated config or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceConfig(config: LoraConfig) -> Result[LoraConfig, KitError] {
+  let schema = loraConfigSchema()
+
+  Rules.enforce(&schema, config)
+}

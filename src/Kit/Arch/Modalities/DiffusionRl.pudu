@@ -1,0 +1,411 @@
+/** @Kit.Arch.Modalities.DiffusionRl — DDIM noise scheduler, VAE latent scaling, and PPO/GAE reinforcement learning */
+@since("0.1.0")
+module Kit.Arch.Modalities.DiffusionRl
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Standard latent-diffusion VAE unit-variance scaling factor.
+@since("0.1.0")
+export const VAE_SCALE: Float64 = 0.18215
+
+/** @Kit.Arch.Modalities.DiffusionRl.DdimSchedule — precomputed cumulative alpha schedule for DDIM denoising */
+@since("0.1.0")
+export type DdimSchedule = { alphasCumprod: Array[Float64], numSteps: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Arch.Modalities.DiffusionRl.DdimOutput — predicted clean sample `x0` and denoised previous latent `prevSample` */
+@since("0.1.0")
+export type DdimOutput = { predOriginal: Tensor, prevSample: Tensor }
+
+/**
+ * Builds a linear-beta DDIM noise schedule over `numSteps` diffusion steps.
+ *
+ * @param numSteps total diffusion timesteps
+ * @param betaStart initial noise variance (e.g. `0.00085`)
+ * @param betaEnd final noise variance (e.g. `0.012`)
+ * @returns `DdimSchedule`
+ */
+
+@since("0.1.0")
+export fn linearDdimSchedule(numSteps: Int, betaStart: Float64, betaEnd: Float64) -> Result[DdimSchedule, KitError] {
+  if numSteps <= 0 || betaStart <= 0.0 || betaEnd >= 1.0 || betaStart >= betaEnd {
+    return Error.fail(Error.InvalidArgument, "invalid DDIM beta schedule bounds")
+  }
+
+  var alphas: Array[Float64] = []
+  var prod = 1.0
+
+  for i in 0..numSteps {
+    let frac = if numSteps == 1 { 0.0 } else { F.fromInt(i) / F.fromInt(numSteps - 1) }
+    let beta = betaStart + frac * (betaEnd - betaStart)
+
+    prod = prod * (1.0 - beta)
+    alphas = alphas.push(prod)
+  }
+
+  Ok(DdimSchedule{alphasCumprod: alphas, numSteps: numSteps})
+}
+
+/**
+ * Executes one deterministic (`eta = 0`) DDIM reverse denoising step from `timestep` to `prevTimestep`.
+ *
+ * @param schedule precomputed DDIM alpha schedule
+ * @param modelOutput predicted epsilon noise tensor
+ * @param timestep current diffusion step index
+ * @param prevTimestep target previous step index (`< 0` uses final alpha = 1.0)
+ * @param sample current noisy latent `x_t`
+ * @returns `DdimOutput` with `predOriginal` (`x_0`) and `prevSample` (`x_{t-1}`)
+ */
+
+@since("0.1.0")
+export fn ddimStep(
+  schedule: &DdimSchedule,
+  modelOutput: &Tensor,
+  timestep: Int,
+  prevTimestep: Int,
+  sample: &Tensor
+) -> Result[DdimOutput, KitError] {
+  if timestep < 0 || timestep >= schedule.numSteps {
+    return Error.fail(Error.OutOfBounds, "DDIM timestep " + timestep.toText() + " out of range")
+  }
+
+  let alphaT = schedule.alphasCumprod[timestep]
+  let alphaPrev = if prevTimestep >= 0 && prevTimestep < schedule.numSteps { schedule.alphasCumprod[prevTimestep] } else { 1.0 }
+  let sqrtAlphaT = Option.unwrapOr(F.sqrt(alphaT), 1.0)
+  let sqrtOneMinusT = Option.unwrapOr(F.sqrt(1.0 - alphaT), 0.0)
+  let sqrtAlphaPrev = Option.unwrapOr(F.sqrt(alphaPrev), 1.0)
+  let sqrtOneMinusPrev = Option.unwrapOr(F.sqrt(1.0 - alphaPrev), 0.0)
+  let epsScaled = Elementwise.withScalar(Elementwise.Multiply, modelOutput, sqrtOneMinusT)?
+  let num = Elementwise.binary(Elementwise.Subtract, sample, &epsScaled)?
+  let predX0 = Elementwise.withScalar(Elementwise.Multiply, &num, 1.0 / sqrtAlphaT)?
+  let term1 = Elementwise.withScalar(Elementwise.Multiply, &predX0, sqrtAlphaPrev)?
+  let term2 = Elementwise.withScalar(Elementwise.Multiply, modelOutput, sqrtOneMinusPrev)?
+  let prevSample = Elementwise.binary(Elementwise.Add, &term1, &term2)?
+
+  Ok(DdimOutput{predOriginal: predX0, prevSample: prevSample})
+}
+
+/**
+ * Scales VAE encoder latents into unit-variance diffusion space (`z * 0.18215`).
+ *
+ * @param latents raw encoder latents
+ * @returns scaled latents
+ */
+
+@since("0.1.0")
+export fn scaleLatents(latents: &Tensor) -> Result[Tensor, KitError] {
+  Elementwise.withScalar(Elementwise.Multiply, latents, VAE_SCALE)
+}
+
+/**
+ * Computes a sinusoidal diffusion timestep embedding `[1, dim]`.
+ *
+ * @param timestep non-negative diffusion timestep
+ * @param dim even embedding dimension (`>= 2`)
+ * @returns `[1, dim]` tensor of `[sin(...), cos(...)]` frequencies
+ */
+
+@since("0.1.0")
+export fn sinusoidalTimeEmbedding(timestep: Int, dim: Int) -> Result[Tensor, KitError] {
+  if timestep < 0 || dim < 2 || dim % 2 != 0 {
+    return Error.fail(Error.InvalidArgument, "sinusoidalTimeEmbedding requires timestep >= 0 and positive even dim")
+  }
+
+  let half = dim / 2
+  let t = F.fromInt(timestep)
+  let logMax = Option.unwrapOr(F.ln(10000.0), 9.21034)
+  var vals: Array[Float64] = []
+
+  for i in 0..half {
+    let freq = F.exp(-logMax * F.fromInt(i) / F.fromInt(half))
+
+    vals = vals.push(F.sin(t * freq))
+  }
+
+  for i in 0..half {
+    let freq = F.exp(-logMax * F.fromInt(i) / F.fromInt(half))
+
+    vals = vals.push(F.cos(t * freq))
+  }
+
+  Tensors.fromValues(&vals, &[1, dim], Dtypes.Float64)
+}
+
+/**
+ * Applies one timestep-conditioned UNet2D residual block with skip connection:
+ * `out = x + L2(SiLU(L1(SiLU(x + skip)) + timeEmb))`.
+ *
+ * @param x spatial feature matrix `[spatial, channels]`
+ * @param skip skip-connection tensor `[spatial, channels]`
+ * @param timeEmb broadcastable timestep embedding `[1, channels]`
+ * @param w1 first channel projection `[channels, channels]`
+ * @param w2 second channel projection `[channels, channels]`
+ * @returns updated feature tensor `[spatial, channels]`
+ */
+
+@since("0.1.0")
+export fn unetBlock(
+  x: &Tensor,
+  skip: &Tensor,
+  timeEmb: &Tensor,
+  w1: &Tensor,
+  w2: &Tensor
+) -> Result[Tensor, KitError] {
+  let merged = Elementwise.binary(Elementwise.Add, x, skip)?
+  let act1 = Elementwise.unary(Elementwise.Silu, &merged)?
+  let h1 = Linalg.matmul(&act1, w1)?
+  let cond = Elementwise.binary(Elementwise.Add, &h1, timeEmb)?
+  let act2 = Elementwise.unary(Elementwise.Silu, &cond)?
+  let h2 = Linalg.matmul(&act2, w2)?
+
+  Elementwise.binary(Elementwise.Add, x, &h2)
+}
+
+/**
+ * Unscales diffusion latents back to VAE decoder space (`z / 0.18215`).
+ *
+ * @param latents scaled diffusion latents
+ * @returns unscaled latents
+ */
+
+@since("0.1.0")
+export fn unscaleLatents(latents: &Tensor) -> Result[Tensor, KitError] {
+  Elementwise.withScalar(Elementwise.Multiply, latents, 1.0 / VAE_SCALE)
+}
+
+/**
+ * Computes Generalized Advantage Estimation (GAE-lambda) returns over a trajectory.
+ *
+ * @param rewards per-step rewards `[T]`
+ * @param values value estimates `[T + 1]` (includes bootstrap value at `T`)
+ * @param gamma discount factor in `(0, 1]`
+ * @param lambda GAE smoothing factor in `[0, 1]`
+ * @returns advantage estimates `[T]`
+ */
+
+@since("0.1.0")
+export fn gaeAdvantages(rewards: &Array[Float64], values: &Array[Float64], gamma: Float64, lambda: Float64) -> Result[Array[Float64], KitError] {
+  let n = rewards.length()
+
+  if values.length() != n + 1 {
+    return Error.fail(Error.ShapeMismatch, "GAE requires values length == rewards length + 1")
+  }
+
+  var adv: Array[Float64] = []
+
+  for _ in 0..n { adv = adv.push(0.0) }
+
+  var running = 0.0
+  var t = n - 1
+
+  while t >= 0 {
+    let delta = rewards[t] + gamma * values[t + 1] - values[t]
+
+    running = delta + gamma * lambda * running
+    adv[t] = running
+    t = t - 1
+  }
+
+  Ok(adv)
+}
+
+/**
+ * Computes the mean PPO clipped surrogate policy objective (negated for minimization).
+ *
+ * @param newLogProbs current policy log-probabilities `[N]`
+ * @param oldLogProbs rollout policy log-probabilities `[N]`
+ * @param advantages GAE advantages `[N]`
+ * @param clipEps clipping radius (e.g. `0.2`)
+ * @returns scalar PPO policy loss
+ */
+
+@since("0.1.0")
+export fn ppoClipLoss(
+  newLogProbs: &Array[Float64],
+  oldLogProbs: &Array[Float64],
+  advantages: &Array[Float64],
+  clipEps: Float64
+) -> Result[Float64, KitError] {
+  let n = newLogProbs.length()
+
+  if n == 0 || oldLogProbs.length() != n || advantages.length() != n {
+    return Error.fail(Error.ShapeMismatch, "ppoClipLoss requires non-empty equal-length arrays")
+  }
+
+  var total = 0.0
+
+  for i in 0..n {
+    let ratio = F.exp(newLogProbs[i] - oldLogProbs[i])
+    let clipped = if ratio < 1.0 - clipEps { 1.0 - clipEps } else if ratio > 1.0 + clipEps { 1.0 + clipEps } else { ratio }
+    let s1 = ratio * advantages[i]
+    let s2 = clipped * advantages[i]
+    let chosen = if s1 < s2 { s1 } else { s2 }
+
+    total = total - chosen
+  }
+
+  Ok(total / F.fromInt(n))
+}
+
+/**
+ * Computes Direct Preference Optimization (DPO) loss over chosen/rejected log-probability pairs:
+ * `-mean(log(sigmoid(beta * ((pi_w - ref_w) - (pi_l - ref_l)))))`.
+ *
+ * @param policyChosen policy log-probs on preferred completions `[N]`
+ * @param policyRejected policy log-probs on rejected completions `[N]`
+ * @param refChosen reference policy log-probs on preferred completions `[N]`
+ * @param refRejected reference policy log-probs on rejected completions `[N]`
+ * @param beta inverse temperature controlling KL divergence penalty (e.g. `0.1`)
+ * @returns scalar DPO loss
+ */
+
+@since("0.1.0")
+export fn dpoLoss(
+  policyChosen: &Array[Float64],
+  policyRejected: &Array[Float64],
+  refChosen: &Array[Float64],
+  refRejected: &Array[Float64],
+  beta: Float64
+) -> Result[Float64, KitError] {
+  let n = policyChosen.length()
+
+  if n == 0 || policyRejected.length() != n || refChosen.length() != n || refRejected.length() != n {
+    return Error.fail(Error.ShapeMismatch, "dpoLoss requires non-empty equal-length log-prob arrays")
+  }
+  if beta <= 0.0 || !F.isFinite(beta) {
+    return Error.fail(Error.InvalidArgument, "dpoLoss beta must be finite and positive")
+  }
+
+  var total = 0.0
+
+  for i in 0..n {
+    let margin = beta * ((policyChosen[i] - refChosen[i]) - (policyRejected[i] - refRejected[i]))
+    let softplus = if margin > 0.0 {
+      Option.unwrapOr(F.ln(1.0 + F.exp(-margin)), 0.0)
+    } else {
+      -margin + Option.unwrapOr(F.ln(1.0 + F.exp(margin)), 0.0)
+    }
+
+    total = total + softplus
+  }
+
+  Ok(total / F.fromInt(n))
+}
+
+/**
+ * Computes Group Relative Policy Optimization (GRPO) group-normalized advantages:
+ * `A_i = (r_i - mean(r)) / (std(r) + eps)`.
+ *
+ * @param groupRewards scalar outcome rewards for a group of sampled completions `[G]`
+ * @param eps numerical stability epsilon (e.g. `1e-8`)
+ * @returns normalized advantages `[G]` with zero mean
+ */
+
+@since("0.1.0")
+export fn grpoAdvantages(groupRewards: &Array[Float64], eps: Float64) -> Result[Array[Float64], KitError] {
+  let n = groupRewards.length()
+
+  if n == 0 || eps <= 0.0 || !F.isFinite(eps) {
+    return Error.fail(Error.InvalidArgument, "grpoAdvantages requires non-empty rewards and positive eps")
+  }
+
+  var sum = 0.0
+
+  for r in *groupRewards { sum = sum + r }
+
+  let mean = sum / F.fromInt(n)
+  var sq = 0.0
+
+  for r in *groupRewards {
+    let d = r - mean
+
+    sq = sq + d * d
+  }
+
+  let std = Option.unwrapOr(F.sqrt(sq / F.fromInt(n)), 0.0)
+  let denom = std + eps
+  var out: Array[Float64] = []
+
+  for r in *groupRewards { out = out.push((r - mean) / denom) }
+
+  Ok(out)
+}
+
+/**
+ * Computes rectified-flow / conditional flow matching interpolation `x_t = (1 - t) * x0 + t * x1`
+ * and target velocity `v_target = x1 - x0` at time `t` in `[0, 1]`.
+ *
+ * @param x0 noise sample tensor
+ * @param x1 clean data sample tensor
+ * @param t interpolation time in `[0, 1]`
+ * @returns `(x_t, v_target)` pair
+ */
+
+@since("0.1.0")
+export fn flowMatchingPair(x0: &Tensor, x1: &Tensor, t: Float64) -> Result[(Tensor, Tensor), KitError] {
+  if x0.shape != x1.shape || t < 0.0 || t > 1.0 || !F.isFinite(t) {
+    return Error.fail(Error.InvalidArgument, "flowMatchingPair requires matching shapes and t in [0, 1]")
+  }
+
+  let a = Elementwise.withScalar(Elementwise.Multiply, x0, 1.0 - t)?
+  let b = Elementwise.withScalar(Elementwise.Multiply, x1, t)?
+  let xt = Elementwise.binary(Elementwise.Add, &a, &b)?
+  let vel = Elementwise.binary(Elementwise.Subtract, x1, x0)?
+
+  Ok((xt, vel))
+}
+
+/**
+ * Computes flow-matching MSE loss between predicted velocity `predVel` and target velocity `targetVel`.
+ *
+ * @param predVel predicted velocity field tensor
+ * @param targetVel ground-truth velocity `x1 - x0`
+ * @returns scalar velocity MSE loss
+ */
+
+@since("0.1.0")
+export fn flowMatchingLoss(predVel: &Tensor, targetVel: &Tensor) -> Result[Float64, KitError] {
+  if predVel.shape != targetVel.shape {
+    return Error.fail(Error.ShapeMismatch, "flowMatchingLoss requires matching velocity shapes")
+  }
+
+  let pv = Tensors.values(predVel)
+  let tv = Tensors.values(targetVel)
+
+  if pv.isEmpty() { return Error.fail(Error.InvalidArgument, "flowMatchingLoss requires non-empty tensors") }
+  var acc = 0.0
+
+  for i in 0..pv.length() {
+    let d = pv[i] - tv[i]
+
+    acc = acc + d * d
+  }
+
+  Ok(acc / F.fromInt(pv.length()))
+}
+
+/**
+ * Advances a flow-matching ODE sample by one Euler step `x_{t + dt} = x_t + dt * velocity`.
+ *
+ * @param sample current latent `x_t`
+ * @param velocity predicted velocity field `v(x_t, t)`
+ * @param dt step size (e.g. `1.0 / numSteps`)
+ * @returns next sample `x_{t + dt}`
+ */
+
+@since("0.1.0")
+export fn eulerFlowStep(sample: &Tensor, velocity: &Tensor, dt: Float64) -> Result[Tensor, KitError] {
+  let step = Elementwise.withScalar(Elementwise.Multiply, velocity, dt)?
+
+  Elementwise.binary(Elementwise.Add, sample, &step)
+}

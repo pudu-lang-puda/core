@@ -1,0 +1,220 @@
+/** @Kit.Arch.Blocks.LatentAttention — Multi-Head Latent Attention (MLA) with compressed KV cache and decoupled RoPE */
+@since("0.1.0")
+module Kit.Arch.Blocks.LatentAttention
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Arch.Blocks.Attention as Attn
+import Kit.Arch.Blocks.Rope as Rope
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Arch.Blocks.LatentAttention.MlaConfig — geometry for Multi-Head Latent Attention */
+@since("0.1.0")
+export type MlaConfig = {
+  hiddenSize: Int,
+  numHeads: Int,
+  nopeHeadDim: Int,
+  ropeHeadDim: Int,
+  vHeadDim: Int,
+  kvLoraRank: Int,
+  ropeTheta: Float64
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Arch.Blocks.LatentAttention.MlaWeights — projection matrices for one MLA layer */
+@since("0.1.0")
+export type MlaWeights = {
+  wQ: Tensor,
+  wDkv: Tensor,
+  wKr: Tensor,
+  wUk: Tensor,
+  wUv: Tensor,
+  wO: Tensor
+}
+
+/** @Kit.Arch.Blocks.LatentAttention.LatentCache — compressed latent KV vectors and decoupled RoPE keys */
+@since("0.1.0")
+export type LatentCache = { latentKv: Tensor, ropeK: Tensor, seqLen: Int }
+
+/** @Kit.Arch.Blocks.LatentAttention.MlaOutput — projected output `[seqLen, hiddenSize]` and updated compressed cache */
+@since("0.1.0")
+export type MlaOutput = { output: Tensor, cache: LatentCache }
+
+/**
+ * Computes the KV-cache compression ratio of MLA relative to standard MHA
+ * (`(2 * numHeads * (nopeHeadDim + ropeHeadDim)) / (kvLoraRank + ropeHeadDim)`).
+ *
+ * @param cfg MLA geometry
+ * @returns compression factor (`> 1.0` saves memory)
+ */
+
+@since("0.1.0")
+export fn kvCompressionRatio(cfg: &MlaConfig) -> Float64 {
+  let mhaFloats = F.fromInt(cfg.numHeads * (cfg.nopeHeadDim + cfg.ropeHeadDim + cfg.vHeadDim))
+  let mlaFloats = F.fromInt(cfg.kvLoraRank + cfg.ropeHeadDim)
+
+  if mlaFloats <= 0.0 { return 1.0 }
+
+  mhaFloats / mlaFloats
+}
+
+/**
+ * Runs Multi-Head Latent Attention over `hidden` (`[seqLen, hiddenSize]`) with optional compressed
+ * `pastCache`, returning `[seqLen, hiddenSize]` and the updated `LatentCache`.
+ *
+ * Only `latentKv` (`[totalLen, kvLoraRank]`) and `ropeK` (`[totalLen, 1, ropeHeadDim]`) are cached;
+ * full multi-head keys and values are reconstructed from `latentKv` on demand.
+ *
+ * @param cfg MLA geometry
+ * @param weights MLA projection matrices
+ * @param hidden input hidden states `[seqLen, hiddenSize]`
+ * @param pastCache optional prior compressed cache
+ * @param causal when `true`, applies causal masking
+ * @returns `MlaOutput` with projected output and updated `LatentCache`
+ */
+
+@since("0.1.0")
+export fn forward(
+  cfg: &MlaConfig,
+  weights: &MlaWeights,
+  hidden: &Tensor,
+  pastCache: Option[LatentCache],
+  causal: Bool
+) -> Result[MlaOutput, KitError] {
+  if Tensors.rank(hidden) != 2 || hidden.shape[1] != cfg.hiddenSize {
+    return Error.fail(Error.ShapeMismatch, "MLA forward expects [seqLen, hiddenSize]")
+  }
+  if cfg.ropeHeadDim <= 0 || cfg.ropeHeadDim % 2 != 0 || cfg.kvLoraRank <= 0 {
+    return Error.fail(Error.InvalidArgument, "MLA requires positive even ropeHeadDim and positive kvLoraRank")
+  }
+
+  let seqLen = hidden.shape[0]
+  let pastLen = match pastCache {
+    case Some(c) => c.seqLen
+    case None => 0
+  }
+  let totalLen = pastLen + seqLen
+  let qHeadDim = cfg.nopeHeadDim + cfg.ropeHeadDim
+  let ropeTable = Rope.buildTable(Rope.RopeConfig{kind: Rope.Default, headDim: cfg.ropeHeadDim, theta: cfg.ropeTheta, factor: 1.0, maxSeqLen: totalLen + 16}, totalLen)?
+
+  // Compress current KV into low-rank latent and decoupled RoPE key.
+  let cKvCur = Linalg.matmul(hidden, &weights.wDkv)?
+  let kRopeRaw = Linalg.matmul(hidden, &weights.wKr)?
+  let kRope3d = View.reshape(&kRopeRaw, &[seqLen, 1, cfg.ropeHeadDim])?
+  let kRopeCur = Rope.apply(&kRope3d, &ropeTable, pastLen)?
+  let (fullLatent, fullRopeK) = match pastCache {
+    case Some(prev) => (concatRows(&prev.latentKv, &cKvCur)?, concatSeq3d(&prev.ropeK, &kRopeCur)?)
+    case None => (cKvCur, kRopeCur)
+  }
+
+  // Project queries and apply RoPE only to the decoupled rope slice of each head.
+  let qFlat = Linalg.matmul(hidden, &weights.wQ)?
+  let qVals = Tensors.values(&qFlat)
+  var qNopeArr: Array[Float64] = []
+  var qRopeArr: Array[Float64] = []
+
+  for t in 0..seqLen {
+    for h in 0..cfg.numHeads {
+      let base = (t * cfg.numHeads + h) * qHeadDim
+
+      for d in 0..cfg.nopeHeadDim { qNopeArr = qNopeArr.push(qVals[base + d]) }
+      for d in 0..cfg.ropeHeadDim { qRopeArr = qRopeArr.push(qVals[base + cfg.nopeHeadDim + d]) }
+    }
+  }
+
+  let qRopeT = Tensors.fromValues(&qRopeArr, &[seqLen, cfg.numHeads, cfg.ropeHeadDim], Dtypes.Float64)?
+  let qRopeRot = Rope.apply(&qRopeT, &ropeTable, pastLen)?
+  let qFull = concatLastDim(&qNopeArr, &Tensors.values(&qRopeRot), seqLen, cfg.numHeads, cfg.nopeHeadDim, cfg.ropeHeadDim)?
+
+  // Reconstruct multi-head content keys and values from compressed latent, then append shared k_rope.
+  let kNopeFlat = Linalg.matmul(&fullLatent, &weights.wUk)?
+  let kNopeVals = Tensors.values(&kNopeFlat)
+  let kRopeVals = Tensors.values(&fullRopeK)
+  var kFullVals: Array[Float64] = []
+
+  for t in 0..totalLen {
+    for h in 0..cfg.numHeads {
+      let base = (t * cfg.numHeads + h) * cfg.nopeHeadDim
+
+      for d in 0..cfg.nopeHeadDim { kFullVals = kFullVals.push(kNopeVals[base + d]) }
+      for d in 0..cfg.ropeHeadDim { kFullVals = kFullVals.push(kRopeVals[t * cfg.ropeHeadDim + d]) }
+    }
+  }
+
+  let kFull = Tensors.fromValues(&kFullVals, &[totalLen, cfg.numHeads, qHeadDim], Dtypes.Float64)?
+  let vFlat = Linalg.matmul(&fullLatent, &weights.wUv)?
+  let vVals = Tensors.values(&vFlat)
+
+  // Pad V to qHeadDim if vHeadDim < qHeadDim, run online-softmax attention, then slice back to vHeadDim.
+  let vPadded = padLastDim(&vVals, totalLen, cfg.numHeads, cfg.vHeadDim, qHeadDim)?
+  let attnFull = Attn.groupedAttention(&qFull, &kFull, &vPadded, causal, pastLen, 0)?
+  let attnTrim = sliceLastDim(&Tensors.values(&attnFull), seqLen, cfg.numHeads, qHeadDim, cfg.vHeadDim)?
+  let out = Linalg.matmul(&attnTrim, &weights.wO)?
+
+  Ok(MlaOutput{output: out, cache: LatentCache{latentKv: fullLatent, ropeK: fullRopeK, seqLen: totalLen}})
+}
+
+fn concatRows(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  let merged = Tensors.values(a).concat(Tensors.values(b))
+
+  Tensors.fromValues(&merged, &[a.shape[0] + b.shape[0], a.shape[1]], Dtypes.Float64)
+}
+
+fn concatSeq3d(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  let merged = Tensors.values(a).concat(Tensors.values(b))
+
+  Tensors.fromValues(&merged, &[a.shape[0] + b.shape[0], a.shape[1], a.shape[2]], Dtypes.Float64)
+}
+
+fn concatLastDim(a: &Array[Float64], b: &Array[Float64], seqLen: Int, heads: Int, da: Int, db: Int) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for t in 0..seqLen {
+    for h in 0..heads {
+      let idx = t * heads + h
+
+      for d in 0..da { out = out.push(a[idx * da + d]) }
+      for d in 0..db { out = out.push(b[idx * db + d]) }
+    }
+  }
+
+  Tensors.fromValues(&out, &[seqLen, heads, da + db], Dtypes.Float64)
+}
+
+fn padLastDim(vals: &Array[Float64], seqLen: Int, heads: Int, srcDim: Int, dstDim: Int) -> Result[Tensor, KitError] {
+  if srcDim > dstDim { return Error.fail(Error.InvalidArgument, "MLA vHeadDim cannot exceed nopeHeadDim + ropeHeadDim") }
+
+  var out: Array[Float64] = []
+
+  for t in 0..seqLen {
+    for h in 0..heads {
+      let base = (t * heads + h) * srcDim
+
+      for d in 0..srcDim { out = out.push(vals[base + d]) }
+      for _ in srcDim..dstDim { out = out.push(0.0) }
+    }
+  }
+
+  Tensors.fromValues(&out, &[seqLen, heads, dstDim], Dtypes.Float64)
+}
+
+fn sliceLastDim(vals: &Array[Float64], seqLen: Int, heads: Int, srcDim: Int, keepDim: Int) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for t in 0..seqLen {
+    for h in 0..heads {
+      let base = (t * heads + h) * srcDim
+
+      for d in 0..keepDim { out = out.push(vals[base + d]) }
+    }
+  }
+
+  Tensors.fromValues(&out, &[seqLen, heads * keepDim], Dtypes.Float64)
+}

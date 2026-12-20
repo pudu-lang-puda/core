@@ -1,0 +1,73 @@
+/** @Kit.Autograd.Graph.Op — the closed set of differentiable operations a tape records */
+@since("0.1.0")
+module Kit.Autograd.Graph.Op
+
+/** @Kit.Autograd.Graph.Op.Op — one recorded operation; its backward rule lives in the rules table under the same kind */
+@since("0.1.0")
+export type Op =
+  | Add
+  | Subtract
+  | Multiply
+  | Divide
+  | Negate
+  | Scale
+  | Shift
+  | Power
+  | Exp
+  | Log
+  | Tanh
+  | Sigmoid
+  | Relu
+  | MatrixProduct
+  | Reshape
+  | Permute
+  | BroadcastTo
+  | SumTo
+  | SumAlong
+  | Gather
+  | ScatterAdd
+  | Concat
+  | SliceAxis
+
+/** @Kit.Autograd.Graph.Op.OpInfo — an operation's name and how many inputs it takes */
+@since("0.1.0")
+export type OpInfo = { name: Str, arity: Int }
+
+/// Name and arity of every operation.
+const INFOS: Map[Op, OpInfo] = mapOf([
+    (Add, OpInfo{name: "add", arity: 2}),
+    (Subtract, OpInfo{name: "subtract", arity: 2}),
+    (Multiply, OpInfo{name: "multiply", arity: 2}),
+    (Divide, OpInfo{name: "divide", arity: 2}),
+    (Negate, OpInfo{name: "negate", arity: 1}),
+    (Scale, OpInfo{name: "scale", arity: 1}),
+    (Shift, OpInfo{name: "shift", arity: 1}),
+    (Power, OpInfo{name: "power", arity: 1}),
+    (Exp, OpInfo{name: "exp", arity: 1}),
+    (Log, OpInfo{name: "log", arity: 1}),
+    (Tanh, OpInfo{name: "tanh", arity: 1}),
+    (Sigmoid, OpInfo{name: "sigmoid", arity: 1}),
+    (Relu, OpInfo{name: "relu", arity: 1}),
+    (MatrixProduct, OpInfo{name: "matmul", arity: 2}),
+    (Reshape, OpInfo{name: "reshape", arity: 1}),
+    (Permute, OpInfo{name: "permute", arity: 1}),
+    (BroadcastTo, OpInfo{name: "broadcastTo", arity: 1}),
+    (SumTo, OpInfo{name: "sumTo", arity: 1}),
+    (SumAlong, OpInfo{name: "sumAlong", arity: 1}),
+    (Gather, OpInfo{name: "gather", arity: 1}),
+    (ScatterAdd, OpInfo{name: "scatterAdd", arity: 1}),
+    (Concat, OpInfo{name: "concat", arity: 0}),
+    (SliceAxis, OpInfo{name: "sliceAxis", arity: 1})
+  ])
+
+/// Info of an operation missing from the table; unreachable while the table is complete.
+const UNKNOWN: OpInfo = OpInfo{name: "unknown", arity: 0}
+
+/// The name and arity of `op`.
+@since("0.1.0")
+export fn info(op: Op) -> OpInfo {
+  match INFOS.get(op) {
+    case Some(found) => found
+    case None => UNKNOWN
+  }
+}

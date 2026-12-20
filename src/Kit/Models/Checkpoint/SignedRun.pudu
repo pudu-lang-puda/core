@@ -1,0 +1,122 @@
+/** @Kit.Models.Checkpoint.SignedRun — canonical SHA-256 parameter-store digests and Ed25519-signed verifiable training transitions */
+@since("0.1.0")
+module Kit.Models.Checkpoint.SignedRun
+
+import Std.Bytes as Bytes
+import Std.Crypto as Crypto
+import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Models.Checkpoint.SignedRun.SignedTransition — cryptographically signed checkpoint transition record */
+@since("0.1.0")
+export type SignedTransition = {
+  runId: Str,
+  parentDigest: Str,
+  resultDigest: Str,
+  steps: Int,
+  learningRate: Float64,
+  signatureHex: Str
+} derives Show, Ord, Encode, Decode
+
+/**
+ * Computes a deterministic 64-character SHA-256 hex digest over all parameter names, shapes, and
+ * raw IEEE-754 `binary64` lane bytes in `store`. A single-bit flip in any parameter changes the digest.
+ *
+ * @param store parameter store to hash
+ * @returns lowercase 64-char SHA-256 hex digest
+ */
+
+@since("0.1.0")
+export fn digestStore(store: &Store) -> Str {
+  var parts: Array[Bytes] = []
+
+  for name in store.order {
+    let Ok(t) = Stores.get(store, name) else { continue }
+    var shapeStr = ""
+
+    for dim in t.shape { shapeStr = shapeStr + dim.toText() + "," }
+
+    let meta = name + "|" + shapeStr + "|"
+
+    parts = parts.push(Bytes.fromText(meta))
+    parts = parts.push(Lanes.toBytes(&Tensors.lanes(&t)))
+  }
+
+  let joined = Bytes.join(&parts)
+  let digest = sha256Of(joined)
+
+  Bytes.encodeHex(&digest)
+}
+
+/**
+ * Signs a training transition with Ed25519 `secretSeed` (32 bytes), binding `runId`, `parentDigest`,
+ * `resultDigest`, `steps`, and `learningRate` into an authenticated `SignedTransition`.
+ *
+ * @param secretSeed 32-byte Ed25519 private seed
+ * @param runId stable run identifier
+ * @param parentDigest SHA-256 hex digest of the starting store
+ * @param resultStore trained output store
+ * @param steps number of update steps executed
+ * @param learningRate learning rate used
+ * @returns `SignedTransition` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn signTransition(
+  secretSeed: &Bytes,
+  runId: Str,
+  parentDigest: Str,
+  resultStore: &Store,
+  steps: Int,
+  learningRate: Float64
+) -> Result[SignedTransition, KitError] {
+  if runId.isEmpty() || steps < 0 {
+    return Error.fail(Error.InvalidArgument, "signTransition requires non-empty runId and non-negative steps")
+  }
+
+  let resultDigest = digestStore(resultStore)
+  let msg = canonicalMessage(runId, parentDigest, resultDigest, steps, learningRate)
+  let Some(sig) = Crypto.ed25519Sign(secretSeed, &msg) else {
+    return Error.fail(Error.InvalidArgument, "Ed25519 signing failed; secretSeed must be 32 bytes")
+  }
+
+  Ok(SignedTransition {
+      runId: runId,
+      parentDigest: parentDigest,
+      resultDigest: resultDigest,
+      steps: steps,
+      learningRate: learningRate,
+      signatureHex: Bytes.encodeHex(&sig)
+    })
+}
+
+/**
+ * Verifies BOTH the Ed25519 signature over `transition` AND that `replayedStore`'s SHA-256 digest
+ * matches `transition.resultDigest` bit-for-bit.
+ *
+ * @param publicKey 32-byte Ed25519 public key
+ * @param transition claimed signed transition
+ * @param replayedStore independently replayed parameter store
+ * @returns `true` only if both signature and replayed digest match
+ */
+
+@since("0.1.0")
+export fn verifyTransition(publicKey: &Bytes, transition: &SignedTransition, replayedStore: &Store) -> Bool {
+  if digestStore(replayedStore) != transition.resultDigest { return false }
+
+  let Ok(sig) = Bytes.decodeHex(transition.signatureHex) else { return false }
+  let msg = canonicalMessage(transition.runId, transition.parentDigest, transition.resultDigest, transition.steps, transition.learningRate)
+
+  Crypto.ed25519Verify(publicKey, &msg, &sig)
+}
+
+fn canonicalMessage(runId: Str, parentDigest: Str, resultDigest: Str, steps: Int, lr: Float64) -> Bytes {
+  Bytes.fromText("KITRUN1|" + runId + "|" + parentDigest + "|" + resultDigest + "|" + steps.toText() + "|" + lr.toText())
+}

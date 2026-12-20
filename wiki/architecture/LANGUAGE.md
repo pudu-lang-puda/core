@@ -13,7 +13,7 @@ These terms are used with one meaning across the code, the vault, and the handof
 - **Definition:** A named, separately declared part of the package with its own module prefix, its own dependency list, and its own external list. Units are declared in `units.toml`.
 - **Canonical name:** Unit (the manifest entry is `unit`).
 - **Not:** Package, library, crate. The package is the whole of `@pudu-lang-puda/core`; a unit is a part of it.
-- **Example:** The unit `tensor` with module prefix `Ai.Tensor`.
+- **Example:** The unit `tensor` with module prefix `Kit.Tensor`.
 
 ## Layer
 
@@ -30,7 +30,7 @@ These terms are used with one meaning across the code, the vault, and the handof
 ## Facade
 
 - **Definition:** The module placed directly under a unit's prefix, which exposes the unit's public surface and may import every tier.
-- **Canonical name:** Facade. Example: `Ai.pudu` is the facade of the entry unit.
+- **Canonical name:** Facade. Example: `Kit.pudu` is the facade of the entry unit.
 - **Not:** Entry point, index.
 
 ## Seam

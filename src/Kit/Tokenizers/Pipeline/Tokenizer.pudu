@@ -1,0 +1,167 @@
+/** @Kit.Tokenizers.Pipeline.Tokenizer — end-to-end tokenizer pipeline with padding, truncation, and batching */
+@since("0.1.0")
+module Kit.Tokenizers.Pipeline.Tokenizer
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Models.Subword {VocabSpec}
+import Kit.Tokenizers.Schemas.Spec as SpecSchemas
+import Kit.Tokenizers.Text.Preprocess {NormalizerKind, PreTokenizerKind}
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+
+/** @Kit.Tokenizers.Pipeline.Tokenizer.Encoding — tokenized output with IDs, token strings, attention mask, and type IDs */
+@since("0.1.0")
+export type Encoding = { ids: Array[Int], tokens: Array[Str], attentionMask: Array[Int], tokenTypeIds: Array[Int] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Pipeline.Tokenizer.BatchOptions — truncation, padding, and special-token controls */
+@since("0.1.0")
+export type BatchOptions = { maxLength: Int, padToMax: Bool, truncate: Bool, addSpecialTokens: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Pipeline.Tokenizer.Tokenizer — complete serializable tokenizer pipeline */
+@since("0.1.0")
+export type Tokenizer = { spec: VocabSpec, normalizers: Array[NormalizerKind], preTokenizer: PreTokenizerKind } derives Show, Ord, Encode, Decode
+
+/// Default encoding options: no truncation, no fixed padding, special tokens enabled.
+@since("0.1.0")
+export const DEFAULT_OPTIONS: BatchOptions = BatchOptions{maxLength: 0, padToMax: false, truncate: false, addSpecialTokens: true}
+
+/**
+ * Constructs and validates a `Tokenizer` pipeline.
+ *
+ * @param spec subword vocabulary specification
+ * @param normalizers ordered normalization stages
+ * @param preTokenizer pre-tokenization splitter
+ * @returns validated `Tokenizer` or `KitError`
+ */
+
+@since("0.1.0")
+export fn create(spec: VocabSpec, normalizers: Array[NormalizerKind], preTokenizer: PreTokenizerKind) -> Result[Tokenizer, KitError] {
+  let accepted = SpecSchemas.enforceSpec(spec)?
+
+  Ok(Tokenizer{spec: accepted, normalizers: normalizers, preTokenizer: preTokenizer})
+}
+
+/**
+ * Encodes a single input string into an `Encoding`.
+ *
+ * @param tokenizer active tokenizer
+ * @param text input text
+ * @param options special token, truncation, and padding options
+ * @returns encoded sequence
+ */
+
+@since("0.1.0")
+export fn encode(tokenizer: &Tokenizer, text: Str, options: BatchOptions) -> Encoding {
+  let clean = Preprocess.normalize(&tokenizer.normalizers, text)
+  let pieces = Preprocess.pretokenize(tokenizer.preTokenizer, clean)
+  var ids: Array[Int] = []
+
+  if options.addSpecialTokens {
+    if let Some(bos) = Subword.tokenToId(&tokenizer.spec, tokenizer.spec.bosToken) { ids = ids.push(bos) }
+  }
+
+  for piece in pieces { ids = ids.concat(Subword.encodePiece(&tokenizer.spec, piece)) }
+
+  if options.addSpecialTokens {
+    if let Some(eos) = Subword.tokenToId(&tokenizer.spec, tokenizer.spec.eosToken) { ids = ids.push(eos) }
+  }
+
+  if options.truncate && options.maxLength > 0 && ids.length() > options.maxLength {
+    ids = ids.slice(0, options.maxLength)
+  }
+
+  let padId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.padToken), 0)
+  var mask = filledInts(ids.length(), 1)
+
+  if options.padToMax && options.maxLength > ids.length() {
+    let extra = options.maxLength - ids.length()
+
+    ids = ids.concat(filledInts(extra, padId))
+    mask = mask.concat(filledInts(extra, 0))
+  }
+
+  let tokens = ids.map(|id: Int| Option.unwrapOr(Subword.idToToken(&tokenizer.spec, id), tokenizer.spec.unkToken))
+  let types = filledInts(ids.length(), 0)
+
+  Encoding{ids: ids, tokens: tokens, attentionMask: mask, tokenTypeIds: types}
+}
+
+/**
+ * Encodes a batch of texts and right-pads all encodings to a uniform rectangular length.
+ *
+ * @param tokenizer active tokenizer
+ * @param texts array of input strings
+ * @param options batch encoding options
+ * @returns array of uniformly padded encodings
+ */
+
+@since("0.1.0")
+export fn encodeBatch(tokenizer: &Tokenizer, texts: &Array[Str], options: BatchOptions) -> Array[Encoding] {
+  var raw: Array[Encoding] = []
+  var longest = 0
+
+  for text in *texts {
+    let enc = encode(tokenizer, text, options)
+
+    if enc.ids.length() > longest { longest = enc.ids.length() }
+
+    raw = raw.push(enc)
+  }
+
+  let padId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.padToken), 0)
+  let padTok = tokenizer.spec.padToken
+  var padded: Array[Encoding] = []
+
+  for enc in raw {
+    if enc.ids.length() < longest {
+      let extra = longest - enc.ids.length()
+      var toks = enc.tokens
+
+      for _ in 0..extra { toks = toks.push(padTok) }
+
+      padded = padded.push(Encoding {
+          ids: enc.ids.concat(filledInts(extra, padId)),
+          tokens: toks,
+          attentionMask: enc.attentionMask.concat(filledInts(extra, 0)),
+          tokenTypeIds: enc.tokenTypeIds.concat(filledInts(extra, 0))
+        })
+    } else {
+      padded = padded.push(enc)
+    }
+  }
+
+  padded
+}
+
+/**
+ * Decodes token IDs back into text, optionally stripping special tokens (`bos`, `eos`, `pad`).
+ *
+ * @param tokenizer active tokenizer
+ * @param ids token ID sequence
+ * @param skipSpecial when `true`, omits `bos`, `eos`, and `pad` tokens
+ * @returns decoded string
+ */
+
+@since("0.1.0")
+export fn decode(tokenizer: &Tokenizer, ids: &Array[Int], skipSpecial: Bool) -> Str {
+  if !skipSpecial { return Subword.decodeIds(&tokenizer.spec, ids) }
+
+  let bosId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.bosToken), -1)
+  let eosId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.eosToken), -1)
+  let padId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.padToken), -1)
+  let kept = ids.filter(|id: Int| id != bosId && id != eosId && id != padId)
+
+  Subword.decodeIds(&tokenizer.spec, &kept)
+}
+
+fn filledInts(count: Int, value: Int) -> Array[Int] {
+  var out: Array[Int] = []
+
+  for _ in 0..count { out = out.push(value) }
+
+  out
+}

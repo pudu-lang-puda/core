@@ -1,0 +1,1641 @@
+/** @Test.Nn.Suite — parameter stores, seeded schemes, layers, composition, attention, recurrence, and losses agree with hand-derived values and stable errors */
+module Kit.NnTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Attention.Attention as Attention
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.Layers.Activation as Activation
+import Kit.Nn.Layers.Conv as Conv
+import Kit.Nn.Layers.Dropout as Dropout
+import Kit.Nn.Layers.Embedding as Embedding
+import Kit.Nn.Layers.Linear as Linear
+import Kit.Nn.Layers.Norm as Norm
+import Kit.Nn.Layers.Patches as Patches
+import Kit.Nn.Layers.Patches {Window}
+import Kit.Nn.Layers.Pool as Pool
+import Kit.Nn.Losses.Classification as Classification
+import Kit.Nn.Losses.Metric as Metric
+import Kit.Nn.Losses.Regression as Regression
+import Kit.Nn.Losses.Sequence as Sequence
+import Kit.Nn.Modules.Compose as Compose
+import Kit.Nn.Modules.Module {Module, Pass, Settings, Update}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.Recurrent.Recurrent as Recurrent
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Nn.StoreFacts — named parameter store operations, bindings, load, merge, and gradients */
+type StoreFacts = { names: Array[Str], countBefore: Int, upsertedAlpha: Array[Float64], duplicateCode: Str, missingGetCode: Str, replaceShapeCode: Str, freezeUnknownCode: Str, unfreezeUnknownCode: Str, frozenAfterFreeze: Array[Str], unfrozenAfterUnfreeze: Array[Str], trainableNames: Array[Str], loadValue: Array[Float64], loadedFrozen: Array[Str], loadExtraCode: Str, mergeCollisionCode: Str, mergedNames: Array[Str], mergedGamma: Array[Float64], mergedFrozen: Array[Str], gradientAlpha: Array[Float64], gradientBeta: Array[Float64], bindMissingCode: Str }
+
+/** @Test.Nn.InitFacts — seeded initialization schemes, stream threading, determinism, and bounds */
+type InitFacts = { zeros: Array[Float64], ones: Array[Float64], zeroStreamUnchanged: Bool, randomStreamAdvanced: Bool, fanIn: Array[Float64], fanInDeterministic: Bool, glorot: Array[Float64], normal: Array[Float64], normalDeterministic: Bool, normalNonZero: Bool, fallback: Bool, invalidShapeCode: Str }
+
+/** @Test.Nn.ActivationFacts — every activation kind on a fixed vector, statelessness, and named constructors */
+type ActivationFacts = { count: Int, parameters: Array[Int], names: Array[Str], identity: Array[Float64], relu: Array[Float64], sigmoid: Array[Float64], tanh: Array[Float64], silu: Array[Float64], gelu: Array[Float64] }
+
+/** @Test.Nn.DropoutFacts — evaluation bypass, zero rate, training masks, stream threading, and validation */
+type DropoutFacts = { evaluation: Array[Float64], evalStreamUnchanged: Bool, zeroRate: Array[Float64], zeroStreamUnchanged: Bool, training: Array[Float64], masked: Bool, changed: Bool, deterministic: Bool, streamAdvanced: Bool, validation: Array[Str] }
+
+/** @Test.Nn.LinearFacts — dense rank-two and rank-one outputs, biasless output, parameters, construction, and errors */
+type LinearFacts = { rankTwo: Array[Float64], rankTwoShape: Array[Int], rankOne: Array[Float64], rankOneShape: Array[Int], biasless: Array[Float64], biaslessShape: Array[Int], biaslessHasBias: Bool, parameters: Int, deterministic: Bool, streamAdvanced: Bool, validation: Array[Str], mismatchCode: Str }
+
+/** @Test.Nn.EmbeddingFacts — row gathers, ranked output shape, rejection of fractional and out-of-range indices */
+type EmbeddingFacts = { gathered: Array[Float64], gatheredShape: Array[Int], rankedShape: Array[Int], ranked: Array[Float64], nonIntegerCode: Str, outOfBoundsCode: Str, validation: Array[Str] }
+
+/** @Test.Nn.PatchesFacts — output extent formula, window lists, masks, indices, and geometry errors */
+type PatchesFacts = { extentFlat: Int, extentStride: Int, invalidParamCode: Str, negativePadCode: Str, tooSmallCode: Str, spatial: Array[Int], mask: Array[Float64], indices: Array[Int], positions: Int, span: Int, channels: Int, inputCount: Int, rankCode: Str, listCode: Str, paddingCode: Str }
+
+/** @Test.Nn.ConvFacts — one, padded, biasless, two, and three dimensional convolutions plus gradients and errors */
+type ConvFacts = { oneD: Array[Float64], oneDShape: Array[Int], padded: Array[Float64], paddedShape: Array[Int], biasless: Array[Float64], twoD: Array[Float64], threeD: Array[Float64], threeDShape: Array[Int], inputGrad: Array[Float64], weightGrad: Array[Float64], biasGrad: Array[Float64], errors: Array[Str] }
+
+/** @Test.Nn.PoolFacts — max and average pooling outputs, padding exclusion, tie gradients, and empty windows */
+type PoolFacts = { maxOneD: Array[Float64], avgOneD: Array[Float64], oneDShape: Array[Int], tieGrad: Array[Float64], allPaddedMaxCode: Str, allPaddedAvgCode: Str, maxTwoD: Array[Float64], avgTwoD: Array[Float64], maxThreeD: Array[Float64], avgThreeD: Array[Float64], threeDShape: Array[Int] }
+
+/** @Test.Nn.NormFacts — layer, RMS, group, and batch normalization with committed buffers and validation */
+type NormFacts = { layerAffine: Array[Float64], layerShape: Array[Int], rms: Array[Float64], groupAffine: Array[Float64], groupShape: Array[Int], batchTrain: Array[Float64], batchShape: Array[Int], updateNames: Array[Str], committedMean: Array[Float64], committedVar: Array[Float64], committedFrozen: Array[Str], batchEval: Array[Float64], validation: Array[Str], mismatchCode: Str, emptyCode: Str }
+
+/** @Test.Nn.ComposeFacts — sequential and residual composition, prefixed stores, identity module, and freeze lifecycle */
+type ComposeFacts = { sequential: Array[Float64], sequentialShape: Array[Int], sequentialNames: Array[Str], sequentialParams: Int, residual: Array[Float64], residualShape: Array[Int], residualMismatchCode: Str, emptyCode: Str, duplicateCode: Str, prefixedNames: Array[Str], prefixedFrozen: Array[Str], identityValues: Array[Float64], identityParams: Int, freezeFrozen: Array[Str], unfreezeFrozen: Array[Str], freezeUnknownCode: Str }
+
+/** @Test.Nn.AttentionFacts — identity attention, transformer block shape and finiteness, names, and validation */
+type AttentionFacts = { identity: Array[Float64], identityShape: Array[Int], identityParams: Int, names: Array[Str], blockValues: Array[Float64], blockShape: Array[Int], blockFinite: Bool, blockParams: Int, validation: Array[Str], shapeCodes: Array[Str] }
+
+/** @Test.Nn.RecurrentFacts — LSTM and GRU hand-derived sequences, parameter tables, and forward errors */
+type RecurrentFacts = { lstm: Array[Float64], lstmShape: Array[Int], gru: Array[Float64], gruShape: Array[Int], lstmParams: Int, gruParams: Int, lstmNames: Array[Str], gruNames: Array[Str], validation: Array[Str], forwardCodes: Array[Str] }
+
+/** @Test.Nn.LossFacts — regression, classification, CTC, triplet, and contrastive losses with rule codes */
+type LossFacts = { mse: Float64, mae: Float64, huber: Float64, mseGrad: Array[Float64], huberInvalidCode: Str, ceSoft: Float64, ceIndices: Float64, bce: Float64, kl: Float64, classificationCodes: Array[Str], ctcSingle: Float64, ctcTwo: Float64, ctcRepeated: Float64, ctcCodes: Array[Str], triplet: Float64, contrastive: Float64, contrastiveZero: Float64, metricCodes: Array[Str] }
+
+/// A tensor of `dtype`; a malformed fixture becomes a zero scalar so its rule reports.
+fn tensorOf(values: Array[Float64], shape: Array[Int], dtype: DType) -> Tensor {
+  match Tensors.fromValues(&values, &shape, dtype) {
+    case Ok(made) => made
+    case Err(_) => Create.scalar(0.0, dtype)
+  }
+}
+
+/// A float64 tensor of `shape` over `values`, or a zero scalar when malformed.
+fn tensor(values: Array[Float64], shape: Array[Int]) -> Tensor { tensorOf(values, shape, Dtypes.Float64) }
+
+/// A rank-zero float64 tensor.
+fn scalar(value: Float64) -> Tensor { Create.scalar(value, Dtypes.Float64) }
+
+/// The code of a refused result, or an empty string on success.
+fn codeOf[T](result: Result[T, KitError]) -> Str {
+  match result {
+    case Ok(_) => ""
+    case Err(problem) => Error.code(&problem)
+  }
+}
+
+/// Whether two float arrays match in length and agree within `tolerance`.
+fn allNear(found: &Array[Float64], expected: &Array[Float64], tolerance: Float64) -> Bool {
+  if found.length() != expected.length() { return false }
+
+  for index in 0..found.length() {
+    if F.abs(found[index] - expected[index]) > tolerance { return false }
+  }
+
+  true
+}
+
+/// Whether every element of `values` is finite.
+fn allFinite(values: &Array[Float64]) -> Bool {
+  for value in values {
+    if !F.isFinite(value) { return false }
+  }
+
+  true
+}
+
+/// Whether every element of `values` is finite and within `±bound`.
+fn within(values: &Array[Float64], bound: Float64) -> Bool {
+  for value in values {
+    if !F.isFinite(value) { return false }
+    if F.abs(value) > bound { return false }
+  }
+
+  true
+}
+
+/// Whether `found` matches `input` in length and each value is zero or `scale * input`.
+fn scaledOrZero(found: &Array[Float64], input: &Array[Float64], scale: Float64) -> Bool {
+  if found.length() != input.length() { return false }
+
+  for index in 0..found.length() {
+    if found[index] != 0.0 {
+      if F.abs(found[index] - input[index] * scale) > 1e-12 { return false }
+    }
+  }
+
+  true
+}
+
+/// Whether `values` has `length` bounded elements.
+fn bounded(values: &Array[Float64], length: Int, bound: Float64) -> Bool {
+  if values.length() != length { return false }
+
+  within(values, bound)
+}
+
+/// The names frozen in `store`, in order.
+fn frozenNames(store: &Store) -> Array[Str] {
+  var found: Array[Str] = []
+
+  for name in Stores.names(store) {
+    if Stores.isFrozen(store, name) { found = found.push(name) }
+  }
+
+  found
+}
+
+/// Whether `found` contains every name in `wanted`.
+fn containsAll(found: &Array[Str], wanted: &Array[Str]) -> Bool {
+  for name in wanted {
+    if !found.contains(name) { return false }
+  }
+
+  true
+}
+
+/// Commits `batchResult` updates to `store` when successful.
+fn commitBatchResult(batchResult: &Result[(Pass, Var), KitError], store: &Store) -> Store {
+  let Ok((pass, _)) = *batchResult else { return *store }
+  let Ok(found) = Modules.commit(&pass, store) else { return *store }
+
+  found
+}
+
+/// Computes the MSE gradient values for `prediction` against `target`.
+fn mseGradValues(tape: &Tape, prediction: &Var, target: &Var) -> Array[Float64] {
+  let Ok((outTape, output)) = Regression.mse(tape, prediction, target) else { return [] }
+  let Ok((_, grads)) = Engine.grad(&outTape, &output, &[*prediction]) else { return [] }
+
+  Tensors.values(&grads[0].value)
+}
+
+/// The scalar value of a loss result, or minus one on refusal.
+fn scalarOf(result: Result[(Tape, Var), KitError]) -> Float64 {
+  let Ok((_, found)) = result else { return -1.0 }
+  let Ok(value) = Tensors.item(&found.value) else { return -1.0 }
+
+  value
+}
+
+/// The values of a forward result, empty on refusal.
+fn valuesOf(result: Result[(Pass, Var), KitError]) -> Array[Float64] {
+  match result {
+    case Ok((_, found)) => Tensors.values(&found.value)
+    case Err(_) => []
+  }
+}
+
+/// The output shape of a forward result, empty on refusal.
+fn shapeOf(result: Result[(Pass, Var), KitError]) -> Array[Int] {
+  match result {
+    case Ok((_, found)) => found.value.shape
+    case Err(_) => []
+  }
+}
+
+/// The named parameter values in `store`, or empty when absent.
+fn paramValues(store: &Store, name: Str) -> Array[Float64] {
+  match Stores.get(store, name) {
+    case Ok(found) => Tensors.values(&found)
+    case Err(_) => []
+  }
+}
+
+/// `store` with `name` replaced by a fixed tensor when present; the store is unchanged on refusal.
+fn setParam(store: &Store, name: Str, values: Array[Float64], shape: Array[Int]) -> Store {
+  match Stores.replace(store, name, tensor(values, shape)) {
+    case Ok(found) => found
+    case Err(_) => *store
+  }
+}
+
+/// `store` with `name` inserted when new; the store is unchanged on refusal.
+fn addParam(store: &Store, name: Str, values: Array[Float64], shape: Array[Int]) -> Store {
+  match Stores.insert(store, name, tensor(values, shape)) {
+    case Ok(found) => found
+    case Err(_) => *store
+  }
+}
+
+/// `target` with local parameter `name` replaced by a fixed tensor.
+fn withParam(target: Module, name: Str, values: Array[Float64], shape: Array[Int]) -> Module {
+  Module{..target, params: setParam(&target.params, name, values, shape)}
+}
+
+/// Runs `target` under `settings` with `seed` and `input` against an already assembled parameter `store`.
+fn forwarded(target: &Module, store: &Store, settings: Settings, seed: Int, input: Tensor) -> Result[(Pass, Var), KitError] {
+  let (tape, bound) = Stores.bind(&Tapes.empty(), store)
+  let (next, inputVar) = Tapes.leaf(&tape, input)
+
+  Modules.forward(target, &next, &bound, settings, seed, &inputVar)
+}
+
+/// Evaluates `target` against an already assembled parameter `store`.
+fn evaluated(target: &Module, store: &Store, input: Tensor) -> Result[(Pass, Var), KitError] {
+  let (tape, bound) = Stores.bind(&Tapes.empty(), store)
+  let (next, inputVar) = Tapes.leaf(&tape, input)
+
+  Modules.evaluate(target, &next, &bound, &inputVar)
+}
+
+/// Output values from a training forward pass.
+fn forwardValues(target: &Module, store: &Store, seed: Int, input: Tensor) -> Array[Float64] {
+  valuesOf(forwarded(target, store, Modules.TRAINING, seed, input))
+}
+
+/// Output shape from a training forward pass.
+fn forwardShape(target: &Module, store: &Store, seed: Int, input: Tensor) -> Array[Int] {
+  shapeOf(forwarded(target, store, Modules.TRAINING, seed, input))
+}
+
+/// Error code from a training forward pass, or empty on success.
+fn forwardCode(target: &Module, store: &Store, seed: Int, input: Tensor) -> Str {
+  codeOf(forwarded(target, store, Modules.TRAINING, seed, input))
+}
+
+/// Output values from an evaluation pass.
+fn evaluateValues(target: &Module, store: &Store, input: Tensor) -> Array[Float64] {
+  valuesOf(evaluated(target, store, input))
+}
+
+/// A draw request of `shape`, fan-in, and fan-out over float64.
+fn drawRequest(stream: &Stream, shape: Array[Int], fanIn: Int, fanOut: Int) -> Schemes.Draw {
+  Schemes.Draw{stream: *stream, shape: shape, fanIn: fanIn, fanOut: fanOut, dtype: Dtypes.Float64}
+}
+
+/// A deterministic draw from `seed`, or zero scalar with the original stream on refusal.
+fn drawn(scheme: Schemes.Scheme, seed: Int, shape: Array[Int], fanIn: Int, fanOut: Int) -> (Stream, Tensor) {
+  let stream = Streams.seeded(seed)
+
+  match Schemes.draw(scheme, drawRequest(&stream, shape, fanIn, fanOut)) {
+    case Ok(found) => found
+    case Err(_) => (stream, scalar(0.0))
+  }
+}
+
+/// Output of `kind` on `input`.
+fn activationValues(kind: Activation.Kind, input: Tensor) -> Array[Float64] {
+  match Activation.create(kind, "act") {
+    case Ok(layer) => forwardValues(&layer, &Modules.assemble(&layer), 0, input)
+    case Err(_) => []
+  }
+}
+
+/// Construction code of dropout at `rate`.
+fn dropoutCreateCode(rate: Float64) -> Str { codeOf(Dropout.create("drop", rate)) }
+
+/// Application code of dropout at `rate` on a one-element input.
+fn dropoutApplyCode(rate: Float64) -> Str {
+  let (tape, bound) = Stores.bind(&Tapes.empty(), &Stores.empty())
+  let (withInput, inputVar) = Tapes.leaf(&tape, scalar(1.0))
+  let pass = Modules.begin(&withInput, &bound, Modules.EVALUATION, Streams.seeded(0))
+
+  codeOf(Dropout.apply(&pass, &inputVar, rate))
+}
+
+/// Every dropout validation breach.
+fn dropoutValidation() -> Array[Str] {
+  let nan = Precision.infinity() - Precision.infinity()
+
+  [dropoutCreateCode(nan), dropoutCreateCode(Precision.infinity()), dropoutCreateCode(-0.1), dropoutCreateCode(1.0), dropoutApplyCode(nan), dropoutApplyCode(-0.1)]
+}
+
+/// The gradients of a store's parameters under `2 * sum(alpha)`.
+fn storeGradients(store: &Store) -> Result[Store, KitError] {
+  let (tape, bound) = Stores.bind(&Tapes.empty(), store)
+  let alpha = Stores.varOf(&bound, "alpha")?
+  let (scaledTape, scaled) = Arith.scale(&tape, &alpha, 2.0)?
+  let (sumTape, summed) = Structure.sum(&scaledTape, &scaled)?
+  let (_walked, grads) = Engine.backward(&sumTape, &summed)?
+
+  Stores.gradientsOf(&grads, &bound, store)
+}
+
+/// Hand-derived store facts.
+fn storeFacts() -> StoreFacts {
+  let empty = Stores.empty()
+  let initial = addParam(&addParam(&empty, "alpha", [1.0, 2.0], [2]), "beta", [3.0, 4.0], [2])
+  let upserted = match Stores.upsert(&initial, "alpha", tensor([1.5, -2.0], [2])) {
+    case Ok(found) => found
+    case Err(_) => initial
+  }
+  let duplicate = Stores.insert(&initial, "alpha", tensor([1.0, 1.0], [2]))
+  let missing = Stores.get(&initial, "missing")
+  let wrongShape = Stores.replace(&initial, "alpha", tensor([1.0, 2.0, 3.0], [3]))
+  let frozen = match Stores.freeze(&initial, "alpha") {
+    case Ok(found) => found
+    case Err(_) => initial
+  }
+  let unfrozen = match Stores.unfreeze(&frozen, "alpha") {
+    case Ok(found) => found
+    case Err(_) => frozen
+  }
+  let incoming = addParam(&empty, "alpha", [7.0, 8.0], [2])
+  let loaded = match Stores.load(&frozen, &incoming) {
+    case Ok(found) => found
+    case Err(_) => frozen
+  }
+  let extra = addParam(&empty, "gamma", [9.0, 10.0], [2])
+  let gammaStore = match Stores.freeze(&addParam(&empty, "gamma", [7.0, 8.0], [2]), "gamma") {
+    case Ok(found) => found
+    case Err(_) => empty
+  }
+  let merged = match Stores.merge(&initial, &gammaStore) {
+    case Ok(found) => found
+    case Err(_) => empty
+  }
+  let colliding = match Stores.merge(&initial, &incoming) {
+    case Ok(_) => ""
+    case Err(problem) => Error.code(&problem)
+  }
+  let gradients = match storeGradients(&initial) {
+    case Ok(found) => found
+    case Err(_) => empty
+  }
+  let (_, bound) = Stores.bind(&Tapes.empty(), &initial)
+
+  StoreFacts {
+    names: Stores.names(&initial),
+    countBefore: Stores.count(&initial),
+    upsertedAlpha: paramValues(&upserted, "alpha"),
+    duplicateCode: codeOf(duplicate),
+    missingGetCode: codeOf(missing),
+    replaceShapeCode: codeOf(wrongShape),
+    freezeUnknownCode: codeOf(Stores.freeze(&initial, "missing")),
+    unfreezeUnknownCode: codeOf(Stores.unfreeze(&initial, "missing")),
+    frozenAfterFreeze: frozenNames(&frozen),
+    unfrozenAfterUnfreeze: frozenNames(&unfrozen),
+    trainableNames: Stores.names(&Stores.trainable(&frozen)),
+    loadValue: paramValues(&loaded, "alpha"),
+    loadedFrozen: frozenNames(&loaded),
+    loadExtraCode: codeOf(Stores.load(&initial, &addParam(&initial, "gamma", [9.0, 10.0], [2]))),
+    mergeCollisionCode: colliding,
+    mergedNames: Stores.names(&merged),
+    mergedGamma: paramValues(&merged, "gamma"),
+    mergedFrozen: frozenNames(&merged),
+    gradientAlpha: paramValues(&gradients, "alpha"),
+    gradientBeta: paramValues(&gradients, "beta"),
+    bindMissingCode: codeOf(Stores.varOf(&bound, "missing"))
+  }
+}
+
+/// Hand-derived initialization facts.
+fn initFacts() -> InitFacts {
+  let start = Streams.seeded(7)
+  let (zeroNext, zeroTensor) = drawn(Schemes.Zeros, 7, [2, 2], 2, 2)
+  let (_, oneTensor) = drawn(Schemes.Ones, 7, [2], 1, 1)
+  let (fanNext, fanTensor) = drawn(Schemes.FanInUniform, 7, [2], 4, 2)
+  let (_, fanAgain) = drawn(Schemes.FanInUniform, 7, [2], 4, 2)
+  let (_, glorotTensor) = drawn(Schemes.GlorotUniform, 7, [2], 4, 2)
+  let (_, normalTensor) = drawn(Schemes.StandardNormal, 7, [2], 1, 1)
+  let (_, normalAgain) = drawn(Schemes.StandardNormal, 7, [2], 1, 1)
+  let (_, fallbackTensor) = drawn(Schemes.FanInUniform, 7, [1], 0, 0)
+  let normal = Tensors.values(&normalTensor)
+  var nonZero = false
+
+  for value in normal {
+    if value != 0.0 { nonZero = true }
+  }
+
+  let invalid = Schemes.draw(Schemes.FanInUniform, drawRequest(&start, [-1], 1, 1))
+
+  InitFacts {
+    zeros: Tensors.values(&zeroTensor),
+    ones: Tensors.values(&oneTensor),
+    zeroStreamUnchanged: zeroNext.state == start.state,
+    randomStreamAdvanced: fanNext.state != start.state,
+    fanIn: Tensors.values(&fanTensor),
+    fanInDeterministic: Tensors.values(&fanTensor) == Tensors.values(&fanAgain),
+    glorot: Tensors.values(&glorotTensor),
+    normal: normal,
+    normalDeterministic: normal == Tensors.values(&normalAgain),
+    normalNonZero: nonZero,
+    fallback: within(&Tensors.values(&fallbackTensor), 1.0),
+    invalidShapeCode: codeOf(invalid)
+  }
+}
+
+/// The scalar parameter count of `kind`, or minus one on refusal.
+fn activationParams(kind: Activation.Kind) -> Int {
+  match Activation.create(kind, "act") {
+    case Ok(layer) => Modules.parameters(&layer)
+    case Err(_) => -1
+  }
+}
+
+/// The names of the six named activation constructors.
+fn activationConstructorNames() -> Array[Str] {
+  [Activation.identity("i").name, Activation.relu("r").name, Activation.sigmoid("s").name, Activation.tanh("t").name, Activation.silu("u").name, Activation.gelu("g").name]
+}
+
+/// Hand-derived activation facts.
+fn activationFacts() -> ActivationFacts {
+  let input = tensor([-2.0, -0.5, 0.0, 1.0, 2.0], [5])
+
+  ActivationFacts {
+    count: Activation.ALL.length(),
+    parameters: Activation.ALL.map(|kind: Activation.Kind| activationParams(kind)),
+    names: activationConstructorNames(),
+    identity: activationValues(Activation.Identity, input),
+    relu: activationValues(Activation.Relu, input),
+    sigmoid: activationValues(Activation.Sigmoid, input),
+    tanh: activationValues(Activation.Tanh, input),
+    silu: activationValues(Activation.Silu, input),
+    gelu: activationValues(Activation.Gelu, input)
+  }
+}
+
+/// Hand-derived dropout facts.
+fn dropoutFacts() -> DropoutFacts {
+  let input = tensor([1.0, 2.0, 3.0, 4.0], [4])
+  let layer = match Dropout.create("drop", 0.5) {
+    case Ok(found) => found
+    case Err(_) => Modules.empty("drop")
+  }
+  let zero = match Dropout.create("zero", 0.0) {
+    case Ok(found) => found
+    case Err(_) => Modules.empty("zero")
+  }
+  let empty = Modules.assemble(&layer)
+  let evalResult = evaluated(&layer, &empty, input)
+  let evaluation = valuesOf(evalResult)
+  let evalStreamUnchanged = match evalResult {
+    case Ok((pass, _)) => pass.stream.state == Streams.seeded(0).state
+    case Err(_) => false
+  }
+  let zeroResult = forwarded(&zero, &Modules.assemble(&zero), Modules.TRAINING, 7, input)
+  let zeroStreamUnchanged = match zeroResult {
+    case Ok((pass, _)) => pass.stream.state == Streams.seeded(7).state
+    case Err(_) => false
+  }
+  let trainResult = forwarded(&layer, &empty, Modules.TRAINING, 7, input)
+  let training = valuesOf(trainResult)
+  let (streamAdvanced, deterministic) = match trainResult {
+    case Ok((pass, _)) => {
+      let again = valuesOf(forwarded(&layer, &empty, Modules.TRAINING, 7, input))
+
+      (pass.stream.state != Streams.seeded(7).state, again == training)
+    }
+    case Err(_) => (false, false)
+  }
+
+  DropoutFacts {
+    evaluation: evaluation,
+    evalStreamUnchanged: evalStreamUnchanged,
+    zeroRate: valuesOf(zeroResult),
+    zeroStreamUnchanged: zeroStreamUnchanged,
+    training: training,
+    masked: training.contains(0.0),
+    changed: training != Tensors.values(&input),
+    deterministic: deterministic,
+    streamAdvanced: streamAdvanced,
+    validation: dropoutValidation()
+  }
+}
+
+/// Linear construction with invalid dimensions or a non-floating dtype.
+fn linearValidation() -> Array[Str] {
+  let stream = Streams.seeded(1)
+
+  [
+    codeOf(Linear.create(&stream, "bad", 0, 2, true, Dtypes.Float64)),
+    codeOf(Linear.create(&stream, "bad", 2, 0, true, Dtypes.Float64)),
+    codeOf(Linear.create(&stream, "bad", 2, 2, true, Dtypes.Bool))
+  ]
+}
+
+/// Hand-derived dense layer facts.
+fn linearFacts() -> LinearFacts {
+  let stream = Streams.seeded(7)
+  var streamAdvanced = false
+  let layer = match Linear.create(&stream, "dense", 2, 2, true, Dtypes.Float64) {
+    case Ok((next, found)) => {
+      streamAdvanced = next.state != stream.state
+      found
+    }
+    case Err(_) => Modules.empty("dense")
+  }
+  let fixed = withParam(withParam(layer, "weight", [1.0, 2.0, 3.0, 4.0], [2, 2]), "bias", [0.5, -0.5], [2])
+  let fixedStore = Modules.assemble(&fixed)
+  let second = match Linear.create(&stream, "dense", 2, 2, true, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("dense")
+  }
+  let raw = match Linear.create(&stream, "plain", 2, 2, false, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("plain")
+  }
+  let biasless = withParam(raw, "weight", [1.0, 2.0, 3.0, 4.0], [2, 2])
+  let biaslessStore = Modules.assemble(&biasless)
+  let twoInput = tensor([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let oneInput = tensor([1.0, 2.0], [2])
+  let twoResult = forwarded(&fixed, &fixedStore, Modules.TRAINING, 0, twoInput)
+  let biaslessResult = forwarded(&biasless, &biaslessStore, Modules.TRAINING, 0, oneInput)
+  let initialWeight = paramValues(&Modules.assemble(&layer), "dense.weight")
+  let secondWeight = paramValues(&Modules.assemble(&second), "dense.weight")
+
+  LinearFacts {
+    rankTwo: valuesOf(twoResult),
+    rankTwoShape: shapeOf(twoResult),
+    rankOne: forwardValues(&fixed, &fixedStore, 0, oneInput),
+    rankOneShape: forwardShape(&fixed, &fixedStore, 0, oneInput),
+    biasless: valuesOf(biaslessResult),
+    biaslessShape: shapeOf(biaslessResult),
+    biaslessHasBias: Stores.has(&biaslessStore, "plain.bias"),
+    parameters: Modules.parameters(&layer),
+    deterministic: initialWeight == secondWeight,
+    streamAdvanced: streamAdvanced,
+    validation: linearValidation(),
+    mismatchCode: forwardCode(&fixed, &fixedStore, 0, tensor([1.0, 2.0, 3.0], [3]))
+  }
+}
+
+/// Rules every dense layer fact must satisfy.
+fn linearSchema() -> Validator.Validator[LinearFacts] {
+  Rules.schema([
+      Rules.check("rankTwo", |f: LinearFacts| f.rankTwo, |v: Array[Float64]| allNear(&v, &[7.5, 9.5, 15.5, 21.5], 1e-12), "RankTwo", "A batch of two rows multiplies by the input-major weight and adds bias."),
+      Rules.check("rankTwoShape", |f: LinearFacts| f.rankTwoShape, |v: Array[Int]| v == [2, 2], "RankTwoShape", "A rank-two input keeps its batch and output extents."),
+      Rules.check("rankOne", |f: LinearFacts| f.rankOne, |v: Array[Float64]| allNear(&v, &[7.5, 9.5], 1e-12), "RankOne", "A rank-one input is promoted to one row and restored to a vector."),
+      Rules.check("rankOneShape", |f: LinearFacts| f.rankOneShape, |v: Array[Int]| v == [2], "RankOneShape", "A rank-one input returns a rank-one output."),
+      Rules.check("biasless", |f: LinearFacts| f.biasless, |v: Array[Float64]| allNear(&v, &[7.0, 10.0], 1e-12), "Biasless", "Without bias the layer adds nothing."),
+      Rules.check("biaslessShape", |f: LinearFacts| f.biaslessShape, |v: Array[Int]| v == [2], "BiaslessShape", "A biasless layer keeps the input rank."),
+      Rules.check("biaslessHasBias", |f: LinearFacts| f.biaslessHasBias, Rules.isFalse, "BiaslessStore", "A biasless layer stores no bias parameter."),
+      Rules.check("parameters", |f: LinearFacts| f.parameters, |v: Int| v == 6, "Parameters", "A two-by-two layer with bias owns six scalar parameters."),
+      Rules.check("deterministic", |f: LinearFacts| f.deterministic, Rules.isTrue, "Deterministic", "The same seed draws identical weights."),
+      Rules.check("streamAdvanced", |f: LinearFacts| f.streamAdvanced, Rules.isTrue, "Stream", "Drawing weights advances the stream."),
+      Rules.check("validation", |f: LinearFacts| f.validation, |v: Array[Str]| v == ["AI0102", "AI0102", "AI0201"], "Validation", "Non-positive dimensions and non-floating dtypes are refused."),
+      Rules.check("mismatchCode", |f: LinearFacts| f.mismatchCode, |v: Str| v == "AI0101", "Mismatch", "An input extent mismatch is a shape error.")
+    ])
+}
+
+/// Embedding construction with invalid dimensions or a non-floating dtype.
+fn embeddingValidation() -> Array[Str] {
+  let stream = Streams.seeded(1)
+
+  [
+    codeOf(Embedding.create(&stream, "bad", 0, 2, Dtypes.Float64)),
+    codeOf(Embedding.create(&stream, "bad", 3, 0, Dtypes.Float64)),
+    codeOf(Embedding.create(&stream, "bad", 3, 2, Dtypes.Bool))
+  ]
+}
+
+/// Hand-derived embedding facts.
+fn embeddingFacts() -> EmbeddingFacts {
+  let stream = Streams.seeded(7)
+  let raw = match Embedding.create(&stream, "embed", 3, 2, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("embed")
+  }
+  let table = withParam(raw, "weight", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+  let store = Modules.assemble(&table)
+  let gatheredResult = forwarded(&table, &store, Modules.TRAINING, 0, tensor([2.0, 0.0], [2]))
+  let rankedResult = forwarded(&table, &store, Modules.TRAINING, 0, tensor([1.0, 2.0], [2, 1]))
+
+  EmbeddingFacts {
+    gathered: valuesOf(gatheredResult),
+    gatheredShape: shapeOf(gatheredResult),
+    rankedShape: shapeOf(rankedResult),
+    ranked: valuesOf(rankedResult),
+    nonIntegerCode: forwardCode(&table, &store, 0, tensor([1.5], [1])),
+    outOfBoundsCode: forwardCode(&table, &store, 0, tensor([3.0], [1])),
+    validation: embeddingValidation()
+  }
+}
+
+/// Rules every embedding fact must satisfy.
+fn embeddingSchema() -> Validator.Validator[EmbeddingFacts] {
+  Rules.schema([
+      Rules.check("gathered", |f: EmbeddingFacts| f.gathered, |v: Array[Float64]| allNear(&v, &[5.0, 6.0, 1.0, 2.0], 1e-12), "Gathered", "Row indices select the matching two-element table rows."),
+      Rules.check("gatheredShape", |f: EmbeddingFacts| f.gatheredShape, |v: Array[Int]| v == [2, 2], "GatheredShape", "Indexes of shape two yield two rows of width two."),
+      Rules.check("rankedShape", |f: EmbeddingFacts| f.rankedShape, |v: Array[Int]| v == [2, 1, 2], "RankedShape", "Output restores the index shape followed by the embedding dimension."),
+      Rules.check("ranked", |f: EmbeddingFacts| f.ranked, |v: Array[Float64]| allNear(&v, &[3.0, 4.0, 5.0, 6.0], 1e-12), "Ranked", "Ranked indices gather their matching rows."),
+      Rules.check("nonIntegerCode", |f: EmbeddingFacts| f.nonIntegerCode, |v: Str| v == "AI0102", "NonInteger", "A fractional index is an invalid argument."),
+      Rules.check("outOfBoundsCode", |f: EmbeddingFacts| f.outOfBoundsCode, |v: Str| v == "AI0103", "OutOfBounds", "An index outside the table is out of bounds."),
+      Rules.check("validation", |f: EmbeddingFacts| f.validation, |v: Array[Str]| v == ["AI0102", "AI0102", "AI0201"], "Validation", "Non-positive extents and non-floating dtypes are refused.")
+    ])
+}
+
+/// The output extent of a sliding window, or minus one on refusal.
+fn extentOf(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Int {
+  match Patches.outputExtent(input, kernel, stride, padding, dilation) {
+    case Ok(found) => found
+    case Err(_) => -1
+  }
+}
+
+/// Hand-derived window geometry facts.
+fn patchesFacts() -> PatchesFacts {
+  let base = match Patches.windows(&[1, 1, 3], &[2], &[1], &[1], &[1]) {
+    case Ok(found) => found
+    case Err(_) => Window{mask: [], indices: [], channels: 0, positions: 0, span: 0, spatial: [], inputCount: 0}
+  }
+
+  PatchesFacts {
+    extentFlat: extentOf(4, 3, 1, 0, 1),
+    extentStride: extentOf(7, 3, 2, 0, 1),
+    invalidParamCode: codeOf(Patches.outputExtent(4, 0, 1, 0, 1)),
+    negativePadCode: codeOf(Patches.outputExtent(4, 2, 1, -1, 1)),
+    tooSmallCode: codeOf(Patches.outputExtent(1, 3, 1, 0, 1)),
+    spatial: base.spatial,
+    mask: base.mask,
+    indices: base.indices,
+    positions: base.positions,
+    span: base.span,
+    channels: base.channels,
+    inputCount: base.inputCount,
+    rankCode: codeOf(Patches.windows(&[1, 3], &[2], &[1], &[0], &[1])),
+    listCode: codeOf(Patches.windows(&[1, 1, 3], &[2, 2], &[1], &[0], &[1])),
+    paddingCode: codeOf(Patches.windows(&[1, 1, 3], &[2], &[1], &[-1], &[1]))
+  }
+}
+
+/// Rules every window geometry fact must satisfy.
+fn patchesSchema() -> Validator.Validator[PatchesFacts] {
+  Rules.schema([
+      Rules.check("extentFlat", |f: PatchesFacts| f.extentFlat, |v: Int| v == 2, "ExtentFlat", "A kernel three over four positions yields two outputs."),
+      Rules.check("extentStride", |f: PatchesFacts| f.extentStride, |v: Int| v == 3, "ExtentStride", "Stride two floors the extent before adding one."),
+      Rules.check("invalidParamCode", |f: PatchesFacts| f.invalidParamCode, |v: Str| v == "AI0102", "InvalidParam", "A zero kernel is an invalid argument."),
+      Rules.check("negativePadCode", |f: PatchesFacts| f.negativePadCode, |v: Str| v == "AI0102", "NegativePadding", "Negative padding is an invalid argument."),
+      Rules.check("tooSmallCode", |f: PatchesFacts| f.tooSmallCode, |v: Str| v == "AI0101", "TooSmall", "A kernel larger than the input is a shape mismatch."),
+      Rules.check("spatial", |f: PatchesFacts| f.spatial, |v: Array[Int]| v == [4], "Spatial", "The output extent of the padded three-element input is four."),
+      Rules.check("mask", |f: PatchesFacts| f.mask, |v: Array[Float64]| v == [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0], "Mask", "Only padded edges have zero mask entries."),
+      Rules.check("indices", |f: PatchesFacts| f.indices, |v: Array[Int]| v == [0, 0, 0, 1, 1, 2, 2, 0], "Indices", "Padded positions gather input index zero."),
+      Rules.check("positions", |f: PatchesFacts| f.positions, |v: Int| v == 4, "Positions", "Four output positions exist."),
+      Rules.check("span", |f: PatchesFacts| f.span, |v: Int| v == 2, "Span", "A kernel extent of two gives a span of two."),
+      Rules.check("channels", |f: PatchesFacts| f.channels, |v: Int| v == 1, "Channels", "The input channel count is preserved."),
+      Rules.check("inputCount", |f: PatchesFacts| f.inputCount, |v: Int| v == 3, "InputCount", "The input has three elements."),
+      Rules.check("rankCode", |f: PatchesFacts| f.rankCode, |v: Str| v == "AI0102", "Rank", "A tensor below rank three is refused."),
+      Rules.check("listCode", |f: PatchesFacts| f.listCode, |v: Str| v == "AI0102", "ListLength", "A kernel list of the wrong length is refused."),
+      Rules.check("paddingCode", |f: PatchesFacts| f.paddingCode, |v: Str| v == "AI0102", "PaddingList", "A negative padding list entry is refused.")
+    ])
+}
+
+/// A one-dimensional convolution with fixed weight `[1, 1, 2] = [1, 2]` and bias `0.5`.
+fn oneDConv() -> Module {
+  let stream = Streams.seeded(7)
+  let raw = match Conv.create1d(&stream, "conv", 1, 1, 2, 1, 0, 1, true, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("conv")
+  }
+
+  withParam(withParam(raw, "weight", [1.0, 2.0], [1, 1, 2]), "bias", [0.5], [1])
+}
+
+/// A padded one-dimensional convolution over two inputs.
+fn paddedConv() -> Module {
+  let stream = Streams.seeded(7)
+  let raw = match Conv.create1d(&stream, "padded", 1, 1, 2, 1, 1, 1, true, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("padded")
+  }
+
+  withParam(withParam(raw, "weight", [1.0, 2.0], [1, 1, 2]), "bias", [0.0], [1])
+}
+
+/// A biasless one-dimensional convolution with a single kernel tap.
+fn biaslessConv() -> Module {
+  let stream = Streams.seeded(7)
+  let raw = match Conv.create1d(&stream, "plain", 1, 1, 1, 1, 0, 1, false, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("plain")
+  }
+
+  withParam(raw, "weight", [3.0], [1, 1, 1])
+}
+
+/// A two-dimensional convolution whose kernel is the identity over the diagonal.
+fn twoDConv() -> Module {
+  let stream = Streams.seeded(7)
+  let raw = match Conv.create2d(&stream, "twod", 1, 1, &[2, 2], &[1, 1], &[0, 0], &[1, 1], false, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("twod")
+  }
+
+  withParam(raw, "weight", [1.0, 0.0, 0.0, 1.0], [1, 1, 2, 2])
+}
+
+/// A three-dimensional convolution with two output channels.
+fn threeDConv() -> Module {
+  let stream = Streams.seeded(7)
+  let raw = match Conv.create3d(&stream, "threed", 1, 2, &[2, 2, 2], &[1, 1, 1], &[0, 0, 0], &[1, 1, 1], true, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("threed")
+  }
+  let weight = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+  withParam(withParam(raw, "weight", weight, [2, 1, 2, 2, 2]), "bias", [0.5, -0.5], [2])
+}
+
+/// The input, weight, and bias gradients of `sum(conv(input))`.
+fn convGradientResult(target: &Module, store: &Store, input: Tensor) -> Result[(Array[Float64], Array[Float64], Array[Float64]), KitError] {
+  let (initial, bound) = Stores.bind(&Tapes.empty(), store)
+  let (withInput, inputVar) = Tapes.leaf(&initial, input)
+  let (pass, output) = Modules.forward(target, &withInput, &bound, Modules.TRAINING, 0, &inputVar)?
+  let weight = Stores.varOf(&bound, "conv.weight")?
+  let bias = Stores.varOf(&bound, "conv.bias")?
+  let (sumTape, summed) = Structure.sum(&pass.tape, &output)?
+  let (_, grads) = Engine.grad(&sumTape, &summed, &[inputVar, weight, bias])?
+
+  Ok((Tensors.values(&grads[0].value), Tensors.values(&grads[1].value), Tensors.values(&grads[2].value)))
+}
+
+/// Every construction and forward refusal of the convolution layer.
+fn convErrors(target: &Module) -> Array[Str] {
+  let stream = Streams.seeded(3)
+  let store = Modules.assemble(target)
+
+  [
+    codeOf(Conv.create1d(&stream, "bad", 0, 1, 2, 1, 0, 1, true, Dtypes.Float64)),
+    codeOf(Conv.create1d(&stream, "bad", 1, 0, 2, 1, 0, 1, true, Dtypes.Float64)),
+    codeOf(Conv.create1d(&stream, "bad", 1, 1, 2, 1, 0, 1, true, Dtypes.Bool)),
+    codeOf(Conv.create1d(&stream, "bad", 1, 1, 0, 1, 0, 1, true, Dtypes.Float64)),
+    codeOf(Conv.create1d(&stream, "bad", 1, 1, 2, 0, 0, 1, true, Dtypes.Float64)),
+    codeOf(Conv.create1d(&stream, "bad", 1, 1, 2, 1, -1, 1, true, Dtypes.Float64)),
+    codeOf(Conv.create1d(&stream, "bad", 1, 1, 2, 1, 0, -1, true, Dtypes.Float64)),
+    codeOf(Conv.create2d(&stream, "bad", 1, 1, &[2, 2], &[1], &[0, 0], &[1, 1], true, Dtypes.Float64)),
+    forwardCode(target, &store, 0, tensor([1.0, 2.0, 3.0], [3])),
+    forwardCode(target, &store, 0, tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 2, 3]))
+  ]
+}
+
+/// Hand-derived convolution facts.
+fn convFacts() -> ConvFacts {
+  let oneDModule = oneDConv()
+  let oneDStore = Modules.assemble(&oneDModule)
+  let oneDResult = forwarded(&oneDModule, &oneDStore, Modules.TRAINING, 0, tensor([1.0, 2.0, 3.0], [1, 1, 3]))
+  let paddedModule = paddedConv()
+  let paddedResult = forwarded(&paddedModule, &Modules.assemble(&paddedModule), Modules.TRAINING, 0, tensor([1.0, 2.0], [1, 1, 2]))
+  let biaslessModule = biaslessConv()
+  let biaslessResult = forwarded(&biaslessModule, &Modules.assemble(&biaslessModule), Modules.TRAINING, 0, tensor([1.0, 2.0], [1, 1, 2]))
+  let twoDModule = twoDConv()
+  let threeDModule = threeDConv()
+  let threeDResult = forwarded(&threeDModule, &Modules.assemble(&threeDModule), Modules.TRAINING, 0, tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [1, 1, 2, 2, 2]))
+  let (inputGrad, weightGrad, biasGrad) = match convGradientResult(&oneDModule, &oneDStore, tensor([1.0, 2.0, 3.0], [1, 1, 3])) {
+    case Ok((first, second, third)) => (first, second, third)
+    case Err(_) => ([], [], [])
+  }
+
+  ConvFacts {
+    oneD: valuesOf(oneDResult),
+    oneDShape: shapeOf(oneDResult),
+    padded: valuesOf(paddedResult),
+    paddedShape: shapeOf(paddedResult),
+    biasless: forwardValues(&biaslessModule, &Modules.assemble(&biaslessModule), 0, tensor([1.0, 2.0], [1, 1, 2])),
+    twoD: forwardValues(&twoDModule, &Modules.assemble(&twoDModule), 0, tensor([1.0, 2.0, 3.0, 4.0], [1, 1, 2, 2])),
+    threeD: valuesOf(threeDResult),
+    threeDShape: shapeOf(threeDResult),
+    inputGrad: inputGrad,
+    weightGrad: weightGrad,
+    biasGrad: biasGrad,
+    errors: convErrors(&oneDModule)
+  }
+}
+
+/// Rules every convolution fact must satisfy.
+fn convSchema() -> Validator.Validator[ConvFacts] {
+  Rules.schema([
+      Rules.check("oneD", |f: ConvFacts| f.oneD, |v: Array[Float64]| allNear(&v, &[5.5, 8.5], 1e-12), "OneD", "Each window contract plus bias matches the hand sum."),
+      Rules.check("oneDShape", |f: ConvFacts| f.oneDShape, |v: Array[Int]| v == [1, 1, 2], "OneDShape", "Two overlapping windows yield two positions."),
+      Rules.check("padded", |f: ConvFacts| f.padded, |v: Array[Float64]| allNear(&v, &[2.0, 5.0, 2.0], 1e-12), "Padded", "Padding masks contribute zero to edge windows."),
+      Rules.check("paddedShape", |f: ConvFacts| f.paddedShape, |v: Array[Int]| v == [1, 1, 3], "PaddedShape", "Padding one yields three positions."),
+      Rules.check("biasless", |f: ConvFacts| f.biasless, |v: Array[Float64]| allNear(&v, &[3.0, 6.0], 1e-12), "Biasless", "A kernel of one scales each element by three."),
+      Rules.check("twoD", |f: ConvFacts| f.twoD, |v: Array[Float64]| allNear(&v, &[5.0], 1e-12), "TwoD", "The diagonal two-dimensional kernel sums the main diagonal."),
+      Rules.check("threeD", |f: ConvFacts| f.threeD, |v: Array[Float64]| allNear(&v, &[36.5, 0.5], 1e-12), "ThreeD", "Two output channels sum the cube and pick the first element."),
+      Rules.check("threeDShape", |f: ConvFacts| f.threeDShape, |v: Array[Int]| v == [1, 2, 1, 1, 1], "ThreeDShape", "The output channel axis sits before the three spatial axes."),
+      Rules.check("inputGrad", |f: ConvFacts| f.inputGrad, |v: Array[Float64]| allNear(&v, &[1.0, 3.0, 2.0], 1e-12), "InputGrad", "Input gradients collect both kernel taps."),
+      Rules.check("weightGrad", |f: ConvFacts| f.weightGrad, |v: Array[Float64]| allNear(&v, &[3.0, 5.0], 1e-12), "WeightGrad", "Weight gradients sum inputs at each tap."),
+      Rules.check("biasGrad", |f: ConvFacts| f.biasGrad, |v: Array[Float64]| allNear(&v, &[2.0], 1e-12), "BiasGrad", "Bias receives one gradient per output position."),
+      Rules.check("errors", |f: ConvFacts| f.errors, |v: Array[Str]| v == ["AI0102", "AI0102", "AI0201", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0101", "AI0101"], "Errors", "Construction and forward refusals report stable codes.")
+    ])
+}
+
+/// The gradient of `sum(max-pool(input))` with respect to the input.
+fn poolGradientResult(target: &Module, input: Tensor) -> Result[Array[Float64], KitError] {
+  let (initial, bound) = Stores.bind(&Tapes.empty(), &Stores.empty())
+  let (withInput, inputVar) = Tapes.leaf(&initial, input)
+  let (pass, output) = Modules.forward(target, &withInput, &bound, Modules.TRAINING, 0, &inputVar)?
+  let (sumTape, summed) = Structure.sum(&pass.tape, &output)?
+  let (_, grads) = Engine.grad(&sumTape, &summed, &[inputVar])?
+
+  Ok(Tensors.values(&grads[0].value))
+}
+
+/// A one-dimensional max and average pool module pair with kernel two, stride one, and given padding.
+fn poolPair(maxName: Str, avgName: Str, padding: Int) -> (Module, Module) {
+  (Pool.maxPool1d(maxName, 2, 1, padding), Pool.avgPool1d(avgName, 2, 1, padding))
+}
+
+/// Hand-derived pooling facts.
+fn poolFacts() -> PoolFacts {
+  let (maxOne, avgOne) = poolPair("max", "avg", 1)
+  let oneInput = tensor([1.0, 3.0], [1, 1, 2])
+  let maxOneResult = forwarded(&maxOne, &Modules.assemble(&maxOne), Modules.TRAINING, 0, oneInput)
+  let avgOneResult = forwarded(&avgOne, &Modules.assemble(&avgOne), Modules.TRAINING, 0, oneInput)
+  let (paddedMax, paddedAvg) = poolPair("padmax", "padavg", 1)
+  let emptyInput = tensor([], [1, 1, 0])
+  let tie = Pool.maxPool1d("tie", 2, 1, 0)
+  let tieGrad = match poolGradientResult(&tie, tensor([5.0, 5.0, 1.0], [1, 1, 3])) {
+    case Ok(found) => found
+    case Err(_) => []
+  }
+
+  PoolFacts {
+    maxOneD: valuesOf(maxOneResult),
+    avgOneD: valuesOf(avgOneResult),
+    oneDShape: shapeOf(maxOneResult),
+    tieGrad: tieGrad,
+    allPaddedMaxCode: forwardCode(&paddedMax, &Modules.assemble(&paddedMax), 0, emptyInput),
+    allPaddedAvgCode: forwardCode(&paddedAvg, &Modules.assemble(&paddedAvg), 0, emptyInput),
+    maxTwoD: forwardValues(&Pool.maxPool2d("max2", 2, 1, 0), &Stores.empty(), 0, tensor([1.0, 2.0, 3.0, 4.0], [1, 1, 2, 2])),
+    avgTwoD: forwardValues(&Pool.avgPool2d("avg2", 2, 1, 0), &Stores.empty(), 0, tensor([1.0, 2.0, 3.0, 4.0], [1, 1, 2, 2])),
+    maxThreeD: forwardValues(&Pool.maxPool3d("max3", 2, 1, 0), &Stores.empty(), 0, tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [1, 1, 2, 2, 2])),
+    avgThreeD: forwardValues(&Pool.avgPool3d("avg3", 2, 1, 0), &Stores.empty(), 0, tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [1, 1, 2, 2, 2])),
+    threeDShape: forwardShape(&Pool.maxPool3d("shape3", 2, 1, 0), &Stores.empty(), 0, tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [1, 1, 2, 2, 2]))
+  }
+}
+
+/// Rules every pooling fact must satisfy.
+fn poolSchema() -> Validator.Validator[PoolFacts] {
+  Rules.schema([
+      Rules.check("maxOneD", |f: PoolFacts| f.maxOneD, |v: Array[Float64]| allNear(&v, &[1.0, 3.0, 3.0], 1e-12), "MaxOneD", "Each window takes its largest valid value."),
+      Rules.check("avgOneD", |f: PoolFacts| f.avgOneD, |v: Array[Float64]| allNear(&v, &[1.0, 2.0, 3.0], 1e-12), "AvgOneD", "Edge windows divide only by their valid count."),
+      Rules.check("oneDShape", |f: PoolFacts| f.oneDShape, |v: Array[Int]| v == [1, 1, 3], "OneDShape", "Padded one-dimensional pooling yields three positions."),
+      Rules.check("tieGrad", |f: PoolFacts| f.tieGrad, |v: Array[Float64]| allNear(&v, &[1.0, 1.0, 0.0], 1e-12), "TieGrad", "A tied maximum sends its gradient to the first valid position."),
+      Rules.check("allPaddedMaxCode", |f: PoolFacts| f.allPaddedMaxCode, |v: Str| v == "AI0102", "AllPaddedMax", "An all-padded max window is refused."),
+      Rules.check("allPaddedAvgCode", |f: PoolFacts| f.allPaddedAvgCode, |v: Str| v == "AI0102", "AllPaddedAvg", "An all-padded average window is refused."),
+      Rules.check("maxTwoD", |f: PoolFacts| f.maxTwoD, |v: Array[Float64]| allNear(&v, &[4.0], 1e-12), "MaxTwoD", "A two-dimensional window returns its largest value."),
+      Rules.check("avgTwoD", |f: PoolFacts| f.avgTwoD, |v: Array[Float64]| allNear(&v, &[2.5], 1e-12), "AvgTwoD", "A two-dimensional window averages all four entries."),
+      Rules.check("maxThreeD", |f: PoolFacts| f.maxThreeD, |v: Array[Float64]| allNear(&v, &[8.0], 1e-12), "MaxThreeD", "A three-dimensional window returns its largest value."),
+      Rules.check("avgThreeD", |f: PoolFacts| f.avgThreeD, |v: Array[Float64]| allNear(&v, &[4.5], 1e-12), "AvgThreeD", "A three-dimensional window averages all eight entries."),
+      Rules.check("threeDShape", |f: PoolFacts| f.threeDShape, |v: Array[Int]| v == [1, 1, 1, 1, 1], "ThreeDShape", "Pooling a two-cube fold yields one spatial position.")
+    ])
+}
+
+/// Every construction refusal of the four normalizations.
+fn normValidation() -> Array[Str] {
+  let nan = Precision.infinity() - Precision.infinity()
+
+  [
+    codeOf(Norm.layerNorm("bad", 0, 1e-5, Dtypes.Float64)),
+    codeOf(Norm.rmsNorm("bad", 0, 1e-5, Dtypes.Float64)),
+    codeOf(Norm.groupNorm("bad", 0, 2, 1e-5, Dtypes.Float64)),
+    codeOf(Norm.groupNorm("bad", 3, 2, 1e-5, Dtypes.Float64)),
+    codeOf(Norm.batchNorm("bad", 0, 0.1, 1e-5, Dtypes.Float64)),
+    codeOf(Norm.batchNorm("bad", 2, -0.1, 1e-5, Dtypes.Float64)),
+    codeOf(Norm.batchNorm("bad", 2, 1.1, 1e-5, Dtypes.Float64)),
+    codeOf(Norm.layerNorm("bad", 2, 0.0, Dtypes.Float64)),
+    codeOf(Norm.layerNorm("bad", 2, nan, Dtypes.Float64)),
+    codeOf(Norm.layerNorm("bad", 2, 1e-5, Dtypes.Bool))
+  ]
+}
+
+/// Hand-derived normalization facts.
+fn normFacts() -> NormFacts {
+  let layerRaw = match Norm.layerNorm("layer", 3, 1e-5, Dtypes.Float64) {
+    case Ok(found) => found
+    case Err(_) => Modules.empty("layer")
+  }
+  let layer = withParam(withParam(layerRaw, "weight", [1.0, 0.5, 2.0], [3]), "bias", [0.1, -0.2, 0.3], [3])
+  let layerStore = Modules.assemble(&layer)
+  let layerInput = tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+  let layerResult = forwarded(&layer, &layerStore, Modules.TRAINING, 0, layerInput)
+  let rmsRaw = match Norm.rmsNorm("rms", 3, 1e-5, Dtypes.Float64) {
+    case Ok(found) => found
+    case Err(_) => Modules.empty("rms")
+  }
+  let rmsStore = Modules.assemble(&rmsRaw)
+  let groupRaw = match Norm.groupNorm("group", 2, 2, 1e-5, Dtypes.Float64) {
+    case Ok(found) => found
+    case Err(_) => Modules.empty("group")
+  }
+  let group = withParam(withParam(groupRaw, "weight", [2.0, 1.0], [2]), "bias", [-0.5, 0.5], [2])
+  let groupStore = Modules.assemble(&group)
+  let groupInput = tensor([1.0, 2.0, 3.0, 10.0], [1, 2, 2])
+  let groupResult = forwarded(&group, &groupStore, Modules.TRAINING, 0, groupInput)
+  let batchRaw = match Norm.batchNorm("batch", 2, 0.1, 1e-5, Dtypes.Float64) {
+    case Ok(found) => found
+    case Err(_) => Modules.empty("batch")
+  }
+  let batchStore = Modules.assemble(&batchRaw)
+  let batchInput = tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [2, 2, 2])
+  let batchResult = forwarded(&batchRaw, &batchStore, Modules.TRAINING, 0, batchInput)
+  let updateNames = match batchResult {
+    case Ok((pass, _)) => pass.updates.map(|item: Update| item.name)
+    case Err(_) => []
+  }
+  let committed = commitBatchResult(&batchResult, &batchStore)
+
+  NormFacts {
+    layerAffine: valuesOf(layerResult),
+    layerShape: shapeOf(layerResult),
+    rms: forwardValues(&rmsRaw, &rmsStore, 0, layerInput),
+    groupAffine: valuesOf(groupResult),
+    groupShape: shapeOf(groupResult),
+    batchTrain: valuesOf(batchResult),
+    batchShape: shapeOf(batchResult),
+    updateNames: updateNames,
+    committedMean: paramValues(&committed, "batch.running_mean"),
+    committedVar: paramValues(&committed, "batch.running_var"),
+    committedFrozen: frozenNames(&committed),
+    batchEval: evaluateValues(&batchRaw, &committed, batchInput),
+    validation: normValidation(),
+    mismatchCode: forwardCode(&layer, &layerStore, 0, tensor([1.0, 2.0, 3.0, 4.0], [2, 2])),
+    emptyCode: codeOf(evaluated(&group, &groupStore, tensor([], [1, 2, 0])))
+  }
+}
+
+/// Rules every normalization fact must satisfy.
+fn normSchema() -> Validator.Validator[NormFacts] {
+  let layerValues = [-1.1247356859083901, -0.2, 2.7494713718167803, -1.1247356859083901, -0.2, 2.7494713718167803]
+  let rmsValues = [0.4629095539120194, 0.9258191078240388, 1.3887286617360581, 0.7895418801448779, 0.9869273501810975, 1.184312820217317]
+  let groupValues = [-2.49996000119996, 1.4999600011999599, -0.4999995918369846, 1.4999995918369846]
+  let trainValues = [-1.2126766985040354, -0.7276060191024212, -1.2126766985040354, -0.7276060191024212, 0.7276060191024212, 1.2126766985040354, 0.7276060191024212, 1.2126766985040354]
+  let evalValues = [0.5646817847213512, 1.4334229919849688, 2.128415957795863, 2.9971571650594804, 4.039646613775822, 4.9083878210394385, 5.603380786850333, 6.47212199411395]
+
+  Rules.schema([
+      Rules.check("layerAffine", |f: NormFacts| f.layerAffine, |v: Array[Float64]| allNear(&v, &layerValues, 1e-9), "LayerAffine", "Layer norm standardizes each row and applies weight and bias."),
+      Rules.check("layerShape", |f: NormFacts| f.layerShape, |v: Array[Int]| v == [2, 3], "LayerShape", "Layer norm keeps its input shape."),
+      Rules.check("rms", |f: NormFacts| f.rms, |v: Array[Float64]| allNear(&v, &rmsValues, 1e-9), "Rms", "RMS norm divides each row by its root mean square."),
+      Rules.check("groupAffine", |f: NormFacts| f.groupAffine, |v: Array[Float64]| allNear(&v, &groupValues, 1e-9), "GroupAffine", "Group norm standardizes each channel group and applies the affine transform."),
+      Rules.check("groupShape", |f: NormFacts| f.groupShape, |v: Array[Int]| v == [1, 2, 2], "GroupShape", "Group norm keeps its input shape."),
+      Rules.check("batchTrain", |f: NormFacts| f.batchTrain, |v: Array[Float64]| allNear(&v, &trainValues, 1e-9), "BatchTrain", "Batch norm training standardizes with batch statistics."),
+      Rules.check("batchShape", |f: NormFacts| f.batchShape, |v: Array[Int]| v == [2, 2, 2], "BatchShape", "Batch norm keeps its input shape."),
+      Rules.check("updateNames", |f: NormFacts| f.updateNames, |v: Array[Str]| v == ["batch.running_mean", "batch.running_var"], "UpdateNames", "Training emits running mean and variance updates under the module prefix."),
+      Rules.check("committedMean", |f: NormFacts| f.committedMean, |v: Array[Float64]| allNear(&v, &[0.35, 0.55], 1e-12), "CommittedMean", "Running mean moves one tenth toward the batch means."),
+      Rules.check("committedVar", |f: NormFacts| f.committedVar, |v: Array[Float64]| allNear(&v, &[1.325, 1.325], 1e-12), "CommittedVar", "Running variance moves one tenth from one toward the batch variance."),
+      Rules.check("committedFrozen", |f: NormFacts| f.committedFrozen, |v: Array[Str]| v == ["batch.running_mean", "batch.running_var"], "CommittedFrozen", "Committed running buffers stay frozen."),
+      Rules.check("batchEval", |f: NormFacts| f.batchEval, |v: Array[Float64]| allNear(&v, &evalValues, 1e-9), "BatchEval", "Evaluation uses the committed running buffers."),
+      Rules.check("validation", |f: NormFacts| f.validation, |v: Array[Str]| v == ["AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102"], "Validation", "Invalid sizes, momentum, epsilon, and dtype are all invalid arguments."),
+      Rules.check("mismatchCode", |f: NormFacts| f.mismatchCode, |v: Str| v == "AI0101", "Mismatch", "A feature extent mismatch is a shape error."),
+      Rules.check("emptyCode", |f: NormFacts| f.emptyCode, |v: Str| v == "AI0102", "Empty", "A normalization over an empty spatial extent is refused by the mean reduction.")
+    ])
+}
+
+/// Two dense children feeding a sequence `seq`.
+fn sequentialCreated() -> Result[Module, KitError] {
+  let stream = Streams.seeded(7)
+  let (afterFirst, first) = Linear.create(&stream, "first", 2, 2, true, Dtypes.Float64)?
+  let (_, second) = Linear.create(&afterFirst, "second", 2, 2, true, Dtypes.Float64)?
+
+  Compose.sequential("seq", &[first, second])
+}
+
+/// A residual wrapper around one dense `body` child.
+fn residualCreated() -> Module {
+  let stream = Streams.seeded(7)
+  let child = match Linear.create(&stream, "body", 2, 2, true, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("body")
+  }
+
+  match Compose.residual("res", child) {
+    case Ok(found) => found
+    case Err(_) => Modules.empty("res")
+  }
+}
+
+/// Hand-derived composition facts.
+fn composeFacts() -> ComposeFacts {
+  let seqRaw = match sequentialCreated() {
+    case Ok(found) => found
+    case Err(_) => Modules.empty("seq")
+  }
+  let seq = withParam(withParam(withParam(withParam(seqRaw, "first.weight", [1.0, 0.0, 0.0, 1.0], [2, 2]), "first.bias", [1.0, 2.0], [2]), "second.weight", [2.0, 0.0, 0.0, 3.0], [2, 2]), "second.bias", [0.0, 0.0], [2])
+  let seqStore = Modules.assemble(&seq)
+  let seqResult = forwarded(&seq, &seqStore, Modules.TRAINING, 0, tensor([1.0, 2.0], [2]))
+  let resRaw = residualCreated()
+  let res = withParam(withParam(resRaw, "body.weight", [1.0, 0.0, 0.0, 1.0], [2, 2]), "body.bias", [1.0, 1.0], [2])
+  let resStore = Modules.assemble(&res)
+  let resResult = forwarded(&res, &resStore, Modules.TRAINING, 0, tensor([1.0, 2.0], [2]))
+  let stream = Streams.seeded(7)
+  let grow = match Linear.create(&stream, "grow", 2, 3, true, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("grow")
+  }
+  let badResidual = match Compose.residual("bad", grow) {
+    case Ok(found) => found
+    case Err(_) => Modules.empty("bad")
+  }
+  let noChildren: Array[Module] = []
+  let duplicate = Compose.sequential("dup", &[Activation.relu("same"), Activation.relu("same")])
+  let base = addParam(&addParam(&Stores.empty(), "w", [1.0], [1]), "b", [2.0], [1])
+  let baseFrozen = match Stores.freeze(&base, "b") {
+    case Ok(found) => found
+    case Err(_) => base
+  }
+  let prefixedStore = match Compose.prefixed("p.", &baseFrozen) {
+    case Ok(found) => found
+    case Err(_) => Stores.empty()
+  }
+  let identityModule = Modules.empty("id")
+  let identityStore = Modules.assemble(&identityModule)
+  let frozenStore = match Modules.freeze(&seq, &seqStore) {
+    case Ok(found) => found
+    case Err(_) => seqStore
+  }
+  let unfrozenStore = match Modules.unfreeze(&seq, &frozenStore) {
+    case Ok(found) => found
+    case Err(_) => frozenStore
+  }
+
+  ComposeFacts {
+    sequential: valuesOf(seqResult),
+    sequentialShape: shapeOf(seqResult),
+    sequentialNames: Stores.names(&seq.params),
+    sequentialParams: Modules.parameters(&seq),
+    residual: valuesOf(resResult),
+    residualShape: shapeOf(resResult),
+    residualMismatchCode: forwardCode(&badResidual, &Modules.assemble(&badResidual), 0, tensor([1.0, 2.0], [2])),
+    emptyCode: codeOf(Compose.sequential("empty", &noChildren)),
+    duplicateCode: codeOf(duplicate),
+    prefixedNames: Stores.names(&prefixedStore),
+    prefixedFrozen: frozenNames(&prefixedStore),
+    identityValues: forwardValues(&identityModule, &identityStore, 0, tensor([1.0, 2.0], [2])),
+    identityParams: Modules.parameters(&identityModule),
+    freezeFrozen: frozenNames(&frozenStore),
+    unfreezeFrozen: frozenNames(&unfrozenStore),
+    freezeUnknownCode: codeOf(Modules.freeze(&seq, &Stores.empty()))
+  }
+}
+
+/// Rules every composition fact must satisfy.
+fn composeSchema() -> Validator.Validator[ComposeFacts] {
+  let seqNames = ["first.weight", "first.bias", "second.weight", "second.bias"]
+  let frozenNamesExpected = ["seq.first.weight", "seq.first.bias", "seq.second.weight", "seq.second.bias"]
+
+  Rules.schema([
+      Rules.check("sequential", |f: ComposeFacts| f.sequential, |v: Array[Float64]| allNear(&v, &[4.0, 12.0], 1e-12), "Sequential", "Two affine children apply in order."),
+      Rules.check("sequentialShape", |f: ComposeFacts| f.sequentialShape, |v: Array[Int]| v == [2], "SequentialShape", "Sequential preserves the rank-one output shape."),
+      Rules.check("sequentialNames", |f: ComposeFacts| f.sequentialNames, |v: Array[Str]| v == seqNames, "SequentialNames", "Child parameters are prefixed by each child name."),
+      Rules.check("sequentialParams", |f: ComposeFacts| f.sequentialParams, |v: Int| v == 12, "SequentialParams", "Two affine children own twelve scalar parameters."),
+      Rules.check("residual", |f: ComposeFacts| f.residual, |v: Array[Float64]| allNear(&v, &[3.0, 5.0], 1e-12), "Residual", "A residual adds the input to the child output."),
+      Rules.check("residualShape", |f: ComposeFacts| f.residualShape, |v: Array[Int]| v == [2], "ResidualShape", "A residual keeps the input shape."),
+      Rules.check("residualMismatchCode", |f: ComposeFacts| f.residualMismatchCode, |v: Str| v == "AI0101", "ResidualMismatch", "A residual whose child changes the shape is refused."),
+      Rules.check("emptyCode", |f: ComposeFacts| f.emptyCode, |v: Str| v == "AI0102", "Empty", "A sequential with no children is refused."),
+      Rules.check("duplicateCode", |f: ComposeFacts| f.duplicateCode, |v: Str| v == "AI0102", "Duplicate", "Duplicate child names are refused."),
+      Rules.check("prefixedNames", |f: ComposeFacts| f.prefixedNames, |v: Array[Str]| v == ["p.w", "p.b"], "PrefixedNames", "Prefixed stores add the prefix to every name in order."),
+      Rules.check("prefixedFrozen", |f: ComposeFacts| f.prefixedFrozen, |v: Array[Str]| v == ["p.b"], "PrefixedFrozen", "Prefixed stores preserve frozen flags."),
+      Rules.check("identityValues", |f: ComposeFacts| f.identityValues, |v: Array[Float64]| allNear(&v, &[1.0, 2.0], 1e-12), "Identity", "An empty module passes its input through."),
+      Rules.check("identityParams", |f: ComposeFacts| f.identityParams, |v: Int| v == 0, "IdentityParams", "An empty module owns no parameters."),
+      Rules.check("freezeFrozen", |f: ComposeFacts| f.freezeFrozen, |v: Array[Str]| v == frozenNamesExpected, "Freeze", "Freezing a module freezes every assembled parameter."),
+      Rules.check("unfreezeFrozen", |f: ComposeFacts| f.unfreezeFrozen, |v: Array[Str]| v == [], "Unfreeze", "Unfreezing a module makes every parameter trainable."),
+      Rules.check("freezeUnknownCode", |f: ComposeFacts| f.freezeUnknownCode, |v: Str| v == "AI0102", "FreezeUnknown", "Freezing against a missing store is refused as an invalid argument.")
+    ])
+}
+
+/// Rules every parameter-store fact must satisfy.
+fn storeSchema() -> Validator.Validator[StoreFacts] {
+  let tolerance = 1e-12
+
+  Rules.schema([
+      Rules.check("names", |f: StoreFacts| f.names, |v: Array[Str]| v == ["alpha", "beta"], "Names", "Insertion order is preserved in the store."),
+      Rules.check("countBefore", |f: StoreFacts| f.countBefore, |v: Int| v == 4, "Count", "The store counts every scalar element."),
+      Rules.check("upsertedAlpha", |f: StoreFacts| f.upsertedAlpha, |v: Array[Float64]| allNear(&v, &[1.5, -2.0], tolerance), "Upsert", "Upsert replaces an existing parameter."),
+      Rules.check("duplicateCode", |f: StoreFacts| f.duplicateCode, |v: Str| v == "AI0102", "Duplicate", "Inserting an existing name is an invalid argument."),
+      Rules.check("missingGetCode", |f: StoreFacts| f.missingGetCode, |v: Str| v == "AI0102", "MissingGet", "Reading an unknown parameter is an invalid argument."),
+      Rules.check("replaceShapeCode", |f: StoreFacts| f.replaceShapeCode, |v: Str| v == "AI0101", "ReplaceShape", "Replacing with a different shape is a shape mismatch."),
+      Rules.check("freezeUnknownCode", |f: StoreFacts| f.freezeUnknownCode, |v: Str| v == "AI0102", "FreezeUnknown", "Freezing an unknown name is an invalid argument."),
+      Rules.check("unfreezeUnknownCode", |f: StoreFacts| f.unfreezeUnknownCode, |v: Str| v == "AI0102", "UnfreezeUnknown", "Unfreezing an unknown name is an invalid argument."),
+      Rules.check("frozenAfterFreeze", |f: StoreFacts| f.frozenAfterFreeze, |v: Array[Str]| v == ["alpha"], "FrozenAfterFreeze", "Freezing marks the named parameter frozen."),
+      Rules.check("unfrozenAfterUnfreeze", |f: StoreFacts| f.unfrozenAfterUnfreeze, |v: Array[Str]| v == [], "UnfrozenAfterUnfreeze", "Unfreezing makes the name trainable again."),
+      Rules.check("trainableNames", |f: StoreFacts| f.trainableNames, |v: Array[Str]| v == ["beta"], "TrainableNames", "Only unfrozen parameters remain trainable."),
+      Rules.check("loadValue", |f: StoreFacts| f.loadValue, |v: Array[Float64]| allNear(&v, &[7.0, 8.0], tolerance), "LoadValue", "Loading replaces the matching parameter tensor."),
+      Rules.check("loadedFrozen", |f: StoreFacts| f.loadedFrozen, |v: Array[Str]| v == ["alpha"], "LoadedFrozen", "Loading preserves the frozen flag."),
+      Rules.check("loadExtraCode", |f: StoreFacts| f.loadExtraCode, |v: Str| v == "AI0102", "LoadExtra", "Loading a name absent from the target store is an invalid argument."),
+      Rules.check("mergeCollisionCode", |f: StoreFacts| f.mergeCollisionCode, |v: Str| v == "AI0102", "MergeCollision", "Merging a colliding name is an invalid argument."),
+      Rules.check("mergedNames", |f: StoreFacts| f.mergedNames, |v: Array[Str]| v == ["alpha", "beta", "gamma"], "MergedNames", "Merging appends entries in incoming order."),
+      Rules.check("mergedGamma", |f: StoreFacts| f.mergedGamma, |v: Array[Float64]| allNear(&v, &[7.0, 8.0], tolerance), "MergedGamma", "Merging copies the incoming tensor."),
+      Rules.check("mergedFrozen", |f: StoreFacts| f.mergedFrozen, |v: Array[Str]| v == ["gamma"], "MergedFrozen", "Merging preserves the incoming frozen flag."),
+      Rules.check("gradientAlpha", |f: StoreFacts| f.gradientAlpha, |v: Array[Float64]| allNear(&v, &[2.0, 2.0], tolerance), "GradientAlpha", "Gradient of two times the sum of alpha is two everywhere."),
+      Rules.check("gradientBeta", |f: StoreFacts| f.gradientBeta, |v: Array[Float64]| allNear(&v, &[0.0, 0.0], tolerance), "GradientBeta", "An unreached parameter receives a zero gradient."),
+      Rules.check("bindMissingCode", |f: StoreFacts| f.bindMissingCode, |v: Str| v == "AI0102", "BindMissing", "Looking up an unbound parameter is an invalid argument.")
+    ])
+}
+
+/// Rules every initialization fact must satisfy.
+fn initSchema() -> Validator.Validator[InitFacts] {
+  let tolerance = 1e-12
+
+  Rules.schema([
+      Rules.check("zeros", |f: InitFacts| f.zeros, |v: Array[Float64]| allNear(&v, &[0.0, 0.0, 0.0, 0.0], tolerance), "Zeros", "The zero scheme fills every element with zero."),
+      Rules.check("ones", |f: InitFacts| f.ones, |v: Array[Float64]| allNear(&v, &[1.0, 1.0], tolerance), "Ones", "The ones scheme fills every element with one."),
+      Rules.check("zeroStreamUnchanged", |f: InitFacts| f.zeroStreamUnchanged, Rules.isTrue, "ZeroStream", "The zero scheme leaves the stream untouched."),
+      Rules.check("randomStreamAdvanced", |f: InitFacts| f.randomStreamAdvanced, Rules.isTrue, "RandomStream", "A random scheme advances the stream."),
+      Rules.check("fanIn", |f: InitFacts| f.fanIn, |v: Array[Float64]| allNear(&v, &[-0.11017025160872851, -0.4832117054718439], tolerance), "FanIn", "Fan-in uniform stays within plus or minus one over root fan-in."),
+      Rules.check("fanInDeterministic", |f: InitFacts| f.fanInDeterministic, Rules.isTrue, "FanInDeterministic", "The same seed draws identical fan-in weights."),
+      Rules.check("glorot", |f: InitFacts| f.glorot, |v: Array[Float64]| allNear(&v, &[-0.22034050321745702, -0.9664234109436878], tolerance), "Glorot", "Glorot uniform stays within plus or minus root six over the fan sum."),
+      Rules.check("normal", |f: InitFacts| f.normal, |v: Array[Float64]| allNear(&v, &[0.9884743323187353, -1.8642558067312274], tolerance), "Normal", "Standard normal reproduces the seeded draws."),
+      Rules.check("normalDeterministic", |f: InitFacts| f.normalDeterministic, Rules.isTrue, "NormalDeterministic", "The same seed draws identical normal values."),
+      Rules.check("normalNonZero", |f: InitFacts| f.normalNonZero, Rules.isTrue, "NormalNonZero", "The normal draw is not degenerate at zero."),
+      Rules.check("fallback", |f: InitFacts| f.fallback, Rules.isTrue, "Fallback", "Non-positive fan counts fall back to one within the unit bound."),
+      Rules.check("invalidShapeCode", |f: InitFacts| f.invalidShapeCode, |v: Str| v == "AI0102", "InvalidShape", "A negative shape extent is an invalid argument.")
+    ])
+}
+
+/// Rules every activation fact must satisfy.
+fn activationSchema() -> Validator.Validator[ActivationFacts] {
+  let tolerance = 1e-12
+
+  Rules.schema([
+      Rules.check("count", |f: ActivationFacts| f.count, |v: Int| v == 6, "Count", "Six activation kinds exist."),
+      Rules.check("parameters", |f: ActivationFacts| f.parameters, |v: Array[Int]| v == [0, 0, 0, 0, 0, 0], "Parameters", "Every activation is parameter free."),
+      Rules.check("names", |f: ActivationFacts| f.names, |v: Array[Str]| v == ["i", "r", "s", "t", "u", "g"], "Names", "Named activation constructors keep their names."),
+      Rules.check("identity", |f: ActivationFacts| f.identity, |v: Array[Float64]| allNear(&v, &[-2.0, -0.5, 0.0, 1.0, 2.0], tolerance), "Identity", "Identity returns its input unchanged."),
+      Rules.check("relu", |f: ActivationFacts| f.relu, |v: Array[Float64]| allNear(&v, &[0.0, 0.0, 0.0, 1.0, 2.0], tolerance), "Relu", "Rectifier clips negative inputs to zero."),
+      Rules.check("sigmoid", |f: ActivationFacts| f.sigmoid, |v: Array[Float64]| allNear(&v, &[0.11920292202211755, 0.37754066879814546, 0.5, 0.7310585786300049, 0.8807970779778823], tolerance), "Sigmoid", "Logistic sigmoid matches the hand-derived curve."),
+      Rules.check("tanh", |f: ActivationFacts| f.tanh, |v: Array[Float64]| allNear(&v, &[-0.9640275800758169, -0.46211715726000974, 0.0, 0.7615941559557649, 0.9640275800758169], tolerance), "Tanh", "Hyperbolic tangent matches the hand-derived curve."),
+      Rules.check("silu", |f: ActivationFacts| f.silu, |v: Array[Float64]| allNear(&v, &[-0.2384058440442351, -0.18877033439907273, 0.0, 0.7310585786300049, 1.7615941559557646], tolerance), "Silu", "SiLU multiplies the input by sigmoid."),
+      Rules.check("gelu", |f: ActivationFacts| f.gelu, |v: Array[Float64]| allNear(&v, &[-0.04540230591222494, -0.15428599017485606, 0.0, 0.8411919906082768, 1.954597694087775], tolerance), "Gelu", "GELU uses the tanh approximation.")
+    ])
+}
+
+/// Rules every dropout fact must satisfy.
+fn dropoutSchema() -> Validator.Validator[DropoutFacts] {
+  let tolerance = 1e-12
+
+  Rules.schema([
+      Rules.check("evaluation", |f: DropoutFacts| f.evaluation, |v: Array[Float64]| allNear(&v, &[1.0, 2.0, 3.0, 4.0], tolerance), "Evaluation", "Dropout applies no mask in evaluation."),
+      Rules.check("evalStreamUnchanged", |f: DropoutFacts| f.evalStreamUnchanged, Rules.isTrue, "EvalStream", "Evaluation consumes no random draws."),
+      Rules.check("zeroRate", |f: DropoutFacts| f.zeroRate, |v: Array[Float64]| allNear(&v, &[1.0, 2.0, 3.0, 4.0], tolerance), "ZeroRate", "Zero dropout passes values through."),
+      Rules.check("zeroStreamUnchanged", |f: DropoutFacts| f.zeroStreamUnchanged, Rules.isTrue, "ZeroStream", "Zero dropout consumes no random draws."),
+      Rules.check("training", |f: DropoutFacts| f.training, |v: Array[Float64]| allNear(&v, &[2.0, 4.0, 0.0, 0.0], tolerance), "Training", "Training scales kept values and zeroes dropped ones."),
+      Rules.check("masked", |f: DropoutFacts| f.masked, Rules.isTrue, "Masked", "The seeded training draw contains a dropped element."),
+      Rules.check("changed", |f: DropoutFacts| f.changed, Rules.isTrue, "Changed", "The seeded training output differs from the input."),
+      Rules.check("deterministic", |f: DropoutFacts| f.deterministic, Rules.isTrue, "Deterministic", "The same seed produces the same mask."),
+      Rules.check("streamAdvanced", |f: DropoutFacts| f.streamAdvanced, Rules.isTrue, "StreamAdvanced", "Training dropout advances the stream."),
+      Rules.check("validation", |f: DropoutFacts| f.validation, |v: Array[Str]| v == ["AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102"], "Validation", "Rates outside [0, 1) are refused at construction and application.")
+    ])
+}
+
+/// An attention module whose four projections are fixed to the identity.
+fn identityAttention() -> Module {
+  let stream = Streams.seeded(7)
+  let raw = match Attention.create(&stream, "self", 2, 2, 0.0, false, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("self")
+  }
+  let identity = [1.0, 0.0, 0.0, 1.0]
+  let query = withParam(raw, "query.weight", identity, [2, 2])
+  let key = withParam(query, "key.weight", identity, [2, 2])
+  let value = withParam(key, "value.weight", identity, [2, 2])
+
+  withParam(value, "output.weight", identity, [2, 2])
+}
+
+/// A pre-norm transformer block over two-wide embeddings with a three-wide feed-forward.
+fn blockAttention() -> Module {
+  let stream = Streams.seeded(7)
+
+  match Attention.block(&stream, "block", 2, 2, 3, 0.0, false, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("block")
+  }
+}
+
+/// Every attention construction refusal.
+fn attentionValidation() -> Array[Str] {
+  let stream = Streams.seeded(1)
+  let nan = Precision.infinity() - Precision.infinity()
+
+  [
+    codeOf(Attention.create(&stream, "bad", 0, 1, 0.0, true, Dtypes.Float64)),
+    codeOf(Attention.create(&stream, "bad", 2, 0, 0.0, true, Dtypes.Float64)),
+    codeOf(Attention.create(&stream, "bad", 3, 2, 0.0, true, Dtypes.Float64)),
+    codeOf(Attention.create(&stream, "bad", 2, 1, -0.1, true, Dtypes.Float64)),
+    codeOf(Attention.create(&stream, "bad", 2, 1, 1.0, true, Dtypes.Float64)),
+    codeOf(Attention.create(&stream, "bad", 2, 1, nan, true, Dtypes.Float64)),
+    codeOf(Attention.create(&stream, "bad", 2, 1, 0.0, true, Dtypes.Bool)),
+    codeOf(Attention.block(&stream, "bad", 2, 1, 0, 0.0, true, Dtypes.Float64))
+  ]
+}
+
+/// Forward refusals for attention shapes.
+fn attentionShapeCodes(attention: &Module, block: &Module) -> Array[Str] {
+  [
+    forwardCode(attention, &Modules.assemble(attention), 0, tensor([1.0, 2.0], [2])),
+    forwardCode(attention, &Modules.assemble(attention), 0, tensor([1.0, 2.0, 3.0], [1, 1, 3])),
+    forwardCode(block, &Modules.assemble(block), 0, tensor([1.0, 2.0], [2]))
+  ]
+}
+
+/// Hand-derived attention facts.
+fn attentionFacts() -> AttentionFacts {
+  let attention = identityAttention()
+  let block = blockAttention()
+  let identityInput = tensor([1.0, 2.0, 3.0, 4.0], [2, 1, 2])
+  let identityResult = forwarded(&attention, &Modules.assemble(&attention), Modules.TRAINING, 0, identityInput)
+  let blockResult = forwarded(&block, &Modules.assemble(&block), Modules.TRAINING, 0, tensor([0.5, -0.5, 1.0, 2.0], [1, 2, 2]))
+  let blockValues = valuesOf(blockResult)
+
+  AttentionFacts {
+    identity: valuesOf(identityResult),
+    identityShape: shapeOf(identityResult),
+    identityParams: Modules.parameters(&attention),
+    names: Stores.names(&attention.params),
+    blockValues: blockValues,
+    blockShape: shapeOf(blockResult),
+    blockFinite: allFinite(&blockValues),
+    blockParams: Modules.parameters(&block),
+    validation: attentionValidation(),
+    shapeCodes: attentionShapeCodes(&attention, &block)
+  }
+}
+
+/// Rules every attention fact must satisfy.
+fn attentionSchema() -> Validator.Validator[AttentionFacts] {
+  Rules.schema([
+      Rules.check("identity", |f: AttentionFacts| f.identity, |v: Array[Float64]| allNear(&v, &[1.0, 2.0, 3.0, 4.0], 1e-12), "Identity", "Single-step identity projections reproduce the input."),
+      Rules.check("identityShape", |f: AttentionFacts| f.identityShape, |v: Array[Int]| v == [2, 1, 2], "IdentityShape", "Attention preserves the input shape."),
+      Rules.check("identityParams", |f: AttentionFacts| f.identityParams, |v: Int| v == 16, "IdentityParams", "Four biasless two-wide projections hold sixteen parameters."),
+      Rules.check("names", |f: AttentionFacts| f.names, |v: Array[Str]| v == ["query.weight", "key.weight", "value.weight", "output.weight"], "Names", "Projection parameters are prefixed by their child names."),
+      Rules.check("blockValues", |f: AttentionFacts| f.blockValues, |v: Array[Float64]| bounded(&v, 4, 1000.0), "BlockValues", "The block produces four finite, bounded output values."),
+      Rules.check("blockShape", |f: AttentionFacts| f.blockShape, |v: Array[Int]| v == [1, 2, 2], "BlockShape", "The residual block preserves the input shape."),
+      Rules.check("blockFinite", |f: AttentionFacts| f.blockFinite, Rules.isTrue, "BlockFinite", "Every block output value is finite."),
+      Rules.check("blockParams", |f: AttentionFacts| f.blockParams, |v: Int| v == 36, "BlockParams", "Two norms, four attention projections, and the feed-forward pair hold thirty-six parameters."),
+      Rules.check("validation", |f: AttentionFacts| f.validation, |v: Array[Str]| v == ["AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102"], "Validation", "Invalid geometry, dropout, dtype, and hidden size are refused."),
+      Rules.check("shapeCodes", |f: AttentionFacts| f.shapeCodes, |v: Array[Str]| v == ["AI0101", "AI0101", "AI0101"], "ShapeCodes", "Wrong rank or embedding width is a shape mismatch.")
+    ])
+}
+
+/// Replaces every gate projection and bias with the fixed recurrent fixture values.
+fn fixedRecurrent(raw: Module, gates: Array[Str]) -> Module {
+  var current = raw
+
+  for gate in gates {
+    current = withParam(current, "input_" + gate, [1.0], [1, 1])
+    current = withParam(current, "hidden_" + gate, [0.5], [1, 1])
+    current = withParam(current, "bias_" + gate, [0.0], [1])
+  }
+
+  current
+}
+
+/// LSTM and GRU construction refusals.
+fn recurrentValidation() -> Array[Str] {
+  let stream = Streams.seeded(1)
+
+  [
+    codeOf(Recurrent.lstm(&stream, "bad", 0, 1, Dtypes.Float64)),
+    codeOf(Recurrent.lstm(&stream, "bad", 1, 0, Dtypes.Float64)),
+    codeOf(Recurrent.lstm(&stream, "bad", 1, 1, Dtypes.Bool)),
+    codeOf(Recurrent.gru(&stream, "bad", 0, 1, Dtypes.Float64)),
+    codeOf(Recurrent.gru(&stream, "bad", 1, 0, Dtypes.Float64)),
+    codeOf(Recurrent.gru(&stream, "bad", 1, 1, Dtypes.Bool))
+  ]
+}
+
+/// Forward refusals for recurrent shapes.
+fn recurrentForwardCodes(lstm: &Module, gru: &Module) -> Array[Str] {
+  let lstmStore = Modules.assemble(lstm)
+  let gruStore = Modules.assemble(gru)
+
+  [
+    forwardCode(lstm, &lstmStore, 0, tensor([1.0, 2.0], [1, 2])),
+    forwardCode(lstm, &lstmStore, 0, tensor([1.0, 2.0], [1, 1, 2])),
+    forwardCode(lstm, &lstmStore, 0, tensor([], [1, 0, 1])),
+    forwardCode(gru, &gruStore, 0, tensor([1.0, 2.0], [1, 2])),
+    forwardCode(gru, &gruStore, 0, tensor([1.0, 2.0], [1, 1, 2])),
+    forwardCode(gru, &gruStore, 0, tensor([], [1, 0, 1]))
+  ]
+}
+
+/// Hand-derived recurrent facts.
+fn recurrentFacts() -> RecurrentFacts {
+  let stream = Streams.seeded(7)
+  let rawLstm = match Recurrent.lstm(&stream, "lstm", 1, 1, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("lstm")
+  }
+  let rawGru = match Recurrent.gru(&stream, "gru", 1, 1, Dtypes.Float64) {
+    case Ok((_, found)) => found
+    case Err(_) => Modules.empty("gru")
+  }
+  let lstm = fixedRecurrent(rawLstm, ["input", "forget", "output", "cell"])
+  let gru = fixedRecurrent(rawGru, ["reset", "update", "candidate"])
+  let input = tensor([1.0, 2.0], [1, 2, 1])
+  let lstmResult = forwarded(&lstm, &Modules.assemble(&lstm), Modules.TRAINING, 0, input)
+  let gruResult = forwarded(&gru, &Modules.assemble(&gru), Modules.TRAINING, 0, input)
+
+  RecurrentFacts {
+    lstm: valuesOf(lstmResult),
+    lstmShape: shapeOf(lstmResult),
+    gru: valuesOf(gruResult),
+    gruShape: shapeOf(gruResult),
+    lstmParams: Modules.parameters(&lstm),
+    gruParams: Modules.parameters(&gru),
+    lstmNames: Stores.names(&lstm.params),
+    gruNames: Stores.names(&gru.params),
+    validation: recurrentValidation(),
+    forwardCodes: recurrentForwardCodes(&lstm, &gru)
+  }
+}
+
+/// Rules every recurrent fact must satisfy.
+fn recurrentSchema() -> Validator.Validator[RecurrentFacts] {
+  let lstmNames = ["input_input", "hidden_input", "bias_input", "input_forget", "hidden_forget", "bias_forget", "input_output", "hidden_output", "bias_output", "input_cell", "hidden_cell", "bias_cell"]
+  let gruNames = ["input_reset", "hidden_reset", "bias_reset", "input_update", "hidden_update", "bias_update", "input_candidate", "hidden_candidate", "bias_candidate"]
+
+  Rules.schema([
+      Rules.check("lstm", |f: RecurrentFacts| f.lstm, |v: Array[Float64]| allNear(&v, &[0.36960635293570576, 0.7912357684049881], 1e-12), "Lstm", "The LSTM matches hand-derived hidden states over two timesteps."),
+      Rules.check("lstmShape", |f: RecurrentFacts| f.lstmShape, |v: Array[Int]| v == [1, 2, 1], "LstmShape", "The LSTM returns batch, time, hidden."),
+      Rules.check("gru", |f: RecurrentFacts| f.gru, |v: Array[Float64]| allNear(&v, &[0.20482421480982513, 0.288116589500553], 1e-12), "Gru", "The GRU matches hand-derived hidden states over two timesteps."),
+      Rules.check("gruShape", |f: RecurrentFacts| f.gruShape, |v: Array[Int]| v == [1, 2, 1], "GruShape", "The GRU returns batch, time, hidden."),
+      Rules.check("lstmParams", |f: RecurrentFacts| f.lstmParams, |v: Int| v == 12, "LstmParams", "Four LSTM gates own three parameters each."),
+      Rules.check("gruParams", |f: RecurrentFacts| f.gruParams, |v: Int| v == 9, "GruParams", "Three GRU gates own three parameters each."),
+      Rules.check("lstmNames", |f: RecurrentFacts| f.lstmNames, |v: Array[Str]| v == lstmNames, "LstmNames", "LSTM gates expose input, hidden, and bias tables."),
+      Rules.check("gruNames", |f: RecurrentFacts| f.gruNames, |v: Array[Str]| v == gruNames, "GruNames", "GRU gates expose input, hidden, and bias tables."),
+      Rules.check("validation", |f: RecurrentFacts| f.validation, |v: Array[Str]| v == ["AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102"], "Validation", "Non-positive sizes and non-floating dtypes are refused."),
+      Rules.check("forwardCodes", |f: RecurrentFacts| f.forwardCodes, |v: Array[Str]| v == ["AI0101", "AI0101", "AI0102", "AI0101", "AI0101", "AI0102"], "ForwardCodes", "Wrong rank or input width is a shape mismatch; an empty sequence is an invalid argument.")
+    ])
+}
+
+/// Classification loss refusals.
+fn classificationCodes() -> Array[Str] {
+  let (shapeTape, shapeLogits) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 0.0], [1, 2]))
+  let (shapeTape2, wrongTarget) = Tapes.leaf(&shapeTape, tensor([1.0, 0.0], [2]))
+  let (rankTape, scalarLogits) = Tapes.leaf(&Tapes.empty(), scalar(1.0))
+  let (rankTape2, scalarTarget) = Tapes.leaf(&rankTape, scalar(1.0))
+  let (rowTape, rowLogits) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 0.0], [2]))
+  let (rowTape2, rowIndex) = Tapes.leaf(&rowTape, tensor([0.0], [1]))
+  let (emptyTape, emptyLogits) = Tapes.leaf(&Tapes.empty(), tensor([], [1, 0]))
+  let (emptyTape2, emptyIndex) = Tapes.leaf(&emptyTape, tensor([], [0]))
+  let (leadTape, leadLogits) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 0.0], [1, 2]))
+  let (leadTape2, leadIndex) = Tapes.leaf(&leadTape, tensor([0.0, 1.0], [2]))
+  let (fractionTape, fractionLogits) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 0.0], [1, 2]))
+  let (fractionTape2, fractionIndex) = Tapes.leaf(&fractionTape, tensor([1.5], [1]))
+  let (boundsTape, boundsLogits) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 0.0], [1, 2]))
+  let (boundsTape2, boundsIndex) = Tapes.leaf(&boundsTape, tensor([2.0], [1]))
+  let (bceTape, bceLogits) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 0.0], [1, 2]))
+  let (bceTape2, bceWrong) = Tapes.leaf(&bceTape, tensor([0.5, 0.5], [2]))
+  let (klTape, klLogs) = Tapes.leaf(&Tapes.empty(), tensor([-1.0, -2.0], [1, 2]))
+  let (klTape2, klWrong) = Tapes.leaf(&klTape, tensor([0.5, 0.5], [2]))
+
+  [
+    codeOf(Classification.crossEntropy(&shapeTape2, &shapeLogits, &wrongTarget)),
+    codeOf(Classification.crossEntropy(&rankTape2, &scalarLogits, &scalarTarget)),
+    codeOf(Classification.crossEntropyIndices(&rowTape2, &rowLogits, &rowIndex)),
+    codeOf(Classification.crossEntropyIndices(&emptyTape2, &emptyLogits, &emptyIndex)),
+    codeOf(Classification.crossEntropyIndices(&leadTape2, &leadLogits, &leadIndex)),
+    codeOf(Classification.crossEntropyIndices(&fractionTape2, &fractionLogits, &fractionIndex)),
+    codeOf(Classification.crossEntropyIndices(&boundsTape2, &boundsLogits, &boundsIndex)),
+    codeOf(Classification.binaryCrossEntropy(&bceTape2, &bceLogits, &bceWrong)),
+    codeOf(Classification.klDivergence(&klTape2, &klLogs, &klWrong))
+  ]
+}
+
+/// CTC sequence refusals.
+fn ctcCodes() -> Array[Str] {
+  let (rankTape, rankLogits) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [2]))
+  let (emptyTape, emptyLogits) = Tapes.leaf(&Tapes.empty(), tensor([], [0, 2]))
+  let (classTape, classLogits) = Tapes.leaf(&Tapes.empty(), tensor([], [1, 0]))
+  let (blankTape, blankLogits) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (labelTape, labelLogits) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (dtypeTape, dtypeLogits) = Tapes.leaf(&Tapes.empty(), tensorOf([0.0, 0.0], [1, 2], Dtypes.Bool))
+  let (sameTape, sameLogits) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (shortTape, shortLogits) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0, 0.0, 0.0], [2, 2]))
+
+  [
+    codeOf(Sequence.ctc(&rankTape, &rankLogits, &[1], 0)),
+    codeOf(Sequence.ctc(&emptyTape, &emptyLogits, &[], 0)),
+    codeOf(Sequence.ctc(&classTape, &classLogits, &[], 0)),
+    codeOf(Sequence.ctc(&blankTape, &blankLogits, &[], 2)),
+    codeOf(Sequence.ctc(&labelTape, &labelLogits, &[2], 0)),
+    codeOf(Sequence.ctc(&dtypeTape, &dtypeLogits, &[], 0)),
+    codeOf(Sequence.ctc(&sameTape, &sameLogits, &[0], 0)),
+    codeOf(Sequence.ctc(&shortTape, &shortLogits, &[1, 1], 0))
+  ]
+}
+
+/// Metric loss refusals.
+fn metricCodes() -> Array[Str] {
+  let (tape, anchor) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (tape2, wide) = Tapes.leaf(&tape, tensor([1.0, 2.0, 3.0], [1, 3]))
+  let (tape3, negative) = Tapes.leaf(&tape2, tensor([0.0, 0.0], [1, 2]))
+  let (flatTape, flatAnchor) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [2]))
+  let (flatTape2, flatPositive) = Tapes.leaf(&flatTape, tensor([1.0, 0.0], [2]))
+  let (flatTape3, flatNegative) = Tapes.leaf(&flatTape2, tensor([0.0, 1.0], [2]))
+  let (marginTape, marginAnchor) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (marginTape2, marginPositive) = Tapes.leaf(&marginTape, tensor([0.0, 0.0], [1, 2]))
+  let (marginTape3, marginNegative) = Tapes.leaf(&marginTape2, tensor([0.0, 0.0], [1, 2]))
+  let (clTape, clFirst) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (clTape2, clWide) = Tapes.leaf(&clTape, tensor([1.0, 2.0, 3.0], [1, 3]))
+  let (clTape3, clLabels) = Tapes.leaf(&clTape2, tensor([1.0], [1]))
+  let (clFlatTape, clFlatFirst) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [2]))
+  let (clFlatTape2, clFlatSecond) = Tapes.leaf(&clFlatTape, tensor([1.0, 0.0], [2]))
+  let (clFlatTape3, clFlatLabels) = Tapes.leaf(&clFlatTape2, tensor([1.0], [1]))
+  let (clLabelTape, clLabelFirst) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (clLabelTape2, clLabelSecond) = Tapes.leaf(&clLabelTape, tensor([1.0, 2.0], [1, 2]))
+  let (clLabelTape3, clWrongLabels) = Tapes.leaf(&clLabelTape2, tensor([1.0, 0.0], [2]))
+  let (clMarginTape, clMarginFirst) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (clMarginTape2, clMarginSecond) = Tapes.leaf(&clMarginTape, tensor([1.0, 2.0], [1, 2]))
+  let (clMarginTape3, clMarginLabels) = Tapes.leaf(&clMarginTape2, tensor([1.0], [1]))
+
+  [
+    codeOf(Metric.triplet(&tape3, &anchor, &wide, &negative, 1.0)),
+    codeOf(Metric.triplet(&flatTape3, &flatAnchor, &flatPositive, &flatNegative, 1.0)),
+    codeOf(Metric.triplet(&marginTape3, &marginAnchor, &marginPositive, &marginNegative, -1.0)),
+    codeOf(Metric.contrastive(&clTape3, &clFirst, &clWide, &clLabels, 1.0)),
+    codeOf(Metric.contrastive(&clFlatTape3, &clFlatFirst, &clFlatSecond, &clFlatLabels, 1.0)),
+    codeOf(Metric.contrastive(&clLabelTape3, &clLabelFirst, &clLabelSecond, &clWrongLabels, 1.0)),
+    codeOf(Metric.contrastive(&clMarginTape3, &clMarginFirst, &clMarginSecond, &clMarginLabels, -1.0))
+  ]
+}
+
+/// Hand-derived loss facts.
+fn lossFacts() -> LossFacts {
+  let (predTape, prediction) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 2.0], [2]))
+  let (regTape, target) = Tapes.leaf(&predTape, tensor([1.5, 5.0], [2]))
+  let mse = scalarOf(Regression.mse(&regTape, &prediction, &target))
+  let mae = scalarOf(Regression.mae(&regTape, &prediction, &target))
+  let huber = scalarOf(Regression.huber(&regTape, &prediction, &target, 1.0))
+  let mseGrad = mseGradValues(&regTape, &prediction, &target)
+  let huberInvalid = codeOf(Regression.huber(&regTape, &prediction, &target, 0.0))
+
+  let (softTape, logits) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 0.0], [1, 2]))
+  let (softTape2, softTarget) = Tapes.leaf(&softTape, tensor([1.0, 0.0], [1, 2]))
+  let (softTape3, classIndex) = Tapes.leaf(&softTape2, tensor([0.0], [1]))
+  let ceSoft = scalarOf(Classification.crossEntropy(&softTape3, &logits, &softTarget))
+  let ceIndices = scalarOf(Classification.crossEntropyIndices(&softTape3, &logits, &classIndex))
+
+  let (bceTape, bceLogits) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 2.0], [2]))
+  let (bceTape2, bceTargets) = Tapes.leaf(&bceTape, tensor([0.5, 0.25], [2]))
+  let bce = scalarOf(Classification.binaryCrossEntropy(&bceTape2, &bceLogits, &bceTargets))
+  let (klTape, klLogs) = Tapes.leaf(&Tapes.empty(), tensor([-1.0, -2.0], [2]))
+  let (klTape2, klTargets) = Tapes.leaf(&klTape, tensor([0.5, 0.5], [2]))
+  let kl = scalarOf(Classification.klDivergence(&klTape2, &klLogs, &klTargets))
+
+  let (singleTape, singleLogits) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let ctcSingle = scalarOf(Sequence.ctc(&singleTape, &singleLogits, &[1], 0))
+  let (twoTape, twoLogits) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0, 0.0, 0.0], [2, 2]))
+  let ctcTwo = scalarOf(Sequence.ctc(&twoTape, &twoLogits, &[1], 0))
+  let (repeatTape, repeatLogits) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [3, 2]))
+  let ctcRepeated = scalarOf(Sequence.ctc(&repeatTape, &repeatLogits, &[1, 1], 0))
+
+  let (tripTape, tripAnchor) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (tripTape2, tripPositive) = Tapes.leaf(&tripTape, tensor([3.0, 4.0], [1, 2]))
+  let (tripTape3, tripNegative) = Tapes.leaf(&tripTape2, tensor([0.0, 0.0], [1, 2]))
+  let triplet = scalarOf(Metric.triplet(&tripTape3, &tripAnchor, &tripPositive, &tripNegative, 1.0))
+  let (conTape, conFirst) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (conTape2, conSecond) = Tapes.leaf(&conTape, tensor([1.0, 2.0], [1, 2]))
+  let (conTape3, conLabels) = Tapes.leaf(&conTape2, tensor([1.0], [1]))
+  let contrastive = scalarOf(Metric.contrastive(&conTape3, &conFirst, &conSecond, &conLabels, 0.5))
+  let (sameTape, sameFirst) = Tapes.leaf(&Tapes.empty(), tensor([0.0, 0.0], [1, 2]))
+  let (sameTape2, sameSecond) = Tapes.leaf(&sameTape, tensor([0.0, 0.0], [1, 2]))
+  let (sameTape3, sameLabels) = Tapes.leaf(&sameTape2, tensor([0.0], [1]))
+  let contrastiveZero = scalarOf(Metric.contrastive(&sameTape3, &sameFirst, &sameSecond, &sameLabels, 1.0))
+
+  LossFacts {
+    mse: mse,
+    mae: mae,
+    huber: huber,
+    mseGrad: mseGrad,
+    huberInvalidCode: huberInvalid,
+    ceSoft: ceSoft,
+    ceIndices: ceIndices,
+    bce: bce,
+    kl: kl,
+    classificationCodes: classificationCodes(),
+    ctcSingle: ctcSingle,
+    ctcTwo: ctcTwo,
+    ctcRepeated: ctcRepeated,
+    ctcCodes: ctcCodes(),
+    triplet: triplet,
+    contrastive: contrastive,
+    contrastiveZero: contrastiveZero,
+    metricCodes: metricCodes()
+  }
+}
+
+/// Rules every loss fact must satisfy.
+fn lossSchema() -> Validator.Validator[LossFacts] {
+  let tolerance = 1e-9
+
+  Rules.schema([
+      Rules.check("mse", |f: LossFacts| f.mse, |v: Float64| F.abs(v - 4.625) < tolerance, "Mse", "Mean squared error averages squared differences."),
+      Rules.check("mae", |f: LossFacts| f.mae, |v: Float64| F.abs(v - 1.75) < tolerance, "Mae", "Mean absolute error averages absolute differences."),
+      Rules.check("huber", |f: LossFacts| f.huber, |v: Float64| F.abs(v - 1.3125) < tolerance, "Huber", "Huber blends quadratic and linear branches at delta."),
+      Rules.check("mseGrad", |f: LossFacts| f.mseGrad, |v: Array[Float64]| allNear(&v, &[-0.5, -3.0], tolerance), "MseGrad", "The MSE gradient is two times the difference over the count."),
+      Rules.check("huberInvalidCode", |f: LossFacts| f.huberInvalidCode, |v: Str| v == "AI0102", "HuberInvalid", "A non-positive Huber delta is an invalid argument."),
+      Rules.check("ceSoft", |f: LossFacts| f.ceSoft, |v: Float64| F.abs(v - 0.3132616875182228) < tolerance, "CeSoft", "Soft-target cross entropy matches the log-softmax value."),
+      Rules.check("ceIndices", |f: LossFacts| f.ceIndices, |v: Float64| F.abs(v - 0.3132616875182228) < tolerance, "CeIndices", "Index cross entropy selects the target log-probability."),
+      Rules.check("bce", |f: LossFacts| f.bce, |v: Float64| F.abs(v - 1.160037595801459) < tolerance, "Bce", "Binary cross entropy stays stable through softplus."),
+      Rules.check("kl", |f: LossFacts| f.kl, |v: Float64| F.abs(v - 0.4034264097200273) < tolerance, "Kl", "KL divergence averages target-weighted log ratios."),
+      Rules.check("classificationCodes", |f: LossFacts| f.classificationCodes, |v: Array[Str]| v == ["AI0101", "AI0102", "AI0102", "AI0102", "AI0101", "AI0102", "AI0103", "AI0101", "AI0101"], "ClassificationCodes", "Classification refusals report mismatch, invalid argument, and bounds codes."),
+      Rules.check("ctcSingle", |f: LossFacts| f.ctcSingle, |v: Float64| F.abs(v - 0.6931471805599453) < tolerance, "CtcSingle", "One-step CTC over two equal classes gives natural log two."),
+      Rules.check("ctcTwo", |f: LossFacts| f.ctcTwo, |v: Float64| F.abs(v - 0.2876820724517809) < tolerance, "CtcTwo", "Two-step CTC accepts three equal-probability paths."),
+      Rules.check("ctcRepeated", |f: LossFacts| f.ctcRepeated, |v: Float64| F.abs(v - 2.0794415416798357) < tolerance, "CtcRepeated", "Repeated CTC labels require the blank between them."),
+      Rules.check("ctcCodes", |f: LossFacts| f.ctcCodes, |v: Array[Str]| v == ["AI0102", "AI0102", "AI0102", "AI0103", "AI0103", "AI0201", "AI0102", "AI0102"], "CtcCodes", "CTC reports rank, extent, bounds, dtype, blank, and length violations."),
+      Rules.check("triplet", |f: LossFacts| f.triplet, |v: Float64| F.abs(v - 5.999999000000099) < tolerance, "Triplet", "Triplet margin combines both distances with smoothing."),
+      Rules.check("contrastive", |f: LossFacts| f.contrastive, |v: Float64| F.abs(v - 2.5000000000004996) < tolerance, "Contrastive", "A similar pair pays half the squared distance."),
+      Rules.check("contrastiveZero", |f: LossFacts| f.contrastiveZero, |v: Float64| F.abs(v - 0.49999900000049996) < tolerance, "ContrastiveZero", "Coincident dissimilar points pay half the margin remainder squared."),
+      Rules.check("metricCodes", |f: LossFacts| f.metricCodes, |v: Array[Str]| v == ["AI0101", "AI0102", "AI0102", "AI0101", "AI0102", "AI0101", "AI0102"], "MetricCodes", "Metric losses refuse shape, rank, label, and margin violations.")
+    ])
+}
+
+/// Runs the neural-network suite.
+fn main() -> Int {
+  let store = storeFacts()
+  let init = initFacts()
+  let activation = activationFacts()
+  let dropout = dropoutFacts()
+  let linear = linearFacts()
+  let embedding = embeddingFacts()
+  let patches = patchesFacts()
+  let conv = convFacts()
+  let pool = poolFacts()
+  let norm = normFacts()
+  let compose = composeFacts()
+  let attention = attentionFacts()
+  let recurrent = recurrentFacts()
+  let losses = lossFacts()
+  let checks = Test.suite("Nn", &[
+      Test.that("parameter stores preserve names, flags, loads, merges, and gradients", Rules.holds(&storeSchema(), store)),
+      Test.that("initialization schemes replay seeds and bound their draws", Rules.holds(&initSchema(), init)),
+      Test.that("activations match hand-derived pointwise values", Rules.holds(&activationSchema(), activation)),
+      Test.that("dropout bypasses evaluation and masks training deterministically", Rules.holds(&dropoutSchema(), dropout)),
+      Test.that("dense layers match hand-derived affine outputs", Rules.holds(&linearSchema(), linear)),
+      Test.that("embeddings gather rows and refuse invalid indices", Rules.holds(&embeddingSchema(), embedding)),
+      Test.that("sliding windows report extents, masks, and padded indices", Rules.holds(&patchesSchema(), patches)),
+      Test.that("convolutions and their gradients match hand-derived sums", Rules.holds(&convSchema(), conv)),
+      Test.that("pooling excludes padding and routes tie gradients", Rules.holds(&poolSchema(), pool)),
+      Test.that("normalizations match hand-derived statistics and running buffers", Rules.holds(&normSchema(), norm)),
+      Test.that("composition prefixes child stores and preserves residual shape", Rules.holds(&composeSchema(), compose)),
+      Test.that("attention and blocks preserve shape, values, and parameters", Rules.holds(&attentionSchema(), attention)),
+      Test.that("recurrent modules match hand-derived sequences and parameter tables", Rules.holds(&recurrentSchema(), recurrent)),
+      Test.that("losses match hand-derived values and stable refusal codes", Rules.holds(&lossSchema(), losses))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+  for problem in Rules.failures(&storeSchema(), store) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&initSchema(), init) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&activationSchema(), activation) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&dropoutSchema(), dropout) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&linearSchema(), linear) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&embeddingSchema(), embedding) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&patchesSchema(), patches) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&convSchema(), conv) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&poolSchema(), pool) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&normSchema(), norm) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&composeSchema(), compose) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&attentionSchema(), attention) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&recurrentSchema(), recurrent) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&lossSchema(), losses) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+
+  Test.report(&ran)
+}

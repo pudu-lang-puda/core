@@ -1,0 +1,178 @@
+/** @Kit.Nn.Losses.Sequence — connectionist temporal classification loss built from recorded operations
+ *
+ * The forward recursion runs on the extended blank-interleaved label states as a composition of
+ * recorded gathers, products, exponentials, and normalized transitions. Each timestep is scaled
+ * by a detached constant sum so long sequences do not underflow while the gradient stays exact.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Losses.Sequence
+
+import Std.Math.Float as F
+import Kit.Autograd.Composite.Functions as Functions
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// CTC negative log-likelihood of a label sequence under logits `[T, C]`.
+@since("0.1.0")
+export fn ctc(tape: &Tape, logits: &Var, labels: &Array[Int], blank: Int) -> Result[(Tape, Var), KitError] {
+  let shape = logits.value.shape
+
+  if shape.length() != 2 { return Error.fail(Error.InvalidArgument, "CTC logits need rank two [T, C]") }
+
+  let steps = shape[0]
+  let classes = shape[1]
+
+  if steps < 1 || classes < 1 { return Error.fail(Error.InvalidArgument, "CTC logits need positive extents") }
+  if blank < 0 || blank >= classes { return Error.fail(Error.OutOfBounds, "CTC blank " + blank.toText() + " outside 0.." + classes.toText()) }
+  if !Dtypes.isFloating(logits.value.dtype) { return Error.fail(Error.UnsupportedDType, "CTC logits must have a floating dtype") }
+
+  var repeated = 0
+  var previous = -1
+
+  for label in labels {
+    if label < 0 || label >= classes {
+      return Error.fail(Error.OutOfBounds, "CTC label " + label.toText() + " outside 0.." + classes.toText())
+    }
+    if label == blank { return Error.fail(Error.InvalidArgument, "CTC labels may not equal the blank symbol") }
+    if label == previous { repeated = repeated + 1 }
+    previous = label
+  }
+
+  if steps < labels.length() + repeated {
+    return Error.fail(Error.InvalidArgument, "CTC sequence of " + steps.toText() + " steps cannot emit " + labels.length().toText() + " labels")
+  }
+
+  let states = 2 * labels.length() + 1
+  let dtype = logits.value.dtype
+  let extended = extendedLabels(labels, blank, states)
+  let initialValues = initialMask(states)
+  let finalValues = finalMask(states)
+  let transitionValues = transitions(labels, states)
+  let initialTensor = Tensors.fromValues(&initialValues, &[1, states], dtype)?
+  let finalTensor = Tensors.fromValues(&finalValues, &[1, states], dtype)?
+  let transitionTensor = Tensors.fromValues(&transitionValues, &[states, states], dtype)?
+  let (firstTape, initialConstant) = Tapes.constant(tape, initialTensor)
+  let (secondTape, finalConstant) = Tapes.constant(&firstTape, finalTensor)
+  let (thirdTape, transitionConstant) = Tapes.constant(&secondTape, transitionTensor)
+  let (fourthTape, probabilities) = emission(&thirdTape, logits, &extended, 0, classes)?
+  let (fifthTape, firstRaw) = Arith.multiply(&fourthTape, &probabilities, &initialConstant)?
+  let (sixthTape, firstAlpha, firstScale) = normalize(&fifthTape, &firstRaw, "initial")?
+  var currentTape = sixthTape
+  var alpha = firstAlpha
+  var logScale = firstScale
+  var step = 1
+
+  while step < steps {
+    let (withEmissions, emissions) = emission(&currentTape, logits, &extended, step, classes)?
+    let (withShift, shifted) = Structure.matmul(&withEmissions, &alpha, &transitionConstant)?
+    let (withProduct, product) = Arith.multiply(&withShift, &shifted, &emissions)?
+    let (withScale, nextAlpha, stepScale) = normalize(&withProduct, &product, "step " + step.toText())?
+
+    currentTape = withScale
+    alpha = nextAlpha
+    logScale = logScale + stepScale
+    step = step + 1
+  }
+
+  let (withFinal, masked) = Arith.multiply(&currentTape, &alpha, &finalConstant)?
+  let (withSum, total) = Structure.sum(&withFinal, &masked)?
+  let (withLog, logMass) = Arith.log(&withSum, &total)?
+  let (withNegation, negativeLog) = Arith.negate(&withLog, &logMass)?
+
+  Arith.shift(&withNegation, &negativeLog, -logScale)
+}
+
+/// Log-probabilities of the extended label states at one timestep, shaped `[1, states]`.
+fn emission(tape: &Tape, logits: &Var, extended: &Array[Int], step: Int, classes: Int) -> Result[(Tape, Var), KitError] {
+  let states = extended.length()
+  let (first, row) = Structure.gather(tape, logits, &[step])?
+  let (second, flat) = Structure.reshape(&first, &row, &[classes])?
+  let (third, logProbabilities) = Functions.logSoftmax(&second, &flat, 0)?
+  let (fourth, picked) = Structure.gather(&third, &logProbabilities, extended)?
+  let (fifth, probabilities) = Arith.exp(&fourth, &picked)?
+
+  Structure.reshape(&fifth, &probabilities, &[1, states])
+}
+
+/// `alpha` scaled by the reciprocal of its positive total, with the logarithm of that total.
+fn normalize(tape: &Tape, alpha: &Var, phase: Str) -> Result[(Tape, Var, Float64), KitError] {
+  let (first, total) = Structure.sum(tape, alpha)?
+  let mass = Tensors.item(&total.value)?
+
+  if F.isNan(mass) || F.isInfinite(mass) || mass <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "CTC forward mass vanished at " + phase)
+  }
+
+  let logMass = match F.ln(mass) {
+    case Some(found) => { found }
+    case None => { return Error.fail(Error.InvalidArgument, "CTC forward mass has no logarithm at " + phase) }
+  }
+  let (second, scaled) = Arith.scale(&first, alpha, 1.0 / mass)?
+
+  Ok((second, scaled, logMass))
+}
+
+/// The blank-interleaved label sequence: even states are blank, odd states are labels.
+fn extendedLabels(labels: &Array[Int], blank: Int, states: Int) -> Array[Int] {
+  var extended: Array[Int] = []
+
+  for index in 0..states {
+    if index % 2 == 1 {
+      extended = extended.push(labels[(index - 1) / 2])
+    } else {
+      extended = extended.push(blank)
+    }
+  }
+
+  extended
+}
+
+/// Initial states: the leading blank and the first label when there is one.
+fn initialMask(states: Int) -> Array[Float64] {
+  var mask: Array[Float64] = []
+
+  for index in 0..states {
+    if index == 0 || (states > 1 && index == 1) { mask = mask.push(1.0) } else { mask = mask.push(0.0) }
+  }
+
+  mask
+}
+
+/// Final states: the trailing blank and the last label when there is one.
+fn finalMask(states: Int) -> Array[Float64] {
+  var mask: Array[Float64] = []
+
+  for index in 0..states {
+    if index == states - 1 || (states > 1 && index == states - 2) { mask = mask.push(1.0) } else { mask = mask.push(0.0) }
+  }
+
+  mask
+}
+
+/// Row-major transition matrix: stay, advance one state, and skip a blank between distinct labels.
+fn transitions(labels: &Array[Int], states: Int) -> Array[Float64] {
+  var values: Array[Float64] = []
+
+  for source in 0..states {
+    for target in 0..states {
+      var allowed = target == source || target == source + 1
+
+      if source % 2 == 1 && target == source + 2 {
+        let labelIndex = (source - 1) / 2
+
+        allowed = labelIndex + 1 < labels.length() && labels[labelIndex] != labels[labelIndex + 1]
+      }
+      if allowed { values = values.push(1.0) } else { values = values.push(0.0) }
+    }
+  }
+
+  values
+}

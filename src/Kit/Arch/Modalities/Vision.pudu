@@ -1,0 +1,137 @@
+/** @Kit.Arch.Modalities.Vision — ResNet residual blocks, MobileNetV2 inverted residuals, and ViT patch embedding */
+@since("0.1.0")
+module Kit.Arch.Modalities.Vision
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Extracts non-overlapping `patchSize x patchSize` patches from a `[C, H, W]` image and projects
+ * them into `[numPatches, embedDim]` via `projWeight` (`[C * P * P, embedDim]`).
+ *
+ * @param image rank-3 image tensor `[C, H, W]`
+ * @param patchSize square patch size dividing both `H` and `W`
+ * @param projWeight linear patch projection matrix `[C * P * P, embedDim]`
+ * @returns patch token matrix `[numPatches, embedDim]`
+ */
+
+@since("0.1.0")
+export fn vitPatchEmbed(image: &Tensor, patchSize: Int, projWeight: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(image) != 3 { return Error.fail(Error.ShapeMismatch, "vitPatchEmbed requires rank-3 [C, H, W] image") }
+
+  let c = image.shape[0]
+  let h = image.shape[1]
+  let w = image.shape[2]
+
+  if patchSize <= 0 || h % patchSize != 0 || w % patchSize != 0 {
+    return Error.fail(Error.InvalidArgument, "image dimensions must be divisible by positive patchSize")
+  }
+
+  let gh = h / patchSize
+  let gw = w / patchSize
+  let numPatches = gh * gw
+  let patchDim = c * patchSize * patchSize
+  let raw = Tensors.values(image)
+  var flat: Array[Float64] = []
+
+  for py in 0..gh {
+    for px in 0..gw {
+      for ch in 0..c {
+        for dy in 0..patchSize {
+          let row = py * patchSize + dy
+
+          for dx in 0..patchSize {
+            let col = px * patchSize + dx
+
+            flat = flat.push(raw[(ch * h + row) * w + col])
+          }
+        }
+      }
+    }
+  }
+
+  let patches = Tensors.fromValues(&flat, &[numPatches, patchDim], Dtypes.Float64)?
+
+  Linalg.matmul(&patches, projWeight)
+}
+
+/**
+ * Computes a ResNet residual block: `ReLU(x + (ReLU(x @ w1) @ w2))`.
+ *
+ * @param x input feature matrix `[N, D]`
+ * @param w1 first projection `[D, D]`
+ * @param w2 second projection `[D, D]`
+ * @returns residual output `[N, D]`
+ */
+
+@since("0.1.0")
+export fn resnetBlock(x: &Tensor, w1: &Tensor, w2: &Tensor) -> Result[Tensor, KitError] {
+  let h1 = Linalg.matmul(x, w1)?
+  let a1 = Elementwise.unary(Elementwise.Relu, &h1)?
+  let h2 = Linalg.matmul(&a1, w2)?
+  let added = Elementwise.binary(Elementwise.Add, x, &h2)?
+
+  Elementwise.unary(Elementwise.Relu, &added)
+}
+
+/**
+ * Computes a MobileNetV2 inverted residual block: `x + ReLU6(x @ expand) * depthwise @ project`.
+ *
+ * @param x input `[N, C]`
+ * @param wExpand pointwise expansion `[C, C * t]`
+ * @param dwScale depthwise channel scale `[C * t]`
+ * @param wProject linear bottleneck projection `[C * t, C]`
+ * @returns output `[N, C]`
+ */
+
+@since("0.1.0")
+export fn invertedResidualBlock(x: &Tensor, wExpand: &Tensor, dwScale: &Tensor, wProject: &Tensor) -> Result[Tensor, KitError] {
+  let expanded = Linalg.matmul(x, wExpand)?
+  let act1 = relu6(&expanded)?
+  let dw = Elementwise.binary(Elementwise.Multiply, &act1, dwScale)?
+  let act2 = relu6(&dw)?
+  let projected = Linalg.matmul(&act2, wProject)?
+
+  Elementwise.binary(Elementwise.Add, x, &projected)
+}
+
+/**
+ * Global average pooling across spatial tokens `[N, D]` -> `[1, D]`.
+ *
+ * @param tokens rank-2 feature matrix `[N, D]`
+ * @returns pooled representation `[1, D]`
+ */
+
+@since("0.1.0")
+export fn globalAvgPool(tokens: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tokens) != 2 || tokens.shape[0] == 0 {
+    return Error.fail(Error.ShapeMismatch, "globalAvgPool requires non-empty rank-2 [N, D] tensor")
+  }
+
+  let n = tokens.shape[0]
+  let d = tokens.shape[1]
+  let raw = Tensors.values(tokens)
+  var out: Array[Float64] = []
+
+  for col in 0..d {
+    var acc = 0.0
+
+    for row in 0..n { acc = acc + raw[row * d + col] }
+
+    out = out.push(acc / F.fromInt(n))
+  }
+
+  Tensors.fromValues(&out, &[1, d], Dtypes.Float64)
+}
+
+fn relu6(x: &Tensor) -> Result[Tensor, KitError] {
+  let vals = Tensors.values(x).map(|v: Float64| if v < 0.0 { 0.0 } else if v > 6.0 { 6.0 } else { v })
+
+  Tensors.fromValues(&vals, &x.shape, Dtypes.Float64)
+}

@@ -1,0 +1,71 @@
+/** @Kit.Interop.Schemas.Bundle — `BundleManifest` and security validation blocking path traversal */
+@since("0.1.0")
+module Kit.Interop.Schemas.Bundle
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Predicates as Predicates
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Kit.Interop.Schemas.Bundle.BundleManifest — pinned model artifact bundle metadata */
+@since("0.1.0")
+export type BundleManifest = { modelId: Str, revision: Str, weightFiles: Array[Str], checksum: Str } derives Show, Ord, Encode, Decode
+
+/**
+ * Builds the security validation schema for `BundleManifest`, rejecting path traversal in `weightFiles`.
+ *
+ * @returns validator over `BundleManifest`
+ */
+
+@since("0.1.0")
+export fn bundleSchema() -> Validator.Validator[BundleManifest] {
+  Rules.schema([
+      Rules.check("modelId", |m: BundleManifest| m.modelId, |s: Str| Predicates.isNonEmptyText(s), "INT0101", "Bundle modelId must be non-empty."),
+      Rules.check("revision", |m: BundleManifest| m.revision, |s: Str| Predicates.isNonEmptyText(s), "INT0102", "Bundle revision must be pinned and non-empty."),
+      Rules.check("checksum", |m: BundleManifest| m.checksum, |s: Str| Predicates.isNonEmptyText(s), "INT0103", "Bundle checksum must be non-empty."),
+      Rules.check("weightFiles", |m: BundleManifest| m.weightFiles, |files: Array[Str]| safePaths(&files), "INT0104", "Weight filenames must be non-empty relative paths without traversal.")
+    ])
+}
+
+/**
+ * Validates `manifest` against `bundleSchema`.
+ *
+ * @param manifest bundle manifest
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateBundle(manifest: &BundleManifest) -> Validation.ValidationResult {
+  let schema = bundleSchema()
+
+  Provider.run(&schema, *manifest)
+}
+
+/**
+ * Enforces `bundleSchema` at the bundle loader boundary.
+ *
+ * @param manifest bundle manifest
+ * @returns validated manifest or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceBundle(manifest: BundleManifest) -> Result[BundleManifest, KitError] {
+  let schema = bundleSchema()
+
+  Rules.enforce(&schema, manifest)
+}
+
+fn safePaths(files: &Array[Str]) -> Bool {
+  if files.isEmpty() { return false }
+
+  for path in *files {
+    if path.trim().isEmpty() || path.startsWith("/") || path.contains("..") || path.contains("\\") { return false }
+  }
+
+  true
+}

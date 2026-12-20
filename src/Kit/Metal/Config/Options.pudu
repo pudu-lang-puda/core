@@ -1,0 +1,21 @@
+/** @Kit.Metal.Config.Options — Apple Silicon Metal backend configuration */
+@since("0.1.0")
+module Kit.Metal.Config.Options
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Metal.Config.Options.MetalOptions — runtime settings for the Apple Silicon Metal backend
+ *
+ * @field maxWorkingSetMb    unified-memory budget in megabytes
+ * @field enableFusion       whether vertical elementwise fusion is enabled
+ * @field commandBufferDepth maximum in-flight command buffers per stream
+ */
+
+@since("0.1.0")
+export type MetalOptions = { maxWorkingSetMb: Int, enableFusion: Bool, commandBufferDepth: Int } derives Show, Ord, Encode, Decode
+
+/// Safe default for an 8GB unified-memory Apple Silicon machine (4GB GPU budget).
+@since("0.1.0")
+export const DEFAULT: MetalOptions = MetalOptions{maxWorkingSetMb: 4096, enableFusion: true, commandBufferDepth: 8}

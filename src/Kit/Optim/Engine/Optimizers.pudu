@@ -1,0 +1,444 @@
+/** @Kit.Optim.Engine.Optimizers — the closed optimizer set, metadata and update-rule tables, state, and vectorized lane step
+ *
+ * Optimizer algorithms are a closed enum keyed into `INFOS` and `RULES` const tables.
+ * `apply` validates the configuration via `HasValidator`, assigns hyperparameters to trainable
+ * parameters through `Parameters`, runs the selected vectorized `Std.Lanes` rule on each
+ * trainable parameter, and returns a replaced parameter store beside advanced state.
+ */
+
+@since("0.1.0")
+module Kit.Optim.Engine.Optimizers
+
+import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryMapper}
+import Kit.Core.Types.Shape as Shape
+import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Groups.Parameters {Group, Hyper}
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Kit.Optim.Engine.Optimizers.Algorithm — the closed set of optimizer update rules */
+@since("0.1.0")
+export type Algorithm =
+  | Sgd
+  | Momentum
+  | Adagrad
+  | RmsProp
+  | Adam
+  | AdamW
+  | Adamax
+  | RAdam
+  | Lion
+  | Lamb
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Engine.Optimizers.Info — an algorithm's display name and whether weight decay is decoupled */
+@since("0.1.0")
+export type Info = { name: Str, decoupled: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Engine.Optimizers.Slot — one parameter's first and second moment slots */
+@since("0.1.0")
+export type Slot = { first: Tensor, second: Tensor }
+
+/** @Kit.Optim.Engine.Optimizers.State — the global step and per-parameter moment slots */
+@since("0.1.0")
+export type State = { step: Int, slots: Map[Str, Slot] }
+
+/** @Kit.Optim.Engine.Optimizers.Config — the algorithm, base hyperparameters, and ordered parameter groups */
+@since("0.1.0")
+export type Config = { algorithm: Algorithm, hyper: Hyper, groups: Array[Group] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Engine.Optimizers.Request — every tensor and scalar one parameter update reads */
+@since("0.1.0")
+export type Request = { hyper: Hyper, param: Tensor, grad: Tensor, first: Tensor, second: Tensor, step: Int }
+
+/** @Kit.Optim.Engine.Optimizers.Outcome — the replaced parameter tensor and updated moment slots */
+@since("0.1.0")
+export type Outcome = { param: Tensor, first: Tensor, second: Tensor }
+
+/** @Kit.Optim.Engine.Optimizers.Update — maps one request to the updated parameter and slots */
+@since("0.1.0")
+export type Update = TryMapper[Request, Outcome, KitError]
+
+/// Every algorithm in declaration order.
+@since("0.1.0")
+export const ALGORITHMS: Array[Algorithm] = [Sgd, Momentum, Adagrad, RmsProp, Adam, AdamW, Adamax, RAdam, Lion, Lamb]
+
+/// Metadata for every algorithm.
+const INFOS: Map[Algorithm, Info] = mapOf([
+    (Sgd, Info{name: "sgd", decoupled: false}),
+    (Momentum, Info{name: "momentum", decoupled: false}),
+    (Adagrad, Info{name: "adagrad", decoupled: false}),
+    (RmsProp, Info{name: "rmsprop", decoupled: false}),
+    (Adam, Info{name: "adam", decoupled: false}),
+    (AdamW, Info{name: "adamw", decoupled: true}),
+    (Adamax, Info{name: "adamax", decoupled: false}),
+    (RAdam, Info{name: "radam", decoupled: true}),
+    (Lion, Info{name: "lion", decoupled: true}),
+    (Lamb, Info{name: "lamb", decoupled: true})
+  ])
+
+/// Update rule for every algorithm.
+const RULES: Map[Algorithm, Update] = mapOf([
+    (Sgd, sgdRule),
+    (Momentum, momentumRule),
+    (Adagrad, adagradRule),
+    (RmsProp, rmsPropRule),
+    (Adam, adamRule),
+    (AdamW, adamWRule),
+    (Adamax, adamaxRule),
+    (RAdam, radamRule),
+    (Lion, lionRule),
+    (Lamb, lambRule)
+  ])
+
+/// Fallback metadata for an unknown algorithm; unreachable while the table is complete.
+const UNKNOWN: Info = Info{name: "unknown", decoupled: false}
+
+/**
+ * Returns display name and weight-decay coupling metadata for `algorithm`.
+ *
+ * @param algorithm optimizer algorithm kind
+ * @returns metadata record
+ */
+
+@since("0.1.0")
+export fn info(algorithm: Algorithm) -> Info { Option.unwrapOr(INFOS.get(algorithm), UNKNOWN) }
+
+/**
+ * Creates an initial optimizer state at step 0 with empty moment slots.
+ *
+ * @returns empty optimizer state
+ */
+
+@since("0.1.0")
+export fn emptyState() -> State { State{step: 0, slots: mapOf([])} }
+
+/// The configuration rules over hyperparameters and groups.
+fn configValidator() -> Validator.Validator[Config] {
+  Rules.schema([
+      Rules.check(
+        "hyper",
+        |config: Config| config.hyper,
+        |hyper: Hyper| Parameters.validateHyper(&hyper).isValid,
+        "OPT0300",
+        "Optimizer hyperparameters must satisfy every rule."
+      ),
+      Rules.check(
+        "groups",
+        |config: Config| config.groups,
+        |groups: Array[Group]| Parameters.validateGroups(&groups).isValid,
+        "OPT0310",
+        "Optimizer groups must satisfy every rule."
+      )
+    ])
+}
+
+impl HasValidator for Config {
+  fn validator(self: &Self) -> Validator.Validator[Self] { configValidator() }
+}
+
+/**
+ * Validates `config` and returns every broken rule.
+ *
+ * @param config optimizer configuration
+ * @returns full validation result
+ */
+
+@since("0.1.0")
+export fn validateConfig(config: &Config) -> Validation.ValidationResult { validate(config) }
+
+/**
+ * Builds and validates an optimizer configuration.
+ *
+ * @param algorithm optimizer update rule
+ * @param hyper base hyperparameters
+ * @param groups ordered parameter group overrides
+ * @returns validated optimizer config or a `KitError`
+ */
+
+@since("0.1.0")
+export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> Result[Config, KitError] {
+  let config = Config{algorithm: algorithm, hyper: hyper, groups: *groups}
+
+  enforce(&config)
+}
+
+/**
+ * Runs one vectorized optimizer step over the trainable parameters of `params` against `grads`.
+ *
+ * @param config validated optimizer configuration
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer moment state
+ * @returns updated parameter store and advanced optimizer state
+ */
+
+@since("0.1.0")
+export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -> Result[(Store, State), KitError] {
+  let accepted = enforce(config)?
+  let Some(rule) = RULES.get(accepted.algorithm) else {
+    return Error.fail(Error.UnsupportedOperation, "optimizer algorithm has no update rule")
+  }
+  let active = Stores.trainable(params)
+  let names = Stores.names(&active)
+  let assignments = Parameters.assign(&names, accepted.hyper, &accepted.groups)?
+  let nextStep = state.step + 1
+  var updated = *params
+  var slots = state.slots
+
+  for assignment in assignments {
+    let param = Stores.get(params, assignment.name)?
+    let grad = Stores.get(grads, assignment.name)?
+
+    if param.shape != grad.shape {
+      return Error.fail(Error.ShapeMismatch, "gradient shape " + Shape.render(&grad.shape) + " differs from parameter `" + assignment.name + "` shape " + Shape.render(&param.shape))
+    }
+
+    let slot = slotFor(state, assignment.name, &param)?
+    let request = Request{hyper: assignment.hyper, param: param, grad: grad, first: slot.first, second: slot.second, step: nextStep}
+    let outcome = rule(request)?
+
+    updated = Stores.replace(&updated, assignment.name, outcome.param)?
+    slots = slots.insert(assignment.name, Slot{first: outcome.first, second: outcome.second})
+  }
+
+  Ok((updated, State{step: nextStep, slots: slots}))
+}
+
+/// The existing slot of `name`, or zero tensors shaped like `param` on first use.
+fn slotFor(state: &State, name: Str, param: &Tensor) -> Result[Slot, KitError] {
+  match state.slots.get(name) {
+    case Some(found) => Ok(found)
+    case None => {
+      let first = Create.zeros(&param.shape, param.dtype)?
+      let second = Create.zeros(&param.shape, param.dtype)?
+
+      Ok(Slot{first: first, second: second})
+    }
+  }
+}
+
+/// Packed lanes of param, grad, first slot, and second slot after verifying equal shapes.
+fn laneParts(request: &Request) -> Result[(Lanes.Lanes, Lanes.Lanes, Lanes.Lanes, Lanes.Lanes), KitError] {
+  if request.param.shape != request.grad.shape || request.param.shape != request.first.shape || request.param.shape != request.second.shape {
+    return Error.fail(Error.ShapeMismatch, "optimizer tensors must share the parameter shape " + Shape.render(&request.param.shape))
+  }
+
+  Ok((Tensors.lanes(&request.param), Tensors.lanes(&request.grad), Tensors.lanes(&request.first), Tensors.lanes(&request.second)))
+}
+
+/// Wraps packed `data` into a tensor shaped and typed like `like`.
+fn wrapLike(data: Lanes.Lanes, like: &Tensor) -> Tensor { Tensors.wrapRounded(data, like.shape, like.dtype) }
+
+/// Unwraps a binary lane kernel result or returns a shape mismatch.
+fn requireLanes(result: Option[Lanes.Lanes]) -> Result[Lanes.Lanes, KitError] {
+  match result {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.ShapeMismatch, "optimizer lane length mismatch")
+  }
+}
+
+/// `base` raised to integer power `exponent`, or zero for an invalid power.
+fn power(base: Float64, exponent: Int) -> Float64 { Option.unwrapOr(F.powf(base, F.fromInt(exponent)), 0.0) }
+
+/// Non-negative square root, or zero when the radicand is negative.
+fn root(value: Float64) -> Float64 { Option.unwrapOr(F.sqrt(value), 0.0) }
+
+/// Coupled weight-decay gradient `g + wd * w`.
+fn coupledGrad(g: &Lanes.Lanes, w: &Lanes.Lanes, wd: Float64) -> Result[Lanes.Lanes, KitError] {
+  if wd == 0.0 { return Ok(*g) }
+
+  requireLanes(Lanes.axpy(g, wd, w))
+}
+
+/// `g' = g + wd * w`; `w' = w - lr * g'`.
+fn sgdRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, _, _) = laneParts(&request)?
+  let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &adjusted))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: request.first, second: request.second})
+}
+
+/// `g' = g + wd * w`; `m' = momentum * m + g'`; `w' = w - lr * m'`.
+fn momentumRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, _) = laneParts(&request)?
+  let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
+  let scaledM = Lanes.scale(&m, request.hyper.momentum)
+  let nextM = requireLanes(Lanes.add(&scaledM, &adjusted))?
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &nextM))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: wrapLike(nextM, &request.param), second: request.second})
+}
+
+/// `g' = g + wd * w`; `v' = v + g'^2`; `w' = w - lr * g' / (sqrt(v') + eps)`.
+fn adagradRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, _, v) = laneParts(&request)?
+  let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
+  let gSq = requireLanes(Lanes.multiply(&adjusted, &adjusted))?
+  let nextV = requireLanes(Lanes.add(&v, &gSq))?
+  let denom = Lanes.addScalar(&Lanes.sqrt(&nextV), request.hyper.epsilon)
+  let stepDir = requireLanes(Lanes.divide(&adjusted, &denom))?
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &stepDir))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: request.first, second: wrapLike(nextV, &request.param)})
+}
+
+/// `g' = g + wd * w`; `v' = b2 * v + (1 - b2) * g'^2`; `w' = w - lr * g' / (sqrt(v') + eps)`.
+fn rmsPropRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, _, v) = laneParts(&request)?
+  let b2 = request.hyper.beta2
+  let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
+  let gSq = requireLanes(Lanes.multiply(&adjusted, &adjusted))?
+  let scaledV = Lanes.scale(&v, b2)
+  let nextV = requireLanes(Lanes.axpy(&scaledV, 1.0 - b2, &gSq))?
+  let denom = Lanes.addScalar(&Lanes.sqrt(&nextV), request.hyper.epsilon)
+  let stepDir = requireLanes(Lanes.divide(&adjusted, &denom))?
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &stepDir))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: request.first, second: wrapLike(nextV, &request.param)})
+}
+
+/// Coupled Adam with bias-corrected moments and coupled weight decay.
+fn adamRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = laneParts(&request)?
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
+  let scaledM = Lanes.scale(&m, b1)
+  let nextM = requireLanes(Lanes.axpy(&scaledM, 1.0 - b1, &adjusted))?
+  let gSq = requireLanes(Lanes.multiply(&adjusted, &adjusted))?
+  let scaledV = Lanes.scale(&v, b2)
+  let nextV = requireLanes(Lanes.axpy(&scaledV, 1.0 - b2, &gSq))?
+  let mHat = Lanes.scale(&nextM, 1.0 / (1.0 - power(b1, request.step)))
+  let vHat = Lanes.scale(&nextV, 1.0 / (1.0 - power(b2, request.step)))
+  let denom = Lanes.addScalar(&Lanes.sqrt(&vHat), request.hyper.epsilon)
+  let stepDir = requireLanes(Lanes.divide(&mHat, &denom))?
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &stepDir))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: wrapLike(nextM, &request.param), second: wrapLike(nextV, &request.param)})
+}
+
+/// Decoupled Adam: moments on raw gradients, decay added to the update.
+fn adamWRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = laneParts(&request)?
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let scaledM = Lanes.scale(&m, b1)
+  let nextM = requireLanes(Lanes.axpy(&scaledM, 1.0 - b1, &g))?
+  let gSq = requireLanes(Lanes.multiply(&g, &g))?
+  let scaledV = Lanes.scale(&v, b2)
+  let nextV = requireLanes(Lanes.axpy(&scaledV, 1.0 - b2, &gSq))?
+  let mHat = Lanes.scale(&nextM, 1.0 / (1.0 - power(b1, request.step)))
+  let vHat = Lanes.scale(&nextV, 1.0 / (1.0 - power(b2, request.step)))
+  let denom = Lanes.addScalar(&Lanes.sqrt(&vHat), request.hyper.epsilon)
+  let baseDir = requireLanes(Lanes.divide(&mHat, &denom))?
+  let update = coupledGrad(&baseDir, &w, request.hyper.weightDecay)?
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &update))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: wrapLike(nextM, &request.param), second: wrapLike(nextV, &request.param)})
+}
+
+/// Adamax: infinite-norm second slot and first-moment bias correction.
+fn adamaxRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = laneParts(&request)?
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
+  let scaledM = Lanes.scale(&m, b1)
+  let nextM = requireLanes(Lanes.axpy(&scaledM, 1.0 - b1, &adjusted))?
+  let decayedV = Lanes.scale(&v, b2)
+  let absG = Lanes.abs(&adjusted)
+  let nextV = requireLanes(Lanes.maximum(&decayedV, &absG))?
+  let mHat = Lanes.scale(&nextM, 1.0 / (1.0 - power(b1, request.step)))
+  let denom = Lanes.addScalar(&nextV, request.hyper.epsilon)
+  let stepDir = requireLanes(Lanes.divide(&mHat, &denom))?
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &stepDir))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: wrapLike(nextM, &request.param), second: wrapLike(nextV, &request.param)})
+}
+
+/// Rectified Adam: decoupled decay with variance rectification when `rho_t > 4`.
+fn radamRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = laneParts(&request)?
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let scaledM = Lanes.scale(&m, b1)
+  let nextM = requireLanes(Lanes.axpy(&scaledM, 1.0 - b1, &g))?
+  let gSq = requireLanes(Lanes.multiply(&g, &g))?
+  let scaledV = Lanes.scale(&v, b2)
+  let nextV = requireLanes(Lanes.axpy(&scaledV, 1.0 - b2, &gSq))?
+  let mHat = Lanes.scale(&nextM, 1.0 / (1.0 - power(b1, request.step)))
+  let powerB2 = power(b2, request.step)
+  let secondCorrection = 1.0 - powerB2
+  let rhoInf = 2.0 / (1.0 - b2) - 1.0
+  let rho = rhoInf - 2.0 * F.fromInt(request.step) * powerB2 / secondCorrection
+  let baseDir = if rho > 4.0 {
+    let radicand = (rho - 4.0) * (rho - 2.0) * rhoInf / ((rhoInf - 4.0) * (rhoInf - 2.0) * rho)
+    let vHat = Lanes.scale(&nextV, 1.0 / secondCorrection)
+    let denom = Lanes.addScalar(&Lanes.sqrt(&vHat), request.hyper.epsilon)
+    let ratio = requireLanes(Lanes.divide(&mHat, &denom))?
+
+    Lanes.scale(&ratio, root(radicand))
+  } else {
+    mHat
+  }
+  let update = coupledGrad(&baseDir, &w, request.hyper.weightDecay)?
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &update))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: wrapLike(nextM, &request.param), second: wrapLike(nextV, &request.param)})
+}
+
+/// Lion: sign of interpolated momentum with decoupled decay, second slot unchanged.
+fn lionRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, _) = laneParts(&request)?
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let scaledM1 = Lanes.scale(&m, b1)
+  let interp = requireLanes(Lanes.axpy(&scaledM1, 1.0 - b1, &g))?
+  let scaledM2 = Lanes.scale(&m, b2)
+  let nextM = requireLanes(Lanes.axpy(&scaledM2, 1.0 - b2, &g))?
+  let signs = Lanes.fromArray(&Lanes.toArray(&interp).map(|v: Float64| F.sign(v)))
+  let update = coupledGrad(&signs, &w, request.hyper.weightDecay)?
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &update))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: wrapLike(nextM, &request.param), second: request.second})
+}
+
+/// LAMB: Adam moments with layer-wise trust ratio and decoupled decay.
+fn lambRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = laneParts(&request)?
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let scaledM = Lanes.scale(&m, b1)
+  let nextM = requireLanes(Lanes.axpy(&scaledM, 1.0 - b1, &g))?
+  let gSq = requireLanes(Lanes.multiply(&g, &g))?
+  let scaledV = Lanes.scale(&v, b2)
+  let nextV = requireLanes(Lanes.axpy(&scaledV, 1.0 - b2, &gSq))?
+  let mHat = Lanes.scale(&nextM, 1.0 / (1.0 - power(b1, request.step)))
+  let vHat = Lanes.scale(&nextV, 1.0 / (1.0 - power(b2, request.step)))
+  let denom = Lanes.addScalar(&Lanes.sqrt(&vHat), request.hyper.epsilon)
+  let baseDir = requireLanes(Lanes.divide(&mHat, &denom))?
+  let direction = coupledGrad(&baseDir, &w, request.hyper.weightDecay)?
+  let weightNorm = root(Option.unwrapOr(Lanes.dot(&w, &w), 0.0))
+  let directionNorm = root(Option.unwrapOr(Lanes.dot(&direction, &direction), 0.0))
+  let trust = if weightNorm > 0.0 && directionNorm > 0.0 { weightNorm / directionNorm } else { 1.0 }
+  let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate * trust, &direction))?
+
+  Ok(Outcome{param: wrapLike(nextW, &request.param), first: wrapLike(nextM, &request.param), second: wrapLike(nextV, &request.param)})
+}

@@ -4,7 +4,7 @@ path: "@root/examples/Quickstart.pudu"
 fidelity: Active
 subsystem: "[[Qualification]]"
 grammar: "[[grammar/pudu]]"
-seam: "[[src/Ai|Ai entry]]"
+seam: "[[src/Kit|Ai entry]]"
 tags: [module, example, qualification]
 aliases: [Quickstart, Quickstart example]
 ---
@@ -29,13 +29,13 @@ The program takes no arguments. It returns `0` when every step succeeds and `1` 
 
 ### Governance
 
-- The example imports only public modules: the entry `Ai`, the dtype, construction, linear algebra, and storage modules.
+- The example imports only public modules: the entry `Kit`, the dtype, construction, linear algebra, and storage modules.
 - Every fallible step uses `let Ok(...) = ... else { return 1 }`. No step unwraps a result.
 - The printed text is the only output. The example writes nothing else and keeps no state.
 
 ### Linkage
 
-- **Requires:** [[src/Ai|Ai entry]] (`version`, `capabilities`), the dtype module (`Float32`), the construction module (`eye`, `arange`), the linear algebra module (`matmul`), and the storage module (`fromValues`, `values`, `describe`).
+- **Requires:** [[src/Kit|Ai entry]] (`version`, `capabilities`), the dtype module (`Float32`), the construction module (`eye`, `arange`), the linear algebra module (`matmul`), and the storage module (`fromValues`, `values`, `describe`).
 - **Consumed by:** the CI job that runs every file under `examples/`, and the README usage section, which reproduces the file verbatim.
 
 ## Algorithm
@@ -73,4 +73,4 @@ DEPTH: shallow by design. The file is a script, not a module, and its value is t
 
 ## Referenced by
 
-[[examples/_MOC|Examples]] · [[src/Ai|Ai entry]] · [README](../../README.md)
+[[examples/_MOC|Examples]] · [[src/Kit|Ai entry]] · [README](../../README.md)

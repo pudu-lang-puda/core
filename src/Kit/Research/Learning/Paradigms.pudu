@@ -1,0 +1,291 @@
+/** @Kit.Research.Learning.Paradigms — SSL (InfoNCE/MAE), off-policy RL (DQN/SAC), MAML, EWC continual learning, and Causal SCM */
+@since("0.1.0")
+module Kit.Research.Learning.Paradigms
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Computes InfoNCE / SimCLR contrastive loss over L2-normalized paired embeddings `anchor` and `positive`
+ * (`[batch, dim]`) with temperature `tau > 0`.
+ *
+ * @param anchor first view embeddings `[batch, dim]`
+ * @param positive matched positive view embeddings `[batch, dim]`
+ * @param temperature positive softmax temperature (e.g. `0.07`)
+ * @returns scalar InfoNCE loss
+ */
+
+@since("0.1.0")
+export fn infoNceLoss(anchor: &Tensor, positive: &Tensor, temperature: Float64) -> Result[Float64, KitError] {
+  if Tensors.rank(anchor) != 2 || anchor.shape != positive.shape || temperature <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "infoNceLoss requires matching rank-2 [batch, dim] tensors and temperature > 0")
+  }
+
+  let batch = anchor.shape[0]
+  let dim = anchor.shape[1]
+  let aNorm = normalizeRows(Tensors.values(anchor), batch, dim)
+  let pNorm = normalizeRows(Tensors.values(positive), batch, dim)
+  var total = 0.0
+
+  for i in 0..batch {
+    var logits: Array[Float64] = []
+    var maxL = -1e30
+
+    for j in 0..batch {
+      var dot = 0.0
+
+      for d in 0..dim { dot = dot + aNorm[i * dim + d] * pNorm[j * dim + d] }
+
+      let s = dot / temperature
+
+      if s > maxL { maxL = s }
+
+      logits = logits.push(s)
+    }
+
+    var expSum = 0.0
+
+    for s in logits { expSum = expSum + F.exp(s - maxL) }
+
+    let logDenom = maxL + Option.unwrapOr(F.ln(expSum), 0.0)
+
+    total = total + (logDenom - logits[i])
+  }
+
+  Ok(total / F.fromInt(batch))
+}
+
+/**
+ * Computes Masked Autoencoding (MAE) reconstruction MSE restricted strictly to masked positions (`mask[i] > 0.5`).
+ *
+ * @param prediction reconstructed tensor
+ * @param target ground-truth tensor
+ * @param mask binary mask tensor (`1.0` for masked elements, `0.0` for visible elements)
+ * @returns mean squared error over masked positions
+ */
+
+@since("0.1.0")
+export fn maskedPredictionLoss(prediction: &Tensor, target: &Tensor, mask: &Tensor) -> Result[Float64, KitError] {
+  if prediction.shape != target.shape || prediction.shape != mask.shape {
+    return Error.fail(Error.ShapeMismatch, "maskedPredictionLoss requires identical shapes")
+  }
+
+  let pv = Tensors.values(prediction)
+  let tv = Tensors.values(target)
+  let mv = Tensors.values(mask)
+  var sumSq = 0.0
+  var count = 0.0
+
+  for i in 0..pv.length() {
+    if mv[i] > 0.5 {
+      let d = pv[i] - tv[i]
+
+      sumSq = sumSq + d * d
+      count = count + 1.0
+    }
+  }
+
+  if count <= 0.0 { return Ok(0.0) }
+
+  Ok(sumSq / count)
+}
+
+/**
+ * Computes Deep Q-Network (DQN) mean squared Bellman error over transitions.
+ *
+ * @param qPred predicted Q-values `Q(s, a)` `[N]`
+ * @param rewards immediate rewards `r` `[N]`
+ * @param nextMaxQ target max next-state Q-values `max_a' Q_target(s', a')` `[N]`
+ * @param dones terminal flags (`1.0` if terminal, `0.0` otherwise) `[N]`
+ * @param gamma discount factor in `(0, 1]`
+ * @returns scalar Bellman MSE loss
+ */
+
+@since("0.1.0")
+export fn dqnBellmanLoss(
+  qPred: &Array[Float64],
+  rewards: &Array[Float64],
+  nextMaxQ: &Array[Float64],
+  dones: &Array[Float64],
+  gamma: Float64
+) -> Result[Float64, KitError] {
+  let n = qPred.length()
+
+  if n == 0 || rewards.length() != n || nextMaxQ.length() != n || dones.length() != n {
+    return Error.fail(Error.ShapeMismatch, "dqnBellmanLoss requires non-empty equal-length transition arrays")
+  }
+
+  var mse = 0.0
+
+  for i in 0..n {
+    let target = rewards[i] + gamma * (1.0 - dones[i]) * nextMaxQ[i]
+    let diff = qPred[i] - target
+
+    mse = mse + diff * diff
+  }
+
+  Ok(mse / F.fromInt(n))
+}
+
+/**
+ * Computes Soft Actor-Critic (SAC) entropy-regularized soft-Q backup targets:
+ * `y_i = r_i + gamma * (1 - done_i) * (min(Q1_i, Q2_i) - alpha * logPi_i)`.
+ *
+ * @param rewards immediate rewards `[N]`
+ * @param nextQ1 first target critic estimates `[N]`
+ * @param nextQ2 second target critic estimates `[N]`
+ * @param nextLogPi policy log-probabilities `[N]`
+ * @param dones terminal flags `[N]`
+ * @param gamma discount factor
+ * @param alpha entropy temperature
+ * @returns soft-Q target array `[N]`
+ */
+
+@since("0.1.0")
+export fn sacSoftTarget(
+  rewards: &Array[Float64],
+  nextQ1: &Array[Float64],
+  nextQ2: &Array[Float64],
+  nextLogPi: &Array[Float64],
+  dones: &Array[Float64],
+  gamma: Float64,
+  alpha: Float64
+) -> Result[Array[Float64], KitError] {
+  let n = rewards.length()
+
+  if n == 0 || nextQ1.length() != n || nextQ2.length() != n || nextLogPi.length() != n || dones.length() != n {
+    return Error.fail(Error.ShapeMismatch, "sacSoftTarget requires non-empty equal-length arrays")
+  }
+
+  var out: Array[Float64] = []
+
+  for i in 0..n {
+    let minQ = if nextQ1[i] < nextQ2[i] { nextQ1[i] } else { nextQ2[i] }
+    let backup = rewards[i] + gamma * (1.0 - dones[i]) * (minQ - alpha * nextLogPi[i])
+
+    out = out.push(backup)
+  }
+
+  Ok(out)
+}
+
+/**
+ * Performs one first-order MAML / Reptile fast-adaptation inner step `theta' = theta - innerLr * grad`
+ * across all unfrozen parameters in `params`.
+ *
+ * @param params meta-initialized parameter `Store`
+ * @param grads task support-set gradient `Store`
+ * @param innerLr positive inner-loop adaptation rate
+ * @returns adapted task-specific parameter `Store`
+ */
+
+@since("0.1.0")
+export fn mamlInnerStep(params: &Store, grads: &Store, innerLr: Float64) -> Result[Store, KitError] {
+  if innerLr <= 0.0 || !F.isFinite(innerLr) {
+    return Error.fail(Error.InvalidArgument, "mamlInnerStep requires positive finite innerLr")
+  }
+
+  var adapted = *params
+
+  for name in Stores.names(params) {
+    if !Stores.isFrozen(params, name) {
+      let p = Stores.get(params, name)?
+      let g = Stores.get(grads, name)?
+      let pv = Tensors.values(&p)
+      let gv = Tensors.values(&g)
+      var nextV: Array[Float64] = []
+
+      for i in 0..pv.length() { nextV = nextV.push(pv[i] - innerLr * gv[i]) }
+
+      let nextT = Tensors.fromValues(&nextV, &p.shape, Dtypes.Float64)?
+
+      adapted = Stores.replace(&adapted, name, nextT)?
+    }
+  }
+
+  Ok(adapted)
+}
+
+/**
+ * Computes the Elastic Weight Consolidation (EWC) quadratic penalty mitigating catastrophic forgetting:
+ * `0.5 * lambda * sum_i F_i * (theta_i - anchor_i)^2`.
+ *
+ * @param current current parameter `Store`
+ * @param anchor previous-task optimal parameter `Store`
+ * @param fisher diagonal Fisher information `Store`
+ * @param lambda regularization strength (`>= 0.0`)
+ * @returns scalar EWC penalty
+ */
+
+@since("0.1.0")
+export fn ewcPenalty(current: &Store, anchor: &Store, fisher: &Store, lambda: Float64) -> Result[Float64, KitError] {
+  if lambda < 0.0 || !F.isFinite(lambda) {
+    return Error.fail(Error.InvalidArgument, "ewcPenalty requires non-negative finite lambda")
+  }
+
+  var total = 0.0
+
+  for name in Stores.names(anchor) {
+    let c = Tensors.values(&Stores.get(current, name)?)
+    let a = Tensors.values(&Stores.get(anchor, name)?)
+    let f = Tensors.values(&Stores.get(fisher, name)?)
+
+    for i in 0..c.length() {
+      let d = c[i] - a[i]
+
+      total = total + f[i] * d * d
+    }
+  }
+
+  Ok(0.5 * lambda * total)
+}
+
+/**
+ * Estimates the Average Treatment Effect `ATE = E[Y | do(T = 1)] - E[Y | do(T = 0)]` using a
+ * linear Structural Causal Model (SCM) `Y = betaT * T + betaC * C + noise`, cleanly eliminating
+ * confounder bias `C` under `do(T)` intervention.
+ *
+ * @param treatmentEffect structural coefficient `betaT` on treatment `T`
+ * @param confounderEffect structural coefficient `betaC` on confounder `C`
+ * @param confounders observed confounder values `[N]`
+ * @returns interventional `ATE = E[Y | do(T=1)] - E[Y | do(T=0)]`
+ */
+
+@since("0.1.0")
+export fn scmDoAte(treatmentEffect: Float64, confounderEffect: Float64, confounders: &Array[Float64]) -> Result[Float64, KitError] {
+  if confounders.isEmpty() { return Error.fail(Error.InvalidArgument, "scmDoAte requires non-empty confounders") }
+
+  var sum1 = 0.0
+  var sum0 = 0.0
+
+  for c in *confounders {
+    sum1 = sum1 + (treatmentEffect * 1.0 + confounderEffect * c)
+    sum0 = sum0 + (treatmentEffect * 0.0 + confounderEffect * c)
+  }
+
+  Ok((sum1 - sum0) / F.fromInt(confounders.length()))
+}
+
+fn normalizeRows(vals: Array[Float64], rows: Int, cols: Int) -> Array[Float64] {
+  var out = vals
+
+  for r in 0..rows {
+    let base = r * cols
+    var sq = 0.0
+
+    for c in 0..cols { sq = sq + out[base + c] * out[base + c] }
+
+    let inv = 1.0 / (Option.unwrapOr(F.sqrt(sq), 1.0) + 1e-12)
+
+    for c in 0..cols { out[base + c] = out[base + c] * inv }
+  }
+
+  out
+}

@@ -1,0 +1,43 @@
+---
+type: moc
+path: "@root/wiki/src/Kit/Core/_MOC.md"
+subsystem: "[[Foundation]]"
+tags: [moc, core]
+---
+
+# Core MOC
+
+Folders inside this unit are dependency tiers, lowest first: Functions, Constants, Errors, Validation, Types, Platform, Numeric. A module imports only its own tier or lower tiers. The DAG gate (findings DAG012 and DAG013) enforces this.
+
+## Functions
+
+- [[Callback]]: the shared function type aliases (`Callback`, `CallbackOf`, `Callback2`, `Thunk`, `Transform`, `Combine`, `Mapper`, `BiMapper`, `Reducer`, `Equality`, `Comparator`, `Pairwise`, `Predicate`, `Projection`, `KeyOf`, `Gate`, `TryThunk`, `TryMapper`, `TryBiMapper`, `TryTransform`, `TryProjection`, `TryPredicate`, `OptMapper`, `OptProjection`, `Opener`). Every signature names its function shape through these aliases, never inline.
+- [[Combinators]]: reusable higher-order function builders, predicate algebra, callback chaining, and pure/fallible collection pipelines over [[Callback]].
+
+## Constants
+
+- [[Version]]: the release string, the artifact layout revision, and the language range.
+- [[Limits]]: the element-count ceiling and the rank ceiling checked before any allocation.
+
+## Errors
+
+- [[Error]]: the closed set of failure kinds, their stable AI01xx to AI05xx codes, and the single error value.
+
+## Validation
+
+- [[Predicates]]: blank-text and inclusive-range predicates shared by every unit.
+- [[Provider]]: `HasValidator`, generic `validate` and `validateOk`, explicit `run`, and type-level `FieldErrors`/`FieldResults` companions; the sole caller of `Validator.validate`.
+- [[Rules]]: flat validator composition with `holds` and `failures` delegated to Provider `run`, and `enforce` converting refusals to invalid-argument errors at boundaries.
+
+## Types
+
+- [[DType]]: the closed set of element types, their widths, families, interchange names, and promotion order.
+- [[Shape]]: extents, validation, row-major strides, broadcasting, and axis normalization.
+
+## Platform
+
+- [[Device]]: device families, their memory model, and the CPU device constant.
+
+## Numeric
+
+- [[Precision]]: rounding binary64 values onto each dtype's value set, with ties to even and overflow to infinity.

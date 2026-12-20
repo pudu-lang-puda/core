@@ -5,34 +5,53 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  schedule:
+    - cron: "0 4 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  PUDU_VERSION: "0.1.4"
+  PUDU_VERSION: "0.1.5"
 
 jobs:
   checks:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-amd64
+          - os: macos-14
+            target: darwin-arm64
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install Pudu from its published archive
+        shell: bash
         run: |
           set -euo pipefail
-          archive="pudu-${PUDU_VERSION}-linux-amd64.tar.gz"
+          archive="pudu-${PUDU_VERSION}-${{ matrix.target }}.tar.gz"
           base="https://github.com/chrismichaelps/pudu-lang/releases/download/v${PUDU_VERSION}"
           cd "$RUNNER_TEMP"
           curl -fsSLO "$base/$archive"
           curl -fsSLO "$base/$archive.sha256"
-          sha256sum -c "$archive.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "$archive.sha256"
+          else
+            shasum -a 256 -c "$archive.sha256"
+          fi
           tar -xzf "$archive"
-          echo "$RUNNER_TEMP/pudu-${PUDU_VERSION}-linux-amd64/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/pudu-${PUDU_VERSION}-${{ matrix.target }}/bin" >> "$GITHUB_PATH"
       - run: pudu version
       - name: Install package dependencies
         run: pudu install --locked
+      - name: Build macOS Metal FFI library
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash native/metal/build.sh
       - name: Check
         run: pudu check $(find src test tools examples -name '*.pudu')
       - name: Format
@@ -45,7 +64,16 @@ jobs:
         run: pudu test tools/DagTest.pudu
       - name: Test
         run: pudu test test
+      - name: Benchmark harness
+        run: pudu run tools/Bench.pudu
+      - name: Native C11 build verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          pudu build tools/Bench.pudu --native -o "$RUNNER_TEMP/bench_native"
+          "$RUNNER_TEMP/bench_native"
       - name: Examples
+        shell: bash
         run: |
           set -euo pipefail
           for example in examples/*.pudu; do

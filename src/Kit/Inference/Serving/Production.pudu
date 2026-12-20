@@ -1,0 +1,254 @@
+/** @Kit.Inference.Serving.Production — pruning, distillation, latency observability, drift detection, and rollout registry */
+@since("0.1.0")
+module Kit.Inference.Serving.Production
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Inference.Serving.Production.PruneResult — pruned tensor and achieved zero fraction */
+@since("0.1.0")
+export type PruneResult = { tensor: Tensor, sparsity: Float64, prunedCount: Int }
+
+/** @Kit.Inference.Serving.Production.LatencyStats — p50, p95, p99 latency and throughput summary */
+@since("0.1.0")
+export type LatencyStats = { count: Int, p50Ms: Float64, p95Ms: Float64, p99Ms: Float64, tokensPerSec: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Serving.Production.DriftReport — Population Stability Index (PSI) and drift alert flag */
+@since("0.1.0")
+export type DriftReport = { psi: Float64, drifted: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Serving.Production.RolloutConfig — deterministic production/canary traffic split */
+@since("0.1.0")
+export type RolloutConfig = { primaryVersion: Str, canaryVersion: Str, canaryPercent: Int } derives Show, Ord, Encode, Decode
+
+/**
+ * Applies unstructured magnitude pruning, zeroing the smallest `targetSparsity` fraction of weights
+ * by absolute magnitude.
+ *
+ * @param weight input parameter tensor
+ * @param targetSparsity fraction in `[0.0, 1.0)` to prune
+ * @returns `PruneResult` with pruned tensor and actual sparsity
+ */
+
+@since("0.1.0")
+export fn magnitudePrune(weight: &Tensor, targetSparsity: Float64) -> Result[PruneResult, KitError] {
+  if targetSparsity < 0.0 || targetSparsity >= 1.0 || !F.isFinite(targetSparsity) {
+    return Error.fail(Error.InvalidArgument, "magnitudePrune targetSparsity must lie in [0.0, 1.0)")
+  }
+
+  let vals = Tensors.values(weight)
+  let n = vals.length()
+
+  if n == 0 { return Ok(PruneResult{tensor: *weight, sparsity: 0.0, prunedCount: 0}) }
+
+  var mags: Array[Float64] = []
+
+  for v in vals { mags = mags.push(F.abs(v)) }
+
+  let sorted = sortFloats(mags)
+  let cutCount = floorInt(targetSparsity * F.fromInt(n))
+  let threshold = if cutCount > 0 && cutCount <= n { sorted[cutCount - 1] } else { -1.0 }
+  var out: Array[Float64] = []
+  var pruned = 0
+
+  for v in vals {
+    if pruned < cutCount && F.abs(v) <= threshold {
+      out = out.push(0.0)
+      pruned = pruned + 1
+    } else {
+      out = out.push(v)
+    }
+  }
+
+  let prunedT = Tensors.fromValues(&out, &weight.shape, Dtypes.Float64)?
+
+  Ok(PruneResult{tensor: prunedT, sparsity: F.fromInt(pruned) / F.fromInt(n), prunedCount: pruned})
+}
+
+/**
+ * Computes temperature-scaled Knowledge Distillation KL divergence `T^2 * KL(softmax(teacher/T) || softmax(student/T))`.
+ *
+ * @param studentLogits student logit vector `[V]`
+ * @param teacherLogits teacher logit vector `[V]`
+ * @param temperature positive distillation temperature (e.g. `2.0`)
+ * @returns scalar non-negative distillation loss
+ */
+
+@since("0.1.0")
+export fn distillationLoss(
+  studentLogits: &Array[Float64],
+  teacherLogits: &Array[Float64],
+  temperature: Float64
+) -> Result[Float64, KitError] {
+  let n = studentLogits.length()
+
+  if n == 0 || teacherLogits.length() != n || temperature <= 0.0 || !F.isFinite(temperature) {
+    return Error.fail(Error.InvalidArgument, "distillationLoss requires non-empty equal-length logits and temperature > 0")
+  }
+
+  let pTeacher = softmaxTemp(teacherLogits, temperature)
+  let pStudent = softmaxTemp(studentLogits, temperature)
+  var kl = 0.0
+
+  for i in 0..n {
+    if pTeacher[i] > 1e-12 {
+      let ratio = pTeacher[i] / (if pStudent[i] > 1e-12 { pStudent[i] } else { 1e-12 })
+
+      kl = kl + pTeacher[i] * Option.unwrapOr(F.ln(ratio), 0.0)
+    }
+  }
+
+  Ok(temperature * temperature * kl)
+}
+
+/**
+ * Computes p50, p95, p99 latency percentiles (ms) and aggregate token throughput (`tokensPerSec`).
+ *
+ * @param latenciesMs observed request latencies in milliseconds
+ * @param totalTokens total tokens generated across all requests
+ * @returns `LatencyStats`
+ */
+
+@since("0.1.0")
+export fn latencySummary(latenciesMs: &Array[Float64], totalTokens: Int) -> Result[LatencyStats, KitError] {
+  if latenciesMs.isEmpty() || totalTokens < 0 {
+    return Error.fail(Error.InvalidArgument, "latencySummary requires non-empty latenciesMs and totalTokens >= 0")
+  }
+
+  let sorted = sortFloats(*latenciesMs)
+  let n = sorted.length()
+  var totalMs = 0.0
+
+  for ms in sorted { totalMs = totalMs + ms }
+
+  let p50 = sorted[percentileIdx(n, 0.50)]
+  let p95 = sorted[percentileIdx(n, 0.95)]
+  let p99 = sorted[percentileIdx(n, 0.99)]
+  let tps = if totalMs > 0.0 { F.fromInt(totalTokens) / (totalMs / 1000.0) } else { 0.0 }
+
+  Ok(LatencyStats{count: n, p50Ms: p50, p95Ms: p95, p99Ms: p99, tokensPerSec: tps})
+}
+
+/**
+ * Detects input/output distribution shift using Population Stability Index (PSI):
+ * `sum_i (actual_i - expected_i) * ln(actual_i / expected_i)`.
+ *
+ * @param expected baseline histogram probabilities `[B]`
+ * @param actual live serving histogram probabilities `[B]`
+ * @param threshold drift alert threshold (typically `0.2`)
+ * @returns `DriftReport` with PSI score and alert flag
+ */
+
+@since("0.1.0")
+export fn detectDrift(expected: &Array[Float64], actual: &Array[Float64], threshold: Float64) -> Result[DriftReport, KitError] {
+  let n = expected.length()
+
+  if n == 0 || actual.length() != n || threshold <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "detectDrift requires non-empty equal-length distributions and threshold > 0")
+  }
+
+  var psi = 0.0
+
+  for i in 0..n {
+    let e = if expected[i] > 1e-6 { expected[i] } else { 1e-6 }
+    let a = if actual[i] > 1e-6 { actual[i] } else { 1e-6 }
+
+    psi = psi + (a - e) * Option.unwrapOr(F.ln(a / e), 0.0)
+  }
+
+  Ok(DriftReport{psi: psi, drifted: psi > threshold})
+}
+
+/**
+ * Deterministically routes `requestKey` to either `canaryVersion` or `primaryVersion` honoring `canaryPercent` (`0..100`).
+ *
+ * @param cfg rollout split configuration
+ * @param requestKey stable request or user key
+ * @returns selected model version identifier
+ */
+
+@since("0.1.0")
+export fn routeRequest(cfg: &RolloutConfig, requestKey: Str) -> Result[Str, KitError] {
+  if cfg.canaryPercent < 0 || cfg.canaryPercent > 100 || cfg.primaryVersion.isEmpty() {
+    return Error.fail(Error.InvalidArgument, "RolloutConfig requires canaryPercent in [0, 100] and non-empty primaryVersion")
+  }
+
+  var h = 17
+
+  for ch in requestKey.chars() { h = (h * 31 + ch.toText().length() + 7) % 10007 }
+
+  let bucket = h % 100
+
+  if bucket < cfg.canaryPercent && !cfg.canaryVersion.isEmpty() { return Ok(cfg.canaryVersion) }
+
+  Ok(cfg.primaryVersion)
+}
+
+fn softmaxTemp(logits: &Array[Float64], temp: Float64) -> Array[Float64] {
+  var maxL = -1e30
+
+  for x in *logits {
+    let s = x / temp
+
+    if s > maxL { maxL = s }
+  }
+
+  var expSum = 0.0
+  var exps: Array[Float64] = []
+
+  for x in *logits {
+    let e = F.exp(x / temp - maxL)
+
+    expSum = expSum + e
+    exps = exps.push(e)
+  }
+
+  var out: Array[Float64] = []
+
+  for e in exps { out = out.push(e / expSum) }
+
+  out
+}
+
+fn sortFloats(items: Array[Float64]) -> Array[Float64] {
+  var arr = items
+
+  for i in 1..arr.length() {
+    let key = arr[i]
+    var j = i - 1
+
+    while j >= 0 && arr[j] > key {
+      arr[j + 1] = arr[j]
+      j = j - 1
+    }
+
+    arr[j + 1] = key
+  }
+
+  arr
+}
+
+fn floorInt(x: Float64) -> Int {
+  var k = 0
+
+  while F.fromInt(k + 1) <= x { k = k + 1 }
+
+  k
+}
+
+fn percentileIdx(n: Int, q: Float64) -> Int {
+  let target = q * F.fromInt(n)
+  var k = 0
+
+  while k < n - 1 && F.fromInt(k + 1) < target { k = k + 1 }
+
+  k
+}

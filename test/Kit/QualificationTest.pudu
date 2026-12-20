@@ -1,0 +1,203 @@
+/** @Test.Kit.QualificationTest — end-to-end qualification covering Scenarios A-F and memory/cache stress tests */
+module QualificationTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Apps.Pipelines.Runner as Pipelines
+import Kit.Apps.Retrieval.VectorStore {Document}
+import Kit.Apps.Retrieval.VectorStore as VectorStore
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Arch.Modalities.AudioClip as AudioClip
+import Kit.Arch.Modalities.Vision as Vision
+import Kit.Compute.Memory.Pool as Pool
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Formats.Parse as Parse
+import Kit.Data.Loader.Dataset as Datasets
+import Kit.Data.Loader.Dataset {Sample}
+import Kit.Data.Schemas.Loader {LoaderConfig}
+import Kit.Inference.Cache.Prefix as PrefixCache
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Engine.Generator as Generator
+import Kit.Interop.Bundle.Loader as Bundles
+import Kit.Interop.Schemas.Bundle {BundleManifest}
+import Kit.Metrics.Accounting.Memory as Memory
+import Kit.Models.Checkpoint.State as Checkpoints
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Nn.Layers.Linear as Linear
+import Kit.Nn.Losses.Regression as Regression
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Optim.Schedule.Rates as Rates
+import Kit.Peft.Adapters.Lora as Lora
+import Kit.Peft.Adapters.Lora {LoraAdapter}
+import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Safetensors.Codec.Archive as Archives
+import Kit.Safetensors.Codec.Archive {NamedTensor}
+import Kit.Safetensors.Format.Header {MetaPair}
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Models.Subword {VocabSpec}
+import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+import Kit.Training.Config.Options {TrainerConfig}
+import Kit.Training.Engine.Trainer {LossInput}
+import Kit.Training.Engine.Trainer as Trainer
+import PuduLangValidator.Validator as Validator
+
+type QualFacts = {
+  scenarioATrainCkpt: Bool,
+  scenarioBInferSafe: Bool,
+  scenarioCPeftMerge: Bool,
+  scenarioDVision: Bool,
+  scenarioEAudio: Bool,
+  scenarioFMultimodalRag: Bool,
+  stressPoolAndCache: Bool
+}
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn runQualification() -> Result[QualFacts, KitError] {
+  // Scenario A: Train -> Checkpoint -> Restore
+  let (_, layer) = Linear.create(&Streams.seeded(3), "lm", 2, 1, true, Dtypes.Float64)?
+  let initParams = Modules.assemble(&layer)
+  let ds = Datasets.fromSamples([
+      Sample{features: tensor([1.0, 2.0], [2]), label: tensor([5.0], [1])},
+      Sample{features: tensor([2.0, 1.0], [2]), label: tensor([4.0], [1])}
+    ])
+  let batches = Datasets.batches(&ds, LoaderConfig{batchSize: 2, shuffle: false, dropLast: false, seed: 1})?
+  let optCfg = Optimizers.create(Optimizers.AdamW, Parameters.Hyper{..Parameters.DEFAULT, learningRate: 0.1}, &[])?
+  let lrPlan = Rates.constant(0.1)
+  let clip = Clipping.globalNorm(5.0)
+  let trained = Trainer.fit(&layer, &initParams, &batches, &batches, |inp: LossInput| Regression.mse(&inp.tape, &inp.prediction, &inp.target), &optCfg, &lrPlan, &clip, TrainerConfig{epochs: 5, gradAccumSteps: 1, seed: 1, mixedPrecision: false, earlyStopPatience: 0, earlyStopMinDelta: 0.0})?
+  let modelCfg = ModelConfig{family: Spec.Llama, vocabSize: 8, hiddenSize: 8, numLayers: 1, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+  let ckpt = Checkpoints.save(trained.finalStep, 5, trained.history[4].trainLoss, modelCfg, &trained.params, &trained.optState)?
+  let restored = Checkpoints.restoreStore(&ckpt)?
+  let scenarioA = trained.history[4].trainLoss < trained.history[0].trainLoss && Stores.count(&restored) == Stores.count(&trained.params)
+
+  // Scenario B: Safetensors -> Bundle Verify -> Prefill -> KV-Cache Generate
+  let weights = Transformer.initWeights(modelCfg, 21)?
+  let embW = Stores.get(&weights, "embed.weight")?
+  let archive = Archives.writeArchive(&[NamedTensor{name: "embed.weight", tensor: embW}], &[MetaPair{key: "arch", value: "llama"}])?
+  let loadedArchive = Archives.readArchive(&archive)?
+  let digest = Parse.checksumFnv64(archive.headerJson).toText()
+  let _bundle = Bundles.verifyBundle(BundleManifest{modelId: "qual-lm", revision: "v1", weightFiles: ["model.safetensors"], checksum: digest}, digest)?
+  let genRes = Generator.generate(&modelCfg, &weights, &[1, 2, 3], GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 4}, &[], |tok: Int| tok >= 0)?
+  let scenarioB = loadedArchive.length() == 1 && genRes.tokens.length() == 4
+
+  // Scenario C: PEFT LoRA Freeze -> Attach -> Reload -> Merge Parity
+  let (frozenW, bundle) = Lora.attach(&weights, LoraConfig{rank: 2, alpha: 4.0, targetSuffixes: ["wq"], freezeBase: true, seed: 4})?
+  let ad0 = bundle.adapters[0]
+  let wq = Stores.get(&frozenW, ad0.name)?
+  let updatedB = tensor([0.1, 0.2, 0.3, 0.4, -0.1, -0.2, 0.1, 0.2, 0.2, 0.1, -0.2, 0.3, 0.1, -0.1, 0.2, 0.1], [2, 8])
+  let ad1 = LoraAdapter{..ad0, b: updatedB}
+  let reloadedAd = Lora.loadAdapter(&Lora.saveAdapter(&ad1))?
+  let x = tensor([1.0, 0.5, -0.5, 0.25, 0.0, 1.0, -1.0, 0.5], [1, 8])
+  let merged = Lora.merge(&wq, &reloadedAd)?
+  let yLora = Tensors.values(&Lora.forwardLora(&x, &wq, &reloadedAd)?)
+  let yMerged = Tensors.values(&Linalg.matmul(&x, &merged)?)
+  let scenarioC = Stores.isFrozen(&frozenW, ad0.name) && F.abs(yLora[0] - yMerged[0]) < 1e-12
+
+  // Scenario D: Vision pipeline
+  var pix: Array[Float64] = []
+
+  for i in 0..16 { pix = pix.push(F.fromInt(i)) }
+
+  let normImg = Datasets.normalizeImage(&tensor(pix, [1, 4, 4]), &[7.5], &[4.0])?
+  let patches = Vision.vitPatchEmbed(&normImg, 2, &tensor([1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.5], [4, 2]))?
+  let pooled = Vision.globalAvgPool(&Vision.resnetBlock(&patches, &tensor([1.0, 0.0, 0.0, 1.0], [2, 2]), &tensor([1.0, 0.0, 0.0, 1.0], [2, 2]))?)?
+  let scenarioD = pooled.shape == [1, 2]
+
+  // Scenario E: Audio pipeline
+  var wave: Array[Float64] = []
+
+  for i in 0..64 { wave = wave.push(F.sin(0.3 * F.fromInt(i))) }
+
+  let mel = Signal.logMelSpectrogram(&tensor(wave, [64]), 16000, 16, 8, 4)?
+  let encAudio = AudioClip.audioEncoderStem(&mel, &tensor([0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], [4, 2]))?
+  let scenarioE = encAudio.shape == [4, 2]
+
+  // Scenario F: Multimodal CLIP + VectorStore + RAG
+  let eye2 = tensor([1.0, 0.0, 0.0, 1.0], [2, 2])
+  let clipOut = AudioClip.clipLogits(&eye2, &eye2, &eye2, &eye2, 1.0)?
+  let idx0 = VectorStore.empty(2)?
+  let idx1 = VectorStore.add(&idx0, Document{id: "k1", text: "alpha", embedding: [1.0, 0.0]})?
+  let tok = Tokenizers.create(VocabSpec{kind: Subword.Bpe, tokens: ["<unk>", "alpha", "beta", "gamma", "delta", "eps", "zeta", "eta"], merges: [], scores: [], unkToken: "<unk>", padToken: "<unk>", bosToken: "", eosToken: "", continuationPrefix: ""}, [Preprocess.Lowercase], Preprocess.Whitespace)?
+  let rag = Pipelines.ragAnswer(&idx1, &tok, &modelCfg, &weights, "beta", &[1.0, 0.0], 1, GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 2})?
+  let scenarioF = clipOut.shape == [2, 2] && rag.tokenIds.length() == 2
+
+  // Stress: Repeated pool alloc/release/trim + Memory accounting + PrefixCache LRU eviction
+  var pool = Pool.empty(Pool.PoolConfig{pageBytes: 1024, limitBytes: 8192})?
+  var acct = Memory.empty()
+
+  for i in 0..20 {
+    let (p1, bid) = Pool.allocate(&pool, 512 + (i % 3) * 256)?
+
+    acct = Memory.allocate(&acct, Memory.Activations, 1024)
+    pool = Pool.release(&p1, bid)?
+    acct = Memory.release(&acct, Memory.Activations, 1024)
+  }
+
+  pool = Pool.trim(&pool)
+
+  var pc = PrefixCache.create(2, 4)?
+
+  for i in 0..10 {
+    let (nextPc, _) = PrefixCache.lookupAndInsert(&pc, &[i, i + 1, i + 2, i + 3])
+
+    pc = nextPc
+  }
+
+  let stressOk = pool.cacheHits >= 15 && pool.cachedBytes == 0 && pc.evictions > 0
+
+  Ok(QualFacts {
+      scenarioATrainCkpt: scenarioA,
+      scenarioBInferSafe: scenarioB,
+      scenarioCPeftMerge: scenarioC,
+      scenarioDVision: scenarioD,
+      scenarioEAudio: scenarioE,
+      scenarioFMultimodalRag: scenarioF,
+      stressPoolAndCache: stressOk
+    })
+}
+
+fn qualSchema() -> Validator.Validator[QualFacts] {
+  Rules.schema([
+      Rules.check("A", |f: QualFacts| f.scenarioATrainCkpt, Rules.isTrue, "ScenarioA", "End-to-end training, checkpoint save, and restore succeed."),
+      Rules.check("B", |f: QualFacts| f.scenarioBInferSafe, Rules.isTrue, "ScenarioB", "Safetensors, bundle checksum, and KV-cache generation succeed."),
+      Rules.check("C", |f: QualFacts| f.scenarioCPeftMerge, Rules.isTrue, "ScenarioC", "PEFT LoRA freeze, save/reload, and merge parity hold."),
+      Rules.check("D", |f: QualFacts| f.scenarioDVision, Rules.isTrue, "ScenarioD", "Vision normalize -> ViT -> ResNet -> Pool succeeds."),
+      Rules.check("E", |f: QualFacts| f.scenarioEAudio, Rules.isTrue, "ScenarioE", "Audio waveform -> log-mel -> encoder stem succeeds."),
+      Rules.check("F", |f: QualFacts| f.scenarioFMultimodalRag, Rules.isTrue, "ScenarioF", "CLIP contrastive + VectorStore + RAG pipeline succeeds."),
+      Rules.check("Stress", |f: QualFacts| f.stressPoolAndCache, Rules.isTrue, "Stress", "Memory pool reuse/trim and prefix cache LRU eviction hold under load.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runQualification(), QualFacts{scenarioATrainCkpt: false, scenarioBInferSafe: false, scenarioCPeftMerge: false, scenarioDVision: false, scenarioEAudio: false, scenarioFMultimodalRag: false, stressPoolAndCache: false})
+  let checks = Test.suite("Qualification", &[
+      Test.that("End-to-end Scenarios A-F and stress tests hold across all 16 layers", Rules.holds(&qualSchema(), facts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

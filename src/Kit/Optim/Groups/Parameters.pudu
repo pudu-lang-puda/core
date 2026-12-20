@@ -1,0 +1,130 @@
+/** @Kit.Optim.Groups.Parameters — hyperparameters, parameter groups, and name-to-group assignment
+ *
+ * Hyperparameters obey one flat schema with rule codes OPT0301 through OPT0306. Groups add
+ * unique non-empty names and ordered prefix matching: the first group with a matching prefix
+ * supplies a parameter's hyperparameters, and unmatched parameters use the base hyperparameters.
+ */
+
+@since("0.1.0")
+module Kit.Optim.Groups.Parameters
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Provider {HasValidator, enforce, isValid, run, validate}
+import Kit.Core.Validation.Rules as Rules
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Kit.Optim.Groups.Parameters.Hyper — the hyperparameters every optimizer step reads */
+@since("0.1.0")
+export type Hyper = { learningRate: Float64, weightDecay: Float64, momentum: Float64, beta1: Float64, beta2: Float64, epsilon: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Groups.Parameters.Group — a named ordered set of name prefixes with hyperparameter overrides */
+@since("0.1.0")
+export type Group = { name: Str, prefixes: Array[Str], hyper: Hyper } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Groups.Parameters.Assignment — the hyperparameters assigned to one parameter name */
+@since("0.1.0")
+export type Assignment = { name: Str, hyper: Hyper } derives Show, Ord, Encode, Decode
+
+/// The default hyperparameters used when no group overrides a parameter.
+@since("0.1.0")
+export const DEFAULT: Hyper = Hyper{learningRate: 0.001, weightDecay: 0.0, momentum: 0.9, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}
+
+/// Every hyperparameter rule.
+fn hyperValidator() -> Validator.Validator[Hyper] {
+  Rules.schema([
+      Rules.check("learningRate", |hyper: Hyper| hyper.learningRate, |value: Float64| F.isFinite(value) && value > 0.0, "OPT0301", "Learning rate must be finite and positive."),
+      Rules.check("weightDecay", |hyper: Hyper| hyper.weightDecay, |value: Float64| F.isFinite(value) && value >= 0.0, "OPT0302", "Weight decay must be finite and non-negative."),
+      Rules.check("momentum", |hyper: Hyper| hyper.momentum, |value: Float64| fractional(value), "OPT0303", "Momentum must lie in [0, 1)."),
+      Rules.check("beta1", |hyper: Hyper| hyper.beta1, |value: Float64| fractional(value), "OPT0304", "Beta1 must lie in [0, 1)."),
+      Rules.check("beta2", |hyper: Hyper| hyper.beta2, |value: Float64| fractional(value), "OPT0305", "Beta2 must lie in [0, 1)."),
+      Rules.check("epsilon", |hyper: Hyper| hyper.epsilon, |value: Float64| F.isFinite(value) && value > 0.0, "OPT0306", "Epsilon must be finite and positive.")
+    ])
+}
+
+impl HasValidator for Hyper {
+  fn validator(self: &Self) -> Validator.Validator[Self] { hyperValidator() }
+}
+
+/// Every rule every group list satisfies.
+fn groupsValidator() -> Validator.Validator[Array[Group]] {
+  Rules.schema([
+      Rules.check("names", |groups: Array[Group]| groups, |groups: Array[Group]| uniqueNames(&groups), "OPT0310", "Group names must be non-empty and unique."),
+      Rules.check("hyper", |groups: Array[Group]| groups, |groups: Array[Group]| allHyperValid(&groups), "OPT0311", "Every group must carry valid hyperparameters.")
+    ])
+}
+
+/// Every rule `hyper` breaks.
+@since("0.1.0")
+export fn validateHyper(hyper: &Hyper) -> Validation.ValidationResult {
+  validate(hyper)
+}
+
+/// Every rule `groups` breaks.
+@since("0.1.0")
+export fn validateGroups(groups: &Array[Group]) -> Validation.ValidationResult {
+  run(&groupsValidator(), *groups)
+}
+
+/// Assigns hyperparameters to every name: first matching group wins, else `base`.
+@since("0.1.0")
+export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Result[Array[Assignment], KitError] {
+  let _ = enforce(&base)?
+  let _ = Rules.enforce(&groupsValidator(), *groups)?
+  let groupList = *groups
+  var assignments: Array[Assignment] = []
+
+  for name in names {
+    var chosen = base
+    var matched = false
+
+    for group in groupList {
+      if !matched && matches(&group.prefixes, name) {
+        chosen = group.hyper
+        matched = true
+      }
+    }
+
+    assignments = assignments.push(Assignment{name: name, hyper: chosen})
+  }
+
+  Ok(assignments)
+}
+
+/// Whether `prefixes` selects `name`: empty selects everything, otherwise name equals or starts with `prefix + "."`.
+fn matches(prefixes: &Array[Str], name: Str) -> Bool {
+  for prefix in prefixes {
+    if prefix.isEmpty() || name == prefix || name.startsWith(prefix + ".") { return true }
+  }
+
+  false
+}
+
+/// Whether every group has a non-empty unique name.
+fn uniqueNames(groups: &Array[Group]) -> Bool {
+  var seen: Set[Str] = #{}
+
+  for group in groups {
+    if group.name.isEmpty() || seen.contains(group.name) { return false }
+
+    seen = seen.insert(group.name)
+  }
+
+  true
+}
+
+/// Whether every group's hyperparameters satisfy the hyper schema.
+fn allHyperValid(groups: &Array[Group]) -> Bool {
+  for group in groups {
+    if !isValid(&group.hyper) { return false }
+  }
+
+  true
+}
+
+/// A finite value in `[0, 1)`.
+fn fractional(value: Float64) -> Bool { F.isFinite(value) && value >= 0.0 && value < 1.0 }

@@ -1,0 +1,107 @@
+/** @Kit.Autograd.Engine.Backward — reverse accumulation over a tape
+ *
+ * The tape is already in execution order, so walking it from the last node to the first
+ * visits every node after all of its consumers. Each visited node with a gradient hands its
+ * rule the output gradient; the answers are summed per input with recorded additions. The
+ * walk covers only the nodes present when it starts, while the gradient arithmetic is
+ * appended behind them, so the gradients can be differentiated again.
+ */
+
+@since("0.1.0")
+module Kit.Autograd.Engine.Backward
+
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Rules.Backward as Rules
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Autograd.Engine.Backward.Gradients — the gradient of the output with respect to every variable it reached, by identity */
+@since("0.1.0")
+export type Gradients = { byId: Map[Int, Var] }
+
+/// Gradients of the single-element `output` with respect to everything it depends on.
+@since("0.1.0")
+export fn backward(tape: &Tape, output: &Var) -> Result[(Tape, Gradients), KitError] {
+  if Tensors.count(&output.value) != 1 {
+    return Error.fail(Error.InvalidArgument, "backward without a seed needs a single-element output, got " + Tensors.describe(&output.value))
+  }
+
+  let (seeded, seed) = Tapes.constant(tape, Create.fullLike(&output.value, 1.0)?)
+
+  backwardFrom(&seeded, output, &seed)
+}
+
+/// Gradients of `output` weighted by `seed`, a gradient of the same shape.
+@since("0.1.0")
+export fn backwardFrom(tape: &Tape, output: &Var, seed: &Var) -> Result[(Tape, Gradients), KitError] {
+  if seed.value.shape != output.value.shape {
+    return Error.fail(Error.ShapeMismatch, "seed " + Tensors.describe(&seed.value) + " does not match output " + Tensors.describe(&output.value))
+  }
+
+  var current = *tape
+  var grads: Map[Int, Var] = mapOf([(output.id, *seed)])
+  var position = Tapes.length(tape) - 1
+
+  while position >= 0 {
+    let node = tape.nodes[position]
+
+    if let Some(incoming) = grads.get(node.output.id) {
+      let (next, inputs) = Rules.differentiate(Rules.Request{tape: current, node: node, grad: incoming})?
+
+      current = next
+
+      for index in 0..node.inputs.length() {
+        let input = node.inputs[index]
+
+        if input.tracked {
+          let (accumulated, total) = accumulate(&current, &grads, &input, &inputs[index])?
+
+          current = accumulated
+          grads = grads.insert(input.id, total)
+        }
+      }
+    }
+
+    position = position - 1
+  }
+
+  Ok((current, Gradients{byId: grads}))
+}
+
+/// `contribution` added to whatever gradient `input` already holds.
+fn accumulate(tape: &Tape, grads: &Map[Int, Var], input: &Var, contribution: &Var) -> Result[(Tape, Var), KitError] {
+  match grads.get(input.id) {
+    case Some(existing) => Arith.add(tape, &existing, contribution)
+    case None => Ok((*tape, *contribution))
+  }
+}
+
+/// The gradient reaching `variable`, if the output depends on it.
+@since("0.1.0")
+export fn gradOf(grads: &Gradients, variable: &Var) -> Option[Var] { grads.byId.get(variable.id) }
+
+/// The gradient of `output` with respect to each of `inputs`, zero for inputs it does not reach.
+@since("0.1.0")
+export fn grad(tape: &Tape, output: &Var, inputs: &Array[Var]) -> Result[(Tape, Array[Var]), KitError] {
+  let (walked, grads) = backward(tape, output)?
+  var current = walked
+  var found: Array[Var] = []
+
+  for input in *inputs {
+    match gradOf(&grads, &input) {
+      case Some(reached) => { found = found.push(reached) }
+      case None => {
+        let (next, zero) = Tapes.constant(&current, Create.fullLike(&input.value, 0.0)?)
+
+        current = next
+        found = found.push(zero)
+      }
+    }
+  }
+
+  Ok((current, found))
+}

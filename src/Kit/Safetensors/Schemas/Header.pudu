@@ -1,0 +1,74 @@
+/** @Kit.Safetensors.Schemas.Header — dedicated validation schema for Safetensors headers */
+@since("0.1.0")
+module Kit.Safetensors.Schemas.Header
+
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Safetensors.Format.Header {HeaderMeta}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/**
+ * Builds the validation schema for `HeaderMeta`.
+ *
+ * @returns validator over `HeaderMeta`
+ */
+
+@since("0.1.0")
+export fn headerMetaSchema() -> Validator.Validator[HeaderMeta] {
+  Rules.schema([
+      Rules.check("dataBytes", |h: HeaderMeta| h.dataBytes, |b: Int| b >= 0, "ST0101", "Safetensors dataBytes must be non-negative."),
+      Rules.check("dtypes", |h: HeaderMeta| h, |h: HeaderMeta| allDtypesValid(&h), "ST0102", "Every safetensors entry must declare a supported interchange dtype."),
+      Rules.check("names", |h: HeaderMeta| h, |h: HeaderMeta| uniqueNames(&h), "ST0103", "Every safetensors entry must have a unique non-empty name.")
+    ])
+}
+
+/**
+ * Validates `meta` against `headerMetaSchema`.
+ *
+ * @param meta header metadata
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateHeader(meta: &HeaderMeta) -> Validation.ValidationResult {
+  let schema = headerMetaSchema()
+
+  Provider.run(&schema, *meta)
+}
+
+/**
+ * Enforces `headerMetaSchema` at the safetensors codec boundary.
+ *
+ * @param meta header metadata
+ * @returns validated metadata or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceHeader(meta: HeaderMeta) -> Result[HeaderMeta, KitError] {
+  let schema = headerMetaSchema()
+
+  Rules.enforce(&schema, meta)
+}
+
+fn allDtypesValid(meta: &HeaderMeta) -> Bool {
+  for entry in meta.entries {
+    if let None = Dtypes.fromInterchange(entry.dtype) { return false }
+  }
+
+  true
+}
+
+fn uniqueNames(meta: &HeaderMeta) -> Bool {
+  var seen: Set[Str] = #{}
+
+  for entry in meta.entries {
+    if entry.name.isEmpty() || seen.contains(entry.name) { return false }
+
+    seen = seen.insert(entry.name)
+  }
+
+  true
+}

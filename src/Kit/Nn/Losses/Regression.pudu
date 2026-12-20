@@ -1,0 +1,114 @@
+/** @Kit.Nn.Losses.Regression — mean squared error, mean absolute error, and Huber loss over recorded operations
+ *
+ * Every loss is composed of recorded autograd operations and answers the extended tape beside
+ * a rank-zero variable, so gradients flow to both prediction and target.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Losses.Regression
+
+import Std.Math.Float as F
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/// Mean squared error over every element.
+@since("0.1.0")
+export fn mse(tape: &Tape, prediction: &Var, target: &Var) -> Result[(Tape, Var), KitError] {
+  let (first, difference) = Arith.subtract(tape, prediction, target)?
+  let (second, squared) = Arith.multiply(&first, &difference, &difference)?
+
+  Structure.mean(&second, &squared)
+}
+
+/// Mean absolute error over every element, with a constant sign at each element.
+@since("0.1.0")
+export fn mae(tape: &Tape, prediction: &Var, target: &Var) -> Result[(Tape, Var), KitError] {
+  let (first, difference) = Arith.subtract(tape, prediction, target)?
+  let (second, sign) = signOf(&first, &difference)?
+  let (third, product) = Arith.multiply(&second, &difference, &sign)?
+
+  Structure.mean(&third, &product)
+}
+
+/// Huber loss over every element with quadratic branch within `delta` and linear branch beyond it.
+@since("0.1.0")
+export fn huber(tape: &Tape, prediction: &Var, target: &Var, delta: Float64) -> Result[(Tape, Var), KitError] {
+  if F.isNan(delta) || F.isInfinite(delta) || delta <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "huber delta must be positive and finite")
+  }
+
+  let dtype = prediction.value.dtype
+  let (first, difference) = Arith.subtract(tape, prediction, target)?
+  let (second, sign) = signOf(&first, &difference)?
+  let (third, magnitude) = Arith.multiply(&second, &difference, &sign)?
+  let within = Elementwise.compare(Elementwise.LessEqual, &magnitude.value, &Create.scalar(delta, dtype))?
+  let maskTensor = Elementwise.choose(&within, &Create.scalar(1.0, dtype), &Create.scalar(0.0, dtype))?
+  let (fourth, mask) = Tapes.constant(&third, maskTensor)
+  let (fifth, square) = Arith.multiply(&fourth, &difference, &difference)?
+  let (sixth, quadratic) = Arith.scale(&fifth, &square, 0.5)?
+  let (seventh, shifted) = Arith.shift(&sixth, &magnitude, -0.5 * delta)?
+  let (eighth, linear) = Arith.scale(&seventh, &shifted, delta)?
+  let (ninth, maskedQuadratic) = Arith.multiply(&eighth, &quadratic, &mask)?
+  let (tenth, negatedMask) = Arith.scale(&ninth, &mask, -1.0)?
+  let (eleventh, complement) = Arith.shift(&tenth, &negatedMask, 1.0)?
+  let (twelfth, maskedLinear) = Arith.multiply(&eleventh, &linear, &complement)?
+  let (thirteenth, combined) = Arith.add(&twelfth, &maskedQuadratic, &maskedLinear)?
+
+  Structure.mean(&thirteenth, &combined)
+}
+
+/**
+ * Differentiable anti-collapse variance hinge regularization (VICReg / JEPA style):
+ * `mean(ReLU(targetStd - sqrt(Var(embeddings, axis=0) + eps)))`.
+ *
+ * Prevents representation collapse in self-supervised and Joint-Embedding Predictive Architectures
+ * by pushing per-feature batch standard deviation above `targetStd`.
+ *
+ * @param tape active autograd tape
+ * @param embeddings rank-2 batch embeddings `[batch, dim]`
+ * @param targetStd target minimum feature standard deviation (e.g. `1.0`)
+ * @param eps positive numerical stability epsilon (e.g. `1e-4`)
+ * @returns `(nextTape, scalarLossVar)` pair
+ */
+
+@since("0.1.0")
+export fn varianceRegularization(tape: &Tape, embeddings: &Var, targetStd: Float64, eps: Float64) -> Result[(Tape, Var), KitError] {
+  if embeddings.value.shape.length() != 2 || embeddings.value.shape[0] < 2 {
+    return Error.fail(Error.ShapeMismatch, "varianceRegularization requires rank-2 [batch >= 2, dim] embeddings")
+  }
+  if targetStd <= 0.0 || eps <= 0.0 || !F.isFinite(targetStd) || !F.isFinite(eps) {
+    return Error.fail(Error.InvalidArgument, "varianceRegularization requires positive finite targetStd and eps")
+  }
+
+  let (t1, mean) = Structure.meanAlong(tape, embeddings, 0, true)?
+  let (t2, centered) = Arith.subtract(&t1, embeddings, &mean)?
+  let (t3, sq) = Arith.multiply(&t2, &centered, &centered)?
+  let (t4, variance) = Structure.meanAlong(&t3, &sq, 0, false)?
+  let (t5, shifted) = Arith.shift(&t4, &variance, eps)?
+  let (t6, std) = Arith.power(&t5, &shifted, 0.5)?
+  let (t7, negStd) = Arith.negate(&t6, &std)?
+  let (t8, margin) = Arith.shift(&t7, &negStd, targetStd)?
+  let (t9, hinge) = Arith.relu(&t8, &margin)?
+
+  Structure.mean(&t9, &hinge)
+}
+
+/// A constant variable holding the elementwise sign of `input`: one, minus one, or zero.
+fn signOf(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+  let dtype = input.value.dtype
+  let zero = Create.scalar(0.0, dtype)
+  let positive = Elementwise.compare(Elementwise.Greater, &input.value, &zero)?
+  let negative = Elementwise.compare(Elementwise.Less, &input.value, &zero)?
+  let positiveValues = Elementwise.choose(&positive, &Create.scalar(1.0, dtype), &zero)?
+  let negativeValues = Elementwise.choose(&negative, &Create.scalar(-1.0, dtype), &zero)?
+  let signTensor = Elementwise.binary(Elementwise.Add, &positiveValues, &negativeValues)?
+
+  Ok(Tapes.constant(tape, signTensor))
+}

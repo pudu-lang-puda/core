@@ -1,20 +1,20 @@
 ---
 type: grammar
 language: Pudu
-version: "0.1.4"
+version: "0.1.5"
 tags: [grammar]
 aliases: [Pudu Grammar, Pudu Laws]
 ---
 
-# Grammar: Pudu 0.1.4
+# Grammar: Pudu 0.1.5
 
 The laws below are observed in this repository. A change that breaks one fails `pudu check`, `pudu fmt --check`, `pudu lint`, or the test suites. Language semantics beyond these laws live in the language reference, not here.
 
 ## Modules and imports
 
-- Every file starts with a module header and its `@since` attribute: `@since("0.1.0")` then `module Ai.Tensor.Storage.Tensor`.
-- A module imports with `import Ai.Core.Errors.Error {AiError}` to bring named items into scope, or `import Ai.Core.Errors.Error as Error` to bring the module in under an alias.
-- A module may be imported both ways in one file. `import M as Plural` may sit alongside `import M {Type}`, but the alias must differ from the imported name. Example from the entry module: `import Ai.Compute.Dispatch.Runtime {Runtime}` next to `import Ai.Compute.Dispatch.Runtime as Runtimes`.
+- Every file starts with a module header and its `@since` attribute: `@since("0.1.0")` then `module Kit.Tensor.Storage.Tensor`.
+- A module imports with `import Kit.Core.Errors.Error {KitError}` to bring named items into scope, or `import Kit.Core.Errors.Error as Error` to bring the module in under an alias.
+- A module may be imported both ways in one file. `import M as Plural` may sit alongside `import M {Type}`, but the alias must differ from the imported name. Example from the entry module: `import Kit.Compute.Dispatch.Runtime {Runtime}` next to `import Kit.Compute.Dispatch.Runtime as Runtimes`.
 - The keywords `where` and `module` are reserved. Do not use them as identifiers.
 - Imports of the external validator package use its own root: `import PuduLangValidator.Rule as Rule`.
 - Imports of the standard library use the `Std.` root, for example `Std.Math.Float as F`, `Std.Io as Io`, `Std.Result as Result`.
@@ -40,14 +40,15 @@ The laws below are observed in this repository. A change that breaks one fails `
 ## Attributes and documentation
 
 - Every exported function, type, and constant carries `@since("0.1.0")`. Surface that is not yet stable is marked `@unstable`, and surface being retired is marked `@deprecated`.
-- Every file opens with a header of the form `/** @Ai.<Unit>.<Folder>.<Entity> — intent */`. The entity segment names the file's principal type or the file's role.
-- Every function and constant carries a `///` doc comment. Comments describe the design or the invariant. They never narrate history and never carry issue numbers.
+- Every file opens with a header of the form `/** @Kit.<Unit>.<Folder>.<Entity> — intent */`. The entity segment names the file's principal type or the file's role.
+- Public API functions and types carry JSDoc comments (`/** ... */` with `@param`, `@returns`, `@field`) or `///` doc comments for internal helpers. Comments describe the design or the invariant. They never narrate history and never carry issue numbers.
+- Pure data records and closed enums use `derives Show, Ord, Encode, Decode` (from `Std.Show`, `Std.Order`, `Std.Json`) wherever all fields are derivable.
 
 ## Constants and kinds
 
 - Every closed `Kind` sum type dispatches through a `const` factory table keyed by the enum: `const KINDS: Map[DeviceKind, KindInfo] = mapOf([...])`. Do not write an if-ladder or a match chain that re-derives the same facts per call.
 - Lookup tables are `const` tables. Module-level `const` is the mechanism; a table that is rebuilt per call is a defect.
-- Diagnostic codes and magic values live in a `Constants` tier as documented `export const` items, for example `Ai.Core.Constants.Limits.MAX_RANK`.
+- Diagnostic codes and magic values live in a `Constants` tier as documented `export const` items, for example `Kit.Core.Constants.Limits.MAX_RANK`.
 
 ## Size and layout
 
@@ -67,7 +68,7 @@ Run in this order. CI runs the same sequence.
 | Dependency graph suite | `pudu test tools/DagTest.pudu` |
 | Tests | `pudu test test` |
 
-The package pins the language with `language = ">=0.1.4 <0.2.0"` in `pudu.toml`. The compiler version used by CI is set in the workflow, not inferred locally.
+The package pins the language with `language = ">=0.1.5 <0.2.0"` in `pudu.toml`. The compiler version used by CI is set in the workflow, not inferred locally.
 
 ## Prohibited patterns
 
@@ -75,7 +76,9 @@ The package pins the language with `language = ">=0.1.4 <0.2.0"` in `pudu.toml`.
 - Re-deriving a table of facts inside a function instead of a `const` factory table.
 - Hand-written diagnostic strings where a code constant exists.
 - Unused declarations. Every function, constant, and type is used. See [[architecture/QUALITY]].
-- Inline `fn(...)` types in signatures, fields, or tables. Use the `Ai.Core.Functions.Callback` aliases ([[src/Ai/Core/Functions/Callback|Callback]]).
+- Inline `fn(...)` types in signatures, fields, or tables. Use the `Kit.Core.Functions.Callback` aliases ([[src/Kit/Core/Functions/Callback|Callback]]).
+- Deeply nested `match` chains; propagate errors with `?`, early returns, helper functions, and `const` factory tables.
+- Inline validation schemas mixed into API/implementation files; place reusable validation schemas in dedicated `Schemas` modules respecting unit folder tiers.
 
 ## Referenced by
 
@@ -84,6 +87,6 @@ The package pins the language with `language = ">=0.1.4 <0.2.0"` in `pudu.toml`.
 - [[architecture/LAYERS]]
 - [[architecture/QUALITY]]
 - [[handoffs/2026-12-16-foundation|Foundation handoff]]
-- [[src/Ai/Core/Functions/Callback|Callback]]
+- [[src/Kit/Core/Functions/Callback|Callback]]
 - [AGENTS](../../AGENTS.md)
 - [CONTRIBUTING](../../CONTRIBUTING.md)

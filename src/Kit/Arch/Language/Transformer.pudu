@@ -1,0 +1,433 @@
+/** @Kit.Arch.Language.Transformer — unified Transformer family (GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5) */
+@since("0.1.0")
+module Kit.Arch.Language.Transformer
+
+import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Arch.Blocks.Attention as Attn
+import Kit.Arch.Blocks.Rope as Rope
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Models.Config.Spec {ArchFamily, ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Models.Schemas.Config as ModelSchemas
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Arch.Language.Transformer.FamilySpec — architectural switches per language model family */
+@since("0.1.0")
+export type FamilySpec = {
+  causal: Bool,
+  useRope: Bool,
+  useRmsNorm: Bool,
+  gemmaNormShift: Bool,
+  scaleEmbeddings: Bool,
+  gatedMlp: Bool,
+  useGeluGate: Bool,
+  qkvBias: Bool,
+  parallelResidual: Bool,
+  relativePosBias: Bool,
+  slidingWindow: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Arch.Language.Transformer.LayerCache — cached K and V tensors for one transformer layer */
+@since("0.1.0")
+export type LayerCache = { keys: Tensor, values: Tensor, seqLen: Int }
+
+/** @Kit.Arch.Language.Transformer.ForwardOutput — logits `[seqLen, vocabSize]` and updated per-layer KV caches */
+@since("0.1.0")
+export type ForwardOutput = { logits: Tensor, caches: Array[LayerCache] }
+
+/// Const factory table mapping each language `ArchFamily` to its architectural specification.
+const FAMILY_SPECS: Map[ArchFamily, FamilySpec] = mapOf([
+    (Spec.Gpt, FamilySpec{causal: true, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.Llama, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.Mistral, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 4096}),
+    (Spec.Qwen2, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: true, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.Gemma, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: true, scaleEmbeddings: true, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.Bert, FamilySpec{causal: false, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.T5, FamilySpec{causal: true, useRope: false, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, relativePosBias: true, slidingWindow: 0})
+  ])
+
+/// Fallback spec; defaults to Llama decoder-only.
+const DEFAULT_SPEC: FamilySpec = FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}
+
+/**
+ * Computes the T5 logarithmic relative-position bucket index for `relativePos = keyPos - queryPos`.
+ *
+ * Exact buckets cover distances `< numBuckets / 2`; larger distances are logarithmically compressed
+ * up to `maxDistance`.
+ *
+ * @param relativePos signed distance `keyPos - queryPos`
+ * @param bidirectional when `true`, splits buckets evenly between negative and positive offsets
+ * @param numBuckets total relative bias buckets (default `32`)
+ * @param maxDistance saturation distance (default `128`)
+ * @returns bucket index in `0..numBuckets - 1`
+ */
+
+@since("0.1.0")
+export fn t5RelativeBucket(relativePos: Int, bidirectional: Bool, numBuckets: Int, maxDistance: Int) -> Int {
+  var buckets = numBuckets
+  var offset = 0
+  var n = -relativePos
+
+  if bidirectional {
+    buckets = buckets / 2
+
+    if n < 0 {
+      offset = buckets
+      n = -n
+    }
+  } else {
+    if n < 0 { n = 0 }
+  }
+
+  let maxExact = buckets / 2
+
+  if n < maxExact { return offset + n }
+
+  let logRatio = Option.unwrapOr(F.ln(F.fromInt(n) / F.fromInt(maxExact)), 0.0) / Option.unwrapOr(F.ln(F.fromInt(maxDistance) / F.fromInt(maxExact)), 1.0)
+  let scaled = F.fromInt(maxExact) + logRatio * F.fromInt(buckets - maxExact)
+  var bucket = maxExact
+
+  while bucket < buckets - 1 && F.fromInt(bucket + 1) <= scaled { bucket = bucket + 1 }
+
+  offset + bucket
+}
+
+/**
+ * Looks up the `FamilySpec` for `family`.
+ *
+ * @param family architecture family
+ * @returns architectural specification
+ */
+
+@since("0.1.0")
+export fn familySpec(family: ArchFamily) -> FamilySpec { Option.unwrapOr(FAMILY_SPECS.get(family), DEFAULT_SPEC) }
+
+/**
+ * Initializes all weights for a Transformer honoring `config` into a `Store`.
+ *
+ * @param config validated model configuration
+ * @param seed deterministic RNG seed
+ * @returns initialized parameter `Store`
+ */
+
+@since("0.1.0")
+export fn initWeights(config: ModelConfig, seed: Int) -> Result[Store, KitError] {
+  let cfg = ModelSchemas.enforceConfig(config)?
+  let d = cfg.hiddenSize
+  let kvDim = cfg.numKvHeads * Spec.headDim(&cfg)
+  let inter = cfg.intermediateSize
+  var stream = Streams.seeded(seed)
+  var store = Stores.empty()
+
+  let (s0, embed) = drawWeight(&stream, &[cfg.vocabSize, d], cfg.vocabSize, d)?
+
+  stream = s0
+  store = Stores.insert(&store, "embed.weight", embed)?
+
+  for layer in 0..cfg.numLayers {
+    let prefix = "layers." + layer.toText() + "."
+    let (s1, wq) = drawWeight(&stream, &[d, d], d, d)?
+    let (s2, wk) = drawWeight(&s1, &[d, kvDim], d, kvDim)?
+    let (s3, wv) = drawWeight(&s2, &[d, kvDim], d, kvDim)?
+    let (s4, wo) = drawWeight(&s3, &[d, d], d, d)?
+    let (s5, wGate) = drawWeight(&s4, &[d, inter], d, inter)?
+    let (s6, wUp) = drawWeight(&s5, &[d, inter], d, inter)?
+    let (s7, wDown) = drawWeight(&s6, &[inter, d], inter, d)?
+
+    stream = s7
+    store = Stores.insert(&store, prefix + "norm1.weight", ones1d(d)?)?
+    store = Stores.insert(&store, prefix + "norm2.weight", ones1d(d)?)?
+    store = Stores.insert(&store, prefix + "attn.wq", wq)?
+    store = Stores.insert(&store, prefix + "attn.wk", wk)?
+    store = Stores.insert(&store, prefix + "attn.wv", wv)?
+    store = Stores.insert(&store, prefix + "attn.wo", wo)?
+
+    if familySpec(cfg.family).qkvBias {
+      store = Stores.insert(&store, prefix + "attn.bq", zeros1d(d)?)?
+      store = Stores.insert(&store, prefix + "attn.bk", zeros1d(kvDim)?)?
+      store = Stores.insert(&store, prefix + "attn.bv", zeros1d(kvDim)?)?
+    }
+    store = Stores.insert(&store, prefix + "mlp.gate", wGate)?
+    store = Stores.insert(&store, prefix + "mlp.up", wUp)?
+    store = Stores.insert(&store, prefix + "mlp.down", wDown)?
+  }
+
+  store = Stores.insert(&store, "norm.weight", ones1d(d)?)?
+
+  if !cfg.tieWordEmbeddings {
+    let (_, head) = drawWeight(&stream, &[cfg.vocabSize, d], d, cfg.vocabSize)?
+
+    store = Stores.insert(&store, "lm_head.weight", head)?
+  }
+
+  Ok(store)
+}
+
+/**
+ * Runs a full or incremental cached forward pass over `tokenIds`, returning logits `[seqLen, vocabSize]`
+ * and updated per-layer KV caches.
+ *
+ * @param config model configuration
+ * @param weights parameter store
+ * @param tokenIds input token IDs of length `seqLen`
+ * @param pastCaches prior per-layer KV caches (empty for fresh prefill)
+ * @returns `ForwardOutput` containing logits and updated caches
+ */
+
+@since("0.1.0")
+export fn forward(
+  config: &ModelConfig,
+  weights: &Store,
+  tokenIds: &Array[Int],
+  pastCaches: &Array[LayerCache]
+) -> Result[ForwardOutput, KitError] {
+  let (finalHidden, nextCaches) = forwardHidden(config, weights, tokenIds, pastCaches)?
+  let headW = if config.tieWordEmbeddings { Stores.get(weights, "embed.weight")? } else { Stores.get(weights, "lm_head.weight")? }
+  let logits = Linalg.matmulT(&finalHidden, &headW)?
+
+  Ok(ForwardOutput{logits: logits, caches: nextCaches})
+}
+
+/**
+ * Runs a full or incremental cached forward pass and projects ONLY the final token's hidden state
+ * `[1, hiddenSize]` through the language-model head to `[1, vocabSize]`, avoiding redundant
+ * vocabulary projections over intermediate prompt tokens during prefill.
+ *
+ * @param config model configuration
+ * @param weights parameter store
+ * @param tokenIds input token IDs of length `seqLen`
+ * @param pastCaches prior per-layer KV caches (empty for fresh prefill)
+ * @returns `ForwardOutput` containing last-token logits `[1, vocabSize]` and updated caches
+ */
+
+@since("0.1.0")
+export fn forwardLastLogits(
+  config: &ModelConfig,
+  weights: &Store,
+  tokenIds: &Array[Int],
+  pastCaches: &Array[LayerCache]
+) -> Result[ForwardOutput, KitError] {
+  let (finalHidden, nextCaches) = forwardHidden(config, weights, tokenIds, pastCaches)?
+  let seqLen = finalHidden.shape[0]
+  let d = finalHidden.shape[1]
+  let hLanes = Tensors.lanes(&finalHidden)
+  let Some(lastRow) = Lanes.slice(&hLanes, (seqLen - 1) * d, d) else {
+    return Error.fail(Error.OutOfBounds, "forwardLastLogits final row slice out of bounds")
+  }
+  let lastHidden = Tensors.wrap(lastRow, [1, d], Dtypes.Float64)
+  let headW = if config.tieWordEmbeddings { Stores.get(weights, "embed.weight")? } else { Stores.get(weights, "lm_head.weight")? }
+  let logits = Linalg.matmulT(&lastHidden, &headW)?
+
+  Ok(ForwardOutput{logits: logits, caches: nextCaches})
+}
+
+/**
+ * Executes all Transformer blocks and final normalization without projecting through `lm_head`,
+ * returning `(finalHidden [seqLen, hiddenSize], nextCaches)`.
+ *
+ * @param config model configuration
+ * @param weights parameter store
+ * @param tokenIds input token IDs of length `seqLen`
+ * @param pastCaches prior per-layer KV caches (empty for fresh prefill)
+ * @returns `(finalHidden, updatedCaches)`
+ */
+
+@since("0.1.0")
+export fn forwardHidden(
+  config: &ModelConfig,
+  weights: &Store,
+  tokenIds: &Array[Int],
+  pastCaches: &Array[LayerCache]
+) -> Result[(Tensor, Array[LayerCache]), KitError] {
+  let cfg = ModelSchemas.enforceConfig(*config)?
+  let fSpec = familySpec(cfg.family)
+  let seqLen = tokenIds.length()
+
+  if seqLen == 0 { return Error.fail(Error.InvalidArgument, "Transformer forward requires at least one token") }
+
+  let pastLen = if pastCaches.isEmpty() { 0 } else { pastCaches[0].seqLen }
+  let totalLen = pastLen + seqLen
+  let d = cfg.hiddenSize
+  let hDim = Spec.headDim(&cfg)
+  let embedW = Stores.get(weights, "embed.weight")?
+  var hidden = gatherRows(&embedW, tokenIds)?
+
+  if fSpec.scaleEmbeddings {
+    let scale = Option.unwrapOr(F.sqrt(F.fromInt(d)), 1.0)
+
+    hidden = Elementwise.withScalar(Elementwise.Multiply, &hidden, scale)?
+  }
+
+  let ropeTable = Rope.buildTable(Rope.RopeConfig{kind: Rope.Default, headDim: hDim, theta: cfg.ropeTheta, factor: 1.0, maxSeqLen: cfg.maxSeqLen}, totalLen)?
+  var nextCaches: Array[LayerCache] = []
+
+  for layer in 0..cfg.numLayers {
+    let prefix = "layers." + layer.toText() + "."
+    let norm1W = Stores.get(weights, prefix + "norm1.weight")?
+    let norm2W = Stores.get(weights, prefix + "norm2.weight")?
+    let wq = Stores.get(weights, prefix + "attn.wq")?
+    let wk = Stores.get(weights, prefix + "attn.wk")?
+    let wv = Stores.get(weights, prefix + "attn.wv")?
+    let wo = Stores.get(weights, prefix + "attn.wo")?
+    let normed1 = applyNorm(&hidden, &norm1W, cfg.rmsNormEps, fSpec.useRmsNorm, fSpec.gemmaNormShift)?
+    var qFlat = Linalg.matmul(&normed1, &wq)?
+    var kFlat = Linalg.matmul(&normed1, &wk)?
+    var vFlat = Linalg.matmul(&normed1, &wv)?
+
+    if fSpec.qkvBias {
+      qFlat = addOptionalBias(&qFlat, weights, prefix + "attn.bq")?
+      kFlat = addOptionalBias(&kFlat, weights, prefix + "attn.bk")?
+      vFlat = addOptionalBias(&vFlat, weights, prefix + "attn.bv")?
+    }
+    var q = View.reshape(&qFlat, &[seqLen, cfg.numHeads, hDim])?
+    var k = View.reshape(&kFlat, &[seqLen, cfg.numKvHeads, hDim])?
+    let v = View.reshape(&vFlat, &[seqLen, cfg.numKvHeads, hDim])?
+
+    if fSpec.useRope {
+      q = Rope.apply(&q, &ropeTable, pastLen)?
+      k = Rope.apply(&k, &ropeTable, pastLen)?
+    }
+
+    let (fullK, fullV) = if layer < pastCaches.length() {
+      let prev = pastCaches[layer]
+
+      (concatSeq(&prev.keys, &k)?, concatSeq(&prev.values, &v)?)
+    } else {
+      (k, v)
+    }
+
+    nextCaches = nextCaches.push(LayerCache{keys: fullK, values: fullV, seqLen: fullK.shape[0]})
+
+    let attnOut = Attn.groupedAttention(&q, &fullK, &fullV, fSpec.causal, pastLen, fSpec.slidingWindow)?
+    let attnFlat = View.reshape(&attnOut, &[seqLen, d])?
+    let attnProj = Linalg.matmul(&attnFlat, &wo)?
+    let wGate = Stores.get(weights, prefix + "mlp.gate")?
+    let wUp = Stores.get(weights, prefix + "mlp.up")?
+    let wDown = Stores.get(weights, prefix + "mlp.down")?
+
+    if fSpec.parallelResidual {
+      let mlpOut = runMlp(&normed1, &wGate, &wUp, &wDown, fSpec.gatedMlp, fSpec.useGeluGate)?
+      let sum = Elementwise.binary(Elementwise.Add, &attnProj, &mlpOut)?
+
+      hidden = Elementwise.binary(Elementwise.Add, &hidden, &sum)?
+    } else {
+      hidden = Elementwise.binary(Elementwise.Add, &hidden, &attnProj)?
+
+      let normed2 = applyNorm(&hidden, &norm2W, cfg.rmsNormEps, fSpec.useRmsNorm, fSpec.gemmaNormShift)?
+      let mlpOut = runMlp(&normed2, &wGate, &wUp, &wDown, fSpec.gatedMlp, fSpec.useGeluGate)?
+
+      hidden = Elementwise.binary(Elementwise.Add, &hidden, &mlpOut)?
+    }
+  }
+
+  let finalNormW = Stores.get(weights, "norm.weight")?
+  let finalHidden = applyNorm(&hidden, &finalNormW, cfg.rmsNormEps, fSpec.useRmsNorm, fSpec.gemmaNormShift)?
+
+  Ok((finalHidden, nextCaches))
+}
+
+fn drawWeight(stream: &Streams.Stream, shape: &Array[Int], fanIn: Int, fanOut: Int) -> Result[(Streams.Stream, Tensor), KitError] {
+  Schemes.draw(Schemes.GlorotUniform, Schemes.Draw{stream: *stream, shape: *shape, fanIn: fanIn, fanOut: fanOut, dtype: Dtypes.Float64})
+}
+
+fn ones1d(n: Int) -> Result[Tensor, KitError] {
+  var vals: Array[Float64] = []
+
+  for _ in 0..n { vals = vals.push(1.0) }
+
+  Tensors.fromValues(&vals, &[n], Dtypes.Float64)
+}
+
+fn zeros1d(n: Int) -> Result[Tensor, KitError] {
+  var vals: Array[Float64] = []
+
+  for _ in 0..n { vals = vals.push(0.0) }
+
+  Tensors.fromValues(&vals, &[n], Dtypes.Float64)
+}
+
+fn addOptionalBias(x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitError] {
+  let Ok(bias) = Stores.get(weights, key) else { return Ok(*x) }
+
+  Elementwise.binary(Elementwise.Add, x, &bias)
+}
+
+fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+  let vocab = table.shape[0]
+  let dim = table.shape[1]
+  let tLanes = Tensors.lanes(table)
+  var pieces: Array[Lanes.Lanes] = []
+
+  for id in *ids {
+    if id < 0 || id >= vocab { return Error.fail(Error.OutOfBounds, "token id " + id.toText() + " outside vocab " + vocab.toText()) }
+
+    let Some(row) = Lanes.slice(&tLanes, id * dim, dim) else {
+      return Error.fail(Error.OutOfBounds, "gatherRows slice out of bounds")
+    }
+
+    pieces = pieces.push(row)
+  }
+
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [ids.length(), dim], Dtypes.Float64))
+}
+
+fn applyNorm(x: &Tensor, weight: &Tensor, eps: Float64, useRms: Bool, gemmaShift: Bool) -> Result[Tensor, KitError] {
+  let rows = x.shape[0]
+  let cols = x.shape[1]
+  let xLanes = Tensors.lanes(x)
+  let baseW = Tensors.lanes(weight)
+  let scaleW = if gemmaShift { Lanes.addScalar(&baseW, 1.0) } else { baseW }
+  let fCols = F.fromInt(cols)
+  var pieces: Array[Lanes.Lanes] = []
+
+  for r in 0..rows {
+    let Some(row) = Lanes.slice(&xLanes, r * cols, cols) else {
+      return Error.fail(Error.OutOfBounds, "applyNorm row slice out of bounds")
+    }
+    let centered = if useRms { row } else { Lanes.addScalar(&row, -(Lanes.sum(&row) / fCols)) }
+    let sq = Option.unwrapOr(Lanes.dot(&centered, &centered), 0.0)
+    let inv = 1.0 / Option.unwrapOr(F.sqrt(sq / fCols + eps), 1.0)
+    let normed = Lanes.scale(&centered, inv)
+    let Some(scaled) = Lanes.multiply(&normed, &scaleW) else {
+      return Error.fail(Error.ShapeMismatch, "applyNorm weight mismatch")
+    }
+
+    pieces = pieces.push(scaled)
+  }
+
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [rows, cols], Dtypes.Float64))
+}
+
+fn runMlp(x: &Tensor, wGate: &Tensor, wUp: &Tensor, wDown: &Tensor, gated: Bool, useGelu: Bool) -> Result[Tensor, KitError] {
+  let gateLin = Linalg.matmul(x, wGate)?
+  let actKind = if useGelu { Elementwise.GeluTanh } else { Elementwise.Silu }
+  let activated = Elementwise.unary(actKind, &gateLin)?
+
+  if !gated { return Linalg.matmul(&activated, wDown) }
+
+  let upLin = Linalg.matmul(x, wUp)?
+  let hidden = Elementwise.binary(Elementwise.Multiply, &activated, &upLin)?
+
+  Linalg.matmul(&hidden, wDown)
+}
+
+fn concatSeq(prev: &Tensor, cur: &Tensor) -> Result[Tensor, KitError] {
+  let combined = Tensors.values(prev).concat(Tensors.values(cur))
+
+  Tensors.fromValues(&combined, &[prev.shape[0] + cur.shape[0], prev.shape[1], prev.shape[2]], Dtypes.Float64)
+}

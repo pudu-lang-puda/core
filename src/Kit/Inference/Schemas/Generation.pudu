@@ -1,0 +1,57 @@
+/** @Kit.Inference.Schemas.Generation — dedicated validation schema for `GenerationConfig` */
+@since("0.1.0")
+module Kit.Inference.Schemas.Generation
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Config.Generation {GenerationConfig}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/**
+ * Builds the validation schema for `GenerationConfig`.
+ *
+ * @returns validator over `GenerationConfig`
+ */
+
+@since("0.1.0")
+export fn generationConfigSchema() -> Validator.Validator[GenerationConfig] {
+  Rules.schema([
+      Rules.check("maxNewTokens", |c: GenerationConfig| c.maxNewTokens, |m: Int| m >= 1, "INF0101", "maxNewTokens must be at least 1."),
+      Rules.check("temperature", |c: GenerationConfig| c.temperature, |t: Float64| F.isFinite(t) && t >= 0.0, "INF0102", "temperature must be finite and non-negative."),
+      Rules.check("topK", |c: GenerationConfig| c.topK, |k: Int| k >= 0, "INF0103", "topK must be non-negative."),
+      Rules.check("topP", |c: GenerationConfig| c.topP, |p: Float64| F.isFinite(p) && p > 0.0 && p <= 1.0, "INF0104", "topP must lie in (0, 1]."),
+      Rules.check("repetitionPenalty", |c: GenerationConfig| c.repetitionPenalty, |r: Float64| F.isFinite(r) && r >= 1.0, "INF0105", "repetitionPenalty must be at least 1.0."),
+      Rules.check("beamWidth", |c: GenerationConfig| c.beamWidth, |b: Int| b >= 1, "INF0106", "beamWidth must be at least 1.")
+    ])
+}
+
+/**
+ * Validates `config` against `generationConfigSchema`.
+ *
+ * @param config generation configuration
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateConfig(config: &GenerationConfig) -> Validation.ValidationResult {
+  let schema = generationConfigSchema()
+
+  Provider.run(&schema, *config)
+}
+
+/**
+ * Enforces `generationConfigSchema` at the generation boundary.
+ *
+ * @param config generation configuration
+ * @returns validated config or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceConfig(config: GenerationConfig) -> Result[GenerationConfig, KitError] {
+  let schema = generationConfigSchema()
+
+  Rules.enforce(&schema, config)
+}

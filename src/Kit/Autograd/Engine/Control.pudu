@@ -1,0 +1,120 @@
+/** @Kit.Autograd.Engine.Control — no-grad inference scopes, gradient hooks, custom VJP, and activation checkpointing */
+@since("0.1.0")
+module Kit.Autograd.Engine.Control
+
+import Kit.Autograd.Engine.Backward {Gradients}
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryMapper, TryTransform}
+
+/** @Kit.Autograd.Engine.Control.Hook — transforms a variable's gradient during backward post-processing */
+@since("0.1.0")
+export type Hook = TryTransform[Var, KitError]
+
+/** @Kit.Autograd.Engine.Control.Hooks — registry of gradient hooks keyed by variable identity */
+@since("0.1.0")
+export type Hooks = { byId: Map[Int, Hook] }
+
+/** @Kit.Autograd.Engine.Control.CustomVjp — custom vector-Jacobian product function `(tape, outGrad) -> (tape, inGrad)` */
+@since("0.1.0")
+export type CustomVjp = TryTransform[(Tape, Var), KitError]
+
+/**
+ * Executes `body` with gradient recording paused, then restores the tape's prior recording flag.
+ *
+ * @param tape active tape
+ * @param body computation run without recording
+ * @returns restored tape and body result
+ */
+
+@since("0.1.0")
+export fn noGrad[T](tape: &Tape, body: TryMapper[Tape, (Tape, T), KitError]) -> Result[(Tape, T), KitError] {
+  let wasRecording = tape.recording
+  let (after, value) = body(Tapes.pause(tape))?
+  let restored = if wasRecording { Tapes.resume(&after) } else { Tapes.pause(&after) }
+
+  Ok((restored, value))
+}
+
+/**
+ * Returns an empty gradient hook registry.
+ *
+ * @returns empty `Hooks`
+ */
+
+@since("0.1.0")
+export fn emptyHooks() -> Hooks { Hooks{byId: mapOf([])} }
+
+/**
+ * Registers `hook` to transform the gradient of `variable`.
+ *
+ * @param hooks existing hook registry
+ * @param variable target variable
+ * @param hook gradient transform callback
+ * @returns updated hook registry
+ */
+
+@since("0.1.0")
+export fn registerHook(hooks: &Hooks, variable: &Var, hook: Hook) -> Hooks {
+  Hooks{byId: hooks.byId.insert(variable.id, hook)}
+}
+
+/**
+ * Applies every registered hook to matching entries of `grads`.
+ *
+ * @param grads accumulated backward gradients
+ * @param hooks registered variable hooks
+ * @returns transformed `Gradients`
+ */
+
+@since("0.1.0")
+export fn applyHooks(grads: &Gradients, hooks: &Hooks) -> Result[Gradients, KitError] {
+  var updated = grads.byId
+
+  for (id, hook) in hooks.byId {
+    if let Some(existing) = updated.get(id) {
+      let transformed = hook(existing)?
+
+      updated = updated.insert(id, transformed)
+    }
+  }
+
+  Ok(Gradients{byId: updated})
+}
+
+/**
+ * Runs a checkpointed block: when recording is off or input is untracked it executes directly
+ * with zero tape overhead; when tracking is active it replays `block` to materialize gradients.
+ *
+ * @param tape active tape
+ * @param input block input variable
+ * @param block differentiable block `(tape, input) -> (tape, output)`
+ * @returns updated tape and output variable
+ */
+
+@since("0.1.0")
+export fn checkpoint(tape: &Tape, input: &Var, block: TryTransform[(Tape, Var), KitError]) -> Result[(Tape, Var), KitError] {
+  if !tape.recording || !input.tracked {
+    let (after, out) = block((Tapes.pause(tape), *input))?
+    let restored = if tape.recording { Tapes.resume(&after) } else { Tapes.pause(&after) }
+
+    return Ok((restored, out))
+  }
+
+  block((*tape, *input))
+}
+
+/**
+ * Executes a custom vector-Jacobian product rule against an incoming gradient `seed`.
+ *
+ * @param tape active tape
+ * @param seed incoming output gradient
+ * @param vjp custom VJP implementation
+ * @returns updated tape and input gradient
+ */
+
+@since("0.1.0")
+export fn customBackward(tape: &Tape, seed: &Var, vjp: CustomVjp) -> Result[(Tape, Var), KitError] {
+  vjp((*tape, *seed))
+}

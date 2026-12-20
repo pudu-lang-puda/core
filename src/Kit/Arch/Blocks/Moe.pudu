@@ -1,0 +1,165 @@
+/** @Kit.Arch.Blocks.Moe — fine-grained Mixture-of-Experts with shared experts and auxiliary-loss-free load balancing */
+@since("0.1.0")
+module Kit.Arch.Blocks.Moe
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Arch.Blocks.Moe.ExpertWeights — SwiGLU expert projection matrices `[hidden, inter]` and `[inter, hidden]` */
+@since("0.1.0")
+export type ExpertWeights = { wGate: Tensor, wUp: Tensor, wDown: Tensor }
+
+/** @Kit.Arch.Blocks.Moe.MoeConfig — routing geometry and dynamic load-balance step size */
+@since("0.1.0")
+export type MoeConfig = { numExperts: Int, topK: Int, biasUpdateRate: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Arch.Blocks.Moe.MoeOutput — combined output `[tokens, hidden]`, per-expert token counts, and updated biases */
+@since("0.1.0")
+export type MoeOutput = { output: Tensor, expertLoads: Array[Int], updatedBias: Array[Float64] }
+
+/**
+ * Runs a fine-grained Mixture-of-Experts forward pass over `x` (`[numTokens, hidden]`):
+ * - Computes router affinities `s = sigmoid(x @ routerWeight)`
+ * - Selects top-`k` experts per token using `s + expertBias` (auxiliary-loss-free routing)
+ * - Weights selected expert outputs using pure normalized `s` (without bias distortion)
+ * - Adds the always-active `sharedExpert` output
+ * - Updates `expertBias` by `±biasUpdateRate` based on expert load deviation from the mean
+ *
+ * @param cfg MoE configuration
+ * @param x input token matrix `[numTokens, hidden]`
+ * @param routerWeight router projection `[hidden, numExperts]`
+ * @param routedExperts array of `numExperts` routed SwiGLU experts
+ * @param sharedExpert always-active shared SwiGLU expert
+ * @param expertBias current per-expert dynamic balance biases `[numExperts]`
+ * @returns `MoeOutput` with combined activations, load counts, and updated biases
+ */
+
+@since("0.1.0")
+export fn forward(
+  cfg: &MoeConfig,
+  x: &Tensor,
+  routerWeight: &Tensor,
+  routedExperts: &Array[ExpertWeights],
+  sharedExpert: &ExpertWeights,
+  expertBias: &Array[Float64]
+) -> Result[MoeOutput, KitError] {
+  if Tensors.rank(x) != 2 { return Error.fail(Error.ShapeMismatch, "MoE forward requires rank-2 [tokens, hidden] input") }
+  if cfg.numExperts < 1 || cfg.topK < 1 || cfg.topK > cfg.numExperts {
+    return Error.fail(Error.InvalidArgument, "MoE requires 1 <= topK <= numExperts")
+  }
+  if routedExperts.length() != cfg.numExperts || expertBias.length() != cfg.numExperts {
+    return Error.fail(Error.ShapeMismatch, "routedExperts and expertBias length must equal numExperts")
+  }
+
+  let numTokens = x.shape[0]
+  let hidden = x.shape[1]
+  let rawLogits = Linalg.matmul(x, routerWeight)?
+  let scoresT = Elementwise.unary(Elementwise.Sigmoid, &rawLogits)?
+  let scores = Tensors.values(&scoresT)
+  let sharedOut = runExpert(x, sharedExpert)?
+  var outVals = Tensors.values(&sharedOut)
+  let xVals = Tensors.values(x)
+  var loads: Array[Int] = []
+
+  for _ in 0..cfg.numExperts { loads = loads.push(0) }
+
+  for t in 0..numTokens {
+    let tokRow = xVals.slice(t * hidden, (t + 1) * hidden)
+    let tokTensor = Tensors.fromValues(&tokRow, &[1, hidden], Dtypes.Float64)?
+    let selected = topKIndices(&scores, expertBias, t * cfg.numExperts, cfg.numExperts, cfg.topK)
+    var weightSum = 0.0
+
+    for e in selected { weightSum = weightSum + scores[t * cfg.numExperts + e] }
+
+    let invSum = if weightSum > 1e-12 { 1.0 / weightSum } else { 1.0 / F.fromInt(cfg.topK) }
+
+    for e in selected {
+      loads[e] = loads[e] + 1
+
+      let w = scores[t * cfg.numExperts + e] * invSum
+      let expOut = runExpert(&tokTensor, &routedExperts[e])?
+      let expVals = Tensors.values(&expOut)
+      let outBase = t * hidden
+
+      for d in 0..hidden { outVals[outBase + d] = outVals[outBase + d] + w * expVals[d] }
+    }
+  }
+
+  let nextBias = updateBalanceBias(expertBias, &loads, cfg.biasUpdateRate)
+  let outTensor = Tensors.fromValues(&outVals, &[numTokens, hidden], Dtypes.Float64)?
+
+  Ok(MoeOutput{output: outTensor, expertLoads: loads, updatedBias: nextBias})
+}
+
+/**
+ * Updates per-expert routing biases using auxiliary-loss-free sign-based load feedback:
+ * overloaded experts (`load > meanLoad`) decrease bias by `gamma`; underloaded experts increase by `gamma`.
+ *
+ * @param currentBias current bias vector `[numExperts]`
+ * @param loads per-expert token counts `[numExperts]`
+ * @param gamma bias update step size (e.g. `0.001`)
+ * @returns updated bias vector `[numExperts]`
+ */
+
+@since("0.1.0")
+export fn updateBalanceBias(currentBias: &Array[Float64], loads: &Array[Int], gamma: Float64) -> Array[Float64] {
+  if loads.isEmpty() { return *currentBias }
+
+  var total = 0
+
+  for c in *loads { total = total + c }
+
+  let avg = F.fromInt(total) / F.fromInt(loads.length())
+  var next: Array[Float64] = []
+
+  for i in 0..currentBias.length() {
+    let loadF = F.fromInt(loads[i])
+    let delta = if loadF > avg { -gamma } else if loadF < avg { gamma } else { 0.0 }
+
+    next = next.push(currentBias[i] + delta)
+  }
+
+  next
+}
+
+fn runExpert(x: &Tensor, w: &ExpertWeights) -> Result[Tensor, KitError] {
+  let g = Linalg.matmul(x, &w.wGate)?
+  let act = Elementwise.unary(Elementwise.Silu, &g)?
+  let u = Linalg.matmul(x, &w.wUp)?
+  let prod = Elementwise.binary(Elementwise.Multiply, &act, &u)?
+
+  Linalg.matmul(&prod, &w.wDown)
+}
+
+fn topKIndices(scores: &Array[Float64], bias: &Array[Float64], rowOffset: Int, n: Int, k: Int) -> Array[Int] {
+  var chosen: Array[Int] = []
+
+  for _ in 0..k {
+    var bestIdx = -1
+    var bestVal = -1e30
+
+    for e in 0..n {
+      if !chosen.contains(e) {
+        let v = scores[rowOffset + e] + bias[e]
+
+        if v > bestVal {
+          bestVal = v
+          bestIdx = e
+        }
+      }
+    }
+
+    if bestIdx >= 0 { chosen = chosen.push(bestIdx) }
+  }
+
+  chosen
+}

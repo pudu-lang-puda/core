@@ -1,0 +1,80 @@
+/** @Kit.Nn.Layers.Embedding — row lookup table for integer index tensors
+ *
+ * The table is `[count, dimension]`. Forward validates every index as an exact integer in
+ * range, gathers rows through recorded gather, and restores the index shape followed by
+ * `dimension`.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Embedding
+
+import Std.Math.Float as F
+import Kit.Autograd.Graph.Tape {Var}
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// An embedding module over `count` rows of width `dimension`, drawn from `stream`.
+@since("0.1.0")
+export fn create(stream: &Stream, name: Str, count: Int, dimension: Int, dtype: DType) -> Result[(Stream, Module), KitError] {
+  if count < 1 || dimension < 1 {
+    return Error.fail(Error.InvalidArgument, "embedding count and dimension must be positive, got " + count.toText() + " by " + dimension.toText())
+  }
+  if !Dtypes.isFloating(dtype) {
+    return Error.fail(Error.UnsupportedDType, "embedding table must have a floating dtype, got " + Dtypes.name(dtype))
+  }
+
+  let request = Schemes.Draw{stream: *stream, shape: [count, dimension], fanIn: count, fanOut: dimension, dtype: dtype}
+  let (advanced, weight) = Schemes.draw(Schemes.StandardNormal, request)?
+  let params = Stores.insert(&Stores.empty(), "weight", weight)?
+  let step = |call: Call| forward(call)
+
+  Ok((advanced, Modules.build(name, params, step)))
+}
+
+/// Looks up the rows selected by the integer-valued `call.input` and restores its shape.
+fn forward(call: Call) -> Result[(Pass, Var), KitError] {
+  let pass = call.pass
+  let table = Stores.varOf(&pass.bound, pass.prefix + "weight")?
+  let count = table.value.shape[0]
+  let dimension = table.value.shape[1]
+  let indices = checkedIndices(&call.input.value, count)?
+  let (gatheredTape, rows) = Structure.gather(&pass.tape, &table, &indices)?
+  let target = call.input.value.shape.push(dimension)
+  let (tape, output) = Structure.reshape(&gatheredTape, &rows, &target)?
+
+  Ok((Pass{..pass, tape: tape}, output))
+}
+
+/// Every value of `input` as an integer index in `0..count`.
+fn checkedIndices(input: &Tensor, count: Int) -> Result[Array[Int], KitError] {
+  var indices: Array[Int] = []
+
+  for value in Tensors.values(input) {
+    if F.isNan(value) || F.isInfinite(value) || value != F.floor(value) {
+      return Error.fail(Error.InvalidArgument, "embedding index must be an exact integer, got " + value.toText())
+    }
+
+    let chosen = match F.toInt(value) {
+      case Some(whole) => whole
+      case None => -1
+    }
+
+    if chosen < 0 || chosen >= count {
+      return Error.fail(Error.OutOfBounds, "embedding index " + chosen.toText() + " outside 0.." + count.toText())
+    }
+
+    indices = indices.push(chosen)
+  }
+
+  Ok(indices)
+}

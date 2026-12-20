@@ -1,0 +1,205 @@
+/** @Kit.Nn.Layers.Pool — max and average pooling over spatial tensors with shared window geometry
+ *
+ * Both pools derive windows through `Patches.windows`, flatten the input, and route every
+ * selection through recorded gather or gather-plus-sum, so gradients reach the selected
+ * positions. Padded positions never become maxima and never enter an average divisor.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Pool
+
+import Std.Math.Float as F
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Graph.Tape {Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Layers.Patches as Patches
+import Kit.Nn.Layers.Patches {Window}
+import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// A max-pooling module over `[N, C, *spatial]` inputs.
+@since("0.1.0")
+export fn maxPool(name: Str, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Module {
+  let kernels = *kernel
+  let strides = *stride
+  let paddings = *padding
+  let step = |call: Call| maxStep(call, &kernels, &strides, &paddings)
+
+  Modules.build(name, Stores.empty(), step)
+}
+
+/// An average-pooling module over `[N, C, *spatial]` inputs.
+@since("0.1.0")
+export fn avgPool(name: Str, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Module {
+  let kernels = *kernel
+  let strides = *stride
+  let paddings = *padding
+  let step = |call: Call| avgStep(call, &kernels, &strides, &paddings)
+
+  Modules.build(name, Stores.empty(), step)
+}
+
+/// A one-dimensional max-pooling module.
+@since("0.1.0")
+export fn maxPool1d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module {
+  maxPool(name, &[kernel], &[stride], &[padding])
+}
+
+/// A one-dimensional average-pooling module.
+@since("0.1.0")
+export fn avgPool1d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module {
+  avgPool(name, &[kernel], &[stride], &[padding])
+}
+
+/// A two-dimensional max-pooling module.
+@since("0.1.0")
+export fn maxPool2d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module {
+  maxPool(name, &[kernel, kernel], &[stride, stride], &[padding, padding])
+}
+
+/// A two-dimensional average-pooling module.
+@since("0.1.0")
+export fn avgPool2d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module {
+  avgPool(name, &[kernel, kernel], &[stride, stride], &[padding, padding])
+}
+
+/// A three-dimensional max-pooling module.
+@since("0.1.0")
+export fn maxPool3d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module {
+  maxPool(name, &[kernel, kernel, kernel], &[stride, stride, stride], &[padding, padding, padding])
+}
+
+/// A three-dimensional average-pooling module.
+@since("0.1.0")
+export fn avgPool3d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module {
+  avgPool(name, &[kernel, kernel, kernel], &[stride, stride, stride], &[padding, padding, padding])
+}
+
+/// Selects the first largest valid input element of each window through recorded gather.
+fn maxStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Result[(Pass, Var), KitError] {
+  let pass = call.pass
+  let shape = call.input.value.shape
+  let dilation = unitDilation(shape.length())
+  let window = Patches.windows(&shape, kernel, stride, padding, &dilation)?
+  let values = Tensors.values(&call.input.value)
+  let chosen = maxIndices(&window, &values)?
+  let total = Shape.count(&shape)
+  let (flatTape, flat) = Structure.reshape(&pass.tape, &call.input, &[total])?
+  let (gatherTape, gathered) = Structure.gather(&flatTape, &flat, &chosen)?
+  let target = outputShape(&shape, &window.spatial)
+  let (tape, output) = Structure.reshape(&gatherTape, &gathered, &target)?
+
+  Ok((Pass{..pass, tape: tape}, output))
+}
+
+/// Averages each window over its valid positions with a constant weight mask and recorded sum.
+fn avgStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Result[(Pass, Var), KitError] {
+  let pass = call.pass
+  let shape = call.input.value.shape
+  let dilation = unitDilation(shape.length())
+  let window = Patches.windows(&shape, kernel, stride, padding, &dilation)?
+  let weights = averageWeights(&window)?
+  let weightTensor = Tensors.fromValues(&weights, &[window.positions, window.span], call.input.value.dtype)?
+  let total = Tensors.count(&call.input.value)
+  let (flatTape, flat) = Structure.reshape(&pass.tape, &call.input, &[total])?
+  let (gatherTape, gathered) = Structure.gather(&flatTape, &flat, &window.indices)?
+  let batch = shape[0]
+  let windows = [batch, window.channels, window.positions, window.span]
+  let (windowTape, patches) = Structure.reshape(&gatherTape, &gathered, &windows)?
+  let (weightTape, weightVar) = Tapes.constant(&windowTape, weightTensor)
+  let (productTape, product) = Arith.multiply(&weightTape, &patches, &weightVar)?
+  let (sumTape, summed) = Structure.sumAlong(&productTape, &product, 3, false)?
+  let target = outputShape(&shape, &window.spatial)
+  let (tape, output) = Structure.reshape(&sumTape, &summed, &target)?
+
+  Ok((Pass{..pass, tape: tape}, output))
+}
+
+/// The first valid maximum of every channel plane and window position.
+fn maxIndices(window: &Window, values: &Array[Float64]) -> Result[Array[Int], KitError] {
+  let planes = window.indices.length() / (window.positions * window.span)
+  var chosen: Array[Int] = []
+
+  for plane in 0..planes {
+    for position in 0..window.positions {
+      let base = (plane * window.positions + position) * window.span
+      var best = 0
+      var bestValue = 0.0
+      var found = false
+
+      for slot in 0..window.span {
+        let maskIndex = position * window.span + slot
+
+        if window.mask[maskIndex] == 1.0 {
+          let candidate = window.indices[base + slot]
+          let value = values[candidate]
+
+          if !found || value > bestValue {
+            best = candidate
+            bestValue = value
+            found = true
+          }
+        }
+      }
+
+      if !found {
+        return Error.fail(Error.InvalidArgument, "average or max pooling window has no valid positions")
+      }
+
+      chosen = chosen.push(best)
+    }
+  }
+
+  Ok(chosen)
+}
+
+/// One over each position's valid count at valid mask entries, zero elsewhere.
+fn averageWeights(window: &Window) -> Result[Array[Float64], KitError] {
+  var weights: Array[Float64] = []
+
+  for position in 0..window.positions {
+    var valid = 0
+
+    for slot in 0..window.span {
+      if window.mask[position * window.span + slot] == 1.0 { valid = valid + 1 }
+    }
+
+    if valid == 0 {
+      return Error.fail(Error.InvalidArgument, "average pooling window has no valid positions")
+    }
+
+    let weight = 1.0 / F.fromInt(valid)
+
+    for slot in 0..window.span {
+      weights = weights.push(if window.mask[position * window.span + slot] == 1.0 { weight } else { 0.0 })
+    }
+  }
+
+  Ok(weights)
+}
+
+/// One dilation per spatial axis, or none for a scalar-like shape that `Patches` refuses.
+fn unitDilation(rank: Int) -> Array[Int] {
+  var dilation: Array[Int] = []
+
+  if rank > 2 {
+    for _axis in 2..rank { dilation = dilation.push(1) }
+  }
+
+  dilation
+}
+
+/// `[N, C]` followed by the output spatial extents.
+fn outputShape(shape: &Array[Int], spatial: &Array[Int]) -> Array[Int] {
+  var result: Array[Int] = [shape[0], shape[1]]
+
+  for extent in spatial { result = result.push(extent) }
+
+  result
+}

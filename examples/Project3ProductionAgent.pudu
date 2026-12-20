@@ -1,0 +1,63 @@
+/** @Examples.Project3ProductionAgent — Flagship Project 3: Production AI Agent with Memory, HITL Multi-Agent Workflow, Canary Rollout, and Drift Monitoring */
+module Project3ProductionAgent
+
+import Std.Io as Io
+import Std.Result as Result
+import Kit.Apps.Agents.Orchestrator as Orch
+import Kit.Apps.Agents.Orchestrator {PlanStep}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Inference.Serving.Production as Prod
+import Kit.Inference.Serving.Production {RolloutConfig}
+
+fn runProject3() -> Result[Str, KitError] {
+  // 1. Initialize short-term + long-term semantic AgentMemory.
+  var mem = Orch.createMemory(2, 3)?
+
+  mem = Orch.remember(&mem, "user", "Check model drift on prod-v2", [1.0, 0.0, 0.0])?
+  mem = Orch.remember(&mem, "tool", "PSI=0.04 within nominal threshold", [0.0, 1.0, 0.0])?
+  mem = Orch.remember(&mem, "assistant", "Ready to promote canary to 25%", [0.9, 0.2, 0.0])?
+
+  let recalled = Orch.recall(&mem, &[1.0, 0.0, 0.0], 1)?
+
+  // 2. Build a durable 3-step multi-agent workflow with a human-in-the-loop approval gate.
+  let steps = [
+    PlanStep{id: "s1", ownerAgent: "researcher", instruction: "gather_telemetry", requiresApproval: false, done: false, result: ""},
+    PlanStep{id: "s2", ownerAgent: "deployer", instruction: "promote_canary", requiresApproval: true, done: false, result: ""},
+    PlanStep{id: "s3", ownerAgent: "auditor", instruction: "verify_slo", requiresApproval: false, done: false, result: ""}
+  ]
+  let exec = |agent: Str, cmd: Str| Ok(agent + ":" + cmd + ":ok")
+  var wf = Orch.createWorkflow("wf-prod-rollout", steps)?
+
+  wf = Orch.stepWorkflow(&wf, false, exec)
+  // Step 2 requires human approval -> pauses cleanly at AwaitingApproval.
+  wf = Orch.stepWorkflow(&wf, false, exec)
+
+  let pausedForHitl = wf.status == Orch.AwaitingApproval
+
+  // Human approves -> resumes and finishes Steps 2 and 3.
+  wf = Orch.stepWorkflow(&wf, true, exec)
+  wf = Orch.stepWorkflow(&wf, false, exec)
+
+  // 3. Deterministic canary rollout + latency SLO + distribution drift monitoring.
+  let rollout = RolloutConfig{primaryVersion: "kit-lm-v1", canaryVersion: "kit-lm-v2", canaryPercent: 25}
+  let routed = Prod.routeRequest(&rollout, "session-42")?
+  let latency = Prod.latencySummary(&[12.0, 18.0, 22.0, 45.0, 15.0], 256)?
+  let drift = Prod.detectDrift(&[0.25, 0.25, 0.25, 0.25], &[0.24, 0.26, 0.25, 0.25], 0.2)?
+
+  Ok("project3: memHit=" + recalled[0].id + " hitlPaused=" + pausedForHitl.toText() + " wfDone=" + (wf.status == Orch.Completed).toText() + " route=" + routed + " p95Ms=" + latency.p95Ms.toText() + " drifted=" + drift.drifted.toText())
+}
+
+fn main() -> Int {
+  match runProject3() {
+    case Ok(msg) => {
+      let _w = Io.writeLine(msg)
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine(err.message)
+
+      1
+    }
+  }
+}

@@ -1,0 +1,196 @@
+/** @Tools.TrainTinyGpt — Project B: Train Tiny GPT from scratch with BPE, checkpoint resume parity, and text generation */
+module TrainTinyGpt
+
+import Std.Bytes as Bytes
+import Std.Crypto as Crypto
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Time as Time
+import Kit.Arch.Language.Trainable as Trainable
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Data.Loader.Dataset {Batch}
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Engine.Generator as Generator
+import Kit.Models.Checkpoint.SignedRun as SignedRun
+import Kit.Models.Checkpoint.Verify as Verify
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Nn.Losses.Classification as Classification
+import Kit.Nn.Modules.Compose as Compose
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters {Hyper}
+import Kit.Optim.Schedule.Rates as Rates
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Models.Trainer as BpeTrainer
+import Kit.Tokenizers.Pipeline.Tokenizer {BatchOptions}
+import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+import Kit.Training.Config.Options {TrainerConfig}
+import Kit.Training.Engine.Trainer {LossInput}
+import Kit.Training.Engine.Trainer as Trainer
+import Kit.Training.Ops.Experiment as Experiment
+
+fn elapsedMs(startNs: Int) -> Float64 {
+  F.fromInt(Time.monotonicNanos() - startNs) / 1000000.0
+}
+
+fn makeSeqBatch(ids: &Array[Int], vocabSize: Int) -> Result[Batch, KitError] {
+  let seqLen = ids.length() - 1
+  var xVals: Array[Float64] = []
+  var yVals: Array[Float64] = []
+
+  for i in 0..seqLen {
+    xVals = xVals.push(F.fromInt(ids[i]))
+
+    let target = ids[i + 1]
+
+    for v in 0..vocabSize { yVals = yVals.push(if v == target { 1.0 } else { 0.0 }) }
+  }
+
+  let features = Tensors.fromValues(&xVals, &[1, seqLen], Dtypes.Float64)?
+  let labels = Tensors.fromValues(&yVals, &[seqLen, vocabSize], Dtypes.Float64)?
+
+  Ok(Batch{features: features, labels: labels, size: 1})
+}
+
+fn lmCrossEntropy(input: LossInput) -> Result[(Tape, Var), KitError] {
+  let vocab = input.prediction.value.shape[2]
+  let seqLen = input.prediction.value.shape[1]
+  let (t1, flat) = Structure.reshape(&input.tape, &input.prediction, &[seqLen, vocab])?
+
+  Classification.crossEntropy(&t1, &flat, &input.target)
+}
+
+fn runProjectB() -> Result[Array[Str], KitError] {
+  let tTotal = Time.monotonicNanos()
+
+  // 1. TinyStories-style corpus + native BPE tokenizer training
+  let corpus = [
+    "once upon a time a tiny bird sang a happy song",
+    "the tiny bird flew over the green hill and smiled",
+    "a happy fox met the tiny bird by the warm river",
+    "once upon a time the fox and the bird became friends"
+  ]
+  let vocab = BpeTrainer.trainBpe(&corpus, 48)?
+  let tok = Tokenizers.create(vocab, [], Preprocess.ByteLevel)?
+  let opts = BatchOptions{maxLength: 10, padToMax: false, truncate: true, addSpecialTokens: false}
+  let enc0 = Tokenizers.encode(&tok, corpus[0], opts)
+  let enc1 = Tokenizers.encode(&tok, corpus[1], opts)
+  let encVal = Tokenizers.encode(&tok, corpus[2], opts)
+  let vocabSize = vocab.tokens.length()
+  let trainBatches = [makeSeqBatch(&enc0.ids, vocabSize)?, makeSeqBatch(&enc1.ids, vocabSize)?]
+  let valBatches = [makeSeqBatch(&encVal.ids, vocabSize)?]
+
+  // 2. Initialize tiny GPT from scratch
+  let cfg = ModelConfig {
+    family: Spec.Gpt,
+    vocabSize: vocab.tokens.length(),
+    hiddenSize: 16,
+    numLayers: 2,
+    numHeads: 2,
+    numKvHeads: 2,
+    intermediateSize: 32,
+    maxSeqLen: 32,
+    rmsNormEps: 1e-5,
+    ropeTheta: 10000.0,
+    tieWordEmbeddings: false
+  }
+  let (_, model) = Trainable.create(&Streams.seeded(11), "tiny_gpt", cfg)?
+  let initParams = Compose.prefixed("tiny_gpt.", &model.params)?
+  let optCfg = Optimizers.Config {
+    algorithm: Optimizers.AdamW,
+    hyper: Hyper{learningRate: 0.05, weightDecay: 0.01, momentum: 0.0, beta1: 0.9, beta2: 0.999, epsilon: 1e-8},
+    groups: []
+  }
+  let lrPlan = Rates.Plan{kind: Rates.Cosine, base: 0.05, minimum: 0.005, stepSize: 1, decay: 1.0, warmup: 1, total: 6}
+  let clipCfg = Clipping.Clip{mode: Clipping.GlobalNorm, threshold: 1.0}
+
+  // 3. Uninterrupted 6-epoch reference run
+  let tFull = Time.monotonicNanos()
+  let fullCfg = TrainerConfig{epochs: 6, gradAccumSteps: 2, mixedPrecision: false, earlyStopPatience: 0, earlyStopMinDelta: 0.0, seed: 7}
+  let fullRes = Trainer.fit(&model, &initParams, &trainBatches, &valBatches, lmCrossEntropy, &optCfg, &lrPlan, &clipCfg, fullCfg)?
+  let fullMs = elapsedMs(tFull)
+
+  // 4. Interrupted (3 epochs) -> Signed Checkpoint -> Resumed (3 epochs)
+  let halfCfg = TrainerConfig{epochs: 3, gradAccumSteps: 2, mixedPrecision: false, earlyStopPatience: 0, earlyStopMinDelta: 0.0, seed: 7}
+  let firstHalf = Trainer.fit(&model, &initParams, &trainBatches, &valBatches, lmCrossEntropy, &optCfg, &lrPlan, &clipCfg, halfCfg)?
+  let seedBytes = Bytes.fromText("0123456789abcdef0123456789abcdef")
+  let parentDigest = SignedRun.digestStore(&initParams)
+  let receipt = SignedRun.signTransition(&seedBytes, "tiny-gpt-ckpt", parentDigest, &firstHalf.params, firstHalf.finalStep, 0.05)?
+  let sigValid = match Crypto.ed25519PublicKey(&seedBytes) {
+    case Some(pubKey) => SignedRun.verifyTransition(&pubKey, &receipt, &firstHalf.params)
+    case None => false
+  }
+  let resumed = Trainer.resumeFit(
+      &model,
+      &firstHalf.params,
+      &firstHalf.optState,
+      &firstHalf.scaler,
+    firstHalf.finalStep,
+    3,
+      &trainBatches,
+      &valBatches,
+    lmCrossEntropy,
+      &optCfg,
+      &lrPlan,
+      &clipCfg,
+    halfCfg
+  )?
+  let resumeExact = Verify.verifyExactMatch(&fullRes.params, &resumed.params)
+
+  // 5. Experiment tracking
+  var run = Experiment.startRun("tiny-gpt-scratch", "gpt-2L-16H", "tinystories-micro-v1")?
+
+  run = Experiment.logParam(&run, "vocab_size", cfg.vocabSize.toText())
+  run = Experiment.logParam(&run, "layers", "2")
+  run = Experiment.logParam(&run, "grad_accum", "2")
+
+  for log in fullRes.history {
+    run = Experiment.logMetric(&run, "train_loss", log.epoch, log.trainLoss)?
+    run = Experiment.logMetric(&run, "val_loss", log.epoch, log.valLoss)?
+  }
+
+  let initLoss = fullRes.history[0].trainLoss
+  let finalLoss = fullRes.history[fullRes.history.length() - 1].trainLoss
+  let bestTrain = Experiment.bestMetric(&run, "train_loss", true)?
+
+  // 6. Export trained weights to inference store and generate continuation tokens
+  let inferStore = Trainable.exportToInferenceStore("tiny_gpt", &cfg, &resumed.params)?
+  let promptIds = enc0.ids.slice(0, 3)
+  let genCfg = GenerationConfig{strategy: GenCfg.Greedy, maxNewTokens: 4, temperature: 1.0, topK: 0, topP: 1.0, repetitionPenalty: 1.0, beamWidth: 1, eosTokenId: -1, seed: 1}
+  let genOut = Generator.generate(&cfg, &inferStore, &promptIds, genCfg, &[], |_tok: Int| true)?
+  let decoded = Tokenizers.decode(&tok, &genOut.tokens, true)
+  let passed = finalLoss < initLoss && sigValid && resumeExact && genOut.tokens.length() == 4
+  let verdict = if passed { "[PASS]" } else { "[FAIL]" }
+  let totalMs = elapsedMs(tTotal)
+
+  Ok([
+      verdict + " Project B: Tiny GPT Trained From Scratch | total=" + totalMs.toText() + "ms train6ep=" + fullMs.toText() + "ms vocab=" + cfg.vocabSize.toText(),
+      "  loss: epoch0=" + initLoss.toText() + " -> epoch5=" + finalLoss.toText() + " best=" + bestTrain.toText() + " steps=" + resumed.finalStep.toText(),
+      "  checkpoint: ed25519Verified=" + sigValid.toText() + " resumeBitExactParity=" + resumeExact.toText() + " sha256After=" + receipt.resultDigest.slice(0, 16) + "...",
+      "  generation: promptLen=" + promptIds.length().toText() + " -> newTokens=" + genOut.tokens.length().toText() + " text=\"" + decoded + "\""
+    ])
+}
+
+fn main() -> Int {
+  match runProjectB() {
+    case Ok(lines) => {
+      for line in lines { let _w = Io.writeLine(line) }
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      1
+    }
+  }
+}

@@ -1,0 +1,115 @@
+/** @Kit.Inference.Cache.Prefix — paged block-hashed LRU KV prefix cache */
+@since("0.1.0")
+module Kit.Inference.Cache.Prefix
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Inference.Cache.Prefix.CachedBlock — one full cached prompt block with chained hash and LRU tick */
+@since("0.1.0")
+export type CachedBlock = { hash: Int, parentHash: Int, tokenCount: Int, lastUsed: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Inference.Cache.Prefix.PrefixCache — bounded LRU block table for automatic prefix reuse */
+@since("0.1.0")
+export type PrefixCache = { blockSize: Int, maxBlocks: Int, tick: Int, blocks: Array[CachedBlock], hits: Int, evictions: Int } derives Show, Ord, Encode, Decode
+
+/**
+ * Creates an empty `PrefixCache` with fixed `blockSize` and capacity `maxBlocks`.
+ *
+ * @param blockSize tokens per cache page
+ * @param maxBlocks maximum blocks retained before LRU eviction
+ * @returns initialized `PrefixCache` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn create(blockSize: Int, maxBlocks: Int) -> Result[PrefixCache, KitError] {
+  if blockSize <= 0 || maxBlocks <= 0 {
+    return Error.fail(Error.InvalidArgument, "PrefixCache requires positive blockSize and maxBlocks")
+  }
+
+  Ok(PrefixCache{blockSize: blockSize, maxBlocks: maxBlocks, tick: 0, blocks: [], hits: 0, evictions: 0})
+}
+
+/**
+ * Matches the longest cached prefix of full blocks in `promptIds`, inserts any new full blocks,
+ * and evicts least-recently-used blocks when capacity is exceeded.
+ *
+ * @param cache current prefix cache
+ * @param promptIds input prompt token IDs
+ * @returns `(updatedCache, matchedBlockCount)` pair
+ */
+
+@since("0.1.0")
+export fn lookupAndInsert(cache: &PrefixCache, promptIds: &Array[Int]) -> (PrefixCache, Int) {
+  let fullBlocks = promptIds.length() / cache.blockSize
+  var current = *cache
+  var parent = 0
+  var matched = 0
+  var matching = true
+
+  for b in 0..fullBlocks {
+    let start = b * current.blockSize
+    let chunk = promptIds.slice(start, start + current.blockSize)
+    let h = hashBlock(parent, &chunk)
+
+    current = PrefixCache{..current, tick: current.tick + 1}
+
+    let foundIdx = findHash(&current.blocks, h)
+
+    if foundIdx >= 0 {
+      var updatedBlocks = current.blocks
+
+      updatedBlocks[foundIdx] = CachedBlock{..updatedBlocks[foundIdx], lastUsed: current.tick}
+      current = PrefixCache{..current, blocks: updatedBlocks}
+
+      if matching {
+        matched = matched + 1
+        current = PrefixCache{..current, hits: current.hits + 1}
+      }
+    } else {
+      matching = false
+      current = insertBlock(&current, CachedBlock{hash: h, parentHash: parent, tokenCount: current.blockSize, lastUsed: current.tick})
+    }
+
+    parent = h
+  }
+
+  (current, matched)
+}
+
+fn hashBlock(parentHash: Int, tokens: &Array[Int]) -> Int {
+  var h = parentHash * 1315423911 + 17
+
+  for tok in *tokens { h = (h * 31 + tok + 7) % 2147483647 }
+
+  if h < 0 { -h } else { h }
+}
+
+fn findHash(blocks: &Array[CachedBlock], hash: Int) -> Int {
+  for i in 0..blocks.length() {
+    if blocks[i].hash == hash { return i }
+  }
+
+  -1
+}
+
+fn insertBlock(cache: &PrefixCache, block: CachedBlock) -> PrefixCache {
+  if cache.blocks.length() < cache.maxBlocks {
+    return PrefixCache{..*cache, blocks: cache.blocks.push(block)}
+  }
+
+  var oldestIdx = 0
+
+  for i in 1..cache.blocks.length() {
+    if cache.blocks[i].lastUsed < cache.blocks[oldestIdx].lastUsed { oldestIdx = i }
+  }
+
+  var nextBlocks = cache.blocks
+
+  nextBlocks[oldestIdx] = block
+
+  PrefixCache{..*cache, blocks: nextBlocks, evictions: cache.evictions + 1}
+}

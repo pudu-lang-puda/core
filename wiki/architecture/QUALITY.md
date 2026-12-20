@@ -10,14 +10,17 @@ Quality is enforced in four places: the validators at unit boundaries, the fact-
 
 ## Validation through internal fluent rules
 
-Every unit that accepts external data exports a validator and an enforcement function.
+Every validated record owns a private schema builder and implements `HasValidator`; every boundary enforces the schema before callers see a value.
 
-- A validator is built with `Rules.schema([...])` from rules made by `Rules.check(name, select, predicate, code, message)`. Rules come from the `PuduLangValidator` package through the internal wrapper in [[src/Ai/Core/Validation/Rules]].
-- Each unit exports `validateX`, which returns the validation result for inspection, and `checked`, or an `enforce` call, which converts a failing result into `AiError` at the boundary.
-- Predicates shared by several units live in [[src/Ai/Core/Validation/Predicates]] and are composed, never copied.
+- A validator is built with `Rules.schema([...])` from rules made by `Rules.check(name, select, predicate, code, message)`. Rules come from the `PuduLangValidator` package through the internal wrapper in [[src/Kit/Core/Validation/Rules]].
+- Each validated record implements `HasValidator` beside its declaration, returning its private schema builder. [[src/Kit/Core/Validation/Provider]] is the only module that calls `Validator.validate`: `validate` runs a type's validator, `validateOk` returns the value with a passing result or the failing result unchanged, and `run` executes explicit validators for context-dependent schemas or built-in containers such as `Array[Group]`.
+- Each unit keeps a thin exported `validateX` wrapper for inspection, delegating to `validate` (or `run` for container schemas). Its checked constructor or boundary step calls `Rules.enforce`, which converts a failing result into an `KitError` of kind `InvalidArgument`.
+- A record does not derive `HasValidator`: validation predicates and stable codes are specific to the domain type and cannot be inferred from a field shape.
+- Predicates shared by several units live in [[src/Kit/Core/Validation/Predicates]] and are composed, never copied.
 - A rule failure carries a stable code in the `AI` range, for example `AI0301` for workers out of range.
+- `Rules.holds` and `Rules.failures` delegate to `Provider.run`; `Rules.enforce` formats the same failures at the boundary.
 
-The rule for the boundary is that callers outside the unit never see an unchecked value. The seam is described in [[seams/Validation]] and the decision in [[decisions/ADR-0004-internal-fluent-validation]].
+The rule for the boundary is that callers outside the unit never see an unchecked value. The seam is described in [[seams/Validation]] and the decisions in [[decisions/ADR-0004-internal-fluent-validation]] and [[decisions/ADR-0006-hasvalidator-provider]].
 
 ## Fact-record tests
 
@@ -72,4 +75,5 @@ A failing step is never hidden, skipped, or marked as expected. The local run re
 - [[grammar/pudu]]
 - [[seams/Validation]]
 - [[decisions/ADR-0004-internal-fluent-validation]]
+- [[decisions/ADR-0006-hasvalidator-provider]]
 - [[subsystems/Qualification]]

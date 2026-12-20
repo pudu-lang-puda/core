@@ -1,0 +1,140 @@
+/** @Kit.Compute.Dispatch.Runtime — the registry of backends and the dispatch that picks one per operation
+ *
+ * Backends are registered by whoever builds the runtime, so this unit never imports one.
+ * Dispatch asks each backend on the tensor's device for the operation and dtype; when none
+ * accepts, the fallback policy decides between a defined error and the first capable backend.
+ */
+
+@since("0.1.0")
+module Kit.Compute.Dispatch.Runtime
+
+import Kit.Compute.Contracts.Backend {Backend, Capability, Operation}
+import Kit.Compute.Contracts.Backend as Backends
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Elementwise {Binary, Compare, Unary}
+import Kit.Tensor.Ops.Reduce {Reduction}
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Compute.Dispatch.Runtime.Fallback — what dispatch does when no backend on the tensor's device accepts */
+@since("0.1.0")
+export type Fallback =
+  | Refuse
+  | AnyCapable
+
+/** @Kit.Compute.Dispatch.Runtime.Runtime — registered backends in preference order and the fallback policy */
+@since("0.1.0")
+export type Runtime = { backends: Array[dynamic Backend], fallback: Fallback }
+
+/// A runtime with no backends; `register` adds them.
+@since("0.1.0")
+export fn empty(fallback: Fallback) -> Runtime { Runtime{backends: [], fallback: fallback} }
+
+/// `runtime` with `backend` added after those already registered.
+@since("0.1.0")
+export fn register(runtime: &Runtime, backend: dynamic Backend) -> Runtime {
+  Runtime{..*runtime, backends: runtime.backends.push(backend)}
+}
+
+/// The capability of every registered backend, in preference order.
+@since("0.1.0")
+export fn capabilities(runtime: &Runtime) -> Array[Capability] { runtime.backends.map(|backend: dynamic Backend| backend.capability()) }
+
+/// The backend that runs `operation` on `tensor`.
+@since("0.1.0")
+export fn select(runtime: &Runtime, operation: Operation, tensor: &Tensor) -> Result[dynamic Backend, KitError] {
+  for backend in runtime.backends {
+    let capability = backend.capability()
+
+    if capability.device == tensor.device && Backends.supports(&capability, operation, tensor.dtype) { return Ok(backend) }
+  }
+
+  match runtime.fallback {
+    case Refuse => Error.fail(Error.UnsupportedOperation, refusal(operation, tensor.dtype, Devices.render(&tensor.device)))
+    case AnyCapable => anyCapable(runtime, operation, tensor.dtype)
+  }
+}
+
+/// The first backend on any device that accepts `operation` and `dtype`.
+fn anyCapable(runtime: &Runtime, operation: Operation, dtype: DType) -> Result[dynamic Backend, KitError] {
+  for backend in runtime.backends {
+    let capability = backend.capability()
+
+    if Backends.supports(&capability, operation, dtype) { return Ok(backend) }
+  }
+
+  Error.fail(Error.UnsupportedOperation, refusal(operation, dtype, "any device"))
+}
+
+/// The message naming what no backend accepted.
+fn refusal(operation: Operation, dtype: DType, place: Str) -> Str {
+  "no backend runs " + operation.toText() + " on " + Dtypes.name(dtype) + " tensors on " + place
+}
+
+/// Validates that both operands of a binary operation reside on the same device and that the
+/// selected backend supports `right.dtype`.
+fn validateBinaryOperands(runtime: &Runtime, operation: Operation, left: &Tensor, right: &Tensor) -> Result[dynamic Backend, KitError] {
+  if left.device != right.device {
+    return Error.fail(Error.InvalidArgument, "cross-device " + operation.toText() + ": " + Devices.render(&left.device) + " vs " + Devices.render(&right.device))
+  }
+
+  let backend = select(runtime, operation, left)?
+  let cap = backend.capability()
+
+  if !Backends.supports(&cap, operation, right.dtype) {
+    return Error.fail(Error.UnsupportedDType, refusal(operation, right.dtype, Devices.render(&right.device)))
+  }
+
+  Ok(backend)
+}
+
+/// Pairwise `op` on the backend selected for `left` and `right`.
+@since("0.1.0")
+export fn binary(runtime: &Runtime, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  let backend = validateBinaryOperands(runtime, Backends.Elementwise, left, right)?
+
+  backend.binary(op, left, right)
+}
+
+/// `op` on every element, on the backend selected for `tensor`.
+@since("0.1.0")
+export fn unary(runtime: &Runtime, op: Unary, tensor: &Tensor) -> Result[Tensor, KitError] {
+  let backend = select(runtime, Backends.Elementwise, tensor)?
+
+  backend.unary(op, tensor)
+}
+
+/// Comparison `op`, on the backend selected for `left` and `right`.
+@since("0.1.0")
+export fn compare(runtime: &Runtime, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  let backend = validateBinaryOperands(runtime, Backends.Comparison, left, right)?
+
+  backend.compare(op, left, right)
+}
+
+/// Reduction `op` along `axis`, on the backend selected for `tensor`.
+@since("0.1.0")
+export fn reduce(runtime: &Runtime, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] {
+  let backend = select(runtime, Backends.Reductions, tensor)?
+
+  backend.reduce(op, tensor, axis, keep)
+}
+
+/// The matrix product, on the backend selected for `left` and `right`.
+@since("0.1.0")
+export fn matmul(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  let backend = validateBinaryOperands(runtime, Backends.MatrixProduct, left, right)?
+
+  backend.matmul(left, right)
+}
+
+/// The normalized exponential along `axis`, on the backend selected for `tensor`.
+@since("0.1.0")
+export fn softmax(runtime: &Runtime, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+  let backend = select(runtime, Backends.Normalization, tensor)?
+
+  backend.softmax(tensor, axis)
+}

@@ -1,0 +1,122 @@
+/** @Kit.Models.Registry.Catalog — pinned artifact catalog, weight key renaming, and tied-weight resolution */
+@since("0.1.0")
+module Kit.Models.Registry.Catalog
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Models.Config.Spec {ArchFamily}
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+
+/** @Kit.Models.Registry.Catalog.WeightRename — maps an external weight key to a native parameter name */
+@since("0.1.0")
+export type WeightRename = { sourceKey: Str, targetKey: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Registry.Catalog.ArtifactEntry — pinned model artifact specification for qualification and loading */
+@since("0.1.0")
+export type ArtifactEntry = {
+  id: Str,
+  revision: Str,
+  family: ArchFamily,
+  parameterCount: Int,
+  checksum: Str,
+  memoryMb: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Registry.Catalog.Catalog — ordered registry of pinned model artifacts */
+@since("0.1.0")
+export type Catalog = { entries: Array[ArtifactEntry] } derives Show, Ord, Encode, Decode
+
+/**
+ * Returns an empty model artifact catalog.
+ *
+ * @returns empty `Catalog`
+ */
+
+@since("0.1.0")
+export fn empty() -> Catalog { Catalog{entries: []} }
+
+/**
+ * Registers `entry` into `catalog`, rejecting duplicate IDs.
+ *
+ * @param catalog existing catalog
+ * @param entry artifact entry to register
+ * @returns updated catalog or `InvalidArgument` on duplicate ID
+ */
+
+@since("0.1.0")
+export fn register(catalog: &Catalog, entry: ArtifactEntry) -> Result[Catalog, KitError] {
+  if entry.id.isEmpty() || entry.revision.isEmpty() {
+    return Error.fail(Error.InvalidArgument, "artifact entry requires non-empty id and revision")
+  }
+
+  for existing in catalog.entries {
+    if existing.id == entry.id {
+      return Error.fail(Error.InvalidArgument, "duplicate artifact id `" + entry.id + "`")
+    }
+  }
+
+  Ok(Catalog{entries: catalog.entries.push(entry)})
+}
+
+/**
+ * Looks up a registered artifact by `id`.
+ *
+ * @param catalog target catalog
+ * @param id artifact identifier
+ * @returns `Some(entry)` when found, `None` otherwise
+ */
+
+@since("0.1.0")
+export fn find(catalog: &Catalog, id: Str) -> Option[ArtifactEntry] {
+  for entry in catalog.entries {
+    if entry.id == id { return Some(entry) }
+  }
+
+  None
+}
+
+/**
+ * Remaps parameter keys in `store` according to `renames` and binds any absent `tiedPairs`
+ * (where `sourceKey` is the canonical stored weight and `targetKey` is the tied alias).
+ *
+ * @param store loaded parameter store
+ * @param renames key rename rules
+ * @param tiedPairs tied weight aliases
+ * @returns remapped `Store`
+ */
+
+@since("0.1.0")
+export fn remapStore(store: &Store, renames: &Array[WeightRename], tiedPairs: &Array[WeightRename]) -> Result[Store, KitError] {
+  var out = Stores.empty()
+
+  for name in store.order {
+    let tensor = Stores.get(store, name)?
+    let mapped = resolveKey(name, renames)
+
+    out = Stores.insert(&out, mapped, tensor)?
+
+    if Stores.isFrozen(store, name) { out = Stores.freeze(&out, mapped)? }
+  }
+
+  for tie in *tiedPairs {
+    if !out.order.contains(tie.targetKey) && out.order.contains(tie.sourceKey) {
+      let shared = Stores.get(&out, tie.sourceKey)?
+
+      out = Stores.insert(&out, tie.targetKey, shared)?
+    }
+  }
+
+  Ok(out)
+}
+
+fn resolveKey(name: Str, renames: &Array[WeightRename]) -> Str {
+  for rule in *renames {
+    if rule.sourceKey == name { return rule.targetKey }
+  }
+
+  name
+}

@@ -1,0 +1,251 @@
+/** @Kit.Training.Engine.Trainer — end-to-end training and validation loop with accumulation, scaling, clipping, and early stopping */
+@since("0.1.0")
+module Kit.Training.Engine.Trainer
+
+import Std.Math.Float as F
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Engine.Control as Control
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryMapper}
+import Kit.Data.Loader.Dataset {Batch}
+import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Clipping.Gradients {Clip}
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters {Hyper}
+import Kit.Optim.Schedule.Rates {Plan}
+import Kit.Optim.Schedule.Rates as Rates
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Callbacks.Hooks {EpochLog}
+import Kit.Training.Callbacks.Hooks as Hooks
+import Kit.Training.Config.Options {TrainerConfig}
+import Kit.Training.Precision.Scaler {GradScaler}
+import Kit.Training.Precision.Scaler as Scalers
+import Kit.Training.Schemas.Options as TrainerSchemas
+
+/** @Kit.Training.Engine.Trainer.LossInput — arguments handed to the user loss function */
+@since("0.1.0")
+export type LossInput = { tape: Tape, prediction: Var, target: Var }
+
+/** @Kit.Training.Engine.Trainer.LossFn — maps `(tape, prediction, target)` to `(tape, scalarLoss)` */
+@since("0.1.0")
+export type LossFn = TryMapper[LossInput, (Tape, Var), KitError]
+
+/** @Kit.Training.Engine.Trainer.TrainResult — final trained weights, optimizer state, scaler, and epoch history */
+@since("0.1.0")
+export type TrainResult = {
+  params: Store,
+  optState: Optimizers.State,
+  scaler: GradScaler,
+  history: Array[EpochLog],
+  stoppedEarly: Bool,
+  finalStep: Int
+}
+
+/**
+ * Runs a complete training and validation loop over `trainBatches` and `valBatches`.
+ *
+ * @param model differentiable module to train
+ * @param initialParams initial parameter store
+ * @param trainBatches training mini-batches
+ * @param valBatches validation mini-batches (may be empty)
+ * @param lossFn differentiable scalar loss function
+ * @param optConfig base optimizer configuration
+ * @param lrPlan learning-rate schedule plan
+ * @param clipCfg gradient clipping rule
+ * @param config trainer loop configuration
+ * @returns `TrainResult` with updated parameters, optimizer state, and telemetry history
+ */
+
+@since("0.1.0")
+export fn fit(
+  model: &Module,
+  initialParams: &Store,
+  trainBatches: &Array[Batch],
+  valBatches: &Array[Batch],
+  lossFn: LossFn,
+  optConfig: &Optimizers.Config,
+  lrPlan: &Plan,
+  clipCfg: &Clip,
+  config: TrainerConfig
+) -> Result[TrainResult, KitError] {
+  let emptyOpt = Optimizers.emptyState()
+  let initScaler = Scalers.create(config.mixedPrecision)
+
+  resumeFit(model, initialParams, &emptyOpt, &initScaler, 0, 0, trainBatches, valBatches, lossFn, optConfig, lrPlan, clipCfg, config)
+}
+
+/**
+ * Resumes an interrupted training loop from a saved `(params, optState, scaler, startStep, startEpoch)`
+ * checkpoint, preserving exact learning-rate schedule step indexing and RNG seed offsets.
+ *
+ * @param model differentiable module to train
+ * @param initialParams restored parameter store
+ * @param initialOptState restored optimizer state
+ * @param initialScaler restored gradient scaler
+ * @param startStep restored global optimizer step
+ * @param startEpoch restored epoch index offset
+ * @param trainBatches training mini-batches
+ * @param valBatches validation mini-batches (may be empty)
+ * @param lossFn differentiable scalar loss function
+ * @param optConfig base optimizer configuration
+ * @param lrPlan learning-rate schedule plan
+ * @param clipCfg gradient clipping rule
+ * @param config trainer loop configuration (runs `config.epochs` additional epochs)
+ * @returns `TrainResult` with updated parameters, optimizer state, and telemetry history
+ */
+
+@since("0.1.0")
+export fn resumeFit(
+  model: &Module,
+  initialParams: &Store,
+  initialOptState: &Optimizers.State,
+  initialScaler: &GradScaler,
+  startStep: Int,
+  startEpoch: Int,
+  trainBatches: &Array[Batch],
+  valBatches: &Array[Batch],
+  lossFn: LossFn,
+  optConfig: &Optimizers.Config,
+  lrPlan: &Plan,
+  clipCfg: &Clip,
+  config: TrainerConfig
+) -> Result[TrainResult, KitError] {
+  let cfg = TrainerSchemas.enforceConfig(config)?
+  var params = *initialParams
+  var optState = *initialOptState
+  var scaler = *initialScaler
+  var earlyStop = Hooks.initialEarlyStop()
+  var history: Array[EpochLog] = []
+  var globalStep = startStep
+
+  for localEpoch in 0..cfg.epochs {
+    let epoch = startEpoch + localEpoch
+    var epochLossSum = 0.0
+    var epochBatches = 0
+    var accumGrads: Option[Store] = None
+    var accumCount = 0
+    var lastLr = optConfig.hyper.learningRate
+    var lastGradNorm = 0.0
+
+    for bIdx in 0..trainBatches.length() {
+      let batch = trainBatches[bIdx]
+      let (t0, bound) = Stores.bind(&Tapes.empty(), &params)
+      let (t1, xVar) = Tapes.constant(&t0, batch.features)
+      let (t2, yVar) = Tapes.constant(&t1, batch.labels)
+      let (pass, pred) = Modules.forward(model, &t2, &bound, Modules.TRAINING, cfg.seed + epoch * 1000 + bIdx, &xVar)?
+      let (tLoss, rawLoss) = lossFn(LossInput{tape: pass.tape, prediction: pred, target: yVar})?
+      let scalarLoss = Tensors.item(&rawLoss.value)?
+
+      epochLossSum = epochLossSum + scalarLoss
+      epochBatches = epochBatches + 1
+
+      let (tScaled, scaledLoss) = Arith.scale(&tLoss, &rawLoss, scaler.scale / F.fromInt(cfg.gradAccumSteps))?
+      let (_, grads) = Backward.backward(&tScaled, &scaledLoss)?
+      let stepGrads = Stores.gradientsOf(&grads, &bound, &params)?
+
+      accumGrads = Some(mergeGrads(&accumGrads, &stepGrads)?)
+      accumCount = accumCount + 1
+      params = Modules.commit(&pass, &params)?
+
+      let isLastBatch = bIdx + 1 == trainBatches.length()
+
+      if accumCount >= cfg.gradAccumSteps || isLastBatch {
+        if let Some(gathered) = accumGrads {
+          let (unscaled, overflow) = Scalers.unscaleGrads(&scaler, &gathered)?
+
+          scaler = Scalers.update(&scaler, overflow)
+
+          if !overflow {
+            let (clipped, gradNorm) = Clipping.clip(&unscaled, clipCfg)?
+
+            lastGradNorm = gradNorm
+
+            let lr = Rates.rate(lrPlan, globalStep)?
+
+            lastLr = lr
+
+            let stepCfg = Optimizers.Config{..*optConfig, hyper: Hyper{..optConfig.hyper, learningRate: lr}}
+            let (nextParams, nextOpt) = Optimizers.apply(&stepCfg, &params, &clipped, &optState)?
+
+            params = nextParams
+            optState = nextOpt
+            globalStep = globalStep + 1
+          }
+        }
+
+        accumGrads = None
+        accumCount = 0
+      }
+    }
+
+    let trainLoss = if epochBatches == 0 { 0.0 } else { epochLossSum / F.fromInt(epochBatches) }
+    let valLoss = if valBatches.isEmpty() { trainLoss } else { evaluate(model, &params, valBatches, lossFn)? }
+
+    history = history.push(EpochLog{epoch: epoch, trainLoss: trainLoss, valLoss: valLoss, learningRate: lastLr, gradNorm: lastGradNorm, step: globalStep})
+    earlyStop = Hooks.checkEarlyStop(&earlyStop, valLoss, cfg.earlyStopPatience, cfg.earlyStopMinDelta)
+
+    if earlyStop.stopped { break }
+  }
+
+  Ok(TrainResult{params: params, optState: optState, scaler: scaler, history: history, stoppedEarly: earlyStop.stopped, finalStep: globalStep})
+}
+
+/**
+ * Evaluates `model` over `batches` inside `Control.noGrad` and returns the mean scalar loss.
+ *
+ * @param model module to evaluate
+ * @param params parameter store
+ * @param batches evaluation mini-batches
+ * @param lossFn scalar loss function
+ * @returns mean evaluation loss
+ */
+
+@since("0.1.0")
+export fn evaluate(model: &Module, params: &Store, batches: &Array[Batch], lossFn: LossFn) -> Result[Float64, KitError] {
+  if batches.isEmpty() { return Ok(0.0) }
+
+  var total = 0.0
+
+  for batch in *batches {
+    let baseTape = Tapes.empty()
+    let (_, lossVal) = Control.noGrad(&baseTape, |t: Tape| {
+        let (t0, bound) = Stores.bind(&t, params)
+        let (t1, xVar) = Tapes.constant(&t0, batch.features)
+        let (t2, yVar) = Tapes.constant(&t1, batch.labels)
+        let (pass, pred) = Modules.evaluate(model, &t2, &bound, &xVar)?
+        let (tLoss, lossVar) = lossFn(LossInput{tape: pass.tape, prediction: pred, target: yVar})?
+        let val = Tensors.item(&lossVar.value)?
+
+        Ok((tLoss, val))
+      })?
+
+    total = total + lossVal
+  }
+
+  Ok(total / F.fromInt(batches.length()))
+}
+
+fn mergeGrads(existing: &Option[Store], incoming: &Store) -> Result[Store, KitError] {
+  let Some(acc) = existing else { return Ok(*incoming) }
+  var out = Stores.empty()
+
+  for name in acc.order {
+    let a = Stores.get(&acc, name)?
+    let b = Stores.get(incoming, name)?
+    let summed = Elementwise.binary(Elementwise.Add, &a, &b)?
+
+    out = Stores.insert(&out, name, summed)?
+
+    if Stores.isFrozen(&acc, name) { out = Stores.freeze(&out, name)? }
+  }
+
+  Ok(out)
+}

@@ -1,0 +1,232 @@
+/** @Tools.Bench — deterministic native benchmark harness with FLOPs, token throughput, and Kit.Metrics memory tracking */
+module Bench
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Time as Time
+import Kit.Arch.Blocks.Attention as Attn
+import Kit.Arch.Blocks.LatentAttention as Mla
+import Kit.Arch.Blocks.LatentAttention {MlaConfig, MlaWeights}
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Metrics.Accounting.Memory as MemAcct
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Optim.Engine.Muon as Muon
+import Kit.Quantization.Engine.Codec as QuantCodec
+import Kit.Quantization.Engine.Gptq as Gptq
+import Kit.Quantization.Engine.Microscale as Micro
+import Kit.Quantization.Schemes.Types as QTypes
+import Kit.Quantization.Schemes.Types {QuantConfig}
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Models.Trainer as BpeTrainer
+import Kit.Tokenizers.Pipeline.Tokenizer {BatchOptions}
+import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+import Kit.Training.Engine.FastLinear as FastLinear
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn runBenchmarks() -> Result[Array[Str], KitError] {
+  var lines: Array[Str] = []
+  var ledger = MemAcct.empty()
+
+  // 1. 32x32 and 64x64 dense matmul (10 warm-up + measured rounds with nanosecond timing & GFLOP/s)
+  var aVals: Array[Float64] = []
+
+  for i in 0..1024 { aVals = aVals.push(F.sin(0.05 * F.fromInt(i))) }
+
+  let mat = tensor(aVals, [32, 32])
+  let matF32 = Tensors.cast(&mat, Dtypes.Float32)
+
+  ledger = MemAcct.allocate(&ledger, MemAcct.Weights, Tensors.physicalByteSize(&mat))
+
+  for _ in 0..10 {
+    let _warm = Linalg.matmul(&mat, &mat)?
+  }
+
+  var mmSum = 0.0
+  let t32 = Time.monotonicNanos()
+
+  for _ in 0..20 {
+    let prod = Linalg.matmul(&mat, &mat)?
+
+    mmSum = mmSum + Tensors.values(&prod)[0]
+  }
+
+  let us32 = F.fromInt(Time.monotonicNanos() - t32) / 20000.0
+  let gflops32 = if us32 > 0.0 { 65536.0 / (us32 * 1000.0) } else { 0.0 }
+
+  lines = lines.push("bench.matmul_32x32_w10_m20: ok medianUs=" + us32.toText() + " gflops=" + gflops32.toText() + " logicalF32B=" + Tensors.byteSize(&matF32).toText() + " physicalB=" + Tensors.physicalByteSize(&matF32).toText() + " overhead=" + Tensors.storageOverheadRatio(&matF32).toText() + "x checksum=" + mmSum.toText())
+
+  var b64Vals: Array[Float64] = []
+
+  for i in 0..4096 { b64Vals = b64Vals.push(F.cos(0.02 * F.fromInt(i))) }
+
+  let mat64 = tensor(b64Vals, [64, 64])
+
+  for _ in 0..3 {
+    let _warm64 = Linalg.matmul(&mat64, &mat64)?
+  }
+
+  let t64 = Time.monotonicNanos()
+  var sum64 = 0.0
+
+  for _ in 0..5 {
+    let prod64 = Linalg.matmul(&mat64, &mat64)?
+
+    sum64 = sum64 + Tensors.values(&prod64)[0]
+  }
+
+  let us64 = F.fromInt(Time.monotonicNanos() - t64) / 5000.0
+  let gflops64 = if us64 > 0.0 { 524288.0 / (us64 * 1000.0) } else { 0.0 }
+
+  lines = lines.push("bench.matmul_64x64_w3_m5: ok medianUs=" + us64.toText() + " gflops=" + gflops64.toText() + " checksum=" + sum64.toText())
+
+  // 1b. Small 13x17x11 matmul + 4x3x2 and 32x16x8 20-step explicit Linear fits (sub-millisecond native C11)
+  let a13 = tensor(aVals.slice(0, 13 * 17), [13, 17])
+  let b17 = tensor(aVals.slice(0, 17 * 11), [17, 11])
+
+  for _ in 0..10 {
+    let _w13 = Linalg.matmul(&a13, &b17)?
+  }
+
+  let t13 = Time.monotonicNanos()
+  var s13 = 0.0
+
+  for _ in 0..50 {
+    let p13 = Linalg.matmul(&a13, &b17)?
+
+    s13 = s13 + Tensors.values(&p13)[0]
+  }
+
+  let us13 = F.fromInt(Time.monotonicNanos() - t13) / 50000.0
+
+  lines = lines.push("bench.matmul_13x17x11_w10_m50: ok medianUs=" + us13.toText() + " checksum=" + s13.toText())
+
+  let x4 = tensor([1.0, 2.0, -1.0, 0.5, -1.0, 1.5, 2.0, 0.0, 0.5, -0.5, 1.0, 1.0], [4, 3])
+  let y4 = tensor([1.0, -1.0, 0.5, 0.5, -0.5, 1.5, 1.0, 0.0], [4, 2])
+  let w4 = tensor([0.1, -0.1, 0.2, 0.0, -0.2, 0.1], [3, 2])
+  let b4 = tensor([0.0, 0.0], [1, 2])
+
+  for _ in 0..5 {
+    let _wf = FastLinear.preparedFit(&x4, &y4, &w4, &b4, 0.001, 20)?
+  }
+
+  let tFit4 = Time.monotonicNanos()
+  var fitLoss = 0.0
+
+  for _ in 0..20 {
+    let (fw, fb) = FastLinear.preparedFit(&x4, &y4, &w4, &b4, 0.001, 20)?
+
+    fitLoss = FastLinear.linearSse(&x4, &y4, &fw, &fb)?
+  }
+
+  let usFit4 = F.fromInt(Time.monotonicNanos() - tFit4) / 20000.0
+
+  lines = lines.push("bench.explicit_fit_4x3x2_20steps: ok medianUs=" + usFit4.toText() + " finalSse=" + fitLoss.toText())
+
+  // 2. SIMD online-softmax GQA over 64-token context (4 heads, 2 kv heads, headDim 8)
+  var qVals: Array[Float64] = []
+  var kvVals: Array[Float64] = []
+
+  for i in 0..64 * 4 * 8 { qVals = qVals.push(F.cos(0.03 * F.fromInt(i))) }
+  for i in 0..64 * 2 * 8 { kvVals = kvVals.push(F.sin(0.03 * F.fromInt(i))) }
+
+  let gqaOut = Attn.groupedAttention(&tensor(qVals, [64, 4, 8]), &tensor(kvVals, [64, 2, 8]), &tensor(kvVals, [64, 2, 8]), true, 0, 0)?
+
+  ledger = MemAcct.allocate(&ledger, MemAcct.Activations, Tensors.byteSize(&gqaOut))
+  lines = lines.push("bench.simd_online_gqa_64tok: ok out0=" + Tensors.values(&gqaOut)[0].toText())
+
+  // 3. Multi-Head Latent Attention (MLA) compression benchmark
+  let mlaCfg = MlaConfig{hiddenSize: 8, numHeads: 4, nopeHeadDim: 4, ropeHeadDim: 2, vHeadDim: 4, kvLoraRank: 4, ropeTheta: 10000.0}
+  let mlaW = MlaWeights {
+    wQ: tensor(aVals.slice(0, 8 * 24), [8, 24]),
+    wDkv: tensor(aVals.slice(0, 8 * 4), [8, 4]),
+    wKr: tensor(aVals.slice(0, 8 * 2), [8, 2]),
+    wUk: tensor(aVals.slice(0, 4 * 16), [4, 16]),
+    wUv: tensor(aVals.slice(0, 4 * 16), [4, 16]),
+    wO: tensor(aVals.slice(0, 16 * 8), [16, 8])
+  }
+  let mlaOut = Mla.forward(&mlaCfg, &mlaW, &tensor(aVals.slice(0, 16 * 8), [16, 8]), None, true)?
+
+  lines = lines.push("bench.mla_16tok: ok kvCompression=" + Mla.kvCompressionRatio(&mlaCfg).toText() + "x seqLen=" + mlaOut.cache.seqLen.toText())
+
+  // 4. Muon 5-step Newton-Schulz orthogonalization on 8x8 matrix
+  let nsOut = Muon.newtonSchulz(&tensor(aVals.slice(0, 64), [8, 8]), 5)?
+
+  lines = lines.push("bench.muon_ns5_8x8: ok norm0=" + Tensors.values(&nsOut)[0].toText())
+
+  // 5. Log-mel spectrogram over 256-sample waveform
+  var wave: Array[Float64] = []
+
+  for i in 0..256 { wave = wave.push(F.sin(0.15 * F.fromInt(i))) }
+
+  let mel = Signal.logMelSpectrogram(&tensor(wave, [256]), 16000, 32, 16, 16)?
+
+  lines = lines.push("bench.log_mel_256: ok frames=" + mel.shape[1].toText())
+
+  // 6. NF4 double-quant + GPTQ + Hadamard MXFP4 quantization on 8x8 matrix
+  let w8 = tensor(aVals.slice(0, 64), [8, 8])
+  let nf4 = QuantCodec.quantize(&w8, QuantConfig{kind: QTypes.Nf4, groupSize: 32, doubleQuant: true})?
+  let gptq = Gptq.quantizeGptq(&w8, &tensor(aVals.slice(0, 128), [16, 8]), 4, 0.01)?
+  let had = Micro.hadamardRotate(&w8)?
+  let mx = Micro.quantize(&had, Micro.MxFp4, 16)?
+
+  lines = lines.push("bench.quant_nf4_gptq_mxfp4: ok nf4Ratio=" + QuantCodec.compressionRatio(&nf4).toText() + " gptqErr=" + gptq.quantError.toText() + " mxBlocks=" + mx.scales.length().toText())
+
+  // 7. BPE trainer + 50-doc encoding
+  let vocab = BpeTrainer.trainBpe(&["benchmark native bpe tokenization throughput", "native bpe tokenization scales"], 40)?
+  let tok = Tokenizers.create(vocab, [], Preprocess.ByteLevel)?
+  var tokCount = 0
+
+  for _ in 0..50 {
+    let enc = Tokenizers.encode(&tok, "benchmark native bpe tokenization", BatchOptions{maxLength: 0, padToMax: false, truncate: false, addSpecialTokens: false})
+
+    tokCount = tokCount + enc.ids.length()
+  }
+
+  lines = lines.push("bench.bpe_50x: ok tokens=" + tokCount.toText())
+
+  // 8. 2-layer Llama prefill + 8-step KV-cached decode
+  let cfg = ModelConfig{family: Spec.Llama, vocabSize: 32, hiddenSize: 16, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 32, maxSeqLen: 64, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+  let weights = Transformer.initWeights(cfg, 7)?
+  let prefill = Transformer.forward(&cfg, &weights, &[1, 2, 3, 4, 5, 6, 7, 8], &[])?
+  var caches = prefill.caches
+
+  for s in 0..8 {
+    let stepOut = Transformer.forward(&cfg, &weights, &[(s + 9) % 32], &caches)?
+
+    caches = stepOut.caches
+  }
+
+  ledger = MemAcct.allocate(&ledger, MemAcct.InferenceCache, caches[0].seqLen * 16 * 8)
+  lines = lines.push("bench.llama_prefill8_decode8: ok cachedLen=" + caches[0].seqLen.toText() + " totalHeldBytes=" + MemAcct.total(&ledger).toText())
+
+  Ok(lines)
+}
+
+fn main() -> Int {
+  match runBenchmarks() {
+    case Ok(lines) => {
+      for line in lines {
+        let _w = Io.writeLine(line)
+      }
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine(err.message)
+
+      1
+    }
+  }
+}

@@ -1,0 +1,57 @@
+/** @Kit.Cpu.Config.Options — the host backend's options and the validator guarding them */
+@since("0.1.0")
+module Kit.Cpu.Config.Options
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Predicates as Predicates
+import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Cpu.Constants.Limits as Limits
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Kit.Cpu.Config.Options.Options — how a CPU backend runs; `workers` bounds parallel kernel fan-out */
+@since("0.1.0")
+export type Options = { workers: Int } derives Show, Ord, Encode, Decode
+
+/// Options for a single worker, which every host can honour.
+@since("0.1.0")
+export const SINGLE: Options = Options{workers: Limits.MIN_WORKERS}
+
+/// The rules every set of options satisfies.
+fn optionsValidator() -> Validator.Validator[Options] {
+  Rules.schema([
+      Rules.check(
+        "workers",
+        |options: Options| options.workers,
+        |workers: Int| Predicates.isWithin(workers, Limits.MIN_WORKERS, Limits.MAX_WORKERS),
+        Limits.WORKERS_OUT_OF_RANGE,
+        "The worker count lies between " + Limits.MIN_WORKERS.toText() + " and " + Limits.MAX_WORKERS.toText() + "."
+      )
+    ])
+}
+
+impl HasValidator for Options {
+  fn validator(self: &Self) -> Validator.Validator[Self] { optionsValidator() }
+}
+
+/// Every rule `options` breaks, with codes and messages.
+@since("0.1.0")
+export fn validateOptions(options: &Options) -> Validation.ValidationResult {
+  validate(options)
+}
+
+/**
+ * Enforces every rule on `options`, returning `Ok(options)` or an invalid-argument `KitError`.
+ *
+ * @param options CPU backend options to validate
+ * @returns validated options or a `KitError`
+ */
+
+@since("0.1.0")
+export fn checked(options: Options) -> Result[Options, KitError] {
+  enforce(&options)
+}

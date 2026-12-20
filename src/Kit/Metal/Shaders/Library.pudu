@@ -1,0 +1,68 @@
+/** @Kit.Metal.Shaders.Library — Metal Shading Language (MSL) kernel catalog and Apple Silicon dispatch geometry */
+@since("0.1.0")
+module Kit.Metal.Shaders.Library
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Metal.Shaders.Library.KernelKind — closed set of Metal compute kernels */
+@since("0.1.0")
+export type KernelKind =
+  | Elementwise
+  | TiledGemm
+  | RowSoftmax
+  | RmsNorm
+  | RotaryEmbed
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Metal.Shaders.Library.KernelSpec — entry point, SIMD-aligned threadgroup width, and MSL source */
+@since("0.1.0")
+export type KernelSpec = { entry: Str, threadgroupWidth: Int, source: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Metal.Shaders.Library.Grid — threadgroup dispatch dimensions */
+@since("0.1.0")
+export type Grid = { threadgroups: Int, threadsPerGroup: Int } derives Show, Ord, Encode, Decode
+
+/// Apple Silicon SIMD-group width in threads.
+@since("0.1.0")
+export const SIMD_WIDTH: Int = 32
+
+/// Const factory table mapping every `KernelKind` to its MSL kernel specification.
+const SPECS: Map[KernelKind, KernelSpec] = mapOf([
+    (Elementwise, KernelSpec{entry: "kit_ewise_f32", threadgroupWidth: 256, source: "kernel void kit_ewise_f32(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]], uint gid [[thread_position_in_grid]]) \{ out[gid] = a[gid] + b[gid]; \}"}),
+    (TiledGemm, KernelSpec{entry: "kit_gemm_tiled_f32", threadgroupWidth: 256, source: "kernel void kit_gemm_tiled_f32(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]], device float* C [[buffer(2)]], constant uint3& dims [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) \{ if (gid.x < dims.z && gid.y < dims.x) \{ float acc = 0.0f; for (uint k = 0; k < dims.y; ++k) acc += A[gid.y * dims.y + k] * B[k * dims.z + gid.x]; C[gid.y * dims.z + gid.x] = acc; \} \}"}),
+    (RowSoftmax, KernelSpec{entry: "kit_softmax_row_f32", threadgroupWidth: 256, source: "kernel void kit_softmax_row_f32(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant uint& cols [[buffer(2)]], uint row [[threadgroup_position_in_grid]]) \{ float m = -INFINITY; for (uint c = 0; c < cols; ++c) m = max(m, x[row * cols + c]); float s = 0.0f; for (uint c = 0; c < cols; ++c) \{ float e = exp(x[row * cols + c] - m); y[row * cols + c] = e; s += e; \} for (uint c = 0; c < cols; ++c) y[row * cols + c] /= s; \}"}),
+    (RmsNorm, KernelSpec{entry: "kit_rmsnorm_f32", threadgroupWidth: 256, source: "kernel void kit_rmsnorm_f32(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]], constant float& eps [[buffer(3)]], constant uint& cols [[buffer(4)]], uint row [[threadgroup_position_in_grid]]) \{ float ss = 0.0f; for (uint c = 0; c < cols; ++c) \{ float v = x[row * cols + c]; ss += v * v; \} float inv = rsqrt(ss / float(cols) + eps); for (uint c = 0; c < cols; ++c) y[row * cols + c] = x[row * cols + c] * inv * w[c]; \}"}),
+    (RotaryEmbed, KernelSpec{entry: "kit_rope_f32", threadgroupWidth: 128, source: "kernel void kit_rope_f32(device const float* x [[buffer(0)]], device const float* cosT [[buffer(1)]], device const float* sinT [[buffer(2)]], device float* y [[buffer(3)]], uint gid [[thread_position_in_grid]]) \{ uint i = gid * 2; y[i] = x[i] * cosT[gid] - x[i+1] * sinT[gid]; y[i+1] = x[i] * sinT[gid] + x[i+1] * cosT[gid]; \}"})
+  ])
+
+/// Fallback spec; unreachable while `SPECS` is complete.
+const UNKNOWN: KernelSpec = KernelSpec{entry: "unknown", threadgroupWidth: SIMD_WIDTH, source: ""}
+
+/**
+ * Looks up the MSL `KernelSpec` for `kind`.
+ *
+ * @param kind kernel family
+ * @returns kernel specification
+ */
+
+@since("0.1.0")
+export fn spec(kind: KernelKind) -> KernelSpec { Option.unwrapOr(SPECS.get(kind), UNKNOWN) }
+
+/**
+ * Computes the SIMD-aligned dispatch grid covering `elements`.
+ *
+ * @param elements total work items
+ * @param kind target kernel family
+ * @returns threadgroup dispatch geometry
+ */
+
+@since("0.1.0")
+export fn dispatchGrid(elements: Int, kind: KernelKind) -> Grid {
+  let width = spec(kind).threadgroupWidth
+  let groups = if elements <= 0 { 0 } else { (elements + width - 1) / width }
+
+  Grid{threadgroups: groups, threadsPerGroup: width}
+}

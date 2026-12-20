@@ -1,0 +1,188 @@
+/** @Kit.Nn.Modules.Module — the module contract: a named parameter store and one forward step over a threaded pass
+ *
+ * A pass carries the tape, bound parameters, current name prefix, settings, random stream, and
+ * pending buffer updates. Composition threads the pass, so a forward pass has no hidden state.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Modules.Module
+
+import Std.Result as Result
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryMapper}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.State.Store {Bound, Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Nn.Modules.Module.Settings — whether a pass is training and the dtype new buffers take
+ *
+ * @field training  whether stochastic layers draw and buffers update
+ * @field dtype     the dtype created constants and masks use
+ */
+
+@since("0.1.0")
+export type Settings = { training: Bool, dtype: DType }
+
+/** @Kit.Nn.Modules.Module.Update — one pending buffer update emitted by a layer step
+ *
+ * @field name    the scoped parameter name the update replaces
+ * @field tensor  the new buffer tensor
+ */
+
+@since("0.1.0")
+export type Update = { name: Str, tensor: Tensor }
+
+/** @Kit.Nn.Modules.Module.Pass — everything a forward step threads through one graph
+ *
+ * @field tape      the recording tape extended by each step
+ * @field bound     the parameters bound as tracked leaves on that tape
+ * @field prefix    the dotted name prefix of the running module
+ * @field settings  training or evaluation mode and the working dtype
+ * @field stream    the seeded random stream advanced by stochastic steps
+ * @field updates   buffer replacements gathered for `commit`
+ */
+
+@since("0.1.0")
+export type Pass = { tape: Tape, bound: Bound, prefix: Str, settings: Settings, stream: Stream, updates: Array[Update] }
+
+/** @Kit.Nn.Modules.Module.Call — the input of a module step: the current pass and input variable */
+@since("0.1.0")
+export type Call = { pass: Pass, input: Var }
+
+/** @Kit.Nn.Modules.Module.Step — maps a call to the next pass and output variable */
+@since("0.1.0")
+export type Step = TryMapper[Call, (Pass, Var), KitError]
+
+/** @Kit.Nn.Modules.Module.Module — a named module owning a local parameter store and a forward step
+ *
+ * @field name    local name, scoped into the pass prefix and assembled store
+ * @field params  local parameters, without the module's own prefix
+ * @field step    the forward function run against a pass scoped by `name`
+ */
+
+@since("0.1.0")
+export type Module = { name: Str, params: Store, step: Step }
+
+/// Settings of a training pass over float64 working values.
+@since("0.1.0")
+export const TRAINING: Settings = Settings{training: true, dtype: Dtypes.Float64}
+
+/// Settings of an evaluation pass over float64 working values.
+@since("0.1.0")
+export const EVALUATION: Settings = Settings{training: false, dtype: Dtypes.Float64}
+
+/// A module with an empty store whose step passes its input through unchanged.
+@since("0.1.0")
+export fn empty(name: Str) -> Module { build(name, Stores.empty(), identityStep) }
+
+/// A module with local `params` and forward `step`.
+@since("0.1.0")
+export fn build(name: Str, params: Store, step: Step) -> Module { Module{name: name, params: params, step: step} }
+
+/// The dotted prefix of a child named `name` under `prefix`; the root prefix is empty.
+@since("0.1.0")
+export fn scoped(prefix: &Str, name: Str) -> Str { *prefix + name + "." }
+
+/// A pass rooted at the empty prefix with `tape`, `bound`, `settings`, `stream`, and no updates.
+@since("0.1.0")
+export fn begin(tape: &Tape, bound: &Bound, settings: Settings, stream: Stream) -> Pass {
+  Pass{tape: *tape, bound: *bound, prefix: "", settings: settings, stream: stream, updates: []}
+}
+
+/// Returns `pass` with its active autograd `tape` replaced by `nextTape`.
+@since("0.1.0")
+export fn withTape(pass: &Pass, nextTape: Tape) -> Pass { Pass{..*pass, tape: nextTape} }
+
+/// Runs `target` over `input`, scoping `pass` by the target's name before calling its step.
+/// The returned pass restores the caller's prefix so siblings each scope from the same parent.
+@since("0.1.0")
+export fn run(target: &Module, pass: &Pass, input: &Var) -> Result[(Pass, Var), KitError] {
+  let scopedPass = Pass{..*pass, prefix: scoped(&pass.prefix, target.name)}
+  let (advanced, output) = target.step(Call{pass: scopedPass, input: *input})?
+
+  Ok((Pass{..advanced, prefix: pass.prefix}, output))
+}
+
+/// Runs `target` from a fresh pass seeded with `seed` under `settings`.
+@since("0.1.0")
+export fn forward(target: &Module, tape: &Tape, bound: &Bound, settings: Settings, seed: Int, input: &Var) -> Result[(Pass, Var), KitError] {
+  let pass = begin(tape, bound, settings, Streams.seeded(seed))
+
+  run(target, &pass, input)
+}
+
+/// Runs `target` in evaluation mode with a zero seed, consuming no random draws.
+@since("0.1.0")
+export fn evaluate(target: &Module, tape: &Tape, bound: &Bound, input: &Var) -> Result[(Pass, Var), KitError] {
+  forward(target, tape, bound, EVALUATION, 0, input)
+}
+
+/// `store` with every pending update of `pass` upserted in order and frozen.
+@since("0.1.0")
+export fn commit(pass: &Pass, store: &Store) -> Result[Store, KitError] {
+  var current = *store
+
+  for update in pass.updates {
+    let inserted = Stores.upsert(&current, update.name, update.tensor)?
+    let frozen = Stores.freeze(&inserted, update.name)?
+
+    current = frozen
+  }
+
+  Ok(current)
+}
+
+/// `target`'s local parameters assembled under the root prefix of `target.name`, preserving frozen flags.
+@since("0.1.0")
+export fn assemble(target: &Module) -> Store {
+  Result.unwrapOr(assembleStore(target), Stores.empty())
+}
+
+/// The assembled store, propagating the first collision or missing local entry.
+fn assembleStore(target: &Module) -> Result[Store, KitError] {
+  var assembled = Stores.empty()
+  let root = scoped(&"", target.name)
+
+  for name in target.params.order {
+    let tensor = Stores.get(&target.params, name)?
+    let inserted = Stores.insert(&assembled, root + name, tensor)?
+
+    assembled = if Stores.isFrozen(&target.params, name) { Stores.freeze(&inserted, root + name)? } else { inserted }
+  }
+
+  Ok(assembled)
+}
+
+/// How many scalar parameters `target` owns locally.
+@since("0.1.0")
+export fn parameters(target: &Module) -> Int { Stores.count(&target.params) }
+
+/// `store` with every assembled name of `target` frozen; an unknown name is refused.
+@since("0.1.0")
+export fn freeze(target: &Module, store: &Store) -> Result[Store, KitError] {
+  var current = *store
+  let root = scoped(&"", target.name)
+
+  for name in target.params.order { current = Stores.freeze(&current, root + name)? }
+
+  Ok(current)
+}
+
+/// `store` with every assembled name of `target` made trainable; an unknown name is refused.
+@since("0.1.0")
+export fn unfreeze(target: &Module, store: &Store) -> Result[Store, KitError] {
+  var current = *store
+  let root = scoped(&"", target.name)
+
+  for name in target.params.order { current = Stores.unfreeze(&current, root + name)? }
+
+  Ok(current)
+}
+
+/// The identity step: returns the pass and input untouched.
+fn identityStep(call: Call) -> Result[(Pass, Var), KitError] { Ok((call.pass, call.input)) }

@@ -17,3 +17,4 @@ spec.md
 artifacts/
 datasets/
 .research/
+native/metal/libkit_metal.dylib

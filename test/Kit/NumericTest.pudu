@@ -1,0 +1,289 @@
+/** @Test.Kit.NumericTest — fact-record tests for decompositions, statistics, signal/FFT, and CSR sparse matrices */
+module NumericTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Ops.Stats as Stats
+import Kit.Tensor.Sparse.Csr as Csr
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type DecompFacts = { traceVal: Float64, l1Val: Float64, l2Val: Float64, infVal: Float64, detVal: Float64, outerVals: Array[Float64], cholErr: Float64, solveErr: Float64, qrErr: Float64, invErr: Float64, eighErr: Float64, svdErr: Float64, nonSpdRefused: Bool }
+type StatsFacts = { meanVal: Float64, varVal: Float64, stdVal: Float64, medianVal: Float64, q75Val: Float64, covVal: Float64, corrVal: Float64, argmaxVal: Array[Float64], argminVal: Array[Float64] }
+type SignalFacts = { hannEnds: Float64, hammingMid: Float64, fftErr: Float64, dftErr: Float64, powerPeak: Float64, melShape: Array[Int], melFinite: Bool }
+type SparseFacts = { nnzCount: Int, densityVal: Float64, spmvVal: Array[Float64], spmmVal: Array[Float64], roundTripExact: Bool }
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  if a.length() != b.length() { return 1e9 }
+
+  var worst = 0.0
+
+  for i in 0..a.length() {
+    let d = F.abs(a[i] - b[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn choleskyReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+  let l = Decomp.cholesky(spd)?
+  let lv = Tensors.values(&l)
+  let lt = tensor([lv[0], lv[2], lv[1], lv[3]], [2, 2])
+  let prod = Linalg.matmul(&l, &lt)?
+
+  Ok(maxDiff(&Tensors.values(&prod), &Tensors.values(spd)))
+}
+
+fn solveReconErr(spd: &Tensor, rhs: &Tensor) -> Result[Float64, KitError] {
+  let x = Decomp.solve(spd, rhs)?
+  let ax = Linalg.matmul(spd, &x)?
+
+  Ok(maxDiff(&Tensors.values(&ax), &Tensors.values(rhs)))
+}
+
+fn qrReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+  let factor = Decomp.qr(spd)?
+  let prod = Linalg.matmul(&factor.q, &factor.r)?
+
+  Ok(maxDiff(&Tensors.values(&prod), &Tensors.values(spd)))
+}
+
+fn eighReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+  let eig = Eigen.eigh(spd)?
+  let ev = Tensors.values(&eig.values)
+  let diag = tensor([ev[0], 0.0, 0.0, ev[1]], [2, 2])
+  let vv = Tensors.values(&eig.vectors)
+  let vt = tensor([vv[0], vv[2], vv[1], vv[3]], [2, 2])
+  let vd = Linalg.matmul(&eig.vectors, &diag)?
+  let rec = Linalg.matmul(&vd, &vt)?
+
+  Ok(maxDiff(&Tensors.values(&rec), &Tensors.values(spd)))
+}
+
+fn svdReconErr() -> Result[Float64, KitError] {
+  let rect = tensor([3.0, 1.0, 1.0, 3.0, 2.0, -1.0], [3, 2])
+  let fac = Eigen.svd(&rect)?
+  let sv = Tensors.values(&fac.s)
+  let diag = tensor([sv[0], 0.0, 0.0, sv[1]], [2, 2])
+  let us = Linalg.matmul(&fac.u, &diag)?
+  let rec = Linalg.matmul(&us, &fac.vt)?
+
+  Ok(maxDiff(&Tensors.values(&rec), &Tensors.values(&rect)))
+}
+
+fn invReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+  let inverse = Decomp.inv(spd)?
+  let prod = Linalg.matmul(spd, &inverse)?
+
+  Ok(maxDiff(&Tensors.values(&prod), &[1.0, 0.0, 0.0, 1.0]))
+}
+
+fn decompFacts() -> DecompFacts {
+  let spd = tensor([4.0, 2.0, 2.0, 3.0], [2, 2])
+  let nonSpd = tensor([1.0, 2.0, 2.0, 1.0], [2, 2])
+  let rhs = tensor([8.0, 7.0], [2])
+  let v1 = tensor([1.0, 2.0], [2])
+  let v2 = tensor([3.0, 4.0], [2])
+
+  DecompFacts {
+    traceVal: Result.unwrapOr(Decomp.trace(&spd), -1.0),
+    l1Val: Result.unwrapOr(Decomp.norm(&tensor([-3.0, 4.0], [2]), Decomp.L1), -1.0),
+    l2Val: Result.unwrapOr(Decomp.norm(&tensor([-3.0, 4.0], [2]), Decomp.L2), -1.0),
+    infVal: Result.unwrapOr(Decomp.norm(&tensor([-3.0, 4.0], [2]), Decomp.Inf), -1.0),
+    detVal: Result.unwrapOr(Decomp.det(&spd), -1.0),
+    outerVals: match Decomp.outer(&v1, &v2) {
+      case Ok(t) => Tensors.values(&t)
+      case Err(_) => []
+    },
+    cholErr: Result.unwrapOr(choleskyReconErr(&spd), 1e9),
+    solveErr: Result.unwrapOr(solveReconErr(&spd, &rhs), 1e9),
+    qrErr: Result.unwrapOr(qrReconErr(&spd), 1e9),
+    invErr: Result.unwrapOr(invReconErr(&spd), 1e9),
+    eighErr: Result.unwrapOr(eighReconErr(&spd), 1e9),
+    svdErr: Result.unwrapOr(svdReconErr(), 1e9),
+    nonSpdRefused: Result.isErr(&Decomp.cholesky(&nonSpd))
+  }
+}
+
+fn decompSchema() -> Validator.Validator[DecompFacts] {
+  Rules.schema([
+      Rules.check("trace", |f: DecompFacts| f.traceVal, |v: Float64| F.abs(v - 7.0) < 1e-12, "Trace", "Trace sums the diagonal."),
+      Rules.check("l1", |f: DecompFacts| f.l1Val, |v: Float64| F.abs(v - 7.0) < 1e-12, "L1", "L1 norm sums absolute values."),
+      Rules.check("l2", |f: DecompFacts| f.l2Val, |v: Float64| F.abs(v - 5.0) < 1e-12, "L2", "L2 norm is Euclidean length."),
+      Rules.check("inf", |f: DecompFacts| f.infVal, |v: Float64| F.abs(v - 4.0) < 1e-12, "Inf", "Inf norm is max magnitude."),
+      Rules.check("det", |f: DecompFacts| f.detVal, |v: Float64| F.abs(v - 8.0) < 1e-12, "Det", "Determinant of [[4,2],[2,3]] is 8."),
+      Rules.check("outer", |f: DecompFacts| f.outerVals, |v: Array[Float64]| v == [3.0, 4.0, 6.0, 8.0], "Outer", "Outer product multiplies pairs."),
+      Rules.check("chol", |f: DecompFacts| f.cholErr, |v: Float64| v < 1e-12, "Chol", "L * L^T reconstructs A."),
+      Rules.check("solve", |f: DecompFacts| f.solveErr, |v: Float64| v < 1e-12, "Solve", "A * x reconstructs b."),
+      Rules.check("qr", |f: DecompFacts| f.qrErr, |v: Float64| v < 1e-12, "Qr", "Q * R reconstructs A."),
+      Rules.check("inv", |f: DecompFacts| f.invErr, |v: Float64| v < 1e-12, "Inv", "A * A^-1 equals identity."),
+      Rules.check("eigh", |f: DecompFacts| f.eighErr, |v: Float64| v < 1e-11, "Eigh", "V * diag(w) * V^T reconstructs symmetric A."),
+      Rules.check("svd", |f: DecompFacts| f.svdErr, |v: Float64| v < 1e-11, "Svd", "U * diag(s) * V^T reconstructs rectangular A."),
+      Rules.check("nonSpd", |f: DecompFacts| f.nonSpdRefused, Rules.isTrue, "NonSpd", "Non-SPD matrix is refused by Cholesky.")
+    ])
+}
+
+fn statsFacts() -> StatsFacts {
+  let xs = tensor([2.0, 4.0, 6.0, 8.0], [4])
+  let ys = tensor([4.0, 8.0, 12.0, 16.0], [4])
+  let mat = tensor([1.0, 5.0, 3.0, 9.0, 2.0, 4.0], [2, 3])
+
+  StatsFacts {
+    meanVal: Result.unwrapOr(Stats.mean(&xs), -1.0),
+    varVal: Result.unwrapOr(Stats.variance(&xs, false), -1.0),
+    stdVal: Result.unwrapOr(Stats.std(&xs, false), -1.0),
+    medianVal: Result.unwrapOr(Stats.median(&xs), -1.0),
+    q75Val: Result.unwrapOr(Stats.quantile(&xs, 0.75), -1.0),
+    covVal: Result.unwrapOr(Stats.covariance(&xs, &ys, false), -1.0),
+    corrVal: Result.unwrapOr(Stats.correlation(&xs, &ys), -1.0),
+    argmaxVal: match Stats.argmax(&mat, 1) {
+      case Ok(t) => Tensors.values(&t)
+      case Err(_) => []
+    },
+    argminVal: match Stats.argmin(&mat, 1) {
+      case Ok(t) => Tensors.values(&t)
+      case Err(_) => []
+    }
+  }
+}
+
+fn statsSchema() -> Validator.Validator[StatsFacts] {
+  Rules.schema([
+      Rules.check("mean", |f: StatsFacts| f.meanVal, |v: Float64| F.abs(v - 5.0) < 1e-12, "Mean", "Mean of [2,4,6,8] is 5."),
+      Rules.check("var", |f: StatsFacts| f.varVal, |v: Float64| F.abs(v - 5.0) < 1e-12, "Var", "Population variance is 5."),
+      Rules.check("std", |f: StatsFacts| f.stdVal, |v: Float64| F.abs(v - 2.23606797749979) < 1e-12, "Std", "Std is sqrt(5)."),
+      Rules.check("median", |f: StatsFacts| f.medianVal, |v: Float64| F.abs(v - 5.0) < 1e-12, "Median", "Median is 5."),
+      Rules.check("q75", |f: StatsFacts| f.q75Val, |v: Float64| F.abs(v - 6.5) < 1e-12, "Q75", "75th percentile interpolates to 6.5."),
+      Rules.check("cov", |f: StatsFacts| f.covVal, |v: Float64| F.abs(v - 10.0) < 1e-12, "Cov", "Covariance with 2*x is 10."),
+      Rules.check("corr", |f: StatsFacts| f.corrVal, |v: Float64| F.abs(v - 1.0) < 1e-12, "Corr", "Perfect linear correlation is 1."),
+      Rules.check("argmax", |f: StatsFacts| f.argmaxVal, |v: Array[Float64]| v == [1.0, 0.0], "Argmax", "Row argmax picks columns 1 and 0."),
+      Rules.check("argmin", |f: StatsFacts| f.argminVal, |v: Array[Float64]| v == [0.0, 1.0], "Argmin", "Row argmin picks columns 0 and 1.")
+    ])
+}
+
+fn fftRoundTripErr(sig: &Tensor) -> Result[Float64, KitError] {
+  let spec = Signal.rfft(sig)?
+  let rec = Signal.ifft(&spec.real, &spec.imag)?
+
+  Ok(maxDiff(&Tensors.values(&rec.real), &Tensors.values(sig)))
+}
+
+fn signalFacts() -> SignalFacts {
+  let sig8 = tensor([1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0], [8])
+  let sig5 = tensor([1.0, 2.0, 3.0, 2.0, 1.0], [5])
+  let fftErr = Result.unwrapOr(fftRoundTripErr(&sig8), 1e9)
+  let dftErr = Result.unwrapOr(fftRoundTripErr(&sig5), 1e9)
+  let hannVals = match Signal.window(Signal.Hann, 5) {
+    case Ok(w) => Tensors.values(&w)
+    case Err(_) => [1.0]
+  }
+  let hamVals = match Signal.window(Signal.Hamming, 5) {
+    case Ok(w) => Tensors.values(&w)
+    case Err(_) => [0.0, 0.0, 0.0]
+  }
+  let powerVals = match Signal.powerSpectrum(&sig8) {
+    case Ok(p) => Tensors.values(&p)
+    case Err(_) => [0.0, 0.0, 0.0]
+  }
+  var wave: Array[Float64] = []
+
+  for i in 0..64 { wave = wave.push(F.sin(0.25 * F.fromInt(i))) }
+
+  let waveT = tensor(wave, [64])
+  let (melShape, melFinite) = match Signal.logMelSpectrogram(&waveT, 16000, 16, 8, 8) {
+    case Ok(mel) => {
+      let vals = Tensors.values(&mel)
+      let finite = vals.filter(|v: Float64| !F.isFinite(v)).isEmpty()
+
+      (mel.shape, finite)
+    }
+    case Err(_) => ([], false)
+  }
+
+  SignalFacts {
+    hannEnds: hannVals[0] + hannVals[hannVals.length() - 1],
+    hammingMid: hamVals[2],
+    fftErr: fftErr,
+    dftErr: dftErr,
+    powerPeak: powerVals[2],
+    melShape: melShape,
+    melFinite: melFinite
+  }
+}
+
+fn signalSchema() -> Validator.Validator[SignalFacts] {
+  Rules.schema([
+      Rules.check("hann", |f: SignalFacts| f.hannEnds, |v: Float64| F.abs(v) < 1e-12, "Hann", "Hann window tapers to zero at endpoints."),
+      Rules.check("hamming", |f: SignalFacts| f.hammingMid, |v: Float64| F.abs(v - 1.0) < 1e-12, "Hamming", "Hamming window peaks at 1 in the center."),
+      Rules.check("fft", |f: SignalFacts| f.fftErr, |v: Float64| v < 1e-12, "Fft", "Radix-2 FFT/IFFT round-trips accurately."),
+      Rules.check("dft", |f: SignalFacts| f.dftErr, |v: Float64| v < 1e-12, "Dft", "Non-power-of-two DFT/IFFT round-trips accurately."),
+      Rules.check("power", |f: SignalFacts| f.powerPeak, |v: Float64| F.abs(v - 16.0) < 1e-12, "Power", "Cosine bin 2 has power 16."),
+      Rules.check("melShape", |f: SignalFacts| f.melShape, |v: Array[Int]| v == [8, 7], "MelShape", "Log-mel spectrogram shape is [nMels, frames]."),
+      Rules.check("melFinite", |f: SignalFacts| f.melFinite, Rules.isTrue, "MelFinite", "All log-mel entries are finite.")
+    ])
+}
+
+fn runSparseFacts() -> Result[SparseFacts, KitError] {
+  let dense = tensor([1.0, 0.0, 2.0, 0.0, 0.0, 3.0], [2, 3])
+  let vec = tensor([4.0, 5.0, 6.0], [3])
+  let rhs = tensor([1.0, 0.0, 0.0, 1.0, 2.0, 3.0], [3, 2])
+  let csr = Csr.fromDense(&dense, 0.0)?
+  let rec = Csr.toDense(&csr)?
+  let spmvY = Csr.spmv(&csr, &vec)?
+  let spmmY = Csr.spmm(&csr, &rhs)?
+
+  Ok(SparseFacts {
+      nnzCount: Csr.nnz(&csr),
+      densityVal: Csr.density(&csr),
+      spmvVal: Tensors.values(&spmvY),
+      spmmVal: Tensors.values(&spmmY),
+      roundTripExact: Tensors.values(&rec) == Tensors.values(&dense)
+    })
+}
+
+fn sparseFacts() -> SparseFacts {
+  Result.unwrapOr(runSparseFacts(), SparseFacts{nnzCount: -1, densityVal: -1.0, spmvVal: [], spmmVal: [], roundTripExact: false})
+}
+
+fn sparseSchema() -> Validator.Validator[SparseFacts] {
+  Rules.schema([
+      Rules.check("nnz", |f: SparseFacts| f.nnzCount, |v: Int| v == 3, "Nnz", "Three non-zero entries stored."),
+      Rules.check("density", |f: SparseFacts| f.densityVal, |v: Float64| F.abs(v - 0.5) < 1e-12, "Density", "Half of entries are non-zero."),
+      Rules.check("spmv", |f: SparseFacts| f.spmvVal, |v: Array[Float64]| v == [16.0, 18.0], "Spmv", "CSR spmv matches dense dot."),
+      Rules.check("spmm", |f: SparseFacts| f.spmmVal, |v: Array[Float64]| v == [5.0, 6.0, 6.0, 9.0], "Spmm", "CSR spmm matches dense product."),
+      Rules.check("roundTrip", |f: SparseFacts| f.roundTripExact, Rules.isTrue, "RoundTrip", "toDense(fromDense(A)) equals A.")
+    ])
+}
+
+fn main() -> Int {
+  let checks = Test.suite("Numeric", &[
+      Test.that("linear algebra decompositions and solvers hold", Rules.holds(&decompSchema(), decompFacts())),
+      Test.that("statistical summaries and arg-extrema hold", Rules.holds(&statsSchema(), statsFacts())),
+      Test.that("FFT, windows, and log-mel spectrograms hold", Rules.holds(&signalSchema(), signalFacts())),
+      Test.that("CSR sparse conversions and products hold", Rules.holds(&sparseSchema(), sparseFacts()))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

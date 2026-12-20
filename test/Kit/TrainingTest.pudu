@@ -1,0 +1,105 @@
+/** @Test.Kit.TrainingTest — fact-record tests for Trainer, GradScaler, early stopping, and evaluation metrics */
+module TrainingTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Loader.Dataset as Datasets
+import Kit.Data.Loader.Dataset {Sample}
+import Kit.Data.Schemas.Loader {LoaderConfig}
+import Kit.Nn.Layers.Linear as Linear
+import Kit.Nn.Losses.Regression as Regression
+import Kit.Nn.Modules.Module as Modules
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Optim.Schedule.Rates as Rates
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Callbacks.Hooks as Hooks
+import Kit.Training.Config.Options {TrainerConfig}
+import Kit.Training.Engine.Trainer {LossInput}
+import Kit.Training.Engine.Trainer as Trainer
+import Kit.Training.Metrics.Eval as Eval
+import Kit.Training.Precision.Scaler as Scalers
+import PuduLangValidator.Validator as Validator
+
+type TrainFacts = { lossDecreased: Bool, finalStep: Int, historyLen: Int, scalerBackoff: Float64, earlyStopped: Bool, pplOk: Bool, f1Val: Float64, mseVal: Float64 }
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn runTrainScenario() -> Result[TrainFacts, KitError] {
+  let stream = Streams.seeded(11)
+  let (_, layer) = Linear.create(&stream, "fc", 2, 1, true, Dtypes.Float64)?
+  let params = Modules.assemble(&layer)
+  let samples = [
+    Sample{features: tensor([1.0, 0.0], [2]), label: tensor([2.0], [1])},
+    Sample{features: tensor([0.0, 1.0], [2]), label: tensor([3.0], [1])},
+    Sample{features: tensor([1.0, 1.0], [2]), label: tensor([5.0], [1])},
+    Sample{features: tensor([2.0, 1.0], [2]), label: tensor([7.0], [1])}
+  ]
+  let ds = Datasets.fromSamples(samples)
+  let trainBatches = Datasets.batches(&ds, LoaderConfig{batchSize: 2, shuffle: false, dropLast: false, seed: 1})?
+  let optCfg = Optimizers.create(Optimizers.AdamW, Parameters.Hyper{..Parameters.DEFAULT, learningRate: 0.1}, &[])?
+  let lrPlan = Rates.warmupCosine(0.1, 2, 20, 0.01)
+  let clip = Clipping.globalNorm(5.0)
+  let cfg = TrainerConfig{epochs: 8, gradAccumSteps: 2, seed: 7, mixedPrecision: true, earlyStopPatience: 0, earlyStopMinDelta: 0.0}
+  let res = Trainer.fit(&layer, &params, &trainBatches, &trainBatches, |inp: LossInput| Regression.mse(&inp.tape, &inp.prediction, &inp.target), &optCfg, &lrPlan, &clip, cfg)?
+  let firstLoss = res.history[0].trainLoss
+  let lastLoss = res.history[res.history.length() - 1].trainLoss
+  let s0 = Scalers.create(true)
+  let s1 = Scalers.update(&s0, true)
+  let e0 = Hooks.initialEarlyStop()
+  let e1 = Hooks.checkEarlyStop(&e0, 1.0, 2, 0.01)
+  let e2 = Hooks.checkEarlyStop(&e1, 1.0, 2, 0.01)
+  let e3 = Hooks.checkEarlyStop(&e2, 1.0, 2, 0.01)
+  let rep = Eval.classificationReport(&[1, 1, 0, 0], &[1, 0, 0, 1])?
+  let mse = Eval.mseMetric(&[1.0, 2.0], &[1.0, 4.0])?
+  let ppl = Eval.perplexity(0.0)
+
+  Ok(TrainFacts {
+      lossDecreased: lastLoss < firstLoss,
+      finalStep: res.finalStep,
+      historyLen: res.history.length(),
+      scalerBackoff: s1.scale,
+      earlyStopped: e3.stopped,
+      pplOk: F.abs(ppl - 1.0) < 1e-12,
+      f1Val: rep.f1,
+      mseVal: mse
+    })
+}
+
+fn trainSchema() -> Validator.Validator[TrainFacts] {
+  Rules.schema([
+      Rules.check("loss", |f: TrainFacts| f.lossDecreased, Rules.isTrue, "Loss", "Training loop decreases loss over 8 epochs."),
+      Rules.check("steps", |f: TrainFacts| f.finalStep, |v: Int| v == 8, "Steps", "2 batches with gradAccumSteps=2 yields 1 optimizer step per epoch."),
+      Rules.check("history", |f: TrainFacts| f.historyLen, |v: Int| v == 8, "History", "History logs all 8 epochs."),
+      Rules.check("scaler", |f: TrainFacts| f.scalerBackoff, |v: Float64| F.abs(v - 32768.0) < 1e-9, "Scaler", "GradScaler backs off by 0.5 on overflow."),
+      Rules.check("early", |f: TrainFacts| f.earlyStopped, Rules.isTrue, "Early", "Early stopping triggers after 2 stagnant epochs."),
+      Rules.check("ppl", |f: TrainFacts| f.pplOk, Rules.isTrue, "Ppl", "Perplexity of 0 nats is 1.0."),
+      Rules.check("f1", |f: TrainFacts| f.f1Val, |v: Float64| F.abs(v - 0.5) < 1e-12, "F1", "Balanced 1/2 precision and recall gives F1 = 0.5."),
+      Rules.check("mse", |f: TrainFacts| f.mseVal, |v: Float64| F.abs(v - 2.0) < 1e-12, "Mse", "MSE of [1,2] vs [1,4] is 2.0.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runTrainScenario(), TrainFacts{lossDecreased: false, finalStep: 0, historyLen: 0, scalerBackoff: 0.0, earlyStopped: false, pplOk: false, f1Val: 0.0, mseVal: 0.0})
+  let checks = Test.suite("Training", &[
+      Test.that("Trainer loop, GradScaler, early stopping, and eval metrics hold", Rules.holds(&trainSchema(), facts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

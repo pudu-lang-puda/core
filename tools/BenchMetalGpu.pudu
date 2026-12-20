@@ -1,0 +1,191 @@
+/** @Tools.BenchMetalGpu — live Apple Silicon Metal GPU qualification & benchmark (MPS GEMM, MSL binary/unary/softmax/RMSNorm parity & throughput vs CPU) */
+module BenchMetalGpu
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Time as Time
+import Kit.Compute.Contracts.Backend {Backend}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Cpu.Backend.Cpu as CpuBackend
+import Kit.Metal.Backend.Bridge as MetalBridge
+import Kit.Metal.Backend.Metal as Metal
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+fn maxDiff(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var worst = 0.0
+
+  for i in 0..av.length() {
+    let d = F.abs(av[i] - bv[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn benchRect(
+  label: Str,
+  gpu: &Metal.Metal,
+  amx: &Metal.Metal,
+  cpu: &CpuBackend.Cpu,
+  m: Int,
+  k: Int,
+  n: Int,
+  iters: Int
+) -> Result[Str, KitError] {
+  var aVals: Array[Float64] = []
+  var bVals: Array[Float64] = []
+
+  for i in 0..m * k { aVals = aVals.push(F.sin(0.01 * F.fromInt(i))) }
+  for i in 0..k * n { bVals = bVals.push(F.cos(0.013 * F.fromInt(i))) }
+
+  let a = Tensors.fromValues(&aVals, &[m, k], Dtypes.Float32)?
+  let b = Tensors.fromValues(&bVals, &[k, n], Dtypes.Float32)?
+  let cpuOut = cpu.matmul(&a, &b)?
+  let amxOut = amx.matmul(&a, &b)?
+  let gpuOut = gpu.matmul(&a, &b)?
+  let amxDiff = maxDiff(&cpuOut, &amxOut)
+  let gpuDiff = maxDiff(&cpuOut, &gpuOut)
+
+  for _ in 0..2 {
+    let _w1 = amx.matmul(&a, &b)?
+    let _w2 = gpu.matmul(&a, &b)?
+  }
+
+  let tAmx = Time.monotonicNanos()
+
+  for _ in 0..iters { let _r = amx.matmul(&a, &b)? }
+
+  let amxUs = F.fromInt(Time.monotonicNanos() - tAmx) / (F.fromInt(iters) * 1000.0)
+  let tGpu = Time.monotonicNanos()
+
+  for _ in 0..iters { let _r = gpu.matmul(&a, &b)? }
+
+  let gpuUs = F.fromInt(Time.monotonicNanos() - tGpu) / (F.fromInt(iters) * 1000.0)
+  let tCpu = Time.monotonicNanos()
+
+  for _ in 0..iters { let _r = cpu.matmul(&a, &b)? }
+
+  let cpuUs = F.fromInt(Time.monotonicNanos() - tCpu) / (F.fromInt(iters) * 1000.0)
+  let flops = 2.0 * F.fromInt(m) * F.fromInt(k) * F.fromInt(n)
+  let amxGflops = if amxUs > 0.0 { flops / (amxUs * 1000.0) } else { 0.0 }
+  let gpuGflops = if gpuUs > 0.0 { flops / (gpuUs * 1000.0) } else { 0.0 }
+  let bestUs = if amxUs < gpuUs { amxUs } else { gpuUs }
+  let speedup = if bestUs > 0.0 { cpuUs / bestUs } else { 0.0 }
+
+  Ok(label + ": amxUs=" + amxUs.toText() + " (" + amxGflops.toText() + " GF/s, diff=" + amxDiff.toText() + ") | gpuUs=" + gpuUs.toText() + " (" + gpuGflops.toText() + " GF/s, diff=" + gpuDiff.toText() + ") | cpuUs=" + cpuUs.toText() + " | bestSpeedup=" + speedup.toText() + "x")
+}
+
+fn runBench() -> Result[Array[Str], KitError] {
+  let gpu = Metal.defaultDevice()
+  let amx = Metal.withMode(Metal.AccelerateAmx)
+  let cpu = CpuBackend.host()
+  let hw = Metal.hardwareInfo()
+  let modeStr = if Metal.executionMode(&gpu) == Metal.NativeGpu { "NativeGpu" } else if Metal.executionMode(&gpu) == Metal.AccelerateAmx { "AccelerateAmx" } else { "ReferenceSimulation" }
+  var lines = [
+    "=== Apple Silicon Metal GPU + Accelerate AMX Qualification ===",
+    "mode=" + modeStr + " available=" + hw.available.toText() + " unifiedMemory=" + hw.unifiedMemory.toText() + " workingSetMB=" + (hw.workingSetBytes / (1024 * 1024)).toText() + " maxThreadsPerGroup=" + hw.maxThreadsPerGroup.toText()
+  ]
+
+  lines = lines.push(benchRect("matmul_64x64", &gpu, &amx, &cpu, 64, 64, 64, 20)?)
+  lines = lines.push(benchRect("matmul_128x128", &gpu, &amx, &cpu, 128, 128, 128, 10)?)
+  lines = lines.push(benchRect("matmul_256x256", &gpu, &amx, &cpu, 256, 256, 256, 5)?)
+  lines = lines.push(benchRect("matmul_512x512", &gpu, &amx, &cpu, 512, 512, 512, 3)?)
+  lines = lines.push(benchRect("smollm2_ffn_4x576x1536", &gpu, &amx, &cpu, 4, 576, 1536, 5)?)
+  lines = lines.push(benchRect("smollm2_head_4x576x49152", &gpu, &amx, &cpu, 4, 576, 49152, 2)?)
+
+  // Persistent GPU-resident weight benchmarks (zero weight re-upload, FP16 MPS + GPU argmax)
+  if MetalBridge.isGpuAvailable() {
+    var a512: Array[Float64] = []
+    var b512: Array[Float64] = []
+
+    for i in 0..512 * 512 {
+      a512 = a512.push(F.sin(0.01 * F.fromInt(i)))
+      b512 = b512.push(F.cos(0.013 * F.fromInt(i)))
+    }
+
+    let ta512 = Tensors.fromValues(&a512, &[512, 512], Dtypes.Float32)?
+    let tb512 = Tensors.fromValues(&b512, &[512, 512], Dtypes.Float32)?
+    let h512 = MetalBridge.uploadResident(&Tensors.lanes(&tb512), 512, 512, true)?
+
+    for _ in 0..3 { let _w = MetalBridge.matmulResidentArgmaxGpu(&Tensors.lanes(&ta512), h512, 512, 512, 512)? }
+
+    let tRes512 = Time.monotonicNanos()
+    var lastArg512 = 0
+
+    for _ in 0..10 { lastArg512 = MetalBridge.matmulResidentArgmaxGpu(&Tensors.lanes(&ta512), h512, 512, 512, 512)? }
+
+    let res512Us = F.fromInt(Time.monotonicNanos() - tRes512) / 10000.0
+
+    MetalBridge.releaseResident(h512)
+    lines = lines.push("resident_fp16_gpu_512x512: gpuUs=" + res512Us.toText() + " (" + (res512Us / 1000.0).toText() + " ms, " + (268435456.0 / (res512Us * 1000.0)).toText() + " GF/s) topIdx=" + lastArg512.toText())
+
+    var aLm: Array[Float64] = []
+    var bLm: Array[Float64] = []
+
+    for i in 0..4 * 576 { aLm = aLm.push(F.sin(0.01 * F.fromInt(i))) }
+    for i in 0..576 * 49152 { bLm = bLm.push(F.cos(0.0007 * F.fromInt(i))) }
+
+    let taLm = Tensors.fromValues(&aLm, &[4, 576], Dtypes.Float32)?
+    let tbLm = Tensors.fromValues(&bLm, &[576, 49152], Dtypes.Float32)?
+    let hLm = MetalBridge.uploadResident(&Tensors.lanes(&tbLm), 576, 49152, true)?
+
+    for _ in 0..3 { let _w = MetalBridge.matmulResidentArgmaxGpu(&Tensors.lanes(&taLm), hLm, 4, 576, 49152)? }
+
+    let tResLm = Time.monotonicNanos()
+    var topTok = 0
+
+    for _ in 0..10 { topTok = MetalBridge.matmulResidentArgmaxGpu(&Tensors.lanes(&taLm), hLm, 4, 576, 49152)? }
+
+    let resLmUs = F.fromInt(Time.monotonicNanos() - tResLm) / 10000.0
+
+    MetalBridge.releaseResident(hLm)
+    lines = lines.push("resident_fp16_gpu_smollm2_head_4x576x49152: gpuUs=" + resLmUs.toText() + " (" + (resLmUs / 1000.0).toText() + " ms, " + (226492416.0 / (resLmUs * 1000.0)).toText() + " GF/s) topTok=" + topTok.toText())
+  }
+
+  // Parity checks for MSL binary, unary, softmax, and fused RMSNorm
+  var xVals: Array[Float64] = []
+  var yVals: Array[Float64] = []
+  var wVals: Array[Float64] = []
+
+  for i in 0..1024 {
+    xVals = xVals.push(F.sin(0.05 * F.fromInt(i)))
+    yVals = yVals.push(F.cos(0.03 * F.fromInt(i)))
+  }
+  for i in 0..64 { wVals = wVals.push(0.8 + 0.01 * F.fromInt(i)) }
+
+  let x = Tensors.fromValues(&xVals, &[16, 64], Dtypes.Float32)?
+  let y = Tensors.fromValues(&yVals, &[16, 64], Dtypes.Float32)?
+  let w = Tensors.fromValues(&wVals, &[64], Dtypes.Float32)?
+  let addDiff = maxDiff(&cpu.binary(Elementwise.Add, &x, &y)?, &gpu.binary(Elementwise.Add, &x, &y)?)
+  let siluDiff = maxDiff(&cpu.unary(Elementwise.Silu, &x)?, &gpu.unary(Elementwise.Silu, &x)?)
+  let smDiff = maxDiff(&cpu.softmax(&x, 1)?, &gpu.softmax(&x, 1)?)
+  let rmsGpu = Metal.rmsNorm(&gpu, &x, &w, 1e-5)?
+  let rmsCpu = Metal.rmsNorm(&Metal.Metal{..gpu, mode: Metal.ReferenceSimulation}, &x, &w, 1e-5)?
+  let rmsDiff = maxDiff(&rmsCpu, &rmsGpu)
+  let ok = addDiff < 1e-5 && siluDiff < 1e-5 && smDiff < 1e-5 && rmsDiff < 1e-5
+  let tag = if ok { "[PASS]" } else { "[FAIL]" }
+
+  lines = lines.push(tag + " msl_kernels_parity: add=" + addDiff.toText() + " silu=" + siluDiff.toText() + " softmax=" + smDiff.toText() + " rmsNorm=" + rmsDiff.toText())
+  Ok(lines)
+}
+
+fn main() -> Int {
+  match runBench() {
+    case Ok(lines) => {
+      for line in lines { let _w = Io.writeLine(line) }
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      1
+    }
+  }
+}

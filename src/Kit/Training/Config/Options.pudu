@@ -1,0 +1,22 @@
+/** @Kit.Training.Config.Options — trainer loop configuration */
+@since("0.1.0")
+module Kit.Training.Config.Options
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Training.Config.Options.TrainerConfig — epochs, gradient accumulation, scaling, and early stopping controls */
+@since("0.1.0")
+export type TrainerConfig = {
+  epochs: Int,
+  gradAccumSteps: Int,
+  seed: Int,
+  mixedPrecision: Bool,
+  earlyStopPatience: Int,
+  earlyStopMinDelta: Float64
+} derives Show, Ord, Encode, Decode
+
+/// Standard single-step deterministic trainer defaults.
+@since("0.1.0")
+export const DEFAULT: TrainerConfig = TrainerConfig{epochs: 1, gradAccumSteps: 1, seed: 42, mixedPrecision: false, earlyStopPatience: 0, earlyStopMinDelta: 0.0}

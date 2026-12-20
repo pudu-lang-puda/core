@@ -1,0 +1,118 @@
+/** @Kit.Metrics.Accounting.Memory — memory accounting by category: what is held, the peak, and how many allocations */
+@since("0.1.0")
+module Kit.Metrics.Accounting.Memory
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Metrics.Accounting.Memory.Category — the closed set of things memory is spent on */
+@since("0.1.0")
+export type Category =
+  | Weights
+  | Activations
+  | Gradients
+  | OptimizerState
+  | Temporaries
+  | InferenceCache
+derives Show, Ord, Encode, Decode
+
+/// Every category, in report order.
+@since("0.1.0")
+export const CATEGORIES: Array[Category] = [Weights, Activations, Gradients, OptimizerState, Temporaries, InferenceCache]
+
+/// Report name of every category.
+const NAMES: Map[Category, Str] = mapOf([
+    (Weights, "weights"),
+    (Activations, "activations"),
+    (Gradients, "gradients"),
+    (OptimizerState, "optimizer-state"),
+    (Temporaries, "temporaries"),
+    (InferenceCache, "inference-cache")
+  ])
+
+/** @Kit.Metrics.Accounting.Memory.Account — the bytes held, the peak reached, and allocations per category */
+@since("0.1.0")
+export type Account = { held: Map[Category, Int], peak: Map[Category, Int], allocations: Map[Category, Int], failures: Int }
+
+/** @Kit.Metrics.Accounting.Memory.Line — one category's row of a report */
+@since("0.1.0")
+export type Line = { name: Str, held: Int, peak: Int, allocations: Int } derives Show, Ord, Encode, Decode
+
+/// An account with nothing held.
+@since("0.1.0")
+export fn empty() -> Account { Account{held: mapOf([]), peak: mapOf([]), allocations: mapOf([]), failures: 0} }
+
+/// The account after `bytes` more are held under `category`.
+@since("0.1.0")
+export fn allocate(account: &Account, category: Category, bytes: Int) -> Account {
+  let now = read(&account.held, category) + bytes
+  let peak = if now > read(&account.peak, category) { now } else { read(&account.peak, category) }
+
+  Account {
+    ..*account,
+    held: account.held.insert(category, now),
+    peak: account.peak.insert(category, peak),
+    allocations: account.allocations.insert(category, read(&account.allocations, category) + 1)
+  }
+}
+
+/// The account after `bytes` held under `category` are returned, never below zero.
+@since("0.1.0")
+export fn release(account: &Account, category: Category, bytes: Int) -> Account {
+  let left = read(&account.held, category) - bytes
+
+  Account{..*account, held: account.held.insert(category, if left < 0 { 0 } else { left })}
+}
+
+/// The account after an allocation was refused.
+@since("0.1.0")
+export fn refused(account: &Account) -> Account { Account{..*account, failures: account.failures + 1} }
+
+/// Bytes currently held under `category`.
+@since("0.1.0")
+export fn held(account: &Account, category: Category) -> Int { read(&account.held, category) }
+
+/// Bytes currently held across every category.
+@since("0.1.0")
+export fn total(account: &Account) -> Int {
+  var sum = 0
+
+  for category in CATEGORIES { sum = sum + read(&account.held, category) }
+
+  sum
+}
+
+/// One row per category, in report order.
+@since("0.1.0")
+export fn report(account: &Account) -> Array[Line] {
+  var lines: Array[Line] = []
+
+  for category in CATEGORIES {
+    lines = lines.push(Line {
+        name: nameOf(category),
+        held: read(&account.held, category),
+        peak: read(&account.peak, category),
+        allocations: read(&account.allocations, category)
+      })
+  }
+
+  lines
+}
+
+/// Report name of `category`.
+@since("0.1.0")
+export fn nameOf(category: Category) -> Str {
+  match NAMES.get(category) {
+    case Some(found) => found
+    case None => "unknown"
+  }
+}
+
+/// The entry for `category`, zero when absent.
+fn read(entries: &Map[Category, Int], category: Category) -> Int {
+  match entries.get(category) {
+    case Some(found) => found
+    case None => 0
+  }
+}

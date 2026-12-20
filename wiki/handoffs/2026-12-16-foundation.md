@@ -24,7 +24,7 @@ Role transitions: Architect, then Implementer, then Forensic Guardian. The Foren
 - One package with internal units declared in `units.toml`: [[decisions/ADR-0001-single-package-internal-units]].
 - Tensors are stored as packed binary64 lanes, narrower dtypes rounded on write with round-half-even: [[decisions/ADR-0002-binary64-lane-storage]].
 - Folders are dependency tiers inside a unit: [[decisions/ADR-0003-folder-tiers]].
-- Validators are built with schema and check, exported as validateX, enforced to `AiError`: [[decisions/ADR-0004-internal-fluent-validation]].
+- Validators are built with schema and check, exported as validateX, enforced to `KitError`: [[decisions/ADR-0004-internal-fluent-validation]].
 - The runtime refuses an operation no backend declares: [[decisions/ADR-0005-refuse-before-guess]].
 - Metal is the next backend and is reserved as planned; the CPU backend is the only active adapter.
 
@@ -50,7 +50,7 @@ Each milestone needs its mirrored module pages with Grill Logs before its implem
 
 ## Exact next action
 
-Author wiki/src/Ai/Autograd mirrored pages with Grill Logs, then implement the autograd unit (tape, backward engine, gradcheck) and mark it active in units.toml.
+Author wiki/src/Kit/Autograd mirrored pages with Grill Logs, then implement the autograd unit (tape, backward engine, gradcheck) and mark it active in units.toml.
 
 ## Links
 

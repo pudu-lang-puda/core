@@ -1,0 +1,155 @@
+/** @Kit.Data.Formats.Parse — CSV, JSONL, FNV-1a integrity checksums, and Parquet header/footer inspection */
+@since("0.1.0")
+module Kit.Data.Formats.Parse
+
+import Std.Json {Decode, Encode}
+import Std.Json as Json
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Data.Formats.Parse.CsvTable — parsed CSV headers and rows */
+@since("0.1.0")
+export type CsvTable = { headers: Array[Str], rows: Array[Array[Str]] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Data.Formats.Parse.ParquetHeader — validated Parquet magic and footer metadata */
+@since("0.1.0")
+export type ParquetHeader = { validMagic: Bool, footerLength: Int, totalBytes: Int } derives Show, Ord, Encode, Decode
+
+/// FNV-1a 64-bit offset basis.
+const FNV_OFFSET: UInt64 = 0xcbf29ce484222325u64
+
+/// FNV-1a 64-bit prime.
+const FNV_PRIME: UInt64 = 0x100000001b3u64
+
+/**
+ * Parses comma-separated text into headers and row arrays.
+ *
+ * @param text raw CSV text
+ * @param hasHeader when `true`, the first non-empty line becomes `headers`
+ * @returns parsed `CsvTable`
+ */
+
+@since("0.1.0")
+export fn parseCsv(text: Str, hasHeader: Bool) -> CsvTable {
+  let rawLines = text.replace("\r\n", "\n").split("\n")
+  var lines: Array[Str] = []
+
+  for line in rawLines {
+    let trimmed = line.trim()
+
+    if !trimmed.isEmpty() { lines = lines.push(trimmed) }
+  }
+
+  if lines.isEmpty() { return CsvTable{headers: [], rows: []} }
+
+  let headers = if hasHeader { splitCsvLine(lines[0]) } else { [] }
+  let startIdx = if hasHeader { 1 } else { 0 }
+  var rows: Array[Array[Str]] = []
+
+  for i in startIdx..lines.length() { rows = rows.push(splitCsvLine(lines[i])) }
+
+  CsvTable{headers: headers, rows: rows}
+}
+
+/**
+ * Parses newline-delimited JSON (JSONL) records, failing cleanly on malformed lines.
+ *
+ * @param text raw JSONL document
+ * @returns array of parsed `Json` values or `KitError`
+ */
+
+@since("0.1.0")
+export fn parseJsonl(text: Str) -> Result[Array[Json.Json], KitError] {
+  let rawLines = text.replace("\r\n", "\n").split("\n")
+  var out: Array[Json.Json] = []
+
+  for i in 0..rawLines.length() {
+    let line = rawLines[i].trim()
+
+    if line.isEmpty() { continue }
+
+    match Json.decode(line) {
+      case Ok(val) => { out = out.push(val) }
+      case Err(_) => { return Error.fail(Error.CorruptArtifact, "malformed JSONL record on line " + (i + 1).toText()) }
+    }
+  }
+
+  Ok(out)
+}
+
+/**
+ * Computes a deterministic 64-bit FNV-1a checksum over `text` for dataset and artifact integrity checks.
+ *
+ * @param text input string
+ * @returns unsigned 64-bit hash digest
+ */
+
+@since("0.1.0")
+export fn checksumFnv64(text: Str) -> UInt64 {
+  var hash = FNV_OFFSET
+
+  for i in 0..text.length() {
+    let ch = text.slice(i, i + 1)
+    let code = charBucket(ch)
+    let val = match convertInteger[UInt64](code) {
+      case Some(u) => u
+      case None => 0u64
+    }
+
+    hash = (hash ^ val) &* FNV_PRIME
+  }
+
+  hash
+}
+
+/// Deterministic byte code for an ASCII character, or 255 for non-ASCII.
+fn charBucket(ch: Str) -> Int {
+  let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz\{|\}~"
+
+  for i in 0..table.length() {
+    if table.slice(i, i + 1) == ch { return 32 + i }
+  }
+
+  if ch == "\n" { return 10 }
+  if ch == "\r" { return 13 }
+  if ch == "\t" { return 9 }
+
+  255
+}
+
+/**
+ * Validates leading/trailing `PAR1` magic bytes and little-endian footer length of a Parquet buffer.
+ *
+ * @param bytes raw file byte array (values 0..255)
+ * @returns validated `ParquetHeader` or `CorruptArtifact` error
+ */
+
+@since("0.1.0")
+export fn inspectParquetBytes(bytes: &Array[Int]) -> Result[ParquetHeader, KitError] {
+  let n = bytes.length()
+
+  if n < 12 { return Error.fail(Error.CorruptArtifact, "parquet buffer shorter than 12 bytes") }
+
+  let headOk = isPar1(bytes, 0)
+  let tailOk = isPar1(bytes, n - 4)
+
+  if !headOk || !tailOk {
+    return Error.fail(Error.CorruptArtifact, "parquet buffer missing leading or trailing PAR1 magic")
+  }
+
+  let footerLen = bytes[n - 8] + bytes[n - 7] * 256 + bytes[n - 6] * 65536 + bytes[n - 5] * 16777216
+
+  if footerLen < 0 || footerLen > n - 12 {
+    return Error.fail(Error.CorruptArtifact, "parquet footer length " + footerLen.toText() + " exceeds payload bounds")
+  }
+
+  Ok(ParquetHeader{validMagic: true, footerLength: footerLen, totalBytes: n})
+}
+
+fn isPar1(bytes: &Array[Int], offset: Int) -> Bool {
+  bytes[offset] == 80 && bytes[offset + 1] == 65 && bytes[offset + 2] == 82 && bytes[offset + 3] == 49
+}
+
+fn splitCsvLine(line: Str) -> Array[Str] { line.split(",").map(|cell: Str| cell.trim()) }

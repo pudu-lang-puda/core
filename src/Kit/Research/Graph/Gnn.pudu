@@ -1,0 +1,252 @@
+/** @Kit.Research.Graph.Gnn — Graph Convolutional Networks (GCN), Graph Attention (GAT), and E(n)-Equivariant GNNs (EGNN) */
+@since("0.1.0")
+module Kit.Research.Graph.Gnn
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Research.Graph.Gnn.Graph — directed/undirected edge-list graph topology */
+@since("0.1.0")
+export type Graph = { numNodes: Int, edgeSrc: Array[Int], edgeDst: Array[Int] }
+
+/** @Kit.Research.Graph.Gnn.EgnnOutput — updated invariant node features and E(n)-equivariant coordinates */
+@since("0.1.0")
+export type EgnnOutput = { features: Tensor, coords: Tensor }
+
+/**
+ * Runs one Graph Convolutional Network (GCN) layer with self-loops and symmetric degree normalization:
+ * `H' = ReLU(D~^{-1/2} A~ D~^{-1/2} H W)`.
+ *
+ * @param graph graph topology
+ * @param nodeFeatures node feature matrix `[numNodes, inDim]`
+ * @param weight projection matrix `[inDim, outDim]`
+ * @returns updated node features `[numNodes, outDim]`
+ */
+
+@since("0.1.0")
+export fn gcnLayer(graph: &Graph, nodeFeatures: &Tensor, weight: &Tensor) -> Result[Tensor, KitError] {
+  validateGraph(graph, nodeFeatures)?
+
+  let n = graph.numNodes
+  let projected = Linalg.matmul(nodeFeatures, weight)?
+  let outDim = projected.shape[1]
+  let pVals = Tensors.values(&projected)
+  var deg: Array[Float64] = []
+
+  for _ in 0..n { deg = deg.push(1.0) }
+
+  for e in 0..graph.edgeSrc.length() {
+    let dst = graph.edgeDst[e]
+
+    deg[dst] = deg[dst] + 1.0
+  }
+
+  var invSqrtDeg: Array[Float64] = []
+
+  for i in 0..n { invSqrtDeg = invSqrtDeg.push(1.0 / Option.unwrapOr(F.sqrt(deg[i]), 1.0)) }
+
+  var out: Array[Float64] = []
+
+  for _ in 0..n * outDim { out = out.push(0.0) }
+
+  // Self-loop contributions
+  for i in 0..n {
+    let norm = invSqrtDeg[i] * invSqrtDeg[i]
+    let base = i * outDim
+
+    for d in 0..outDim { out[base + d] = out[base + d] + norm * pVals[base + d] }
+  }
+
+  // Neighbor message passing
+  for e in 0..graph.edgeSrc.length() {
+    let src = graph.edgeSrc[e]
+    let dst = graph.edgeDst[e]
+    let norm = invSqrtDeg[src] * invSqrtDeg[dst]
+    let sBase = src * outDim
+    let dBase = dst * outDim
+
+    for d in 0..outDim { out[dBase + d] = out[dBase + d] + norm * pVals[sBase + d] }
+  }
+
+  let preAct = Tensors.fromValues(&out, &[n, outDim], Dtypes.Float64)?
+
+  Elementwise.unary(Elementwise.Relu, &preAct)
+}
+
+/**
+ * Runs one Graph Attention Network (GAT) layer with neighborhood softmax over LeakyReLU edge scores.
+ *
+ * @param graph graph topology
+ * @param nodeFeatures node feature matrix `[numNodes, inDim]`
+ * @param weight linear projection `[inDim, outDim]`
+ * @param attnVec attention scoring vector `[2 * outDim]`
+ * @returns updated node features `[numNodes, outDim]`
+ */
+
+@since("0.1.0")
+export fn gatLayer(
+  graph: &Graph,
+  nodeFeatures: &Tensor,
+  weight: &Tensor,
+  attnVec: &Tensor
+) -> Result[Tensor, KitError] {
+  validateGraph(graph, nodeFeatures)?
+
+  let n = graph.numNodes
+  let projected = Linalg.matmul(nodeFeatures, weight)?
+  let outDim = projected.shape[1]
+
+  if Tensors.count(attnVec) != 2 * outDim {
+    return Error.fail(Error.ShapeMismatch, "gatLayer attnVec must have length 2 * outDim")
+  }
+
+  let hVals = Tensors.values(&projected)
+  let aVals = Tensors.values(attnVec)
+  var out: Array[Float64] = []
+
+  for dst in 0..n {
+    var nbrs: Array[Int] = [dst]
+
+    for e in 0..graph.edgeSrc.length() {
+      if graph.edgeDst[e] == dst { nbrs = nbrs.push(graph.edgeSrc[e]) }
+    }
+
+    var scores: Array[Float64] = []
+    var maxS = -1e30
+
+    for src in nbrs {
+      var dot = 0.0
+
+      for d in 0..outDim {
+        dot = dot + aVals[d] * hVals[dst * outDim + d] + aVals[outDim + d] * hVals[src * outDim + d]
+      }
+
+      let leaky = if dot >= 0.0 { dot } else { 0.2 * dot }
+
+      if leaky > maxS { maxS = leaky }
+
+      scores = scores.push(leaky)
+    }
+
+    var expSum = 0.0
+    var weights: Array[Float64] = []
+
+    for s in scores {
+      let w = F.exp(s - maxS)
+
+      expSum = expSum + w
+      weights = weights.push(w)
+    }
+
+    let invSum = if expSum > 0.0 { 1.0 / expSum } else { 0.0 }
+    var row: Array[Float64] = []
+
+    for _ in 0..outDim { row = row.push(0.0) }
+
+    for k in 0..nbrs.length() {
+      let prob = weights[k] * invSum
+      let sBase = nbrs[k] * outDim
+
+      for d in 0..outDim { row[d] = row[d] + prob * hVals[sBase + d] }
+    }
+
+    for d in 0..outDim { out = out.push(row[d]) }
+  }
+
+  Tensors.fromValues(&out, &[n, outDim], Dtypes.Float64)
+}
+
+/**
+ * Runs one E(n)-Equivariant Graph Neural Network (EGNN) message-passing layer over invariant node
+ * features `nodeFeatures` (`[numNodes, featDim]`) and Euclidean coordinates `coords` (`[numNodes, coordDim]`).
+ *
+ * Guarantees exact E(n) equivariance: rotating or translating `coords` by `(R, t)` rotates and
+ * translates the output coordinates identically while keeping output features strictly invariant.
+ *
+ * @param graph graph topology
+ * @param nodeFeatures invariant node features `[numNodes, featDim]`
+ * @param coords spatial coordinates `[numNodes, coordDim]`
+ * @param coordStep coordinate update step scale
+ * @returns `EgnnOutput` with invariant `features` and equivariant `coords`
+ */
+
+@since("0.1.0")
+export fn egnnLayer(
+  graph: &Graph,
+  nodeFeatures: &Tensor,
+  coords: &Tensor,
+  coordStep: Float64
+) -> Result[EgnnOutput, KitError] {
+  validateGraph(graph, nodeFeatures)?
+
+  let n = graph.numNodes
+
+  if Tensors.rank(coords) != 2 || coords.shape[0] != n {
+    return Error.fail(Error.ShapeMismatch, "egnnLayer coords must have shape [numNodes, coordDim]")
+  }
+
+  let featDim = nodeFeatures.shape[1]
+  let coordDim = coords.shape[1]
+  let fVals = Tensors.values(nodeFeatures)
+  let cVals = Tensors.values(coords)
+  var nextFeat = fVals
+  var nextCoord = cVals
+
+  for e in 0..graph.edgeSrc.length() {
+    let i = graph.edgeDst[e]
+    let j = graph.edgeSrc[e]
+    var distSq = 0.0
+
+    for k in 0..coordDim {
+      let diff = cVals[i * coordDim + k] - cVals[j * coordDim + k]
+
+      distSq = distSq + diff * diff
+    }
+
+    // Invariant radial gate `phi(distSq) = 1 / (1 + distSq)`
+    let radial = 1.0 / (1.0 + distSq)
+    let coordGain = coordStep * radial
+
+    for k in 0..coordDim {
+      let disp = cVals[i * coordDim + k] - cVals[j * coordDim + k]
+
+      nextCoord[i * coordDim + k] = nextCoord[i * coordDim + k] + coordGain * disp
+    }
+
+    for d in 0..featDim {
+      nextFeat[i * featDim + d] = nextFeat[i * featDim + d] + radial * fVals[j * featDim + d]
+    }
+  }
+
+  let outF = Tensors.fromValues(&nextFeat, &[n, featDim], Dtypes.Float64)?
+  let outC = Tensors.fromValues(&nextCoord, &[n, coordDim], Dtypes.Float64)?
+
+  Ok(EgnnOutput{features: outF, coords: outC})
+}
+
+fn validateGraph(graph: &Graph, features: &Tensor) -> Result[Bool, KitError] {
+  if graph.numNodes < 1 || graph.edgeSrc.length() != graph.edgeDst.length() {
+    return Error.fail(Error.InvalidArgument, "invalid Graph numNodes or mismatched edgeSrc/edgeDst lengths")
+  }
+  if Tensors.rank(features) != 2 || features.shape[0] != graph.numNodes {
+    return Error.fail(Error.ShapeMismatch, "nodeFeatures must have shape [numNodes, featDim]")
+  }
+
+  for i in 0..graph.edgeSrc.length() {
+    let s = graph.edgeSrc[i]
+    let d = graph.edgeDst[i]
+
+    if s < 0 || s >= graph.numNodes || d < 0 || d >= graph.numNodes {
+      return Error.fail(Error.OutOfBounds, "graph edge endpoint outside [0, numNodes)")
+    }
+  }
+
+  Ok(true)
+}

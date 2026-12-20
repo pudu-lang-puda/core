@@ -1,0 +1,76 @@
+/** @Kit.Models.Config.Spec — model architecture family enum and serializable `ModelConfig` */
+@since("0.1.0")
+module Kit.Models.Config.Spec
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Models.Config.Spec.ArchFamily — closed set of supported model architecture families */
+@since("0.1.0")
+export type ArchFamily =
+  | Gpt
+  | Llama
+  | Mistral
+  | Qwen2
+  | Gemma
+  | Bert
+  | T5
+  | ResNet
+  | MobileNetV2
+  | ViT
+  | Whisper
+  | Clip
+  | Diffusion
+  | ActorCritic
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Config.Spec.ModelConfig — unified architecture configuration record
+ *
+ * @field family            architecture family identifier
+ * @field vocabSize         token vocabulary size
+ * @field hiddenSize        model hidden/embedding width
+ * @field numLayers         number of stacked blocks
+ * @field numHeads          number of query attention heads
+ * @field numKvHeads        number of key/value heads (equals `numHeads` for MHA, divides `numHeads` for GQA)
+ * @field intermediateSize  feed-forward hidden width
+ * @field maxSeqLen         maximum context length
+ * @field rmsNormEps        normalization epsilon
+ * @field ropeTheta         rotary embedding base frequency
+ * @field tieWordEmbeddings whether output head shares embedding weights
+ */
+
+@since("0.1.0")
+export type ModelConfig = {
+  family: ArchFamily,
+  vocabSize: Int,
+  hiddenSize: Int,
+  numLayers: Int,
+  numHeads: Int,
+  numKvHeads: Int,
+  intermediateSize: Int,
+  maxSeqLen: Int,
+  rmsNormEps: Float64,
+  ropeTheta: Float64,
+  tieWordEmbeddings: Bool
+} derives Show, Ord, Encode, Decode
+
+/**
+ * Returns the per-head dimension `hiddenSize / numHeads`.
+ *
+ * @param config model configuration
+ * @returns head dimension
+ */
+
+@since("0.1.0")
+export fn headDim(config: &ModelConfig) -> Int { config.hiddenSize / config.numHeads }
+
+/**
+ * Returns the GQA repetition factor `numHeads / numKvHeads`.
+ *
+ * @param config model configuration
+ * @returns query heads per KV head
+ */
+
+@since("0.1.0")
+export fn kvGroups(config: &ModelConfig) -> Int { config.numHeads / config.numKvHeads }

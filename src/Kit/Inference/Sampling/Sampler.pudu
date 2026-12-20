@@ -1,0 +1,195 @@
+/** @Kit.Inference.Sampling.Sampler — repetition penalty, structured constraints, temperature, top-k, and top-p sampling */
+@since("0.1.0")
+module Kit.Inference.Sampling.Sampler
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+
+type Candidate = { id: Int, score: Float64 }
+
+/**
+ * Selects the next token ID from `rawLogits` applying repetition penalty, structured-output
+ * `allowedTokens` mask, temperature, top-k, and top-p nucleus filtering.
+ *
+ * @param rawLogits 1D vocabulary logits
+ * @param history previously emitted token IDs
+ * @param allowedTokens non-empty constraint whitelist, or empty for unconstrained decoding
+ * @param config generation configuration
+ * @param stream seeded RNG stream
+ * @returns `(advancedStream, nextTokenId)` pair
+ */
+
+@since("0.1.0")
+export fn sampleNext(
+  rawLogits: &Array[Float64],
+  history: &Array[Int],
+  allowedTokens: &Array[Int],
+  config: &GenerationConfig,
+  stream: &Stream
+) -> Result[(Stream, Int), KitError] {
+  let vocab = rawLogits.length()
+
+  if vocab == 0 { return Error.fail(Error.InvalidArgument, "sampler requires non-empty logits") }
+
+  var logits = applyRepetitionPenalty(rawLogits, history, config.repetitionPenalty)
+
+  if !allowedTokens.isEmpty() { logits = applyAllowedMask(&logits, allowedTokens) }
+
+  if config.strategy == GenCfg.Greedy || config.temperature == 0.0 {
+    return Ok((*stream, argmaxIndex(&logits)))
+  }
+
+  let scaled = logits.map(|v: Float64| if v <= -1e29 { v } else { v / config.temperature })
+  var candidates = sortCandidatesDesc(&scaled)
+
+  if config.topK > 0 && config.topK < candidates.length() {
+    candidates = candidates.slice(0, config.topK)
+  }
+
+  let probs = normalizedProbs(&candidates)
+  let kept = filterTopP(&candidates, &probs, config.topP)
+  let finalProbs = normalizedProbs(&kept)
+  let (nextStream, u) = Streams.uniform(stream)
+  var cdf = 0.0
+
+  for i in 0..kept.length() {
+    cdf = cdf + finalProbs[i]
+
+    if u <= cdf { return Ok((nextStream, kept[i].id)) }
+  }
+
+  Ok((nextStream, kept[kept.length() - 1].id))
+}
+
+/**
+ * Computes log-softmax probabilities over a 1D logit vector for beam scoring.
+ *
+ * @param logits 1D vocabulary logits
+ * @returns log-probabilities of matching length
+ */
+
+@since("0.1.0")
+export fn logProbs(logits: &Array[Float64]) -> Array[Float64] {
+  if logits.isEmpty() { return [] }
+
+  var peak = logits[0]
+
+  for v in *logits {
+    if v > peak { peak = v }
+  }
+
+  var sumExp = 0.0
+
+  for v in *logits { sumExp = sumExp + F.exp(v - peak) }
+
+  let logZ = match F.ln(sumExp) {
+    case Some(l) => peak + l
+    case None => peak
+  }
+
+  logits.map(|v: Float64| v - logZ)
+}
+
+fn applyRepetitionPenalty(raw: &Array[Float64], history: &Array[Int], penalty: Float64) -> Array[Float64] {
+  if penalty <= 1.0 || history.isEmpty() { return *raw }
+
+  var out = *raw
+  var seen: Array[Int] = []
+
+  for tok in *history {
+    if tok >= 0 && tok < out.length() && !seen.contains(tok) {
+      seen = seen.push(tok)
+      out[tok] = if out[tok] > 0.0 { out[tok] / penalty } else { out[tok] * penalty }
+    }
+  }
+
+  out
+}
+
+fn applyAllowedMask(logits: &Array[Float64], allowed: &Array[Int]) -> Array[Float64] {
+  var out: Array[Float64] = []
+
+  for i in 0..logits.length() {
+    let val = if allowed.contains(i) { logits[i] } else { -1e30 }
+
+    out = out.push(val)
+  }
+
+  out
+}
+
+fn argmaxIndex(logits: &Array[Float64]) -> Int {
+  var bestIdx = 0
+  var bestVal = logits[0]
+
+  for i in 1..logits.length() {
+    if logits[i] > bestVal {
+      bestVal = logits[i]
+      bestIdx = i
+    }
+  }
+
+  bestIdx
+}
+
+fn sortCandidatesDesc(logits: &Array[Float64]) -> Array[Candidate] {
+  var arr: Array[Candidate] = []
+
+  for i in 0..logits.length() {
+    if logits[i] > -1e29 { arr = arr.push(Candidate{id: i, score: logits[i]}) }
+  }
+
+  if arr.isEmpty() { return [Candidate{id: 0, score: logits[0]}] }
+
+  for i in 1..arr.length() {
+    let key = arr[i]
+    var j = i - 1
+
+    while j >= 0 && arr[j].score < key.score {
+      arr[j + 1] = arr[j]
+      j = j - 1
+    }
+
+    arr[j + 1] = key
+  }
+
+  arr
+}
+
+fn normalizedProbs(candidates: &Array[Candidate]) -> Array[Float64] {
+  let peak = candidates[0].score
+  var exps: Array[Float64] = []
+  var total = 0.0
+
+  for c in *candidates {
+    let e = F.exp(c.score - peak)
+
+    exps = exps.push(e)
+    total = total + e
+  }
+
+  let inv = if total > 0.0 { 1.0 / total } else { 1.0 }
+
+  exps.map(|e: Float64| e * inv)
+}
+
+fn filterTopP(candidates: &Array[Candidate], probs: &Array[Float64], topP: Float64) -> Array[Candidate] {
+  if topP >= 1.0 { return *candidates }
+
+  var kept: Array[Candidate] = []
+  var cum = 0.0
+
+  for i in 0..candidates.length() {
+    kept = kept.push(candidates[i])
+    cum = cum + probs[i]
+
+    if cum >= topP { break }
+  }
+
+  kept
+}

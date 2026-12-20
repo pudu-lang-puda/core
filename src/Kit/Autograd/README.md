@@ -1,0 +1,20 @@
+# `Kit.Autograd`
+
+**Layer 4 — Differentiation** · `Requires: core, tensor`
+
+> Tape-recorded arbitrary-order reverse-mode and forward-mode automatic differentiation with numerical gradient verification.
+
+## Formulation
+
+For a differentiable composition $y = f(x)$, reverse-mode VJP propagates adjoints $\bar{v}_i = \sum_{j \in \text{out}(i)} \left(\frac{\partial v_j}{\partial v_i}\right)^\top \bar{v}_j$ in recorded operations (enabling higher-order derivatives), while forward-mode dual numbers $(x, \dot{x})$ propagate JVP tangents directly.
+
+## Tiers & Modules
+
+| Tier | Module | Scope |
+|---|---|---|
+| `Graph` | `Op`, `Tape` | Closed `Op` taxonomy, `Var`, `Node`, `Tape`, `detach` |
+| `Ops` | `Arith`, `Structure` | Recorded arithmetic, `matmul`, `reshape`, `permute`, `concat`, `sliceAxis`, `gather` |
+| `Rules` | `Backward` | Complete `const RULES` table of differentiable adjoint rules |
+| `Engine` | `Backward`, `Forward`, `Control` | Reverse engine, dual JVP engine, `noGrad`, hooks, rematerialization, custom VJP |
+| `Composite` | `Functions` | Higher-order differentiable `logSumExp`, `softmax`, `silu`, `gelu` |
+| `Check` | `Gradcheck` | Central finite-difference verification in `binary64` |

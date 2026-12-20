@@ -1,0 +1,67 @@
+/** @Kit.Tokenizers.Schemas.Spec — dedicated validation schema for `VocabSpec` */
+@since("0.1.0")
+module Kit.Tokenizers.Schemas.Spec
+
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Models.Subword {VocabSpec}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/**
+ * Builds the validation schema for `VocabSpec`.
+ *
+ * @returns validator over `VocabSpec`
+ */
+
+@since("0.1.0")
+export fn vocabSpecSchema() -> Validator.Validator[VocabSpec] {
+  Rules.schema([
+      Rules.check("tokens", |s: VocabSpec| s.tokens.length(), |n: Int| n > 0, "TOK0101", "Tokenizer vocabulary must contain at least one token."),
+      Rules.check("unkToken", |s: VocabSpec| s, |s: VocabSpec| hasToken(&s, s.unkToken), "TOK0102", "Tokenizer unkToken must exist in the vocabulary."),
+      Rules.check("scores", |s: VocabSpec| s, |s: VocabSpec| unigramScoresValid(&s), "TOK0103", "Unigram tokenizers must provide one log-probability score per vocabulary token.")
+    ])
+}
+
+/**
+ * Validates `spec` against `vocabSpecSchema`.
+ *
+ * @param spec vocabulary specification
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateSpec(spec: &VocabSpec) -> Validation.ValidationResult {
+  let schema = vocabSpecSchema()
+
+  Provider.run(&schema, *spec)
+}
+
+/**
+ * Enforces `vocabSpecSchema` at the tokenizer boundary.
+ *
+ * @param spec vocabulary specification
+ * @returns validated specification or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceSpec(spec: VocabSpec) -> Result[VocabSpec, KitError] {
+  let schema = vocabSpecSchema()
+
+  Rules.enforce(&schema, spec)
+}
+
+fn hasToken(spec: &VocabSpec, token: Str) -> Bool {
+  match Subword.tokenToId(spec, token) {
+    case Some(_) => true
+    case None => false
+  }
+}
+
+fn unigramScoresValid(spec: &VocabSpec) -> Bool {
+  if spec.kind != Subword.Unigram { return true }
+
+  spec.scores.length() == spec.tokens.length()
+}

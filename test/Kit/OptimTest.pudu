@@ -1,0 +1,706 @@
+/** @Test.Optim.Suite — schedules, clipping, parameter groups, and all ten optimizers agree with hand-derived values and stable rule codes */
+module Kit.OptimTest
+
+import Std.Io as Io
+import Std.Map as Map
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Clipping.Gradients {Clip}
+import Kit.Optim.Clipping.Gradients as Gradients
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters {Group, Hyper}
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Optim.Schedule.Rates as Rates
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Optim.RatesFacts — every learning-rate curve at selected steps, including clamp boundaries */
+type RatesFacts = {
+  kinds: Int,
+  constant: Array[Float64],
+  step: Array[Float64],
+  exponential: Array[Float64],
+  cosine: Array[Float64],
+  warmup: Array[Float64],
+  validation: Array[Str],
+  checkedCode: Str
+}
+
+/** @Test.Optim.ClippingFacts — global, per-tensor, and value clipping with a frozen tensor excluded */
+type ClippingFacts = {
+  kinds: Int,
+  global: Array[Float64],
+  globalMeasure: Float64,
+  globalFrozen: Array[Float64],
+  perTensor: Array[Float64],
+  perTensorMeasure: Float64,
+  perTensorFrozen: Array[Float64],
+  clamped: Array[Float64],
+  clampedMeasure: Float64,
+  clampFrozen: Array[Float64],
+  below: Array[Float64],
+  belowMeasure: Float64,
+  orderPreserved: Bool,
+  frozenPreserved: Bool,
+  validation: Array[Str],
+  clipErrorCode: Str
+}
+
+/** @Test.Optim.ParametersFacts — defaults, hyperparameter and group validation, and first-match assignment */
+type ParametersFacts = {
+  defaults: Array[Float64],
+  defaultValid: Bool,
+  hyperCodes: Array[Str],
+  groupCodes: Array[Str],
+  assignmentNames: Array[Str],
+  assignmentRates: Array[Float64],
+  baseFallback: Float64,
+  baseErrorCode: Str,
+  groupsErrorCode: Str
+}
+
+/** @Test.Optim.OptimizerFacts — metadata, first and repeated steps, frozen skipping, and configuration refusal */
+type OptimizerFacts = {
+  algorithms: Int,
+  names: Array[Str],
+  decoupled: Array[Bool],
+  emptyStep: Int,
+  emptySlots: Bool,
+  params: Array[Float64],
+  firstSlots: Array[Float64],
+  secondSlots: Array[Float64],
+  stepAfter: Int,
+  momentumSecondParam: Float64,
+  momentumSecondSlot: Float64,
+  adamSecondParam: Float64,
+  adamSecondFirst: Array[Float64],
+  adamSecondSecond: Array[Float64],
+  frozenSkipped: Bool,
+  missingGradCode: Str,
+  shapeCode: Str,
+  configHyperCode: Str,
+  configGroupCode: Str,
+  createInvalidCode: Str,
+  applyInvalidCode: Str,
+  createValid: Bool
+}
+
+/// A float64 tensor of `shape` over `values`, or a zero scalar when the fixture is malformed.
+fn tensor(values: Array[Float64], shape: Array[Int]) -> Tensor {
+  match Tensors.fromValues(&values, &shape, Dtypes.Float64) {
+    case Ok(found) => found
+    case Err(_) => Create.scalar(0.0, Dtypes.Float64)
+  }
+}
+
+/// A rank-zero float64 tensor.
+fn scalar(value: Float64) -> Tensor { Create.scalar(value, Dtypes.Float64) }
+
+/// The code of a refused result, or an empty string on success.
+fn codeOf[T](result: Result[T, KitError]) -> Str {
+  match result {
+    case Ok(_) => ""
+    case Err(problem) => Error.code(&problem)
+  }
+}
+
+/// Validation failure codes in rule order.
+fn errorCodes(result: &Validation.ValidationResult) -> Array[Str] {
+  result.errors.map(|failure: Validation.Failure| failure.errorCode)
+}
+
+/// Whether two float arrays hold the same length and agree within `tolerance`.
+fn allNear(found: &Array[Float64], expected: &Array[Float64], tolerance: Float64) -> Bool {
+  if found.length() != expected.length() { return false }
+
+  for index in 0..found.length() {
+    if F.abs(found[index] - expected[index]) > tolerance { return false }
+  }
+
+  true
+}
+
+/// The learning rate of `plan` at `index`, or minus one when the plan is refused.
+fn rateAt(plan: &Rates.Plan, index: Int) -> Float64 {
+  match Rates.rate(plan, index) {
+    case Ok(found) => found
+    case Err(_) => -1.0
+  }
+}
+
+/// Rates of `plan` at every index in `steps`.
+fn ratesAt(plan: &Rates.Plan, steps: Array[Int]) -> Array[Float64] {
+  var found: Array[Float64] = []
+
+  for index in steps { found = found.push(rateAt(plan, index)) }
+
+  found
+}
+
+/// Every plan rule breach across one invalid fixture each.
+fn rateValidation() -> Array[Str] {
+  let badBase = Rates.constant(0.0)
+  let badMinimum = Rates.step(0.1, 2, 0.5, -0.01)
+  let badDecay = Rates.exponential(0.1, 0.0, 0.0)
+  let badStep = Rates.step(0.1, 0, 0.5, 0.0)
+  let badTotal = Rates.cosine(0.1, 0, 0.0)
+  let badWarmup = Rates.warmupCosine(0.1, 5, 4, 0.0)
+
+  errorCodes(&Rates.validatePlan(&badBase))
+    .concat(errorCodes(&Rates.validatePlan(&badMinimum)))
+    .concat(errorCodes(&Rates.validatePlan(&badDecay)))
+    .concat(errorCodes(&Rates.validatePlan(&badStep)))
+    .concat(errorCodes(&Rates.validatePlan(&badTotal)))
+    .concat(errorCodes(&Rates.validatePlan(&badWarmup)))
+}
+
+/// Hand-computed schedule facts.
+fn rateFacts() -> RatesFacts {
+  let constantPlan = Rates.constant(0.1)
+  let stepPlan = Rates.step(0.1, 2, 0.5, 0.02)
+  let exponentialPlan = Rates.exponential(0.1, 0.5, 0.02)
+  let cosinePlan = Rates.cosine(0.1, 4, 0.01)
+  let warmupPlan = Rates.warmupCosine(0.1, 2, 6, 0.01)
+  let rejected = Rates.constant(0.0)
+
+  RatesFacts {
+    kinds: Rates.ALL.length(),
+    constant: ratesAt(&constantPlan, [-1, 0, 5]),
+    step: ratesAt(&stepPlan, [-1, 0, 1, 2, 3, 4, 6]),
+    exponential: ratesAt(&exponentialPlan, [-1, 0, 1, 2, 3]),
+    cosine: ratesAt(&cosinePlan, [-1, 0, 1, 2, 3, 4, 5]),
+    warmup: ratesAt(&warmupPlan, [-1, 0, 1, 2, 3, 4, 5, 6, 7]),
+    validation: rateValidation(),
+    checkedCode: codeOf(Rates.checked(rejected))
+  }
+}
+
+/// Rules every rate fact must satisfy.
+fn ratesSchema() -> Validator.Validator[RatesFacts] {
+  let tolerance = 1e-12
+
+  Rules.schema([
+      Rules.check("kinds", |f: RatesFacts| f.kinds, |v: Int| v == 5, "Kinds", "Five learning-rate curve kinds exist."),
+      Rules.check("constant", |f: RatesFacts| f.constant, |v: Array[Float64]| allNear(&v, &[0.1, 0.1, 0.1], tolerance), "Constant", "A constant plan holds its base, clamping negative steps to zero."),
+      Rules.check("step", |f: RatesFacts| f.step, |v: Array[Float64]| allNear(&v, &[0.1, 0.1, 0.1, 0.05, 0.05, 0.025, 0.02], tolerance), "Step", "Step decay floors by step size and clamps at minimum."),
+      Rules.check("exponential", |f: RatesFacts| f.exponential, |v: Array[Float64]| allNear(&v, &[0.1, 0.1, 0.05, 0.025, 0.02], tolerance), "Exponential", "Exponential decay multiplies per step and clamps at minimum."),
+      Rules.check("cosine", |f: RatesFacts| f.cosine, |v: Array[Float64]| allNear(&v, &[0.1, 0.1, 0.08681980515339464, 0.05500000000000001, 0.023180194846605363, 0.01, 0.01], tolerance), "Cosine", "Cosine decay reaches minimum at total and stays there."),
+      Rules.check("warmup", |f: RatesFacts| f.warmup, |v: Array[Float64]| allNear(&v, &[0.05, 0.05, 0.1, 0.1, 0.08681980515339464, 0.05500000000000001, 0.023180194846605363, 0.01, 0.01], tolerance), "Warmup", "Warmup rises linearly then cosine decay reaches minimum at total."),
+      Rules.check("validation", |f: RatesFacts| f.validation, |v: Array[Str]| v == ["OPT0101", "OPT0102", "OPT0103", "OPT0104", "OPT0105", "OPT0106"], "PlanRules", "Each plan rule code is reported in order."),
+      Rules.check("checkedCode", |f: RatesFacts| f.checkedCode, |v: Str| v == "AI0102", "Checked", "A refused plan becomes an invalid-argument error.")
+    ])
+}
+
+/// A store of two trainable and one frozen two-element gradient tensor.
+fn clippingStore() -> Result[Store, KitError] {
+  var store = Stores.insert(&Stores.empty(), "a", tensor([3.0, 4.0], [2]))?
+  store = Stores.insert(&store, "b", tensor([0.0, 12.0], [2]))?
+  store = Stores.insert(&store, "c", tensor([0.0, 20.0], [2]))?
+  Stores.freeze(&store, "c")
+}
+
+/// The clipping fixture store, or an empty store when construction failed.
+fn clipSource() -> Store {
+  match clippingStore() {
+    case Ok(found) => found
+    case Err(_) => Stores.empty()
+  }
+}
+
+/// The values of the trainable `a` and `b` tensors concatenated in order.
+fn trainableValues(store: &Store) -> Array[Float64] {
+  var values: Array[Float64] = []
+
+  for name in ["a", "b"] {
+    match Stores.get(store, name) {
+      case Ok(found) => {
+        for value in Tensors.values(&found) { values = values.push(value) }
+      }
+      case Err(_) => {}
+    }
+  }
+
+  values
+}
+
+/// The values of the frozen `c` tensor.
+fn frozenValues(store: &Store) -> Array[Float64] {
+  match Stores.get(store, "c") {
+    case Ok(found) => Tensors.values(&found)
+    case Err(_) => []
+  }
+}
+
+/// Clips `store` under `limit`, answering an empty store on failure.
+fn clippedStore(store: &Store, limit: Clip) -> Store {
+  match Gradients.clip(store, &limit) {
+    case Ok((updated, _)) => updated
+    case Err(_) => Stores.empty()
+  }
+}
+
+/// The pre-clip measure of clipping `store` under `limit`, or minus one on failure.
+fn clipMeasure(store: &Store, limit: Clip) -> Float64 {
+  match Gradients.clip(store, &limit) {
+    case Ok((_, measure)) => measure
+    case Err(_) => -1.0
+  }
+}
+
+/// Whether names, order, and frozen flags survive clipping.
+fn preserved(store: &Store) -> Bool {
+  if Stores.names(store) != ["a", "b", "c"] { return false }
+  if Stores.isFrozen(store, "a") { return false }
+  if Stores.isFrozen(store, "b") { return false }
+  if !Stores.isFrozen(store, "c") { return false }
+
+  true
+}
+
+/// Whether every clipped store keeps names, order, and frozen flags.
+fn allPreserved(first: &Store, second: &Store, third: &Store, fourth: &Store) -> Bool {
+  if !preserved(first) { return false }
+  if !preserved(second) { return false }
+  if !preserved(third) { return false }
+
+  preserved(fourth)
+}
+
+/// Whether every clipped store leaves the frozen `c` tensor unchanged.
+fn allFrozenPreserved(first: &Store, second: &Store, third: &Store) -> Bool {
+  if frozenValues(first) != [0.0, 20.0] { return false }
+  if frozenValues(second) != [0.0, 20.0] { return false }
+
+  frozenValues(third) == [0.0, 20.0]
+}
+
+/// Every clipping validation breach.
+fn clipValidation() -> Array[Str] {
+  let zero = Gradients.globalNorm(0.0)
+  let negative = Gradients.perTensorNorm(-1.0)
+  let infinite = Gradients.value(Precision.infinity())
+  let nanBand = Gradients.globalNorm(Precision.infinity() - Precision.infinity())
+
+  errorCodes(&Gradients.validateClip(&zero))
+    .concat(errorCodes(&Gradients.validateClip(&negative)))
+    .concat(errorCodes(&Gradients.validateClip(&infinite)))
+    .concat(errorCodes(&Gradients.validateClip(&nanBand)))
+}
+
+/// Hand-computed clipping facts.
+fn clippingFacts() -> ClippingFacts {
+  let source = clipSource()
+  let globalLimit = Gradients.globalNorm(6.5)
+  let perTensorLimit = Gradients.perTensorNorm(6.0)
+  let valueLimit = Gradients.value(2.0)
+  let belowLimit = Gradients.globalNorm(30.0)
+  let global = clippedStore(&source, globalLimit)
+  let perTensor = clippedStore(&source, perTensorLimit)
+  let clamped = clippedStore(&source, valueLimit)
+  let below = clippedStore(&source, belowLimit)
+  let refused = Gradients.globalNorm(0.0)
+
+  ClippingFacts {
+    kinds: Gradients.ALL.length(),
+    global: trainableValues(&global),
+    globalMeasure: clipMeasure(&source, globalLimit),
+    globalFrozen: frozenValues(&global),
+    perTensor: trainableValues(&perTensor),
+    perTensorMeasure: clipMeasure(&source, perTensorLimit),
+    perTensorFrozen: frozenValues(&perTensor),
+    clamped: trainableValues(&clamped),
+    clampedMeasure: clipMeasure(&source, valueLimit),
+    clampFrozen: frozenValues(&clamped),
+    below: trainableValues(&below),
+    belowMeasure: clipMeasure(&source, belowLimit),
+    orderPreserved: allPreserved(&global, &perTensor, &clamped, &below),
+    frozenPreserved: allFrozenPreserved(&global, &perTensor, &clamped),
+    validation: clipValidation(),
+    clipErrorCode: codeOf(Gradients.checkedClip(refused))
+  }
+}
+
+/// Rules every clipping fact must satisfy.
+fn clippingSchema() -> Validator.Validator[ClippingFacts] {
+  Rules.schema([
+      Rules.check("kinds", |f: ClippingFacts| f.kinds, |v: Int| v == 3, "Kinds", "Three clipping modes exist."),
+      Rules.check("global", |f: ClippingFacts| f.global, |v: Array[Float64]| allNear(&v, &[1.5, 2.0, 0.0, 6.0], 1e-12), "Global", "Global norm scales both trainable tensors by threshold over norm."),
+      Rules.check("globalMeasure", |f: ClippingFacts| f.globalMeasure, |v: Float64| F.abs(v - 13.0) < 1e-12, "GlobalMeasure", "The global norm excludes the frozen norm of twenty."),
+      Rules.check("globalFrozen", |f: ClippingFacts| f.globalFrozen, |v: Array[Float64]| v == [0.0, 20.0], "GlobalFrozen", "Frozen gradients keep their values."),
+      Rules.check("perTensor", |f: ClippingFacts| f.perTensor, |v: Array[Float64]| allNear(&v, &[3.0, 4.0, 0.0, 6.0], 1e-12), "PerTensor", "Per-tensor norm clips only tensors over the threshold."),
+      Rules.check("perTensorMeasure", |f: ClippingFacts| f.perTensorMeasure, |v: Float64| F.abs(v - 12.0) < 1e-12, "PerTensorMeasure", "The reported measure is the largest trainable tensor norm."),
+      Rules.check("perTensorFrozen", |f: ClippingFacts| f.perTensorFrozen, |v: Array[Float64]| v == [0.0, 20.0], "PerTensorFrozen", "Frozen gradients stay unchanged under per-tensor clipping."),
+      Rules.check("clamped", |f: ClippingFacts| f.clamped, |v: Array[Float64]| allNear(&v, &[2.0, 2.0, 0.0, 2.0], 1e-12), "Clamped", "Value clipping clamps each trainable element."),
+      Rules.check("clampedMeasure", |f: ClippingFacts| f.clampedMeasure, |v: Float64| F.abs(v - 12.0) < 1e-12, "ClampedMeasure", "The value mode reports the largest trainable magnitude."),
+      Rules.check("clampFrozen", |f: ClippingFacts| f.clampFrozen, |v: Array[Float64]| v == [0.0, 20.0], "ClampFrozen", "Frozen gradients are never clamped."),
+      Rules.check("below", |f: ClippingFacts| f.below, |v: Array[Float64]| allNear(&v, &[3.0, 4.0, 0.0, 12.0], 1e-12), "Below", "A threshold above the norm leaves gradients unchanged."),
+      Rules.check("belowMeasure", |f: ClippingFacts| f.belowMeasure, |v: Float64| F.abs(v - 13.0) < 1e-12, "BelowMeasure", "Below-threshold clipping still reports the pre-clip norm."),
+      Rules.check("orderPreserved", |f: ClippingFacts| f.orderPreserved, Rules.isTrue, "Order", "Clipping keeps parameter order and frozen flags."),
+      Rules.check("frozenPreserved", |f: ClippingFacts| f.frozenPreserved, Rules.isTrue, "Frozen", "Every clipping mode preserves the frozen tensor."),
+      Rules.check("validation", |f: ClippingFacts| f.validation, |v: Array[Str]| v == ["OPT0201", "OPT0201", "OPT0201", "OPT0201"], "ClipRule", "Every non-positive or non-finite threshold reports OPT0201."),
+      Rules.check("clipErrorCode", |f: ClippingFacts| f.clipErrorCode, |v: Str| v == "AI0102", "ClipChecked", "An invalid clip becomes an invalid-argument error.")
+    ])
+}
+
+/// Hyperparameters with `learningRate` and otherwise default values.
+fn hyperOf(rate: Float64) -> Hyper {
+  Hyper{learningRate: rate, weightDecay: Parameters.DEFAULT.weightDecay, momentum: Parameters.DEFAULT.momentum, beta1: Parameters.DEFAULT.beta1, beta2: Parameters.DEFAULT.beta2, epsilon: Parameters.DEFAULT.epsilon}
+}
+
+/// A named group with prefixes and hyperparameters.
+fn groupOf(name: Str, prefixes: Array[Str], hyper: Hyper) -> Group {
+  Group{name: name, prefixes: prefixes, hyper: hyper}
+}
+
+/// The assigned learning rates, or an empty array when assignment failed.
+fn assignedRates(result: Result[Array[Parameters.Assignment], KitError]) -> Array[Float64] {
+  match result {
+    case Ok(items) => items.map(|item: Parameters.Assignment| item.hyper.learningRate)
+    case Err(_) => []
+  }
+}
+
+/// The assigned parameter names, or an empty array when assignment failed.
+fn assignedNames(result: Result[Array[Parameters.Assignment], KitError]) -> Array[Str] {
+  match result {
+    case Ok(items) => items.map(|item: Parameters.Assignment| item.name)
+    case Err(_) => []
+  }
+}
+
+/// The first assigned learning rate, or minus one on failure or empty input.
+fn firstRate(result: Result[Array[Parameters.Assignment], KitError]) -> Float64 {
+  let rates = assignedRates(result)
+  if rates.isEmpty() { -1.0 } else { rates[0] }
+}
+
+/// Every hyperparameter rule breach across one invalid fixture each.
+fn hyperValidation() -> Array[Str] {
+  let badRate = Hyper{learningRate: 0.0, weightDecay: 0.0, momentum: 0.9, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}
+  let badDecay = Hyper{learningRate: 0.001, weightDecay: -0.1, momentum: 0.9, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}
+  let badMomentum = Hyper{learningRate: 0.001, weightDecay: 0.0, momentum: 1.0, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}
+  let badBeta1 = Hyper{learningRate: 0.001, weightDecay: 0.0, momentum: 0.9, beta1: 1.0, beta2: 0.999, epsilon: 1e-8}
+  let badBeta2 = Hyper{learningRate: 0.001, weightDecay: 0.0, momentum: 0.9, beta1: 0.9, beta2: -0.1, epsilon: 1e-8}
+  let badEpsilon = Hyper{learningRate: 0.001, weightDecay: 0.0, momentum: 0.9, beta1: 0.9, beta2: 0.999, epsilon: 0.0}
+
+  errorCodes(&Parameters.validateHyper(&badRate))
+    .concat(errorCodes(&Parameters.validateHyper(&badDecay)))
+    .concat(errorCodes(&Parameters.validateHyper(&badMomentum)))
+    .concat(errorCodes(&Parameters.validateHyper(&badBeta1)))
+    .concat(errorCodes(&Parameters.validateHyper(&badBeta2)))
+    .concat(errorCodes(&Parameters.validateHyper(&badEpsilon)))
+}
+
+/// Every group rule breach across empty, duplicate, and invalid-hyper groups.
+fn groupValidation() -> Array[Str] {
+  let nameless = [groupOf("", [], Parameters.DEFAULT)]
+  let duplicate = [groupOf("g", [], Parameters.DEFAULT), groupOf("g", [], Parameters.DEFAULT)]
+  let badHyper = [groupOf("g", [], hyperOf(0.0))]
+
+  errorCodes(&Parameters.validateGroups(&nameless))
+    .concat(errorCodes(&Parameters.validateGroups(&duplicate)))
+    .concat(errorCodes(&Parameters.validateGroups(&badHyper)))
+}
+
+/// Hand-computed parameter facts.
+fn parameterFacts() -> ParametersFacts {
+  let defaults = Parameters.DEFAULT
+  let groups = [
+    groupOf("enc", ["enc"], hyperOf(0.02)),
+    groupOf("head", ["head"], hyperOf(0.05)),
+    groupOf("defaults", ["enc.weight", ""], hyperOf(0.07))
+  ]
+  let names = ["enc.weight", "encoder.weight", "head.bias", "headx.bias", "other"]
+  let assigned = Parameters.assign(&names, defaults, &groups)
+  let noGroups: Array[Group] = []
+  let fallback = Parameters.assign(&["unmatched"], hyperOf(0.013), &noGroups)
+  let badBase = Parameters.assign(&["x"], hyperOf(0.0), &noGroups)
+  let badGroups = Parameters.assign(&["x"], defaults, &[groupOf("g", [], hyperOf(0.0))])
+
+  ParametersFacts {
+    defaults: [defaults.learningRate, defaults.weightDecay, defaults.momentum, defaults.beta1, defaults.beta2, defaults.epsilon],
+    defaultValid: Parameters.validateHyper(&defaults).isValid,
+    hyperCodes: hyperValidation(),
+    groupCodes: groupValidation(),
+    assignmentNames: assignedNames(assigned),
+    assignmentRates: assignedRates(assigned),
+    baseFallback: firstRate(fallback),
+    baseErrorCode: codeOf(badBase),
+    groupsErrorCode: codeOf(badGroups)
+  }
+}
+
+/// Rules every parameter fact must satisfy.
+fn parametersSchema() -> Validator.Validator[ParametersFacts] {
+  Rules.schema([
+      Rules.check("defaults", |f: ParametersFacts| f.defaults, |v: Array[Float64]| v == [0.001, 0.0, 0.9, 0.9, 0.999, 1e-8], "Defaults", "The default hyperparameters are the documented constants."),
+      Rules.check("defaultValid", |f: ParametersFacts| f.defaultValid, Rules.isTrue, "DefaultValid", "The default hyperparameters satisfy every rule."),
+      Rules.check("hyperCodes", |f: ParametersFacts| f.hyperCodes, |v: Array[Str]| v == ["OPT0301", "OPT0302", "OPT0303", "OPT0304", "OPT0305", "OPT0306"], "HyperRules", "Each hyperparameter rule reports its stable code."),
+      Rules.check("groupCodes", |f: ParametersFacts| f.groupCodes, |v: Array[Str]| v == ["OPT0310", "OPT0310", "OPT0311"], "GroupRules", "Group naming and group hyperparameters report their codes."),
+      Rules.check("assignmentNames", |f: ParametersFacts| f.assignmentNames, |v: Array[Str]| v == ["enc.weight", "encoder.weight", "head.bias", "headx.bias", "other"], "AssignedNames", "Every requested name keeps its order."),
+      Rules.check("assignmentRates", |f: ParametersFacts| f.assignmentRates, |v: Array[Float64]| allNear(&v, &[0.02, 0.07, 0.05, 0.07, 0.07], 1e-15), "AssignedRates", "First matching group wins with dot boundaries and empty-prefix fallback."),
+      Rules.check("baseFallback", |f: ParametersFacts| f.baseFallback, |v: Float64| F.abs(v - 0.013) < 1e-15, "BaseFallback", "An unmatched name receives the base hyperparameters."),
+      Rules.check("baseErrorCode", |f: ParametersFacts| f.baseErrorCode, |v: Str| v == "AI0102", "BaseInvalid", "Invalid base hyperparameters are refused."),
+      Rules.check("groupsErrorCode", |f: ParametersFacts| f.groupsErrorCode, |v: Str| v == "AI0102", "GroupsInvalid", "Invalid parameter groups are refused.")
+    ])
+}
+
+/// The optimization fixture hyperparameters.
+fn optimHyper() -> Hyper {
+  Hyper{learningRate: 0.1, weightDecay: 0.1, momentum: 0.5, beta1: 0.5, beta2: 0.5, epsilon: 0.1}
+}
+
+/// A store holding one scalar parameter `name`.
+fn scalarStore(name: Str, value: Float64) -> Store {
+  match Stores.insert(&Stores.empty(), name, scalar(value)) {
+    case Ok(found) => found
+    case Err(_) => Stores.empty()
+  }
+}
+
+/// A store holding one named tensor.
+fn tensorStore(name: Str, value: Tensor) -> Store {
+  match Stores.insert(&Stores.empty(), name, value) {
+    case Ok(found) => found
+    case Err(_) => Stores.empty()
+  }
+}
+
+/// The local tensors of `store` by name values, or an empty array when missing.
+fn tensorValuesOf(store: &Store, name: Str) -> Array[Float64] {
+  match Stores.get(store, name) {
+    case Ok(found) => Tensors.values(&found)
+    case Err(_) => []
+  }
+}
+
+/// The first scalar of `name` in `store`, or minus one when absent or not scalar.
+fn scalarValue(store: &Store, name: Str) -> Float64 {
+  let Ok(found) = Stores.get(store, name) else { return -1.0 }
+  let Ok(value) = Tensors.item(&found) else { return -1.0 }
+
+  value
+}
+
+/// The first and second slot scalars of `name`.
+fn slotValues(state: &Optimizers.State, name: Str) -> Array[Float64] {
+  let Some(slot) = Map.get(&state.slots, name) else { return [] }
+  let first = match Tensors.item(&slot.first) {
+    case Ok(value) => value
+    case Err(_) => 0.0
+  }
+  let second = match Tensors.item(&slot.second) {
+    case Ok(value) => value
+    case Err(_) => 0.0
+  }
+
+  [first, second]
+}
+
+/// Whether optimizer state contains a slot for `name`.
+fn hasSlot(state: &Optimizers.State, name: Str) -> Bool {
+  match Map.get(&state.slots, name) {
+    case Some(_) => true
+    case None => false
+  }
+}
+
+/// One optimizer step through a validated configuration.
+fn step(algorithm: Optimizers.Algorithm, hyper: Hyper, params: &Store, grads: &Store, state: &Optimizers.State) -> Result[(Store, Optimizers.State), KitError] {
+  let config = Optimizers.create(algorithm, hyper, &[])?
+  Optimizers.apply(&config, params, grads, state)
+}
+
+/// Two consecutive steps of `algorithm`, answering the parameter, slots, and resulting step.
+fn repeatTwo(algorithm: Optimizers.Algorithm, hyper: Hyper, params: &Store, grads: &Store) -> (Float64, Array[Float64], Int) {
+  let empty = Optimizers.emptyState()
+  let Ok((firstUpdated, firstState)) = step(algorithm, hyper, params, grads, &empty) else { return (-1.0, [], -1) }
+  let Ok((secondUpdated, secondState)) = step(algorithm, hyper, &firstUpdated, grads, &firstState) else { return (-1.0, [], -1) }
+
+  (scalarValue(&secondUpdated, "w"), slotValues(&secondState, "w"), secondState.step)
+}
+
+/// Whether a frozen parameter stays at its value without gaining a slot, while `w` updates.
+fn frozenSkippedStep(updated: &Store, next: &Optimizers.State) -> Bool {
+  if F.abs(scalarValue(updated, "f") - 5.0) >= 1e-15 { return false }
+  if F.abs(scalarValue(updated, "w") - 1.58) >= 1e-12 { return false }
+
+  !hasSlot(next, "f")
+}
+
+/// Builds a store with a live `w` and a frozen `f`.
+fn frozenParamStore() -> Store {
+  let base = scalarStore("w", 2.0)
+  let Ok(found) = Stores.insert(&base, "f", scalar(5.0)) else { return Stores.empty() }
+  let Ok(ready) = Stores.freeze(&found, "f") else { return Stores.empty() }
+
+  ready
+}
+
+/// The common step count when both repeated runs advanced twice, or minus one otherwise.
+fn repeatedStepCount(firstStepsOk: Bool, momentumStep: Int, adamStep: Int) -> Int {
+  if !firstStepsOk { return -1 }
+  if momentumStep != 2 { return -1 }
+  if adamStep != 2 { return -1 }
+
+  2
+}
+
+/// Hand-computed optimizer facts.
+fn optimizerFacts() -> OptimizerFacts {
+  let hyper = optimHyper()
+  let params = scalarStore("w", 2.0)
+  let grads = scalarStore("w", 4.0)
+  let empty = Optimizers.emptyState()
+  let variants = Optimizers.ALGORITHMS.map(|algorithm: Optimizers.Algorithm| Optimizers.info(algorithm))
+  var parameterValues: Array[Float64] = []
+  var firstValues: Array[Float64] = []
+  var secondValues: Array[Float64] = []
+  var firstStepsOk = true
+
+  for algorithm in Optimizers.ALGORITHMS {
+    match step(algorithm, hyper, &params, &grads, &empty) {
+      case Ok((updated, next)) => {
+        let slots = slotValues(&next, "w")
+
+        parameterValues = parameterValues.push(scalarValue(&updated, "w"))
+        firstValues = firstValues.push(if slots.length() == 2 { slots[0] } else { -1.0 })
+        secondValues = secondValues.push(if slots.length() == 2 { slots[1] } else { -1.0 })
+        if next.step != 1 { firstStepsOk = false }
+      }
+      case Err(_) => {
+        parameterValues = parameterValues.push(-1.0)
+        firstValues = firstValues.push(-1.0)
+        secondValues = secondValues.push(-1.0)
+        firstStepsOk = false
+      }
+    }
+  }
+
+  let (momentumParam, momentumSlots, momentumStep) = repeatTwo(Optimizers.Momentum, hyper, &params, &grads)
+  let (adamParam, adamSlots, adamStep) = repeatTwo(Optimizers.Adam, hyper, &params, &grads)
+
+  let withFrozen = frozenParamStore()
+  let frozenGrads = match Stores.insert(&scalarStore("w", 4.0), "f", scalar(100.0)) {
+    case Ok(found) => found
+    case Err(_) => Stores.empty()
+  }
+  let frozenSkipped = match step(Optimizers.Sgd, hyper, &withFrozen, &frozenGrads, &empty) {
+    case Ok((updated, next)) => frozenSkippedStep(&updated, &next)
+    case Err(_) => false
+  }
+  let missing = step(Optimizers.Sgd, hyper, &params, &Stores.empty(), &empty)
+  let shapeGrads = tensorStore("w", tensor([4.0, 4.0], [2]))
+  let wrongShape = step(Optimizers.Sgd, hyper, &params, &shapeGrads, &empty)
+  let badHyper = Hyper{learningRate: 0.0, weightDecay: 0.1, momentum: 0.5, beta1: 0.5, beta2: 0.5, epsilon: 0.1}
+  let badGroups = [groupOf("g", [], hyperOf(0.0))]
+  let hyperConfig = Optimizers.Config{algorithm: Optimizers.Sgd, hyper: badHyper, groups: []}
+  let groupConfig = Optimizers.Config{algorithm: Optimizers.Sgd, hyper: Parameters.DEFAULT, groups: badGroups}
+  let validCreate = Optimizers.create(Optimizers.Sgd, Parameters.DEFAULT, &[])
+
+  OptimizerFacts {
+    algorithms: Optimizers.ALGORITHMS.length(),
+    names: variants.map(|info: Optimizers.Info| info.name),
+    decoupled: variants.map(|info: Optimizers.Info| info.decoupled),
+    emptyStep: empty.step,
+    emptySlots: Map.isEmpty(&empty.slots),
+    params: parameterValues,
+    firstSlots: firstValues,
+    secondSlots: secondValues,
+    stepAfter: repeatedStepCount(firstStepsOk, momentumStep, adamStep),
+    momentumSecondParam: momentumParam,
+    momentumSecondSlot: if momentumSlots.length() == 2 { momentumSlots[0] } else { -1.0 },
+    adamSecondParam: adamParam,
+    adamSecondFirst: if adamSlots.length() == 2 { [adamSlots[0]] } else { [] },
+    adamSecondSecond: if adamSlots.length() == 2 { [adamSlots[1]] } else { [] },
+    frozenSkipped: frozenSkipped,
+    missingGradCode: codeOf(missing),
+    shapeCode: codeOf(wrongShape),
+    configHyperCode: firstCode(&Optimizers.validateConfig(&hyperConfig)),
+    configGroupCode: firstCode(&Optimizers.validateConfig(&groupConfig)),
+    createInvalidCode: codeOf(Optimizers.create(Optimizers.Sgd, badHyper, &[])),
+    applyInvalidCode: codeOf(Optimizers.apply(&hyperConfig, &params, &grads, &empty)),
+    createValid: match validCreate {
+      case Ok(_) => true
+      case Err(_) => false
+    }
+  }
+}
+
+/// The first validation failure code, or an empty string when valid.
+fn firstCode(result: &Validation.ValidationResult) -> Str {
+  if result.errors.isEmpty() { "" } else { result.errors[0].errorCode }
+}
+
+/// Rules every optimizer fact must satisfy.
+fn optimizerSchema() -> Validator.Validator[OptimizerFacts] {
+  let tolerance = 1e-12
+
+  Rules.schema([
+      Rules.check("algorithms", |f: OptimizerFacts| f.algorithms, |v: Int| v == 10, "Algorithms", "Ten optimizer algorithms exist."),
+      Rules.check("names", |f: OptimizerFacts| f.names, |v: Array[Str]| v == ["sgd", "momentum", "adagrad", "rmsprop", "adam", "adamw", "adamax", "radam", "lion", "lamb"], "Names", "Algorithm names follow declaration order."),
+      Rules.check("decoupled", |f: OptimizerFacts| f.decoupled, |v: Array[Bool]| v == [false, false, false, false, false, true, false, true, true, true], "Decoupled", "Only AdamW, RAdam, Lion, and Lamb are decoupled."),
+      Rules.check("emptyStep", |f: OptimizerFacts| f.emptyStep, |v: Int| v == 0, "EmptyStep", "The empty optimizer state starts at step zero."),
+      Rules.check("emptySlots", |f: OptimizerFacts| f.emptySlots, Rules.isTrue, "EmptySlots", "The empty optimizer state has no slots."),
+      Rules.check("params", |f: OptimizerFacts| f.params, |v: Array[Float64]| allNear(&v, &[1.58, 1.58, 1.9023255813953488, 1.8631854299644643, 1.9023255813953488, 1.8824390243902438, 1.9023255813953488, 1.58, 1.88, 1.8], tolerance), "FirstStep", "Every optimizer matches its hand-derived first update."),
+      Rules.check("firstSlots", |f: OptimizerFacts| f.firstSlots, |v: Array[Float64]| allNear(&v, &[0.0, 4.2, 0.0, 0.0, 2.1, 2.0, 2.1, 2.0, 2.0, 2.0], tolerance), "FirstSlots", "Every first moment matches its hand-derived value."),
+      Rules.check("secondSlots", |f: OptimizerFacts| f.secondSlots, |v: Array[Float64]| allNear(&v, &[0.0, 0.0, 17.64, 8.82, 8.82, 8.0, 4.2, 8.0, 0.0, 8.0], tolerance), "SecondSlots", "Every second moment matches its hand-derived value."),
+      Rules.check("stepAfter", |f: OptimizerFacts| f.stepAfter, |v: Int| v == 2, "Step", "Repeated steps increment the optimizer step."),
+      Rules.check("momentumSecondParam", |f: OptimizerFacts| f.momentumSecondParam, |v: Float64| F.abs(v - 0.9541999999999999) < tolerance, "MomentumSecond", "A second momentum step uses the updated parameter and momentum."),
+      Rules.check("momentumSecondSlot", |f: OptimizerFacts| f.momentumSecondSlot, |v: Float64| F.abs(v - 6.258000000000001) < tolerance, "MomentumSlot", "The second momentum accumulates into the first slot."),
+      Rules.check("adamSecondParam", |f: OptimizerFacts| f.adamSecondParam, |v: Float64| F.abs(v - 1.8046547473383225) < tolerance, "AdamSecond", "A second Adam step applies bias correction at step two."),
+      Rules.check("adamSecondFirst", |f: OptimizerFacts| f.adamSecondFirst, |v: Array[Float64]| allNear(&v, &[3.145116279069767], tolerance), "AdamSecondFirst", "The second Adam first moment includes the updated parameter."),
+      Rules.check("adamSecondSecond", |f: OptimizerFacts| f.adamSecondSecond, |v: Array[Float64]| allNear(&v, &[13.189024445646295], tolerance), "AdamSecondSecond", "The second Adam second moment includes the updated parameter."),
+      Rules.check("frozenSkipped", |f: OptimizerFacts| f.frozenSkipped, Rules.isTrue, "Frozen", "Frozen parameters are skipped and gain no slot."),
+      Rules.check("missingGradCode", |f: OptimizerFacts| f.missingGradCode, |v: Str| v == "AI0102", "MissingGrad", "A missing gradient is an invalid argument."),
+      Rules.check("shapeCode", |f: OptimizerFacts| f.shapeCode, |v: Str| v == "AI0101", "Shape", "A gradient shape mismatch is refused."),
+      Rules.check("configHyperCode", |f: OptimizerFacts| f.configHyperCode, |v: Str| v == "OPT0300", "ConfigHyper", "An invalid configuration hyperparameter reports OPT0300."),
+      Rules.check("configGroupCode", |f: OptimizerFacts| f.configGroupCode, |v: Str| v == "OPT0310", "ConfigGroup", "Invalid configuration groups report OPT0310."),
+      Rules.check("createInvalidCode", |f: OptimizerFacts| f.createInvalidCode, |v: Str| v == "AI0102", "CreateInvalid", "Create refuses invalid hyperparameters."),
+      Rules.check("applyInvalidCode", |f: OptimizerFacts| f.applyInvalidCode, |v: Str| v == "AI0102", "ApplyInvalid", "Apply refuses an invalid configuration."),
+      Rules.check("createValid", |f: OptimizerFacts| f.createValid, Rules.isTrue, "CreateValid", "A valid configuration constructs.")
+    ])
+}
+
+/// Runs the optimization suite.
+fn main() -> Int {
+  let rates = rateFacts()
+  let clipping = clippingFacts()
+  let parameters = parameterFacts()
+  let optimizers = optimizerFacts()
+  let checks = Test.suite("Optim", &[
+      Test.that("learning-rate plans follow their curves and validators", Rules.holds(&ratesSchema(), rates)),
+      Test.that("clipping scales and clamps trainable gradients only", Rules.holds(&clippingSchema(), clipping)),
+      Test.that("parameter hyperparameters and groups validate and assign", Rules.holds(&parametersSchema(), parameters)),
+      Test.that("optimizer updates match hand-derived values", Rules.holds(&optimizerSchema(), optimizers))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+  for problem in Rules.failures(&ratesSchema(), rates) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&clippingSchema(), clipping) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&parametersSchema(), parameters) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+  for problem in Rules.failures(&optimizerSchema(), optimizers) {
+    let _detail = Io.writeErrorLine(problem)
+  }
+
+  Test.report(&ran)
+}

@@ -1,0 +1,228 @@
+/** @Kit.Tokenizers.Text.Preprocess — text normalizers and pre-tokenizers dispatched through const factory tables */
+@since("0.1.0")
+module Kit.Tokenizers.Text.Preprocess
+
+import Std.Json {Decode, Encode}
+import Std.Map as Map
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper, Transform}
+
+/** @Kit.Tokenizers.Text.Preprocess.NormalizerKind — closed set of text normalization stages */
+@since("0.1.0")
+export type NormalizerKind =
+  | Lowercase
+  | Trim
+  | CollapseSpace
+  | ReplaceSpaceWithMeta
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Text.Preprocess.PreTokenizerKind — closed set of pre-tokenization splitters */
+@since("0.1.0")
+export type PreTokenizerKind =
+  | Whitespace
+  | ByteLevel
+  | Metaspace
+  | PunctuationSplit
+derives Show, Ord, Encode, Decode
+
+/// Const factory table mapping each `NormalizerKind` to its string transform.
+const NORMALIZERS: Map[NormalizerKind, Transform[Str]] = mapOf([
+    (Lowercase, lowerText),
+    (Trim, trimText),
+    (CollapseSpace, collapseWhitespace),
+    (ReplaceSpaceWithMeta, replaceSpacesMeta)
+  ])
+
+/// Const factory table mapping each `PreTokenizerKind` to its splitter.
+const PRETOKENIZERS: Map[PreTokenizerKind, Mapper[Str, Array[Str]]] = mapOf([
+    (Whitespace, splitWhitespace),
+    (ByteLevel, splitByteLevel),
+    (Metaspace, splitMetaspace),
+    (PunctuationSplit, splitPunctuation)
+  ])
+
+/// Byte-level leading space marker (U+0120).
+@since("0.1.0")
+export const BYTE_SPACE: Str = "Ġ"
+
+/// Metaspace word boundary marker (U+2581).
+@since("0.1.0")
+export const META_SPACE: Str = "▁"
+
+/**
+ * Applies an ordered sequence of text normalizers to `text`.
+ *
+ * @param kinds normalizer stages in execution order
+ * @param text raw input string
+ * @returns normalized text
+ */
+
+@since("0.1.0")
+export fn normalize(kinds: &Array[NormalizerKind], text: Str) -> Str {
+  var current = text
+
+  for kind in *kinds {
+    let step = Option.unwrapOr(NORMALIZERS.get(kind), identityText)
+
+    current = step(current)
+  }
+
+  current
+}
+
+/**
+ * Splits normalized `text` into pre-tokenized pieces according to `kind`.
+ *
+ * @param kind pre-tokenizer rule
+ * @param text normalized input string
+ * @returns array of pre-tokenized pieces
+ */
+
+@since("0.1.0")
+export fn pretokenize(kind: PreTokenizerKind, text: Str) -> Array[Str] {
+  let splitter = Option.unwrapOr(PRETOKENIZERS.get(kind), splitWhitespace)
+
+  splitter(text)
+}
+
+fn identityText(text: Str) -> Str { text }
+
+fn lowerText(text: Str) -> Str { text.toLower() }
+
+fn trimText(text: Str) -> Str { text.trim() }
+
+fn collapseWhitespace(text: Str) -> Str {
+  let words = splitWhitespace(text)
+
+  words.reduce(|acc: Str, w: Str| if acc.isEmpty() { w } else { acc + " " + w }, "")
+}
+
+fn replaceSpacesMeta(text: Str) -> Str { text.replace(" ", META_SPACE) }
+
+/// Splits `text` on ASCII whitespace runs, discarding empty segments.
+fn splitWhitespace(text: Str) -> Array[Str] {
+  let normalized = text.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+  let raw = normalized.split(" ")
+  var out: Array[Str] = []
+
+  for part in raw {
+    if !part.isEmpty() { out = out.push(part) }
+  }
+
+  out
+}
+
+/// Splits on whitespace and prefixes every non-initial piece with `BYTE_SPACE` (`Ġ`).
+fn splitByteLevel(text: Str) -> Array[Str] {
+  let words = splitWhitespace(text)
+  var out: Array[Str] = []
+
+  for i in 0..words.length() {
+    let piece = if i == 0 { words[i] } else { BYTE_SPACE + words[i] }
+
+    out = out.push(piece)
+  }
+
+  out
+}
+
+/// Splits on whitespace and prefixes every piece with `META_SPACE` (`▁`).
+fn splitMetaspace(text: Str) -> Array[Str] {
+  let words = splitWhitespace(text)
+  var out: Array[Str] = []
+
+  for word in words { out = out.push(META_SPACE + word) }
+
+  out
+}
+
+/// Exact 256-entry reversible byte-to-printable-Unicode bijection table.
+/// Bytes 33..126, 161..172, 174..255 map to themselves; the 68 control/whitespace bytes
+/// (0..32, 127..160, 173) map bijectively to U+0100..U+0143 (e.g. space 32 -> `Ġ`).
+const BYTE_UNICODE: Array[Str] = [
+  "Ā", "ā", "Ă", "ă", "Ą", "ą", "Ć", "ć", "Ĉ", "ĉ", "Ċ", "ċ", "Č", "č", "Ď", "ď",
+  "Đ", "đ", "Ē", "ē", "Ĕ", "ĕ", "Ė", "ė", "Ę", "ę", "Ě", "ě", "Ĝ", "ĝ", "Ğ", "ğ",
+  "Ġ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
+  "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+  "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\", "]", "^", "_",
+  "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+  "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "\{", "|", "\}", "~", "ġ",
+  "Ģ", "ģ", "Ĥ", "ĥ", "Ħ", "ħ", "Ĩ", "ĩ", "Ī", "ī", "Ĭ", "ĭ", "Į", "į", "İ", "ı",
+  "Ĳ", "ĳ", "Ĵ", "ĵ", "Ķ", "ķ", "ĸ", "Ĺ", "ĺ", "Ļ", "ļ", "Ľ", "ľ", "Ŀ", "ŀ", "Ł",
+  "ł", "¡", "¢", "£", "¤", "¥", "¦", "§", "¨", "©", "ª", "«", "¬", "Ń", "®", "¯",
+  "°", "±", "²", "³", "´", "µ", "¶", "·", "¸", "¹", "º", "»", "¼", "½", "¾", "¿",
+  "À", "Á", "Â", "Ã", "Ä", "Å", "Æ", "Ç", "È", "É", "Ê", "Ë", "Ì", "Í", "Î", "Ï",
+  "Ð", "Ñ", "Ò", "Ó", "Ô", "Õ", "Ö", "×", "Ø", "Ù", "Ú", "Û", "Ü", "Ý", "Þ", "ß",
+  "à", "á", "â", "ã", "ä", "å", "æ", "ç", "è", "é", "ê", "ë", "ì", "í", "î", "ï",
+  "ð", "ñ", "ò", "ó", "ô", "õ", "ö", "÷", "ø", "ù", "ú", "û", "ü", "ý", "þ", "ÿ"
+]
+
+/**
+ * Encodes an array of unsigned byte values (`0..255`) into a printable Unicode string using the
+ * reversible 256-entry byte-level bijection.
+ *
+ * @param bytes array of byte values in `0..255`
+ * @returns printable Unicode string or `InvalidArgument` if any byte is out of range
+ */
+
+@since("0.1.0")
+export fn bytesToUnicode(bytes: &Array[Int]) -> Result[Str, KitError] {
+  var out = ""
+
+  for b in *bytes {
+    if b < 0 || b > 255 {
+      return Error.fail(Error.InvalidArgument, "byte value " + b.toText() + " out of 0..255 range")
+    }
+
+    out = out + BYTE_UNICODE[b]
+  }
+
+  Ok(out)
+}
+
+/**
+ * Decodes a printable Unicode string produced by `bytesToUnicode` back to exact byte values `0..255`.
+ *
+ * @param text encoded printable Unicode string
+ * @returns original byte array or `InvalidArgument` on an unrecognized symbol
+ */
+
+@since("0.1.0")
+export fn unicodeToBytes(text: Str) -> Result[Array[Int], KitError] {
+  var rev: Map[Str, Int] = Map.empty()
+
+  for i in 0..BYTE_UNICODE.length() { rev = Map.insert(&rev, BYTE_UNICODE[i], i) }
+
+  var out: Array[Int] = []
+
+  for ch in text.chars() {
+    let key = ch.toText()
+    let Some(byteVal) = Map.get(&rev, key) else {
+      return Error.fail(Error.InvalidArgument, "character `" + key + "` is not in the 256-byte table")
+    }
+
+    out = out.push(byteVal)
+  }
+
+  Ok(out)
+}
+
+/// Splits on whitespace while isolating common ASCII punctuation tokens.
+fn splitPunctuation(text: Str) -> Array[Str] {
+  let spaced = text
+    .replace(".", " . ")
+    .replace(",", " , ")
+    .replace("!", " ! ")
+    .replace("?", " ? ")
+    .replace(":", " : ")
+    .replace(";", " ; ")
+    .replace("(", " ( ")
+    .replace(")", " ) ")
+
+  splitWhitespace(spaced)
+}

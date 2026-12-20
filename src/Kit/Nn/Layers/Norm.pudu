@@ -1,0 +1,294 @@
+/** @Kit.Nn.Layers.Norm — layer, RMS, group, and batch normalization built from recorded operations
+ *
+ * Every normalization computes mean and variance over an axis with recorded reductions,
+ * shifts by epsilon inside the variance, and takes the inverse root through a recorded
+ * `-0.5` power. Batch normalization keeps running statistics as frozen buffers and emits
+ * updated buffers through the pass only during training.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Norm
+
+import Std.Math.Float as F
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Modules.Module {Call, Module, Pass, Update}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Layer normalization over the last axis of `features` values.
+@since("0.1.0")
+export fn layerNorm(name: Str, features: Int, epsilon: Float64, dtype: DType) -> Result[Module, KitError] {
+  positive("features", features)?
+  validateBase(epsilon, dtype)?
+
+  var params = Stores.empty()
+  params = Stores.insert(&params, "weight", Create.ones(&[features], dtype)?)?
+  params = Stores.insert(&params, "bias", Create.zeros(&[features], dtype)?)?
+
+  let step = |call: Call| layerStep(call, features, epsilon)
+
+  Ok(Modules.build(name, params, step))
+}
+
+/// RMS normalization over the last axis of `features` values.
+@since("0.1.0")
+export fn rmsNorm(name: Str, features: Int, epsilon: Float64, dtype: DType) -> Result[Module, KitError] {
+  positive("features", features)?
+  validateBase(epsilon, dtype)?
+
+  var params = Stores.empty()
+  params = Stores.insert(&params, "weight", Create.ones(&[features], dtype)?)?
+
+  let step = |call: Call| rmsStep(call, features, epsilon)
+
+  Ok(Modules.build(name, params, step))
+}
+
+/// Group normalization over `channels` split into `groups` contiguous channel groups.
+@since("0.1.0")
+export fn groupNorm(name: Str, groups: Int, channels: Int, epsilon: Float64, dtype: DType) -> Result[Module, KitError] {
+  positive("groups", groups)?
+  positive("channels", channels)?
+
+  if channels % groups != 0 {
+    return Error.fail(Error.InvalidArgument, "groups " + groups.toText() + " does not divide channels " + channels.toText())
+  }
+
+  validateBase(epsilon, dtype)?
+
+  var params = Stores.empty()
+  params = Stores.insert(&params, "weight", Create.ones(&[channels], dtype)?)?
+  params = Stores.insert(&params, "bias", Create.zeros(&[channels], dtype)?)?
+
+  let step = |call: Call| groupStep(call, groups, channels, epsilon)
+
+  Ok(Modules.build(name, params, step))
+}
+
+/// Batch normalization over `channels` with frozen running statistics updated during training.
+@since("0.1.0")
+export fn batchNorm(name: Str, channels: Int, momentum: Float64, epsilon: Float64, dtype: DType) -> Result[Module, KitError] {
+  positive("channels", channels)?
+  validateBase(epsilon, dtype)?
+
+  if F.isNan(momentum) || F.isInfinite(momentum) || momentum < 0.0 || momentum > 1.0 {
+    return Error.fail(Error.InvalidArgument, "batch norm momentum must lie in [0, 1], got " + momentum.toText())
+  }
+
+  var params = Stores.empty()
+  params = Stores.insert(&params, "weight", Create.ones(&[channels], dtype)?)?
+  params = Stores.insert(&params, "bias", Create.zeros(&[channels], dtype)?)?
+  params = Stores.insert(&params, "running_mean", Create.zeros(&[channels], dtype)?)?
+  params = Stores.freeze(&params, "running_mean")?
+  params = Stores.insert(&params, "running_var", Create.ones(&[channels], dtype)?)?
+  params = Stores.freeze(&params, "running_var")?
+
+  let step = |call: Call| batchStep(call, channels, momentum, epsilon, dtype)
+
+  Ok(Modules.build(name, params, step))
+}
+
+/// Normalizes the last axis of `call.input` and applies the affine weight and bias.
+fn layerStep(call: Call, features: Int, epsilon: Float64) -> Result[(Pass, Var), KitError] {
+  let pass = call.pass
+  let input = call.input
+  let shape = input.value.shape
+  let rank = shape.length()
+
+  if rank < 1 || shape[rank - 1] != features {
+    return Error.fail(Error.ShapeMismatch, "layer norm expects last extent " + features.toText() + ", got " + Shape.render(&shape))
+  }
+
+  let axis = rank - 1
+  let (tape1, mean) = Structure.meanAlong(&pass.tape, &input, axis, true)?
+  let (tape2, centered) = Arith.subtract(&tape1, &input, &mean)?
+  let (tape3, squared) = Arith.multiply(&tape2, &centered, &centered)?
+  let (tape4, variance) = Structure.meanAlong(&tape3, &squared, axis, true)?
+  let (tape5, normalized) = normalizeCentered(&tape4, &centered, &variance, epsilon)?
+  let weight = Stores.varOf(&pass.bound, pass.prefix + "weight")?
+  let bias = Stores.varOf(&pass.bound, pass.prefix + "bias")?
+  let (tape6, scaled) = Arith.multiply(&tape5, &normalized, &weight)?
+  let (tape7, output) = Arith.add(&tape6, &scaled, &bias)?
+
+  Ok((Pass{..pass, tape: tape7}, output))
+}
+
+/// Normalizes by the root mean square of `call.input` and applies the weight.
+fn rmsStep(call: Call, features: Int, epsilon: Float64) -> Result[(Pass, Var), KitError] {
+  let pass = call.pass
+  let input = call.input
+  let shape = input.value.shape
+  let rank = shape.length()
+
+  if rank < 1 || shape[rank - 1] != features {
+    return Error.fail(Error.ShapeMismatch, "rms norm expects last extent " + features.toText() + ", got " + Shape.render(&shape))
+  }
+
+  let axis = rank - 1
+  let (tape1, squared) = Arith.multiply(&pass.tape, &input, &input)?
+  let (tape2, variance) = Structure.meanAlong(&tape1, &squared, axis, true)?
+  let (tape3, normalized) = normalizeCentered(&tape2, &input, &variance, epsilon)?
+  let weight = Stores.varOf(&pass.bound, pass.prefix + "weight")?
+  let (tape4, output) = Arith.multiply(&tape3, &normalized, &weight)?
+
+  Ok((Pass{..pass, tape: tape4}, output))
+}
+
+/// Normalizes groups of channels and their spatial extents, then applies channel affine terms.
+fn groupStep(call: Call, groups: Int, channels: Int, epsilon: Float64) -> Result[(Pass, Var), KitError] {
+  let pass = call.pass
+  let input = call.input
+  let shape = input.value.shape
+
+  if shape.length() < 3 || shape[1] != channels {
+    return Error.fail(Error.ShapeMismatch, "group norm expects [N, " + channels.toText() + ", *spatial], got " + Shape.render(&shape))
+  }
+
+  let batch = shape[0]
+  let spatial = Shape.count(&shape.slice(2, shape.length()))
+  let grouped = [batch, groups, (channels / groups) * spatial]
+  let (tape1, reshaped) = Structure.reshape(&pass.tape, &input, &grouped)?
+  let (tape2, mean) = Structure.meanAlong(&tape1, &reshaped, 2, true)?
+  let (tape3, centered) = Arith.subtract(&tape2, &reshaped, &mean)?
+  let (tape4, squared) = Arith.multiply(&tape3, &centered, &centered)?
+  let (tape5, variance) = Structure.meanAlong(&tape4, &squared, 2, true)?
+  let (tape6, normalized) = normalizeCentered(&tape5, &centered, &variance, epsilon)?
+  let (tape7, restored) = Structure.reshape(&tape6, &normalized, &shape)?
+  let weight = Stores.varOf(&pass.bound, pass.prefix + "weight")?
+  let bias = Stores.varOf(&pass.bound, pass.prefix + "bias")?
+  let affine = channelAffineShape(channels, shape.length() - 2)
+  let (tape8, weightVar) = Structure.reshape(&tape7, &weight, &affine)?
+  let (tape9, biasVar) = Structure.reshape(&tape8, &bias, &affine)?
+  let (tape10, scaled) = Arith.multiply(&tape9, &restored, &weightVar)?
+  let (tape11, output) = Arith.add(&tape10, &scaled, &biasVar)?
+
+  Ok((Pass{..pass, tape: tape11}, output))
+}
+
+/// Batch-normalizes `[N, C, *spatial]` inputs, updating running statistics only in training.
+fn batchStep(call: Call, channels: Int, momentum: Float64, epsilon: Float64, dtype: DType) -> Result[(Pass, Var), KitError] {
+  let pass = call.pass
+  let input = call.input
+  let shape = input.value.shape
+
+  if shape.length() < 2 || shape[1] != channels {
+    return Error.fail(Error.ShapeMismatch, "batch norm expects [N, " + channels.toText() + ", *spatial], got " + Shape.render(&shape))
+  }
+
+  let batch = shape[0]
+  let spatial = if shape.length() == 2 { 1 } else { Shape.count(&shape.slice(2, shape.length())) }
+  let columns = batch * spatial
+  let (tape1, grouped) = Structure.reshape(&pass.tape, &input, &[batch, channels, spatial])?
+  let (tape2, channelFirst) = Structure.permute(&tape1, &grouped, &[1, 0, 2])?
+  let (tape3, matrix) = Structure.reshape(&tape2, &channelFirst, &[channels, columns])?
+
+  if pass.settings.training {
+    let (tape4, mean) = Structure.meanAlong(&tape3, &matrix, 1, true)?
+    let (tape5, centered) = Arith.subtract(&tape4, &matrix, &mean)?
+    let (tape6, squared) = Arith.multiply(&tape5, &centered, &centered)?
+    let (tape7, variance) = Structure.meanAlong(&tape6, &squared, 1, true)?
+    let (tape8, normalized) = normalizeCentered(&tape7, &centered, &variance, epsilon)?
+    let (tape9, output) = finishBatch(&tape8, &normalized, &pass, channels, &shape, batch, spatial)?
+    let updated = runningUpdates(&pass, &mean, &variance, momentum, channels, dtype)?
+    var updates = pass.updates
+
+    for update in updated { updates = updates.push(update) }
+
+    return Ok((Pass{..pass, tape: tape9, updates: updates}, output))
+  }
+
+  let runningMean = Stores.varOf(&pass.bound, pass.prefix + "running_mean")?
+  let runningVar = Stores.varOf(&pass.bound, pass.prefix + "running_var")?
+  let (tape4, mean) = Structure.reshape(&tape3, &runningMean, &[channels, 1])?
+  let (tape5, variance) = Structure.reshape(&tape4, &runningVar, &[channels, 1])?
+  let (tape6, centered) = Arith.subtract(&tape5, &matrix, &mean)?
+  let (tape7, normalized) = normalizeCentered(&tape6, &centered, &variance, epsilon)?
+  let (tape8, output) = finishBatch(&tape7, &normalized, &pass, channels, &shape, batch, spatial)?
+
+  Ok((Pass{..pass, tape: tape8}, output))
+}
+
+/// Multiplies `centered` by `(variance + epsilon)^-0.5`, recording the shift and power.
+fn normalizeCentered(tape: &Tape, centered: &Var, variance: &Var, epsilon: Float64) -> Result[(Tape, Var), KitError] {
+  let (tape1, shifted) = Arith.shift(tape, variance, epsilon)?
+  let (tape2, inverse) = Arith.power(&tape1, &shifted, -0.5)?
+
+  Arith.multiply(&tape2, centered, &inverse)
+}
+
+/// Applies channel weight and bias to `[C, columns]` values and restores the input shape.
+fn finishBatch(tape: &Tape, normalized: &Var, pass: &Pass, channels: Int, shape: &Array[Int], batch: Int, spatial: Int) -> Result[(Tape, Var), KitError] {
+  let weight = Stores.varOf(&pass.bound, pass.prefix + "weight")?
+  let bias = Stores.varOf(&pass.bound, pass.prefix + "bias")?
+  let (tape1, weightVar) = Structure.reshape(tape, &weight, &[channels, 1])?
+  let (tape2, biasVar) = Structure.reshape(&tape1, &bias, &[channels, 1])?
+  let (tape3, scaled) = Arith.multiply(&tape2, normalized, &weightVar)?
+  let (tape4, biased) = Arith.add(&tape3, &scaled, &biasVar)?
+  let (tape5, three) = Structure.reshape(&tape4, &biased, &[channels, batch, spatial])?
+  let (tape6, back) = Structure.permute(&tape5, &three, &[1, 0, 2])?
+
+  Structure.reshape(&tape6, &back, shape)
+}
+
+/// Running-buffer updates `(1 - momentum) * running + momentum * batch` for mean and variance.
+fn runningUpdates(pass: &Pass, mean: &Var, variance: &Var, momentum: Float64, channels: Int, dtype: DType) -> Result[Array[Update], KitError] {
+  let runningMean = Stores.varOf(&pass.bound, pass.prefix + "running_mean")?
+  let runningVar = Stores.varOf(&pass.bound, pass.prefix + "running_var")?
+  let oldMean = Tensors.values(&runningMean.value)
+  let oldVar = Tensors.values(&runningVar.value)
+  let batchMean = Tensors.values(&mean.value)
+  let batchVar = Tensors.values(&variance.value)
+  var nextMean: Array[Float64] = []
+  var nextVar: Array[Float64] = []
+  let keep = 1.0 - momentum
+
+  for channel in 0..channels {
+    nextMean = nextMean.push(keep * oldMean[channel] + momentum * batchMean[channel])
+    nextVar = nextVar.push(keep * oldVar[channel] + momentum * batchVar[channel])
+  }
+
+  let shape = [channels]
+  let meanTensor = Tensors.fromValues(&nextMean, &shape, dtype)?
+  let varTensor = Tensors.fromValues(&nextVar, &shape, dtype)?
+  let meanUpdate = Update{name: pass.prefix + "running_mean", tensor: meanTensor}
+  let varUpdate = Update{name: pass.prefix + "running_var", tensor: varTensor}
+
+  Ok([meanUpdate, varUpdate])
+}
+
+/// `[1, channels, 1, ...]` broadcasting channel affine parameters over batch and spatial axes.
+fn channelAffineShape(channels: Int, spatialRank: Int) -> Array[Int] {
+  var shape: Array[Int] = [1, channels]
+
+  for _axis in 0..spatialRank { shape = shape.push(1) }
+
+  shape
+}
+
+/// Refuses a non-positive dimension.
+fn positive(name: Str, value: Int) -> Result[(), KitError] {
+  if value < 1 { return Error.fail(Error.InvalidArgument, name + " must be positive, got " + value.toText()) }
+
+  Ok(())
+}
+
+/// Requires a finite positive epsilon and a floating dtype.
+fn validateBase(epsilon: Float64, dtype: DType) -> Result[(), KitError] {
+  if F.isNan(epsilon) || F.isInfinite(epsilon) || epsilon <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "normalization epsilon must be finite and positive, got " + epsilon.toText())
+  }
+  if !Dtypes.isFloating(dtype) {
+    return Error.fail(Error.InvalidArgument, "normalization parameters must have a floating dtype, got " + Dtypes.name(dtype))
+  }
+
+  Ok(())
+}

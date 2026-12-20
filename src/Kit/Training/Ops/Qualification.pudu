@@ -1,0 +1,218 @@
+/** @Kit.Training.Ops.Qualification — numerical parity metrics, tolerance evaluation, memory accounting, and machine-readable qualification reports */
+@since("0.1.0")
+module Kit.Training.Ops.Qualification
+
+import Std.Json {Decode, Encode}
+import Std.Json as Json
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Training.Ops.Qualification.QualificationStatus — final verdict for a qualified model */
+@since("0.1.0")
+export type QualificationStatus =
+  | Pass
+  | PassWithLimitations
+  | Fail
+  | Blocked
+  | NotQualified
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Qualification.ParityMetrics — elementwise numerical agreement against an independent reference */
+@since("0.1.0")
+export type ParityMetrics = {
+  maxAbsError: Float64,
+  meanAbsError: Float64,
+  rmse: Float64,
+  maxRelError: Float64,
+  cosineSimilarity: Float64,
+  nanCount: Int,
+  infCount: Int,
+  elementCount: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Qualification.ToleranceSpec — explicit per-stage numerical acceptance threshold with rationale */
+@since("0.1.0")
+export type ToleranceSpec = { maxAbsTol: Float64, meanAbsTol: Float64, minCosineSim: Float64, rationale: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Qualification.StageParity — parity result for one named model layer or output stage */
+@since("0.1.0")
+export type StageParity = { stageName: Str, metrics: ParityMetrics, passed: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Qualification.MemoryAccounting — logical versus physical memory report */
+@since("0.1.0")
+export type MemoryAccounting = {
+  logicalParamBytes: Int,
+  physicalParamBytes: Int,
+  storageOverheadRatio: Float64,
+  checkpointDtype: Str,
+  runtimeComputeDtype: Str
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Qualification.CapabilityMatrix — evidence-backed per-model capability matrix */
+@since("0.1.0")
+export type CapabilityMatrix = {
+  configParsing: Bool,
+  safetensorsLoad: Bool,
+  sha256Verified: Bool,
+  weightMapping: Bool,
+  forwardPass: Bool,
+  numericalParity: Bool,
+  inferenceTask: Bool,
+  memoryProfiling: Bool,
+  benchmarkMeasured: Bool,
+  trainingSmoke: Bool
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Qualification.QualificationReport — machine-readable qualification summary */
+@since("0.1.0")
+export type QualificationReport = {
+  modelId: Str,
+  status: QualificationStatus,
+  statusText: Str,
+  stages: Array[StageParity],
+  memory: MemoryAccounting,
+  limitations: Array[Str],
+  notes: Str
+} derives Show, Ord, Encode, Decode
+
+/// Const factory table mapping each `QualificationStatus` to its canonical report label.
+const STATUS_LABELS: Map[QualificationStatus, Str] = mapOf([
+    (Pass, "PASS"),
+    (PassWithLimitations, "PASS WITH LIMITATIONS"),
+    (Fail, "FAIL"),
+    (Blocked, "BLOCKED"),
+    (NotQualified, "NOT QUALIFIED")
+  ])
+
+/**
+ * Returns the canonical status string for `status`.
+ *
+ * @param status qualification status enum
+ * @returns canonical report verdict string
+ */
+
+@since("0.1.0")
+export fn statusLabel(status: QualificationStatus) -> Str { Option.unwrapOr(STATUS_LABELS.get(status), "NOT QUALIFIED") }
+
+/**
+ * Computes numerical parity metrics between equal-shape `actual` and `reference` tensors.
+ *
+ * @param actual native Pudu output tensor
+ * @param reference independent reference output tensor
+ * @returns `ParityMetrics` or `ShapeMismatch`
+ */
+
+@since("0.1.0")
+export fn compareTensors(actual: &Tensor, reference: &Tensor) -> Result[ParityMetrics, KitError] {
+  if actual.shape != reference.shape {
+    return Error.fail(Error.ShapeMismatch, "compareTensors requires identical shapes")
+  }
+
+  let a = Tensors.values(actual)
+  let r = Tensors.values(reference)
+
+  compareArrays(&a, &r)
+}
+
+/**
+ * Computes numerical parity metrics between equal-length flat value arrays.
+ *
+ * @param actual native Pudu values
+ * @param reference independent reference values
+ * @returns `ParityMetrics` or `ShapeMismatch` / `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> Result[ParityMetrics, KitError] {
+  let n = actual.length()
+
+  if n == 0 { return Error.fail(Error.InvalidArgument, "compareArrays requires non-empty arrays") }
+  if n != reference.length() {
+    return Error.fail(Error.ShapeMismatch, "compareArrays length mismatch: " + n.toText() + " vs " + reference.length().toText())
+  }
+
+  var maxAbs = 0.0
+  var sumAbs = 0.0
+  var sumSq = 0.0
+  var maxRel = 0.0
+  var dot = 0.0
+  var normA = 0.0
+  var normR = 0.0
+  var nans = 0
+  var infs = 0
+
+  for i in 0..n {
+    let av = actual[i]
+    let rv = reference[i]
+
+    if F.isNan(av) || F.isNan(rv) {
+      nans = nans + 1
+    } else if F.isInfinite(av) || F.isInfinite(rv) {
+      infs = infs + 1
+    } else {
+      let diff = F.abs(av - rv)
+
+      if diff > maxAbs { maxAbs = diff }
+      sumAbs = sumAbs + diff
+      sumSq = sumSq + diff * diff
+
+      let denom = if F.abs(rv) > 1e-12 { F.abs(rv) } else { 1e-12 }
+      let rel = diff / denom
+
+      if rel > maxRel { maxRel = rel }
+      dot = dot + av * rv
+      normA = normA + av * av
+      normR = normR + rv * rv
+    }
+  }
+
+  let fnCount = F.fromInt(n)
+  let meanAbs = sumAbs / fnCount
+  let rmse = Option.unwrapOr(F.sqrt(sumSq / fnCount), 0.0)
+  let denomCos = Option.unwrapOr(F.sqrt(normA), 0.0) * Option.unwrapOr(F.sqrt(normR), 0.0)
+  let cosSim = if denomCos > 0.0 { dot / denomCos } else if maxAbs == 0.0 { 1.0 } else { 0.0 }
+
+  Ok(ParityMetrics {
+      maxAbsError: maxAbs,
+      meanAbsError: meanAbs,
+      rmse: rmse,
+      maxRelError: maxRel,
+      cosineSimilarity: cosSim,
+      nanCount: nans,
+      infCount: infs,
+      elementCount: n
+    })
+}
+
+/**
+ * Evaluates whether `metrics` satisfy all thresholds in `tol` with zero NaN and zero Inf values.
+ *
+ * @param metrics computed parity metrics
+ * @param tol explicit tolerance specification
+ * @returns `true` if all thresholds hold
+ */
+
+@since("0.1.0")
+export fn withinTolerance(metrics: &ParityMetrics, tol: &ToleranceSpec) -> Bool {
+  metrics.nanCount == 0 && metrics.infCount == 0 && metrics.maxAbsError <= tol.maxAbsTol && metrics.meanAbsError <= tol.meanAbsTol && metrics.cosineSimilarity >= tol.minCosineSim
+}
+
+/**
+ * Serializes `report` to a machine-readable JSON string.
+ *
+ * @param report qualification report
+ * @returns JSON string
+ */
+
+@since("0.1.0")
+export fn reportToJson(report: &QualificationReport) -> Str {
+  let encoded = report.encode()
+
+  Json.encode(&encoded)
+}
