@@ -1,0 +1,130 @@
+/** @Kit.Arch.Modalities.AudioClip — Whisper-style audio encoder stem and CLIP contrastive dual-encoder logits */
+@since("0.1.0")
+module Kit.Arch.Modalities.AudioClip
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Generates standard sinusoidal positional encodings `[seqLen, dim]` for speech and sequence encoders.
+ *
+ * @param seqLen number of time frames
+ * @param dim even embedding width
+ * @returns positional encoding matrix `[seqLen, dim]`
+ */
+
+@since("0.1.0")
+export fn sinusoidalPositions(seqLen: Int, dim: Int) -> Result[Tensor, KitError] {
+  if seqLen <= 0 || dim <= 0 || dim % 2 != 0 {
+    return Error.fail(Error.InvalidArgument, "sinusoidalPositions requires positive seqLen and even dim")
+  }
+
+  let half = dim / 2
+  var out: Array[Float64] = []
+
+  for pos in 0..seqLen {
+    let p = F.fromInt(pos)
+
+    for i in 0..half {
+      let denom = Option.unwrapOr(F.powf(10000.0, F.fromInt(2 * i) / F.fromInt(dim)), 1.0)
+      let angle = p / denom
+
+      out = out.push(F.sin(angle))
+      out = out.push(F.cos(angle))
+    }
+  }
+
+  Tensors.fromValues(&out, &[seqLen, dim], Dtypes.Float64)
+}
+
+/**
+ * Runs a Whisper-style audio front-end over a log-mel spectrogram `[nMels, frames]`:
+ * projects frames into `embedDim`, applies GELU + stride-2 downsampling, and adds sinusoidal positions.
+ *
+ * @param logMel log-mel spectrogram `[nMels, frames]`
+ * @param stemWeight projection matrix `[nMels, embedDim]`
+ * @returns audio encoder hidden states `[downsampledFrames, embedDim]`
+ */
+
+@since("0.1.0")
+export fn audioEncoderStem(logMel: &Tensor, stemWeight: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(logMel) != 2 { return Error.fail(Error.ShapeMismatch, "audioEncoderStem requires rank-2 [nMels, frames]") }
+
+  let melT = View.t(logMel)?
+  let projected = Linalg.matmul(&melT, stemWeight)?
+  let activated = Elementwise.unary(Elementwise.GeluTanh, &projected)?
+  let frames = activated.shape[0]
+  let dim = activated.shape[1]
+  let downFrames = (frames + 1) / 2
+  let raw = Tensors.values(&activated)
+  var sub: Array[Float64] = []
+
+  for i in 0..downFrames {
+    let srcRow = i * 2
+    let base = srcRow * dim
+
+    for c in 0..dim { sub = sub.push(raw[base + c]) }
+  }
+
+  let downsampled = Tensors.fromValues(&sub, &[downFrames, dim], Dtypes.Float64)?
+  let pos = sinusoidalPositions(downFrames, dim)?
+
+  Elementwise.binary(Elementwise.Add, &downsampled, &pos)
+}
+
+/**
+ * Computes CLIP-style contrastive image-text similarity logits `exp(logitScale) * (norm(I) @ norm(T)^T)`.
+ *
+ * @param imageFeatures image encoder outputs `[B, D_img]`
+ * @param textFeatures text encoder outputs `[B, D_txt]`
+ * @param imageProj image projection `[D_img, D_shared]`
+ * @param textProj text projection `[D_txt, D_shared]`
+ * @param logitScale log temperature scalar (typically `ln(1/0.07)`)
+ * @returns similarity logit matrix `[B, B]`
+ */
+
+@since("0.1.0")
+export fn clipLogits(
+  imageFeatures: &Tensor,
+  textFeatures: &Tensor,
+  imageProj: &Tensor,
+  textProj: &Tensor,
+  logitScale: Float64
+) -> Result[Tensor, KitError] {
+  let imgEmb = l2NormalizeRows(&Linalg.matmul(imageFeatures, imageProj)?)?
+  let txtEmb = l2NormalizeRows(&Linalg.matmul(textFeatures, textProj)?)?
+  let txtT = View.t(&txtEmb)?
+  let cosine = Linalg.matmul(&imgEmb, &txtT)?
+
+  Elementwise.withScalar(Elementwise.Multiply, &cosine, F.exp(logitScale))
+}
+
+fn l2NormalizeRows(x: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 2 { return Error.fail(Error.ShapeMismatch, "l2NormalizeRows requires rank-2 tensor") }
+
+  let rows = x.shape[0]
+  let cols = x.shape[1]
+  let raw = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    let base = r * cols
+    var sq = 0.0
+
+    for c in 0..cols { sq = sq + raw[base + c] * raw[base + c] }
+
+    let inv = 1.0 / Option.unwrapOr(F.sqrt(sq + 1e-12), 1.0)
+
+    for c in 0..cols { out = out.push(raw[base + c] * inv) }
+  }
+
+  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float64)
+}

@@ -1,0 +1,176 @@
+/** @Kit.Arch.Blocks.Rope — Rotary Positional Embeddings with Default, Linear, Dynamic NTK, and YaRN scaling */
+@since("0.1.0")
+module Kit.Arch.Blocks.Rope
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Arch.Blocks.Rope.RopeKind — closed set of RoPE frequency scaling methods */
+@since("0.1.0")
+export type RopeKind =
+  | Default
+  | Linear
+  | Dynamic
+  | Yarn
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Arch.Blocks.Rope.RopeConfig — parameters for rotary position frequency generation */
+@since("0.1.0")
+export type RopeConfig = { kind: RopeKind, headDim: Int, theta: Float64, factor: Float64, maxSeqLen: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Arch.Blocks.Rope.RotaryTable — precomputed cosine and sine tables `[seqLen, headDim / 2]` */
+@since("0.1.0")
+export type RotaryTable = { cos: Array[Float64], sin: Array[Float64], seqLen: Int, halfDim: Int } derives Show, Ord, Encode, Decode
+
+type FreqRequest = { config: RopeConfig, seqLen: Int }
+
+/// Const factory table mapping each `RopeKind` to its inverse-frequency generator.
+const SCALERS: Map[RopeKind, Mapper[FreqRequest, Array[Float64]]] = mapOf([
+    (Default, defaultFreqs),
+    (Linear, linearFreqs),
+    (Dynamic, dynamicFreqs),
+    (Yarn, yarnFreqs)
+  ])
+
+/**
+ * Builds precomputed cosine and sine rotary tables for positions `0..seqLen`.
+ *
+ * @param config RoPE scaling configuration
+ * @param seqLen number of positions to precompute
+ * @returns `RotaryTable` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn buildTable(config: RopeConfig, seqLen: Int) -> Result[RotaryTable, KitError] {
+  if config.headDim <= 0 || config.headDim % 2 != 0 || seqLen <= 0 || config.theta <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "RoPE requires positive even headDim, positive seqLen, and positive theta")
+  }
+
+  let Some(gen) = SCALERS.get(config.kind) else {
+    return Error.fail(Error.UnsupportedOperation, "RoPE kind has no frequency generator")
+  }
+  let invFreqs = gen(FreqRequest{config: config, seqLen: seqLen})
+  let half = config.headDim / 2
+  var cosVals: Array[Float64] = []
+  var sinVals: Array[Float64] = []
+
+  for pos in 0..seqLen {
+    let p = F.fromInt(pos)
+
+    for i in 0..half {
+      let angle = p * invFreqs[i]
+
+      cosVals = cosVals.push(F.cos(angle))
+      sinVals = sinVals.push(F.sin(angle))
+    }
+  }
+
+  Ok(RotaryTable{cos: cosVals, sin: sinVals, seqLen: seqLen, halfDim: half})
+}
+
+/**
+ * Applies rotary position embedding to tensor `x` of shape `[seqLen, numHeads, headDim]`
+ * starting at position offset `startPos` (for incremental KV-cache decoding).
+ *
+ * @param x query or key tensor `[seqLen, numHeads, headDim]`
+ * @param table precomputed rotary table
+ * @param startPos starting position index in the sequence
+ * @returns rotated tensor of identical shape
+ */
+
+@since("0.1.0")
+export fn apply(x: &Tensor, table: &RotaryTable, startPos: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 3 { return Error.fail(Error.ShapeMismatch, "RoPE apply requires rank-3 [seqLen, heads, headDim]") }
+
+  let seqLen = x.shape[0]
+  let heads = x.shape[1]
+  let headDim = x.shape[2]
+  let half = headDim / 2
+
+  if half != table.halfDim || startPos < 0 || startPos + seqLen > table.seqLen {
+    return Error.fail(Error.OutOfBounds, "RoPE table bounds exceeded for startPos=" + startPos.toText() + ", seqLen=" + seqLen.toText())
+  }
+
+  let raw = Tensors.values(x)
+  var out = raw
+
+  for t in 0..seqLen {
+    let tableBase = (startPos + t) * half
+
+    for h in 0..heads {
+      let base = (t * heads + h) * headDim
+
+      for i in 0..half {
+        let c = table.cos[tableBase + i]
+        let s = table.sin[tableBase + i]
+        let x0 = raw[base + i]
+        let x1 = raw[base + half + i]
+
+        out[base + i] = x0 * c - x1 * s
+        out[base + half + i] = x0 * s + x1 * c
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+fn baseInvFreqs(headDim: Int, theta: Float64) -> Array[Float64] {
+  let half = headDim / 2
+  var freqs: Array[Float64] = []
+
+  for i in 0..half {
+    let exponent = F.fromInt(2 * i) / F.fromInt(headDim)
+    let denom = Option.unwrapOr(F.powf(theta, exponent), 1.0)
+
+    freqs = freqs.push(1.0 / denom)
+  }
+
+  freqs
+}
+
+fn defaultFreqs(req: FreqRequest) -> Array[Float64] { baseInvFreqs(req.config.headDim, req.config.theta) }
+
+fn linearFreqs(req: FreqRequest) -> Array[Float64] {
+  let factor = if req.config.factor > 0.0 { req.config.factor } else { 1.0 }
+
+  baseInvFreqs(req.config.headDim, req.config.theta).map(|f: Float64| f / factor)
+}
+
+fn dynamicFreqs(req: FreqRequest) -> Array[Float64] {
+  if req.seqLen <= req.config.maxSeqLen || req.config.maxSeqLen <= 0 {
+    return baseInvFreqs(req.config.headDim, req.config.theta)
+  }
+
+  let ratio = F.fromInt(req.seqLen) / F.fromInt(req.config.maxSeqLen)
+  let scale = req.config.factor * ratio - (req.config.factor - 1.0)
+  let expVal = F.fromInt(req.config.headDim) / F.fromInt(req.config.headDim - 2)
+  let adjustedTheta = req.config.theta * Option.unwrapOr(F.powf(scale, expVal), 1.0)
+
+  baseInvFreqs(req.config.headDim, adjustedTheta)
+}
+
+fn yarnFreqs(req: FreqRequest) -> Array[Float64] {
+  let factor = if req.config.factor > 1.0 { req.config.factor } else { 1.0 }
+  let base = baseInvFreqs(req.config.headDim, req.config.theta)
+  let half = base.length()
+  var out: Array[Float64] = []
+
+  for i in 0..half {
+    let ramp = if half <= 1 { 0.0 } else { F.fromInt(i) / F.fromInt(half - 1) }
+    let interp = base[i] / factor
+
+    out = out.push(base[i] * (1.0 - ramp) + interp * ramp)
+  }
+
+  out
+}

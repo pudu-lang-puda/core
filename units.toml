@@ -230,6 +230,15 @@ external = ["PuduLangValidator"]
 tiers = ["Config", "Schemas", "Precision", "Metrics", "Callbacks", "Engine"]
 
 [[unit]]
+name = "arch"
+module = "Kit.Arch"
+layer = 9
+status = "active"
+summary = "Transformer language models (GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5), Vision, Audio, Multimodal, Diffusion, and RL"
+requires = ["core", "random", "tensor", "nn", "models"]
+tiers = ["Blocks", "Language", "Modalities"]
+
+[[unit]]
 name = "entry"
 module = "Kit"
 layer = 15

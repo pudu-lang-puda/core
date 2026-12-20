@@ -1,0 +1,193 @@
+/** @Kit.Arch.Modalities.DiffusionRl — DDIM noise scheduler, VAE latent scaling, and PPO/GAE reinforcement learning */
+@since("0.1.0")
+module Kit.Arch.Modalities.DiffusionRl
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Standard latent-diffusion VAE unit-variance scaling factor.
+@since("0.1.0")
+export const VAE_SCALE: Float64 = 0.18215
+
+/** @Kit.Arch.Modalities.DiffusionRl.DdimSchedule — precomputed cumulative alpha schedule for DDIM denoising */
+@since("0.1.0")
+export type DdimSchedule = { alphasCumprod: Array[Float64], numSteps: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Arch.Modalities.DiffusionRl.DdimOutput — predicted clean sample `x0` and denoised previous latent `prevSample` */
+@since("0.1.0")
+export type DdimOutput = { predOriginal: Tensor, prevSample: Tensor }
+
+/**
+ * Builds a linear-beta DDIM noise schedule over `numSteps` diffusion steps.
+ *
+ * @param numSteps total diffusion timesteps
+ * @param betaStart initial noise variance (e.g. `0.00085`)
+ * @param betaEnd final noise variance (e.g. `0.012`)
+ * @returns `DdimSchedule`
+ */
+
+@since("0.1.0")
+export fn linearDdimSchedule(numSteps: Int, betaStart: Float64, betaEnd: Float64) -> Result[DdimSchedule, KitError] {
+  if numSteps <= 0 || betaStart <= 0.0 || betaEnd >= 1.0 || betaStart >= betaEnd {
+    return Error.fail(Error.InvalidArgument, "invalid DDIM beta schedule bounds")
+  }
+
+  var alphas: Array[Float64] = []
+  var prod = 1.0
+
+  for i in 0..numSteps {
+    let frac = if numSteps == 1 { 0.0 } else { F.fromInt(i) / F.fromInt(numSteps - 1) }
+    let beta = betaStart + frac * (betaEnd - betaStart)
+
+    prod = prod * (1.0 - beta)
+    alphas = alphas.push(prod)
+  }
+
+  Ok(DdimSchedule{alphasCumprod: alphas, numSteps: numSteps})
+}
+
+/**
+ * Executes one deterministic (`eta = 0`) DDIM reverse denoising step from `timestep` to `prevTimestep`.
+ *
+ * @param schedule precomputed DDIM alpha schedule
+ * @param modelOutput predicted epsilon noise tensor
+ * @param timestep current diffusion step index
+ * @param prevTimestep target previous step index (`< 0` uses final alpha = 1.0)
+ * @param sample current noisy latent `x_t`
+ * @returns `DdimOutput` with `predOriginal` (`x_0`) and `prevSample` (`x_{t-1}`)
+ */
+
+@since("0.1.0")
+export fn ddimStep(
+  schedule: &DdimSchedule,
+  modelOutput: &Tensor,
+  timestep: Int,
+  prevTimestep: Int,
+  sample: &Tensor
+) -> Result[DdimOutput, KitError] {
+  if timestep < 0 || timestep >= schedule.numSteps {
+    return Error.fail(Error.OutOfBounds, "DDIM timestep " + timestep.toText() + " out of range")
+  }
+
+  let alphaT = schedule.alphasCumprod[timestep]
+  let alphaPrev = if prevTimestep >= 0 && prevTimestep < schedule.numSteps { schedule.alphasCumprod[prevTimestep] } else { 1.0 }
+  let sqrtAlphaT = Option.unwrapOr(F.sqrt(alphaT), 1.0)
+  let sqrtOneMinusT = Option.unwrapOr(F.sqrt(1.0 - alphaT), 0.0)
+  let sqrtAlphaPrev = Option.unwrapOr(F.sqrt(alphaPrev), 1.0)
+  let sqrtOneMinusPrev = Option.unwrapOr(F.sqrt(1.0 - alphaPrev), 0.0)
+  let epsScaled = Elementwise.withScalar(Elementwise.Multiply, modelOutput, sqrtOneMinusT)?
+  let num = Elementwise.binary(Elementwise.Subtract, sample, &epsScaled)?
+  let predX0 = Elementwise.withScalar(Elementwise.Multiply, &num, 1.0 / sqrtAlphaT)?
+  let term1 = Elementwise.withScalar(Elementwise.Multiply, &predX0, sqrtAlphaPrev)?
+  let term2 = Elementwise.withScalar(Elementwise.Multiply, modelOutput, sqrtOneMinusPrev)?
+  let prevSample = Elementwise.binary(Elementwise.Add, &term1, &term2)?
+
+  Ok(DdimOutput{predOriginal: predX0, prevSample: prevSample})
+}
+
+/**
+ * Scales VAE encoder latents into unit-variance diffusion space (`z * 0.18215`).
+ *
+ * @param latents raw encoder latents
+ * @returns scaled latents
+ */
+
+@since("0.1.0")
+export fn scaleLatents(latents: &Tensor) -> Result[Tensor, KitError] {
+  Elementwise.withScalar(Elementwise.Multiply, latents, VAE_SCALE)
+}
+
+/**
+ * Unscales diffusion latents back to VAE decoder space (`z / 0.18215`).
+ *
+ * @param latents scaled diffusion latents
+ * @returns unscaled latents
+ */
+
+@since("0.1.0")
+export fn unscaleLatents(latents: &Tensor) -> Result[Tensor, KitError] {
+  Elementwise.withScalar(Elementwise.Multiply, latents, 1.0 / VAE_SCALE)
+}
+
+/**
+ * Computes Generalized Advantage Estimation (GAE-lambda) returns over a trajectory.
+ *
+ * @param rewards per-step rewards `[T]`
+ * @param values value estimates `[T + 1]` (includes bootstrap value at `T`)
+ * @param gamma discount factor in `(0, 1]`
+ * @param lambda GAE smoothing factor in `[0, 1]`
+ * @returns advantage estimates `[T]`
+ */
+
+@since("0.1.0")
+export fn gaeAdvantages(rewards: &Array[Float64], values: &Array[Float64], gamma: Float64, lambda: Float64) -> Result[Array[Float64], KitError] {
+  let n = rewards.length()
+
+  if values.length() != n + 1 {
+    return Error.fail(Error.ShapeMismatch, "GAE requires values length == rewards length + 1")
+  }
+
+  var adv: Array[Float64] = []
+
+  for _ in 0..n { adv = adv.push(0.0) }
+
+  var running = 0.0
+  var t = n - 1
+
+  while t >= 0 {
+    let delta = rewards[t] + gamma * values[t + 1] - values[t]
+
+    running = delta + gamma * lambda * running
+    adv[t] = running
+    t = t - 1
+  }
+
+  Ok(adv)
+}
+
+/**
+ * Computes the mean PPO clipped surrogate policy objective (negated for minimization).
+ *
+ * @param newLogProbs current policy log-probabilities `[N]`
+ * @param oldLogProbs rollout policy log-probabilities `[N]`
+ * @param advantages GAE advantages `[N]`
+ * @param clipEps clipping radius (e.g. `0.2`)
+ * @returns scalar PPO policy loss
+ */
+
+@since("0.1.0")
+export fn ppoClipLoss(
+  newLogProbs: &Array[Float64],
+  oldLogProbs: &Array[Float64],
+  advantages: &Array[Float64],
+  clipEps: Float64
+) -> Result[Float64, KitError] {
+  let n = newLogProbs.length()
+
+  if n == 0 || oldLogProbs.length() != n || advantages.length() != n {
+    return Error.fail(Error.ShapeMismatch, "ppoClipLoss requires non-empty equal-length arrays")
+  }
+
+  var total = 0.0
+
+  for i in 0..n {
+    let ratio = F.exp(newLogProbs[i] - oldLogProbs[i])
+    let clipped = if ratio < 1.0 - clipEps { 1.0 - clipEps } else if ratio > 1.0 + clipEps { 1.0 + clipEps } else { ratio }
+    let s1 = ratio * advantages[i]
+    let s2 = clipped * advantages[i]
+    let chosen = if s1 < s2 { s1 } else { s2 }
+
+    total = total - chosen
+  }
+
+  Ok(total / F.fromInt(n))
+}

@@ -1,0 +1,112 @@
+/** @Kit.Arch.Blocks.Attention — Grouped-Query Attention (GQA), MHA, causal and sliding-window masking */
+@since("0.1.0")
+module Kit.Arch.Blocks.Attention
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Computes scaled dot-product Grouped-Query Attention (GQA / MHA).
+ *
+ * @param q query tensor `[qLen, numHeads, headDim]`
+ * @param k key tensor `[kvLen, numKvHeads, headDim]`
+ * @param v value tensor `[kvLen, numKvHeads, headDim]`
+ * @param causal when `true`, applies causal masking relative to `queryOffset`
+ * @param queryOffset absolute starting position of `q` (for KV-cache decoding)
+ * @param windowSize sliding window size when `> 0`, or `0` for full context
+ * @returns attention output `[qLen, numHeads, headDim]`
+ */
+
+@since("0.1.0")
+export fn groupedAttention(
+  q: &Tensor,
+  k: &Tensor,
+  v: &Tensor,
+  causal: Bool,
+  queryOffset: Int,
+  windowSize: Int
+) -> Result[Tensor, KitError] {
+  if Tensors.rank(q) != 3 || Tensors.rank(k) != 3 || Tensors.rank(v) != 3 {
+    return Error.fail(Error.ShapeMismatch, "groupedAttention requires rank-3 Q, K, V tensors")
+  }
+
+  let qLen = q.shape[0]
+  let numHeads = q.shape[1]
+  let headDim = q.shape[2]
+  let kvLen = k.shape[0]
+  let numKvHeads = k.shape[1]
+
+  if k.shape[2] != headDim || v.shape != k.shape || numKvHeads <= 0 || numHeads % numKvHeads != 0 {
+    return Error.fail(Error.ShapeMismatch, "incompatible Q/K/V shapes or GQA head divisibility")
+  }
+
+  let groupSize = numHeads / numKvHeads
+  let invSqrtD = 1.0 / Option.unwrapOr(F.sqrt(F.fromInt(headDim)), 1.0)
+  let qVals = Tensors.values(q)
+  let kVals = Tensors.values(k)
+  let vVals = Tensors.values(v)
+  var out: Array[Float64] = []
+
+  for _ in 0..qLen * numHeads * headDim { out = out.push(0.0) }
+
+  for h in 0..numHeads {
+    let kvHead = h / groupSize
+
+    for qi in 0..qLen {
+      let absPos = queryOffset + qi
+      let qBase = (qi * numHeads + h) * headDim
+      var scores: Array[Float64] = []
+      var maxScore = -1e30
+
+      for ki in 0..kvLen {
+        let maskedCausal = causal && ki > absPos
+        let maskedWindow = windowSize > 0 && absPos - ki >= windowSize
+
+        if maskedCausal || maskedWindow {
+          scores = scores.push(-1e30)
+        } else {
+          let kBase = (ki * numKvHeads + kvHead) * headDim
+          var dot = 0.0
+
+          for d in 0..headDim { dot = dot + qVals[qBase + d] * kVals[kBase + d] }
+
+          let s = dot * invSqrtD
+
+          if s > maxScore { maxScore = s }
+
+          scores = scores.push(s)
+        }
+      }
+
+      var expSum = 0.0
+      var weights: Array[Float64] = []
+
+      for ki in 0..kvLen {
+        let w = if scores[ki] <= -1e29 { 0.0 } else { F.exp(scores[ki] - maxScore) }
+
+        expSum = expSum + w
+        weights = weights.push(w)
+      }
+
+      let invSum = if expSum > 0.0 { 1.0 / expSum } else { 0.0 }
+      let outBase = (qi * numHeads + h) * headDim
+
+      for ki in 0..kvLen {
+        let prob = weights[ki] * invSum
+
+        if prob > 0.0 {
+          let vBase = (ki * numKvHeads + kvHead) * headDim
+
+          for d in 0..headDim { out[outBase + d] = out[outBase + d] + prob * vVals[vBase + d] }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[qLen, numHeads, headDim], Dtypes.Float64)
+}
