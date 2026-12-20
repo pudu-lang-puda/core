@@ -1,0 +1,169 @@
+/** @Kit.Optim.Engine.Muon — Muon optimizer (MomentUm Orthogonalized by Newton-Schulz) */
+@since("0.1.0")
+module Kit.Optim.Engine.Muon
+
+import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
+import Std.Map as Map
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Quintic Newton-Schulz coefficients tuned for 5-step polar orthogonalization.
+const NS_A: Float64 = 3.4445
+const NS_B: Float64 = -4.7750
+const NS_C: Float64 = 2.0315
+const NS_EPS: Float64 = 1e-7
+
+/** @Kit.Optim.Engine.Muon.MuonConfig — hyperparameters for the Muon matrix-orthogonalized optimizer */
+@since("0.1.0")
+export type MuonConfig = {
+  learningRate: Float64,
+  momentum: Float64,
+  weightDecay: Float64,
+  nsSteps: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Engine.Muon.MuonState — single momentum buffer per parameter and step counter */
+@since("0.1.0")
+export type MuonState = { step: Int, buffers: Map[Str, Tensor] }
+
+/// Standard frontier default configuration for Muon.
+@since("0.1.0")
+export const DEFAULT: MuonConfig = MuonConfig{learningRate: 0.02, momentum: 0.95, weightDecay: 0.01, nsSteps: 5}
+
+/**
+ * Creates an empty `MuonState` at step 0.
+ *
+ * @returns initialized `MuonState`
+ */
+
+@since("0.1.0")
+export fn emptyState() -> MuonState { MuonState{step: 0, buffers: Map.empty()} }
+
+/**
+ * Orthogonalizes a rank-2 matrix `g` using `steps` iterations of the quintic Newton-Schulz recurrence:
+ * `X_{k+1} = a * X_k + (b * A_k + c * A_k^2) @ X_k`, where `A_k = X_k @ X_k^T` (transposing internally
+ * when `rows > cols` so the Gram matrix is always the smaller dimension).
+ *
+ * Equalizes singular values toward `1.0` using pure GEMMs without eigendecomposition.
+ *
+ * @param g rank-2 gradient or momentum matrix `[rows, cols]`
+ * @param steps number of Newton-Schulz iterations (typically `5`)
+ * @returns orthogonalized matrix with the same shape as `g`
+ */
+
+@since("0.1.0")
+export fn newtonSchulz(g: &Tensor, steps: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(g) != 2 { return Error.fail(Error.ShapeMismatch, "newtonSchulz requires a rank-2 matrix") }
+  if steps < 1 || steps > 20 { return Error.fail(Error.InvalidArgument, "newtonSchulz steps must be in [1, 20]") }
+
+  let rows = g.shape[0]
+  let cols = g.shape[1]
+  let tall = rows > cols
+  var x = if tall { View.t(g)? } else { *g }
+  let xLanes = Tensors.values(&x)
+  var normSq = 0.0
+
+  for v in xLanes { normSq = normSq + v * v }
+
+  let norm = Option.unwrapOr(F.sqrt(normSq), 0.0)
+
+  if norm <= NS_EPS { return Ok(*g) }
+
+  x = Elementwise.withScalar(Elementwise.Multiply, &x, 1.0 / (norm + NS_EPS))?
+
+  for _ in 0..steps {
+    let xt = View.t(&x)?
+    let a = Linalg.matmul(&x, &xt)?
+    let a2 = Linalg.matmul(&a, &a)?
+    let bA = Elementwise.withScalar(Elementwise.Multiply, &a, NS_B)?
+    let cA2 = Elementwise.withScalar(Elementwise.Multiply, &a2, NS_C)?
+    let poly = Elementwise.binary(Elementwise.Add, &bA, &cA2)?
+    let aX = Elementwise.withScalar(Elementwise.Multiply, &x, NS_A)?
+    let polyX = Linalg.matmul(&poly, &x)?
+
+    x = Elementwise.binary(Elementwise.Add, &aX, &polyX)?
+  }
+
+  if tall { View.t(&x) } else { Ok(x) }
+}
+
+/**
+ * Applies one Muon optimization step across all unfrozen parameters in `params`.
+ *
+ * - Rank-2 weight matrices receive momentum accumulation + Newton-Schulz orthogonalization +
+ *   aspect-ratio scaling `sqrt(max(1, rows / cols))` + decoupled weight decay.
+ * - Non-rank-2 parameters (1D norms/biases) receive vectorized decoupled momentum updates.
+ *
+ * @param cfg Muon hyperparameters
+ * @param params current parameter `Store`
+ * @param grads gradient `Store`
+ * @param state prior `MuonState`
+ * @returns `(updatedParams, nextState)` pair
+ */
+
+@since("0.1.0")
+export fn apply(
+  cfg: &MuonConfig,
+  params: &Store,
+  grads: &Store,
+  state: &MuonState
+) -> Result[(Store, MuonState), KitError] {
+  if cfg.learningRate <= 0.0 || !F.isFinite(cfg.learningRate) || cfg.momentum < 0.0 || cfg.momentum >= 1.0 {
+    return Error.fail(Error.InvalidArgument, "invalid MuonConfig learningRate or momentum")
+  }
+
+  var nextParams = *params
+  var nextBuffers = state.buffers
+
+  for name in Stores.names(params) {
+    if !Stores.isFrozen(params, name) {
+      let param = Stores.get(params, name)?
+      let grad = Stores.get(grads, name)?
+      let pLanes = Lanes.fromArray(&Tensors.values(&param))
+      let gLanes = Lanes.fromArray(&Tensors.values(&grad))
+      let prevBuf = match Map.get(&state.buffers, name) {
+        case Some(b) => Lanes.fromArray(&Tensors.values(&b))
+        case None => Option.unwrapOr(Lanes.filled(Tensors.count(&param), 0.0), Lanes.fromArray(&[]))
+      }
+      let scaledPrev = Lanes.scale(&prevBuf, cfg.momentum)
+      let nextBufLanes = Option.unwrapOr(Lanes.axpy(&gLanes, 1.0, &scaledPrev), gLanes)
+      let bufVals = Lanes.toArray(&nextBufLanes)
+      let bufTensor = Tensors.fromValues(&bufVals, &param.shape, param.dtype)?
+
+      nextBuffers = Map.insert(&nextBuffers, name, bufTensor)
+
+      let updateTensor = if Tensors.rank(&param) == 2 {
+        let ortho = newtonSchulz(&bufTensor, cfg.nsSteps)?
+        let ratio = F.fromInt(param.shape[0]) / F.fromInt(param.shape[1])
+        let aspect = Option.unwrapOr(F.sqrt(if ratio > 1.0 { ratio } else { 1.0 }), 1.0)
+
+        Elementwise.withScalar(Elementwise.Multiply, &ortho, aspect)?
+      } else {
+        bufTensor
+      }
+
+      let uLanes = Lanes.fromArray(&Tensors.values(&updateTensor))
+      let decayed = Lanes.scale(&pLanes, 1.0 - cfg.learningRate * cfg.weightDecay)
+      let stepped = Option.unwrapOr(Lanes.axpy(&uLanes, -cfg.learningRate, &decayed), decayed)
+      let steppedVals = Lanes.toArray(&stepped)
+      let updatedParam = Tensors.fromValues(&steppedVals, &param.shape, Dtypes.Float64)?
+
+      nextParams = Stores.replace(&nextParams, name, updatedParam)?
+    }
+  }
+
+  Ok((nextParams, MuonState{step: state.step + 1, buffers: nextBuffers}))
+}

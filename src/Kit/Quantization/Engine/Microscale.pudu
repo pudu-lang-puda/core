@@ -1,0 +1,245 @@
+/** @Kit.Quantization.Engine.Microscale — FP8 (E4M3/E5M2) blockwise scaling, OCP MXFP4 microscaling, and Hadamard rotation */
+@since("0.1.0")
+module Kit.Quantization.Engine.Microscale
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Quantization.Engine.Microscale.MicroFormat — closed set of 2026 low-bit floating-point formats */
+@since("0.1.0")
+export type MicroFormat =
+  | Fp8E4M3
+  | Fp8E5M2
+  | MxFp4
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Quantization.Engine.Microscale.FormatSpec — dynamic range, mantissa precision, and bits per element */
+@since("0.1.0")
+export type FormatSpec = { name: Str, maxNormal: Float64, mantissaBits: Int, bits: Int, powerOfTwoScale: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Quantization.Engine.Microscale.MicroTensor — blockwise-scaled low-precision tensor representation */
+@since("0.1.0")
+export type MicroTensor = {
+  format: MicroFormat,
+  shape: Array[Int],
+  blockSize: Int,
+  codes: Array[Float64],
+  scales: Array[Float64]
+} derives Show, Ord, Encode, Decode
+
+/// Const factory table mapping each `MicroFormat` to its numerical specification.
+const FORMAT_SPECS: Map[MicroFormat, FormatSpec] = mapOf([
+    (Fp8E4M3, FormatSpec{name: "fp8_e4m3", maxNormal: 448.0, mantissaBits: 3, bits: 8, powerOfTwoScale: false}),
+    (Fp8E5M2, FormatSpec{name: "fp8_e5m2", maxNormal: 57344.0, mantissaBits: 2, bits: 8, powerOfTwoScale: false}),
+    (MxFp4, FormatSpec{name: "mxfp4_e2m1", maxNormal: 6.0, mantissaBits: 1, bits: 4, powerOfTwoScale: true})
+  ])
+
+const DEFAULT_SPEC: FormatSpec = FormatSpec{name: "fp8_e4m3", maxNormal: 448.0, mantissaBits: 3, bits: 8, powerOfTwoScale: false}
+
+/// OCP MXFP4 (E2M1) representable non-negative magnitudes.
+const E2M1_LEVELS: Array[Float64] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+
+/**
+ * Returns the `FormatSpec` for `format`.
+ *
+ * @param format target low-bit floating-point format
+ * @returns `FormatSpec` metadata
+ */
+
+@since("0.1.0")
+export fn formatSpec(format: MicroFormat) -> FormatSpec { Option.unwrapOr(FORMAT_SPECS.get(format), DEFAULT_SPEC) }
+
+/**
+ * Quantizes `tensor` into blockwise-scaled `Fp8E4M3`, `Fp8E5M2`, or OCP `MxFp4` (`E2M1` + shared
+ * `E8M0` power-of-two scale per block).
+ *
+ * @param tensor input floating-point tensor
+ * @param format target microscaling format
+ * @param blockSize positive block size (typically `16` or `32`)
+ * @returns quantized `MicroTensor`
+ */
+
+@since("0.1.0")
+export fn quantize(tensor: &Tensor, format: MicroFormat, blockSize: Int) -> Result[MicroTensor, KitError] {
+  if blockSize < 1 { return Error.fail(Error.InvalidArgument, "microscale blockSize must be positive") }
+
+  let spec = formatSpec(format)
+  let vals = Tensors.values(tensor)
+  let total = vals.length()
+  var codes: Array[Float64] = []
+  var scales: Array[Float64] = []
+  var start = 0
+
+  while start < total {
+    let end = if start + blockSize < total { start + blockSize } else { total }
+    var maxAbs = 0.0
+
+    for i in start..end {
+      let a = F.abs(vals[i])
+
+      if a > maxAbs { maxAbs = a }
+    }
+
+    let rawScale = if maxAbs > 0.0 { maxAbs / spec.maxNormal } else { 1.0 }
+    let scale = if spec.powerOfTwoScale { nextPowerOfTwo(rawScale) } else { rawScale }
+    let invScale = if scale > 0.0 { 1.0 / scale } else { 1.0 }
+
+    scales = scales.push(scale)
+
+    for i in start..end {
+      let scaled = clamp(vals[i] * invScale, -spec.maxNormal, spec.maxNormal)
+      let quantized = if format == MxFp4 { quantizeE2M1(scaled) } else { quantizeFp8Grid(scaled, spec.mantissaBits) }
+
+      codes = codes.push(quantized)
+    }
+
+    start = end
+  }
+
+  Ok(MicroTensor{format: format, shape: tensor.shape, blockSize: blockSize, codes: codes, scales: scales})
+}
+
+/**
+ * Dequantizes a `MicroTensor` back to `Float64` by multiplying each block's encoded values by its
+ * shared block scale.
+ *
+ * @param mt quantized microscaled tensor
+ * @returns reconstructed `Float64` tensor
+ */
+
+@since("0.1.0")
+export fn dequantize(mt: &MicroTensor) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+  let total = mt.codes.length()
+
+  for i in 0..total {
+    let bIdx = i / mt.blockSize
+    let scale = mt.scales[bIdx]
+
+    out = out.push(mt.codes[i] * scale)
+  }
+
+  Tensors.fromValues(&out, &mt.shape, Dtypes.Float64)
+}
+
+/**
+ * Applies an orthogonal normalized Fast Walsh-Hadamard Transform (`H H^T = I`) along the last axis
+ * of a rank-2 `[rows, cols]` tensor where `cols` is a power of two.
+ *
+ * Used before 4-bit microscaling quantization to spread extreme channel outliers uniformly across
+ * the block without altering inner products (`(x H)(w H)^T = x w^T`).
+ *
+ * @param tensor rank-2 tensor `[rows, cols]` with power-of-two `cols`
+ * @returns orthogonally rotated tensor of the same shape
+ */
+
+@since("0.1.0")
+export fn hadamardRotate(tensor: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "hadamardRotate requires a rank-2 [rows, cols] tensor") }
+
+  let rows = tensor.shape[0]
+  let cols = tensor.shape[1]
+
+  if !isPowerOfTwo(cols) { return Error.fail(Error.InvalidArgument, "hadamardRotate requires power-of-two width, got " + cols.toText()) }
+
+  let norm = 1.0 / Option.unwrapOr(F.sqrt(F.fromInt(cols)), 1.0)
+  var vals = Tensors.values(tensor)
+
+  for r in 0..rows {
+    let base = r * cols
+    var h = 1
+
+    while h < cols {
+      var i = 0
+
+      while i < cols {
+        for j in i..i + h {
+          let u = vals[base + j]
+          let v = vals[base + j + h]
+
+          vals[base + j] = u + v
+          vals[base + j + h] = u - v
+        }
+
+        i = i + h * 2
+      }
+
+      h = h * 2
+    }
+
+    for c in 0..cols { vals[base + c] = vals[base + c] * norm }
+  }
+
+  Tensors.fromValues(&vals, &[rows, cols], Dtypes.Float64)
+}
+
+fn quantizeE2M1(x: Float64) -> Float64 {
+  let sign = if x < 0.0 { -1.0 } else { 1.0 }
+  let ax = F.abs(x)
+  var best = 0.0
+  var bestDist = 1e30
+
+  for lvl in E2M1_LEVELS {
+    let d = F.abs(ax - lvl)
+
+    if d < bestDist {
+      bestDist = d
+      best = lvl
+    }
+  }
+
+  sign * best
+}
+
+fn quantizeFp8Grid(x: Float64, mantissaBits: Int) -> Float64 {
+  let ax = F.abs(x)
+
+  if ax < 1e-12 { return 0.0 }
+
+  let sign = if x < 0.0 { -1.0 } else { 1.0 }
+  let log2Val = Option.unwrapOr(F.ln(ax), 0.0) / Option.unwrapOr(F.ln(2.0), 0.6931471805599453)
+  let expFloor = F.floor(log2Val)
+  let basePow = F.exp(expFloor * 0.6931471805599453)
+  let steps = if mantissaBits == 3 { 8.0 } else { 4.0 }
+  let mant = F.round((ax / basePow - 1.0) * steps) / steps
+
+  sign * basePow * (1.0 + mant)
+}
+
+fn nextPowerOfTwo(x: Float64) -> Float64 {
+  if x <= 0.0 { return 1.0 }
+
+  let log2Val = Option.unwrapOr(F.ln(x), 0.0) / 0.6931471805599453
+  let expCeil = F.ceil(log2Val)
+
+  F.exp(expCeil * 0.6931471805599453)
+}
+
+fn isPowerOfTwo(n: Int) -> Bool {
+  if n < 1 { return false }
+
+  var v = n
+
+  while v > 1 {
+    if v % 2 != 0 { return false }
+
+    v = v / 2
+  }
+
+  true
+}
+
+fn clamp(x: Float64, lo: Float64, hi: Float64) -> Float64 {
+  if x < lo { return lo }
+  if x > hi { return hi }
+
+  x
+}
