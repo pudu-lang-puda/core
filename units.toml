@@ -227,7 +227,7 @@ status = "active"
 summary = "Training and evaluation loops, gradient accumulation, dynamic GradScaler, early stopping, and metrics"
 requires = ["core", "tensor", "autograd", "nn", "optim", "data"]
 external = ["PuduLangValidator"]
-tiers = ["Config", "Schemas", "Precision", "Metrics", "Callbacks", "Engine"]
+tiers = ["Config", "Schemas", "Precision", "Metrics", "Callbacks", "Engine", "Ops"]
 
 [[unit]]
 name = "arch"

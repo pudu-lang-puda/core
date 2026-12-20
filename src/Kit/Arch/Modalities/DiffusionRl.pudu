@@ -340,3 +340,70 @@ export fn grpoAdvantages(groupRewards: &Array[Float64], eps: Float64) -> Result[
 
   Ok(out)
 }
+
+/**
+ * Computes rectified-flow / conditional flow matching interpolation `x_t = (1 - t) * x0 + t * x1`
+ * and target velocity `v_target = x1 - x0` at time `t` in `[0, 1]`.
+ *
+ * @param x0 noise sample tensor
+ * @param x1 clean data sample tensor
+ * @param t interpolation time in `[0, 1]`
+ * @returns `(x_t, v_target)` pair
+ */
+
+@since("0.1.0")
+export fn flowMatchingPair(x0: &Tensor, x1: &Tensor, t: Float64) -> Result[(Tensor, Tensor), KitError] {
+  if x0.shape != x1.shape || t < 0.0 || t > 1.0 || !F.isFinite(t) {
+    return Error.fail(Error.InvalidArgument, "flowMatchingPair requires matching shapes and t in [0, 1]")
+  }
+
+  let a = Elementwise.withScalar(Elementwise.Multiply, x0, 1.0 - t)?
+  let b = Elementwise.withScalar(Elementwise.Multiply, x1, t)?
+  let xt = Elementwise.binary(Elementwise.Add, &a, &b)?
+  let vel = Elementwise.binary(Elementwise.Subtract, x1, x0)?
+
+  Ok((xt, vel))
+}
+
+/**
+ * Computes flow-matching MSE loss between predicted velocity `predVel` and target velocity `targetVel`.
+ *
+ * @param predVel predicted velocity field tensor
+ * @param targetVel ground-truth velocity `x1 - x0`
+ * @returns scalar velocity MSE loss
+ */
+
+@since("0.1.0")
+export fn flowMatchingLoss(predVel: &Tensor, targetVel: &Tensor) -> Result[Float64, KitError] {
+  if predVel.shape != targetVel.shape {
+    return Error.fail(Error.ShapeMismatch, "flowMatchingLoss requires matching velocity shapes")
+  }
+
+  let pv = Tensors.values(predVel)
+  let tv = Tensors.values(targetVel)
+  var acc = 0.0
+
+  for i in 0..pv.length() {
+    let d = pv[i] - tv[i]
+
+    acc = acc + d * d
+  }
+
+  Ok(acc / F.fromInt(pv.length()))
+}
+
+/**
+ * Advances a flow-matching ODE sample by one Euler step `x_{t + dt} = x_t + dt * velocity`.
+ *
+ * @param sample current latent `x_t`
+ * @param velocity predicted velocity field `v(x_t, t)`
+ * @param dt step size (e.g. `1.0 / numSteps`)
+ * @returns next sample `x_{t + dt}`
+ */
+
+@since("0.1.0")
+export fn eulerFlowStep(sample: &Tensor, velocity: &Tensor, dt: Float64) -> Result[Tensor, KitError] {
+  let step = Elementwise.withScalar(Elementwise.Multiply, velocity, dt)?
+
+  Elementwise.binary(Elementwise.Add, sample, &step)
+}

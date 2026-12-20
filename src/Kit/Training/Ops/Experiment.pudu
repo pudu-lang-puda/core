@@ -1,0 +1,209 @@
+/** @Kit.Training.Ops.Experiment — experiment tracking, hyperparameter search (Grid/UCB), and evaluation harness */
+@since("0.1.0")
+module Kit.Training.Ops.Experiment
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Training.Ops.Experiment.MetricPoint — one logged scalar metric at `step` */
+@since("0.1.0")
+export type MetricPoint = { name: Str, step: Int, value: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Experiment.ParamEntry — one logged configuration parameter */
+@since("0.1.0")
+export type ParamEntry = { key: Str, value: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Experiment.ExperimentRun — immutable tracked training run ledger */
+@since("0.1.0")
+export type ExperimentRun = {
+  runId: Str,
+  modelVersion: Str,
+  datasetVersion: Str,
+  params: Array[ParamEntry],
+  metrics: Array[MetricPoint]
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Experiment.Trial — one completed HPO trial `(point, score)` */
+@since("0.1.0")
+export type Trial = { point: Array[Float64], score: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Experiment.EvalCase — one benchmark task evaluation result */
+@since("0.1.0")
+export type EvalCase = { taskName: Str, score: Float64, passed: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Ops.Experiment.HarnessReport — aggregated multi-task evaluation summary */
+@since("0.1.0")
+export type HarnessReport = { modelId: Str, cases: Array[EvalCase], meanScore: Float64, passRate: Float64 } derives Show, Ord, Encode, Decode
+
+/**
+ * Starts a new tracked `ExperimentRun` with pinned `modelVersion` and `datasetVersion`.
+ *
+ * @param runId unique run identifier
+ * @param modelVersion model artifact/config version
+ * @param datasetVersion dataset snapshot version
+ * @returns initialized `ExperimentRun` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn startRun(runId: Str, modelVersion: Str, datasetVersion: Str) -> Result[ExperimentRun, KitError] {
+  if runId.isEmpty() { return Error.fail(Error.InvalidArgument, "ExperimentRun requires non-empty runId") }
+
+  Ok(ExperimentRun{runId: runId, modelVersion: modelVersion, datasetVersion: datasetVersion, params: [], metrics: []})
+}
+
+/**
+ * Logs a hyperparameter or metadata pair onto `run`.
+ *
+ * @param run current run
+ * @param key parameter name
+ * @param value parameter value string
+ * @returns updated `ExperimentRun`
+ */
+
+@since("0.1.0")
+export fn logParam(run: &ExperimentRun, key: Str, value: Str) -> ExperimentRun {
+  ExperimentRun{..*run, params: run.params.push(ParamEntry{key: key, value: value})}
+}
+
+/**
+ * Appends a scalar metric observation to `run`.
+ *
+ * @param run current run
+ * @param name metric name (e.g. `"val_loss"`)
+ * @param step global step index
+ * @param value finite scalar metric
+ * @returns updated `ExperimentRun` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn logMetric(run: &ExperimentRun, name: Str, step: Int, value: Float64) -> Result[ExperimentRun, KitError] {
+  if name.isEmpty() || !F.isFinite(value) {
+    return Error.fail(Error.InvalidArgument, "logMetric requires non-empty name and finite value")
+  }
+
+  Ok(ExperimentRun{..*run, metrics: run.metrics.push(MetricPoint{name: name, step: step, value: value})})
+}
+
+/**
+ * Returns the best logged value for `metricName` (minimum when `minimize` is `true`, else maximum).
+ *
+ * @param run tracked run
+ * @param metricName target metric key
+ * @param minimize whether lower values are better
+ * @returns best recorded value or `NotFound`
+ */
+
+@since("0.1.0")
+export fn bestMetric(run: &ExperimentRun, metricName: Str, minimize: Bool) -> Result[Float64, KitError] {
+  var found = false
+  var best = 0.0
+
+  for m in run.metrics {
+    if m.name == metricName {
+      if !found || (minimize && m.value < best) || (!minimize && m.value > best) {
+        best = m.value
+        found = true
+      }
+    }
+  }
+
+  if !found { return Error.fail(Error.InvalidArgument, "metric `" + metricName + "` not found in run `" + run.runId + "`") }
+
+  Ok(best)
+}
+
+/**
+ * Selects the next hyperparameter candidate from `candidates` using Upper Confidence Bound (UCB)
+ * surrogate acquisition over prior `trials` (maximizing `score`).
+ *
+ * @param candidates discrete candidate hyperparameter vectors
+ * @param trials completed prior trials
+ * @param beta exploration weight (`>= 0.0`)
+ * @returns index into `candidates` of the highest-UCB candidate
+ */
+
+@since("0.1.0")
+export fn ucbSuggest(candidates: &Array[Array[Float64]], trials: &Array[Trial], beta: Float64) -> Result[Int, KitError] {
+  if candidates.isEmpty() || beta < 0.0 || !F.isFinite(beta) {
+    return Error.fail(Error.InvalidArgument, "ucbSuggest requires non-empty candidates and non-negative beta")
+  }
+  if trials.isEmpty() { return Ok(0) }
+
+  var bestIdx = 0
+  var bestAcq = -1e30
+
+  for i in 0..candidates.length() {
+    let cand = candidates[i]
+    var weightSum = 0.0
+    var meanSum = 0.0
+    var minDist = 1e30
+
+    for tr in *trials {
+      let dist = l2Dist(&cand, &tr.point)
+
+      if dist < minDist { minDist = dist }
+
+      let w = 1.0 / (dist + 0.05)
+
+      weightSum = weightSum + w
+      meanSum = meanSum + w * tr.score
+    }
+
+    let mu = if weightSum > 0.0 { meanSum / weightSum } else { 0.0 }
+    let acq = mu + beta * minDist
+
+    if acq > bestAcq {
+      bestAcq = acq
+      bestIdx = i
+    }
+  }
+
+  Ok(bestIdx)
+}
+
+/**
+ * Aggregates benchmark task evaluations into a `HarnessReport` with mean score and pass rate.
+ *
+ * @param modelId evaluated model identifier
+ * @param cases array of `EvalCase` results
+ * @returns `HarnessReport`
+ */
+
+@since("0.1.0")
+export fn summarizeHarness(modelId: Str, cases: &Array[EvalCase]) -> Result[HarnessReport, KitError] {
+  if cases.isEmpty() { return Error.fail(Error.InvalidArgument, "summarizeHarness requires at least one EvalCase") }
+
+  var scoreSum = 0.0
+  var passedCount = 0
+
+  for c in *cases {
+    scoreSum = scoreSum + c.score
+    if c.passed { passedCount = passedCount + 1 }
+  }
+
+  let n = F.fromInt(cases.length())
+
+  Ok(HarnessReport{modelId: modelId, cases: *cases, meanScore: scoreSum / n, passRate: F.fromInt(passedCount) / n})
+}
+
+fn l2Dist(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  var sq = 0.0
+
+  for i in 0..n {
+    let d = a[i] - b[i]
+
+    sq = sq + d * d
+  }
+
+  let root = F.sqrt(sq)
+
+  match root {
+    case Some(v) => v
+    case None => 0.0
+  }
+}
