@@ -3,6 +3,7 @@
 module PretrainedQualificationTest
 
 import Std.Bytes as Bytes
+import Std.Crypto as Crypto
 import Std.Io as Io
 import Std.Lanes as Lanes
 import Std.Math.Float as F
@@ -12,6 +13,7 @@ import Kit.Arch.Modalities.ImagePreprocess as ImgPrep
 import Kit.Arch.Modalities.MobileNet as MobileNet
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
+import Kit.Models.Checkpoint.SignedRun as SignedRun
 import Kit.Models.Checkpoint.Verify as CkptVerify
 import Kit.Models.Config.Parser as ConfigParser
 import Kit.Models.Registry.Manifest as Manifest
@@ -19,6 +21,7 @@ import Kit.Nn.State.Store as Stores
 import Kit.Safetensors.Codec.Binary as BinSt
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Engine.FastLinear as FastLinear
 import Kit.Training.Ops.Qualification as Qual
 import PuduLangValidator.Validator as Validator
 
@@ -40,6 +43,8 @@ type QualFacts = {
   configParsersValid: Bool,
   checkpointDiffExact: Bool,
   wordPieceAndImagePipeOk: Bool,
+  signedRunOneBitReject: Bool,
+  fastLinearAndPermOk: Bool,
   finiteGuardWorks: Bool
 }
 
@@ -62,6 +67,8 @@ fn qualSchema() -> Validator.Validator[QualFacts] {
       Rules.check("cfgParse", |x: QualFacts| x.configParsersValid, Rules.isTrue, "CfgParse", "Upstream Llama, BERT, MobileNetV2, and preprocessor JSON parsers accept valid configs and reject unknown families."),
       Rules.check("ckptDiff", |x: QualFacts| x.checkpointDiffExact, Rules.isTrue, "CkptDiff", "Checkpoint replay verifier accepts exact stores and localizes single-element perturbations."),
       Rules.check("wpImg", |x: QualFacts| x.wordPieceAndImagePipeOk, Rules.isTrue, "WpImg", "WordPiece sentence-pair encoding and bilinear shortest-edge resize + center-crop hold."),
+      Rules.check("signed", |x: QualFacts| x.signedRunOneBitReject, Rules.isTrue, "Signed", "Ed25519 signed transition accepts exact replay and rejects 1-bit weight flip."),
+      Rules.check("fastLin", |x: QualFacts| x.fastLinearAndPermOk, Rules.isTrue, "FastLin", "Prepared linear fit, momentum reload, checked permutation, and column-split matmul hold."),
       Rules.check("finite", |x: QualFacts| x.finiteGuardWorks, Rules.isTrue, "Finite", "allFinite and allBounded detect NaN and overflow.")
     ])
 }
@@ -231,6 +238,38 @@ fn testParsersAndVerify() -> (Bool, Bool, Bool) {
   (parseOk, diffOk, wpImgOk)
 }
 
+fn testSignedRunAndFastLinear() -> (Bool, Bool) {
+  // Ed25519 signed transition + 1-bit flip rejection
+  var seedBytes: Array[UInt8] = []
+
+  for i in 0..32 { seedBytes = seedBytes.push(7u8) }
+
+  let seed = Bytes.fromArray(&seedBytes)
+  let Some(pubKey) = Crypto.ed25519PublicKey(&seed) else { return (false, false) }
+  let Ok(w0) = Tensors.fromValues(&[1.0, 2.0], &[1, 2], Dtypes.Float64) else { return (false, false) }
+  let Ok(wFlipped) = Tensors.fromValues(&[1.0, F.fromBits(F.toBits(2.0) + 1u64)], &[1, 2], Dtypes.Float64) else { return (false, false) }
+  let Ok(s0) = Stores.insert(&Stores.empty(), "w", w0) else { return (false, false) }
+  let Ok(sFlip) = Stores.insert(&Stores.empty(), "w", wFlipped) else { return (false, false) }
+  let Ok(tr) = SignedRun.signTransition(&seed, "worker-1", SignedRun.digestStore(&s0), &s0, 4, 0.125) else { return (false, false) }
+  let signedOk = SignedRun.verifyTransition(&pubKey, &tr, &s0) && !SignedRun.verifyTransition(&pubKey, &tr, &sFlip)
+  // FastLinear y = 2x + 1 over 2 observations: SSE falls from 10 to 0.0390625 at step 4
+  let Ok(x) = Tensors.fromValues(&[1.0, -1.0], &[2, 1], Dtypes.Float64) else { return (signedOk, false) }
+  let Ok(y) = Tensors.fromValues(&[3.0, -1.0], &[2, 1], Dtypes.Float64) else { return (signedOk, false) }
+  let Ok(wz) = Tensors.fromValues(&[0.0], &[1, 1], Dtypes.Float64) else { return (signedOk, false) }
+  let Ok(bz) = Tensors.fromValues(&[0.0], &[1, 1], Dtypes.Float64) else { return (signedOk, false) }
+  let Ok((fw, fb)) = FastLinear.preparedFit(&x, &y, &wz, &bz, 0.125, 4) else { return (signedOk, false) }
+  let Ok(sse4) = FastLinear.linearSse(&x, &y, &fw, &fb) else { return (signedOk, false) }
+  let mInit = FastLinear.MomentumState{weight: wz, bias: bz, velWeight: wz, velBias: bz, steps: 0, learningRate: 0.05, beta: 0.5}
+  let Ok(m2) = FastLinear.momentumFit(&mInit, &x, &y, 2) else { return (signedOk, false) }
+  let Ok(m1) = FastLinear.momentumFit(&mInit, &x, &y, 1) else { return (signedOk, false) }
+  let Ok(m1p1) = FastLinear.momentumFit(&m1, &x, &y, 1) else { return (signedOk, false) }
+  let Ok(perm) = FastLinear.checkedPermutation(16, 42) else { return (signedOk, false) }
+  let Ok((spL, spR)) = FastLinear.columnSplitMatmul(&x, &fw, &fw) else { return (signedOk, false) }
+  let fastOk = F.abs(sse4 - 0.0390625) < 1e-12 && Tensors.values(&m2.weight) == Tensors.values(&m1p1.weight) && FastLinear.verifyPermutation(&perm, 16) && Tensors.values(&spL) == Tensors.values(&spR)
+
+  (signedOk, fastOk)
+}
+
 fn main() -> Int {
   let catalog = Manifest.qualificationCatalog()
   let Some(mobMan) = Manifest.findManifest("mobilenet-v2-1.0-224") else {
@@ -255,6 +294,7 @@ fn main() -> Int {
   let (cancelOk, oddOk, guardOk) = testDifferentialMatmul()
   let (mtOk, binOk) = testBinaryAndMatmulT()
   let (parseOk, diffOk, wpImgOk) = testParsersAndVerify()
+  let (signedOk, fastOk) = testSignedRunAndFastLinear()
   let facts = QualFacts {
     catalogCount: catalog.length(),
     mobileNetNotRedistributable: !mobMan.licenseRedistributable && mobMan.licenseId == "other",
@@ -273,6 +313,8 @@ fn main() -> Int {
     configParsersValid: parseOk,
     checkpointDiffExact: diffOk,
     wordPieceAndImagePipeOk: wpImgOk,
+    signedRunOneBitReject: signedOk,
+    fastLinearAndPermOk: fastOk,
     finiteGuardWorks: guardOk
   }
   let checks = Test.suite("PretrainedQualification", &[

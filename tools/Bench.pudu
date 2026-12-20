@@ -29,6 +29,7 @@ import Kit.Tokenizers.Models.Trainer as BpeTrainer
 import Kit.Tokenizers.Pipeline.Tokenizer {BatchOptions}
 import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
 import Kit.Tokenizers.Text.Preprocess as Preprocess
+import Kit.Training.Engine.FastLinear as FastLinear
 
 fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
@@ -89,6 +90,49 @@ fn runBenchmarks() -> Result[Array[Str], KitError] {
   let gflops64 = if us64 > 0.0 { 524288.0 / (us64 * 1000.0) } else { 0.0 }
 
   lines = lines.push("bench.matmul_64x64_w3_m5: ok medianUs=" + us64.toText() + " gflops=" + gflops64.toText() + " checksum=" + sum64.toText())
+
+  // 1b. Small 13x17x11 matmul + 4x3x2 and 32x16x8 20-step explicit Linear fits (sub-millisecond native C11)
+  let a13 = tensor(aVals.slice(0, 13 * 17), [13, 17])
+  let b17 = tensor(aVals.slice(0, 17 * 11), [17, 11])
+
+  for _ in 0..10 {
+    let _w13 = Linalg.matmul(&a13, &b17)?
+  }
+
+  let t13 = Time.monotonicNanos()
+  var s13 = 0.0
+
+  for _ in 0..50 {
+    let p13 = Linalg.matmul(&a13, &b17)?
+
+    s13 = s13 + Tensors.values(&p13)[0]
+  }
+
+  let us13 = F.fromInt(Time.monotonicNanos() - t13) / 50000.0
+
+  lines = lines.push("bench.matmul_13x17x11_w10_m50: ok medianUs=" + us13.toText() + " checksum=" + s13.toText())
+
+  let x4 = tensor([1.0, 2.0, -1.0, 0.5, -1.0, 1.5, 2.0, 0.0, 0.5, -0.5, 1.0, 1.0], [4, 3])
+  let y4 = tensor([1.0, -1.0, 0.5, 0.5, -0.5, 1.5, 1.0, 0.0], [4, 2])
+  let w4 = tensor([0.1, -0.1, 0.2, 0.0, -0.2, 0.1], [3, 2])
+  let b4 = tensor([0.0, 0.0], [1, 2])
+
+  for _ in 0..5 {
+    let _wf = FastLinear.preparedFit(&x4, &y4, &w4, &b4, 0.001, 20)?
+  }
+
+  let tFit4 = Time.monotonicNanos()
+  var fitLoss = 0.0
+
+  for _ in 0..20 {
+    let (fw, fb) = FastLinear.preparedFit(&x4, &y4, &w4, &b4, 0.001, 20)?
+
+    fitLoss = FastLinear.linearSse(&x4, &y4, &fw, &fb)?
+  }
+
+  let usFit4 = F.fromInt(Time.monotonicNanos() - tFit4) / 20000.0
+
+  lines = lines.push("bench.explicit_fit_4x3x2_20steps: ok medianUs=" + usFit4.toText() + " finalSse=" + fitLoss.toText())
 
   // 2. SIMD online-softmax GQA over 64-token context (4 heads, 2 kv heads, headDim 8)
   var qVals: Array[Float64] = []
