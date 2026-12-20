@@ -1,0 +1,217 @@
+/** @Kit.Arch.Language.Trainable — autograd-differentiable causal Transformer language model */
+@since("0.1.0")
+module Kit.Arch.Language.Trainable
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Autograd.Composite.Functions as Functions
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Schemas.Config as ModelSchemas
+import Kit.Nn.Layers.Embedding as Embedding
+import Kit.Nn.Layers.Linear as Linear
+import Kit.Nn.Layers.Norm as Norm
+import Kit.Nn.Modules.Compose as Compose
+import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Mask penalty applied to future positions in causal self-attention.
+const CAUSAL_MASK_BIAS: Float64 = -1e9
+
+/**
+ * Builds a `[1, 1, seqLen, seqLen]` upper-triangular causal attention mask tensor
+ * with `0.0` for allowed positions (`j <= i`) and `-1e9` for future positions (`j > i`).
+ *
+ * @param seqLen sequence length (must be positive)
+ * @returns causal additive mask tensor
+ */
+
+@since("0.1.0")
+export fn causalMask(seqLen: Int) -> Result[Tensor, KitError] {
+  if seqLen < 1 { return Error.fail(Error.InvalidArgument, "causalMask requires positive seqLen") }
+
+  var vals: Array[Float64] = []
+
+  for i in 0..seqLen {
+    for j in 0..seqLen {
+      vals = vals.push(if j > i { CAUSAL_MASK_BIAS } else { 0.0 })
+    }
+  }
+
+  Tensors.fromValues(&vals, &[1, 1, seqLen, seqLen], Dtypes.Float64)
+}
+
+/**
+ * Builds a differentiable causal multi-head self-attention module operating on `[batch, seqLen, hidden]`.
+ *
+ * @param stream RNG stream for weight initialization
+ * @param name module name
+ * @param hidden model hidden width
+ * @param heads number of attention heads (must divide `hidden`)
+ * @returns updated stream and attention `Module`
+ */
+
+@since("0.1.0")
+export fn causalAttention(stream: &Stream, name: Str, hidden: Int, heads: Int) -> Result[(Stream, Module), KitError] {
+  if hidden < 1 || heads < 1 || hidden % heads != 0 {
+    return Error.fail(Error.InvalidArgument, "causalAttention requires positive hidden divisible by heads")
+  }
+
+  let (s1, qProj) = Linear.create(stream, "q_proj", hidden, hidden, false, Dtypes.Float64)?
+  let (s2, kProj) = Linear.create(&s1, "k_proj", hidden, hidden, false, Dtypes.Float64)?
+  let (s3, vProj) = Linear.create(&s2, "v_proj", hidden, hidden, false, Dtypes.Float64)?
+  let (s4, oProj) = Linear.create(&s3, "o_proj", hidden, hidden, false, Dtypes.Float64)?
+  var params = Stores.empty()
+
+  params = Stores.merge(&params, &Compose.prefixed("q_proj.", &qProj.params)?)?
+  params = Stores.merge(&params, &Compose.prefixed("k_proj.", &kProj.params)?)?
+  params = Stores.merge(&params, &Compose.prefixed("v_proj.", &vProj.params)?)?
+  params = Stores.merge(&params, &Compose.prefixed("o_proj.", &oProj.params)?)?
+
+  let step = |call: Call| causalAttnForward(&call.pass, &call.input, &qProj, &kProj, &vProj, &oProj, hidden, heads)
+
+  Ok((s4, Modules.build(name, params, step)))
+}
+
+/**
+ * Builds a differentiable SwiGLU feed-forward module (`down(silu(gate(x)) * up(x))`).
+ *
+ * @param stream RNG stream for weight initialization
+ * @param name module name
+ * @param hidden model hidden width
+ * @param intermediate feed-forward inner width
+ * @returns updated stream and SwiGLU `Module`
+ */
+
+@since("0.1.0")
+export fn swigluMlp(stream: &Stream, name: Str, hidden: Int, intermediate: Int) -> Result[(Stream, Module), KitError] {
+  if hidden < 1 || intermediate < 1 {
+    return Error.fail(Error.InvalidArgument, "swigluMlp requires positive hidden and intermediate sizes")
+  }
+
+  let (s1, gateProj) = Linear.create(stream, "gate_proj", hidden, intermediate, false, Dtypes.Float64)?
+  let (s2, upProj) = Linear.create(&s1, "up_proj", hidden, intermediate, false, Dtypes.Float64)?
+  let (s3, downProj) = Linear.create(&s2, "down_proj", intermediate, hidden, false, Dtypes.Float64)?
+  var params = Stores.empty()
+
+  params = Stores.merge(&params, &Compose.prefixed("gate_proj.", &gateProj.params)?)?
+  params = Stores.merge(&params, &Compose.prefixed("up_proj.", &upProj.params)?)?
+  params = Stores.merge(&params, &Compose.prefixed("down_proj.", &downProj.params)?)?
+
+  let step = |call: Call| swigluForward(&call.pass, &call.input, &gateProj, &upProj, &downProj)
+
+  Ok((s3, Modules.build(name, params, step)))
+}
+
+/**
+ * Builds an end-to-end differentiable causal Transformer language model `Module`.
+ *
+ * Input shape: `[batch, seqLen]` integer-valued token IDs (stored as `Float64`).
+ * Output shape: `[batch, seqLen, vocabSize]` logits on the autograd tape.
+ *
+ * @param stream RNG stream for deterministic initialization
+ * @param name root module name
+ * @param config validated `ModelConfig`
+ * @returns updated stream and full Transformer `Module`
+ */
+
+@since("0.1.0")
+export fn create(stream: &Stream, name: Str, config: ModelConfig) -> Result[(Stream, Module), KitError] {
+  let cfg = ModelSchemas.enforceConfig(config)?
+  let (s0, embed) = Embedding.create(stream, "embed", cfg.vocabSize, cfg.hiddenSize, Dtypes.Float64)?
+  var curStream = s0
+  var stages: Array[Module] = [embed]
+
+  for layer in 0..cfg.numLayers {
+    let norm1 = Norm.rmsNorm("norm1", cfg.hiddenSize, cfg.rmsNormEps, Dtypes.Float64)?
+    let (s1, attn) = causalAttention(&curStream, "attn", cfg.hiddenSize, cfg.numHeads)?
+    let attnPath = Compose.sequential("attn_path", &[norm1, attn])?
+    let attnRes = Compose.residual("attn_res", attnPath)?
+    let norm2 = Norm.rmsNorm("norm2", cfg.hiddenSize, cfg.rmsNormEps, Dtypes.Float64)?
+    let (s2, mlp) = swigluMlp(&s1, "mlp", cfg.hiddenSize, cfg.intermediateSize)?
+    let mlpPath = Compose.sequential("mlp_path", &[norm2, mlp])?
+    let mlpRes = Compose.residual("mlp_res", mlpPath)?
+    let block = Compose.sequential("layer_" + layer.toText(), &[attnRes, mlpRes])?
+
+    curStream = s2
+    stages = stages.push(block)
+  }
+
+  let finalNorm = Norm.rmsNorm("final_norm", cfg.hiddenSize, cfg.rmsNormEps, Dtypes.Float64)?
+  let (sEnd, lmHead) = Linear.create(&curStream, "lm_head", cfg.hiddenSize, cfg.vocabSize, false, Dtypes.Float64)?
+
+  stages = stages.push(finalNorm)
+  stages = stages.push(lmHead)
+
+  let model = Compose.sequential(name, &stages)?
+
+  Ok((sEnd, model))
+}
+
+fn causalAttnForward(
+  pass: &Pass,
+  input: &Var,
+  qProj: &Module,
+  kProj: &Module,
+  vProj: &Module,
+  oProj: &Module,
+  hidden: Int,
+  heads: Int
+) -> Result[(Pass, Var), KitError] {
+  let shape = input.value.shape
+
+  if shape.length() != 3 || shape[2] != hidden {
+    return Error.fail(Error.ShapeMismatch, "causalAttention expects [batch, time, " + hidden.toText() + "], got " + Shape.render(&shape))
+  }
+
+  let batch = shape[0]
+  let time = shape[1]
+  let headDim = hidden / heads
+  let (passQ, q) = Modules.run(qProj, pass, input)?
+  let (passK, k) = Modules.run(kProj, &passQ, input)?
+  let (passV, v) = Modules.run(vProj, &passK, input)?
+  let (t1, qh) = splitHeads(&passV.tape, &q, batch, time, heads, headDim)?
+  let (t2, kh) = splitHeads(&t1, &k, batch, time, heads, headDim)?
+  let (t3, vh) = splitHeads(&t2, &v, batch, time, heads, headDim)?
+  let (t4, khT) = Structure.transpose(&t3, &kh)?
+  let (t5, rawScores) = Structure.matmul(&t4, &qh, &khT)?
+  let scale = 1.0 / Option.unwrapOr(F.sqrt(F.fromInt(headDim)), 1.0)
+  let (t6, scaled) = Arith.scale(&t5, &rawScores, scale)?
+  let maskTensor = causalMask(time)?
+  let (t7, maskVar) = Tapes.constant(&t6, maskTensor)
+  let (t8, masked) = Arith.add(&t7, &scaled, &maskVar)?
+  let (t9, probs) = Functions.softmax(&t8, &masked, 3)?
+  let (t10, ctx) = Structure.matmul(&t9, &probs, &vh)?
+  let (t11, merged) = Structure.permute(&t10, &ctx, &[0, 2, 1, 3])?
+  let (t12, flat) = Structure.reshape(&t11, &merged, &[batch, time, hidden])?
+  let nextPass = Pass{..passV, tape: t12}
+
+  Modules.run(oProj, &nextPass, &flat)
+}
+
+fn swigluForward(pass: &Pass, input: &Var, gateProj: &Module, upProj: &Module, downProj: &Module) -> Result[(Pass, Var), KitError] {
+  let (p1, gate) = Modules.run(gateProj, pass, input)?
+  let (p2, up) = Modules.run(upProj, &p1, input)?
+  let (t1, activated) = Functions.silu(&p2.tape, &gate)?
+  let (t2, gated) = Arith.multiply(&t1, &activated, &up)?
+  let nextPass = Pass{..p2, tape: t2}
+
+  Modules.run(downProj, &nextPass, &gated)
+}
+
+fn splitHeads(tape: &Tape, input: &Var, batch: Int, time: Int, heads: Int, headDim: Int) -> Result[(Tape, Var), KitError] {
+  let (t1, grouped) = Structure.reshape(tape, input, &[batch, time, heads, headDim])?
+
+  Structure.permute(&t1, &grouped, &[0, 2, 1, 3])
+}

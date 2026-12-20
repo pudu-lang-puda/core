@@ -1,4 +1,4 @@
-/** @Kit.Arch.Blocks.Attention — Grouped-Query Attention (GQA), MHA, causal and sliding-window masking */
+/** @Kit.Arch.Blocks.Attention — Grouped-Query Attention (GQA), MHA, causal and sliding-window masking via online softmax */
 @since("0.1.0")
 module Kit.Arch.Blocks.Attention
 
@@ -11,7 +11,10 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /**
- * Computes scaled dot-product Grouped-Query Attention (GQA / MHA).
+ * Computes scaled dot-product Grouped-Query Attention (GQA / MHA) using single-pass online softmax.
+ *
+ * Maintains a running maximum and exponential normalizer per query row so memory overhead is
+ * `O(1)` relative to `kvLen` without materializing `[qLen, kvLen]` attention weight matrices.
  *
  * @param q query tensor `[qLen, numHeads, headDim]`
  * @param k key tensor `[kvLen, numKvHeads, headDim]`
@@ -60,50 +63,45 @@ export fn groupedAttention(
     for qi in 0..qLen {
       let absPos = queryOffset + qi
       let qBase = (qi * numHeads + h) * headDim
-      var scores: Array[Float64] = []
+      let outBase = qBase
       var maxScore = -1e30
+      var expSum = 0.0
 
       for ki in 0..kvLen {
         let maskedCausal = causal && ki > absPos
         let maskedWindow = windowSize > 0 && absPos - ki >= windowSize
 
-        if maskedCausal || maskedWindow {
-          scores = scores.push(-1e30)
-        } else {
+        if !maskedCausal && !maskedWindow {
           let kBase = (ki * numKvHeads + kvHead) * headDim
+          let vBase = kBase
           var dot = 0.0
 
           for d in 0..headDim { dot = dot + qVals[qBase + d] * kVals[kBase + d] }
 
-          let s = dot * invSqrtD
+          let score = dot * invSqrtD
 
-          if s > maxScore { maxScore = s }
+          if score > maxScore {
+            let rescale = if expSum > 0.0 { F.exp(maxScore - score) } else { 0.0 }
 
-          scores = scores.push(s)
+            expSum = expSum * rescale + 1.0
+
+            for d in 0..headDim { out[outBase + d] = out[outBase + d] * rescale + vVals[vBase + d] }
+
+            maxScore = score
+          } else {
+            let weight = F.exp(score - maxScore)
+
+            expSum = expSum + weight
+
+            for d in 0..headDim { out[outBase + d] = out[outBase + d] + weight * vVals[vBase + d] }
+          }
         }
       }
 
-      var expSum = 0.0
-      var weights: Array[Float64] = []
+      if expSum > 0.0 {
+        let invSum = 1.0 / expSum
 
-      for ki in 0..kvLen {
-        let w = if scores[ki] <= -1e29 { 0.0 } else { F.exp(scores[ki] - maxScore) }
-
-        expSum = expSum + w
-        weights = weights.push(w)
-      }
-
-      let invSum = if expSum > 0.0 { 1.0 / expSum } else { 0.0 }
-      let outBase = (qi * numHeads + h) * headDim
-
-      for ki in 0..kvLen {
-        let prob = weights[ki] * invSum
-
-        if prob > 0.0 {
-          let vBase = (ki * numKvHeads + kvHead) * headDim
-
-          for d in 0..headDim { out[outBase + d] = out[outBase + d] + prob * vVals[vBase + d] }
-        }
+        for d in 0..headDim { out[outBase + d] = out[outBase + d] * invSum }
       }
     }
   }
