@@ -1,0 +1,261 @@
+/** @Test.Kit.EdgeCasesStressTest — real-world numerical stability, adversarial security, and preemption edge-case stress tests */
+module EdgeCasesStressTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Blocks.Attention as Attn
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Batching.Scheduler as Sched
+import Kit.Inference.Batching.Scheduler {Scheduler, SchedulerConfig}
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Quantization.Engine.Gptq as Gptq
+import Kit.Safetensors.Codec.Archive as Archives
+import Kit.Safetensors.Format.Header {HeaderMeta, TensorEntry}
+import Kit.Safetensors.Format.Header as Headers
+import Kit.Safetensors.Schemas.Header as HeaderSchemas
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Models.Trainer as Trainer
+import Kit.Tokenizers.Pipeline.Tokenizer {BatchOptions}
+import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+import Kit.Training.Precision.Scaler as Scaler
+import PuduLangValidator.Validator as Validator
+
+type AttentionEdgeFacts = { extremeLogitsFinite: Bool, extremePicksWinner: Bool, allMaskedZeroNoNan: Bool, slidingWindowIsolated: Bool }
+type SecurityQuantEdgeFacts = { u64MaxRefused: Bool, dupKeyRefused: Bool, overlapRefused: Bool, truncWireRefused: Bool, unalignedWireRefused: Bool, deadHessianFinite: Bool, outlierFinite: Bool }
+type TokenizerSchedNumFacts = { emptyEncEmpty: Bool, wsEncEmpty: Bool, unicodeBpeRoundTrip: Bool, forcedPreemptCount: Int, allPreemptedFinished: Bool, scalerRecovered: Bool, repeatedEigOrthoErr: Float64, clipNormFinite: Bool }
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn allFinite(t: &Tensor) -> Bool {
+  Tensors.values(t).filter(|v: Float64| !F.isFinite(v)).isEmpty()
+}
+
+fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  if a.length() != b.length() { return 1e9 }
+
+  var worst = 0.0
+
+  for i in 0..a.length() {
+    let d = F.abs(a[i] - b[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn runAttentionEdges() -> Result[AttentionEdgeFacts, KitError] {
+  // 1. Extreme logits (+1000 vs -1000): online softmax must not overflow exp() or produce NaN.
+  let qExt = tensor([1000.0, 0.0], [1, 1, 2])
+  let kExt = tensor([-1.0, 0.0, 1.0, 0.0, 0.0, 0.0], [3, 1, 2])
+  let vExt = tensor([10.0, 20.0, 42.0, 99.0, -5.0, -6.0], [3, 1, 2])
+  let outExt = Attn.groupedAttention(&qExt, &kExt, &vExt, false, 0, 0)?
+  let ovExt = Tensors.values(&outExt)
+  let extremePicksWinner = F.abs(ovExt[0] - 42.0) < 1e-9 && F.abs(ovExt[1] - 99.0) < 1e-9
+
+  // 2. All-masked row (the 0/0 = NaN trap): queryOffset = 10, kvLen = 3, windowSize = 2 -> all keys outside window.
+  let outMasked = Attn.groupedAttention(&qExt, &kExt, &vExt, true, 10, 2)?
+  let ovMasked = Tensors.values(&outMasked)
+  let allMaskedZeroNoNan = allFinite(&outMasked) && ovMasked[0] == 0.0 && ovMasked[1] == 0.0
+
+  // 3. Sliding-window isolation: key 0 has extreme +500 logit, but query at pos 4 with windowSize = 2 must ignore key 0.
+  let qWin = tensor([500.0, 1.0], [1, 1, 2])
+  let kWin = tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0], [5, 1, 2])
+  let vWin = tensor([999.0, 999.0, 0.0, 0.0, 0.0, 0.0, 7.0, 8.0, 7.0, 8.0], [5, 1, 2])
+  let outWin = Attn.groupedAttention(&qWin, &kWin, &vWin, true, 4, 2)?
+  let ovWin = Tensors.values(&outWin)
+  let slidingWindowIsolated = F.abs(ovWin[0] - 7.0) < 1e-9 && F.abs(ovWin[1] - 8.0) < 1e-9
+
+  Ok(AttentionEdgeFacts {
+      extremeLogitsFinite: allFinite(&outExt),
+      extremePicksWinner: extremePicksWinner,
+      allMaskedZeroNoNan: allMaskedZeroNoNan,
+      slidingWindowIsolated: slidingWindowIsolated
+    })
+}
+
+fn runSecurityAndQuantEdges() -> Result[SecurityQuantEdgeFacts, KitError] {
+  // 1. 0xFFFFFFFFFFFFFFFF 8-byte LE header length overflow attack
+  let u64MaxBytes = [255, 255, 255, 255, 255, 255, 255, 255, 123, 125]
+  let u64MaxRefused = Result.isErr(&Archives.decodeWireHeader(&u64MaxBytes))
+
+  // 2. Duplicate tensor keys in header
+  let dupEntries = [
+    TensorEntry{name: "w", dtype: "F64", shape: [1], beginOffset: 0, endOffset: 8},
+    TensorEntry{name: "w", dtype: "F64", shape: [1], beginOffset: 8, endOffset: 16}
+  ]
+  let dupKeyRefused = !HeaderSchemas.validateHeader(&HeaderMeta{entries: dupEntries, metadata: [], dataBytes: 16}).isValid
+
+  // 3. Overlapping tensor byte offsets (memory aliasing attack)
+  let overlapEntries = [
+    TensorEntry{name: "a", dtype: "F64", shape: [2], beginOffset: 0, endOffset: 16},
+    TensorEntry{name: "b", dtype: "F64", shape: [2], beginOffset: 8, endOffset: 24}
+  ]
+  let overlapRefused = Result.isErr(&Headers.validateTiling(&overlapEntries, 24))
+
+  // 4. Truncated wire buffer (declares 64-byte header, provides only 4 bytes)
+  let truncBytes = [64, 0, 0, 0, 0, 0, 0, 0, 123, 34, 97, 34]
+  let truncWireRefused = Result.isErr(&Archives.decodeWireHeader(&truncBytes))
+
+  // 5. Unaligned wire header (declares 10-byte header, not multiple of 8)
+  let unalignedBytes = [10, 0, 0, 0, 0, 0, 0, 0, 123, 32, 32, 32, 32, 32, 32, 32, 32, 125]
+  let unalignedWireRefused = Result.isErr(&Archives.decodeWireHeader(&unalignedBytes))
+
+  // 6. GPTQ with completely dead (all-zero) calibration channel (singular H without damping)
+  let w = tensor([0.5, -0.3, 0.8, -0.1, -0.4, 0.7, 0.2, 0.9], [2, 4])
+  let deadCalib = tensor([1.0, 0.5, 0.0, -0.2, -0.8, 0.3, 0.0, 0.6, 0.4, -0.9, 0.0, 0.1, 0.2, 0.7, 0.0, -0.5], [4, 4])
+  let deadRes = Gptq.quantizeGptq(&w, &deadCalib, 4, 0.01)?
+
+  // 7. GPTQ with 100x activation outlier channel
+  let outlierCalib = tensor([100.0, 0.2, -0.1, 0.3, -120.0, 0.5, 0.4, -0.2, 95.0, -0.3, 0.2, 0.1, -110.0, 0.1, -0.4, 0.5], [4, 4])
+  let outlierRes = Gptq.quantizeGptq(&w, &outlierCalib, 4, 0.01)?
+
+  Ok(SecurityQuantEdgeFacts {
+      u64MaxRefused: u64MaxRefused,
+      dupKeyRefused: dupKeyRefused,
+      overlapRefused: overlapRefused,
+      truncWireRefused: truncWireRefused,
+      unalignedWireRefused: unalignedWireRefused,
+      deadHessianFinite: allFinite(&deadRes.quantized) && F.isFinite(deadRes.quantError),
+      outlierFinite: allFinite(&outlierRes.quantized) && F.isFinite(outlierRes.quantError)
+    })
+}
+
+fn runTokenizerSchedNumEdges() -> Result[TokenizerSchedNumFacts, KitError] {
+  // 1. BPE empty string, whitespace-only, and multi-byte UTF-8 / emoji
+  let spec = Trainer.trainBpe(&["café 🚀 日本語", "café 🚀", "hello world"], 32)?
+  let tok = Tokenizers.create(spec, [], Preprocess.ByteLevel)?
+  let opts = BatchOptions{maxLength: 0, padToMax: false, truncate: false, addSpecialTokens: false}
+  let emptyEnc = Tokenizers.encode(&tok, "", opts)
+  let wsEnc = Tokenizers.encode(&tok, "   \t\n  ", opts)
+  let uniEnc = Tokenizers.encode(&tok, "café 🚀 日本語", opts)
+  let uniDec = Tokenizers.decode(&tok, &uniEnc.ids, true)
+
+  // 2. Forced preemption under tightened budget + starvation-free recovery
+  var sched = Sched.create(SchedulerConfig{maxBatchSize: 4, maxBatchTokens: 32})?
+
+  sched = Sched.enqueue(&sched, "low1", 2, 3, 1)?
+  sched = Sched.enqueue(&sched, "low2", 2, 3, 2)?
+  sched = Sched.enqueue(&sched, "high1", 2, 3, 10)?
+  sched = Sched.enqueue(&sched, "high2", 2, 3, 20)?
+
+  let (sRunning, _) = Sched.scheduleStep(&sched)
+  let tightened = Scheduler{..sRunning, config: SchedulerConfig{maxBatchSize: 2, maxBatchTokens: 16}}
+  let (sAfterPreempt, preemptStep) = Sched.scheduleStep(&tightened)
+  var cur = sAfterPreempt
+
+  for _ in 0..15 {
+    let (nextCur, _) = Sched.scheduleStep(&cur)
+
+    cur = nextCur
+  }
+
+  // 3. GradScaler NaN/Inf overflow backoff and growth recovery
+  let sc0 = Scaler.GradScaler{..Scaler.create(true), growthInterval: 2}
+  let sc1 = Scaler.update(&sc0, true)
+  let sc2 = Scaler.update(&sc1, false)
+  let sc3 = Scaler.update(&sc2, false)
+  let scalerRecovered = sc1.scale == 32768.0 && sc1.overflows == 1 && sc3.scale == 65536.0
+
+  // 4. Repeated-eigenvalue 4x4 symmetric matrix: eigenvalues [2, 2, 5, 5], check V^T V = I
+  let repMat = tensor([
+      3.5, 1.5, 0.0, 0.0,
+      1.5, 3.5, 0.0, 0.0,
+      0.0, 0.0, 3.5, 1.5,
+      0.0, 0.0, 1.5, 3.5
+    ], [4, 4])
+  let eig = Eigen.eigh(&repMat)?
+  let vv = Tensors.values(&eig.vectors)
+  var vtVals: Array[Float64] = []
+
+  for r in 0..4 {
+    for c in 0..4 { vtVals = vtVals.push(vv[c * 4 + r]) }
+  }
+
+  let vtv = Linalg.matmul(&tensor(vtVals, [4, 4]), &eig.vectors)?
+  let eye4 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+  let repeatedEigOrthoErr = maxDiff(&Tensors.values(&vtv), &eye4)
+
+  // 5. Exploding gradient clipping (1e6 -> clipped cleanly to maxNorm 1.0)
+  let bigGrads = Stores.insert(&Stores.empty(), "w", tensor([1e6, -1e6], [2]))?
+  let (clipped, _) = Clipping.clip(&bigGrads, &Clipping.Clip{mode: Clipping.GlobalNorm, threshold: 1.0})?
+  let clippedW = Stores.get(&clipped, "w")?
+  let cv = Tensors.values(&clippedW)
+  let normSq = cv[0] * cv[0] + cv[1] * cv[1]
+  let clipNormFinite = allFinite(&clippedW) && F.abs(normSq - 1.0) < 1e-9
+
+  Ok(TokenizerSchedNumFacts {
+      emptyEncEmpty: emptyEnc.ids.isEmpty(),
+      wsEncEmpty: wsEnc.ids.isEmpty(),
+      unicodeBpeRoundTrip: uniDec == "café 🚀 日本語",
+      forcedPreemptCount: preemptStep.preemptedIds.length(),
+      allPreemptedFinished: Sched.completedCount(&cur) == 4,
+      scalerRecovered: scalerRecovered,
+      repeatedEigOrthoErr: repeatedEigOrthoErr,
+      clipNormFinite: clipNormFinite
+    })
+}
+
+fn attentionEdgeSchema() -> Validator.Validator[AttentionEdgeFacts] {
+  Rules.schema([
+      Rules.check("extFinite", |f: AttentionEdgeFacts| f.extremeLogitsFinite, Rules.isTrue, "ExtFinite", "Extreme +/-1000 logits stay finite in online softmax."),
+      Rules.check("extWin", |f: AttentionEdgeFacts| f.extremePicksWinner, Rules.isTrue, "ExtWin", "Extreme logits concentrate probability on the maximum key."),
+      Rules.check("allMasked", |f: AttentionEdgeFacts| f.allMaskedZeroNoNan, Rules.isTrue, "AllMasked", "All-masked attention row safely returns 0.0 instead of NaN."),
+      Rules.check("winIso", |f: AttentionEdgeFacts| f.slidingWindowIsolated, Rules.isTrue, "WinIso", "Sliding window strictly excludes out-of-window extreme logits.")
+    ])
+}
+
+fn securityQuantSchema() -> Validator.Validator[SecurityQuantEdgeFacts] {
+  Rules.schema([
+      Rules.check("u64Max", |f: SecurityQuantEdgeFacts| f.u64MaxRefused, Rules.isTrue, "U64Max", "0xFFFFFFFFFFFFFFFF wire header length is rejected."),
+      Rules.check("dupKey", |f: SecurityQuantEdgeFacts| f.dupKeyRefused, Rules.isTrue, "DupKey", "Duplicate tensor names in safetensors header are rejected."),
+      Rules.check("overlap", |f: SecurityQuantEdgeFacts| f.overlapRefused, Rules.isTrue, "Overlap", "Overlapping byte offset aliasing is rejected."),
+      Rules.check("trunc", |f: SecurityQuantEdgeFacts| f.truncWireRefused, Rules.isTrue, "Trunc", "Truncated wire header buffer is rejected."),
+      Rules.check("unaligned", |f: SecurityQuantEdgeFacts| f.unalignedWireRefused, Rules.isTrue, "Unaligned", "Unaligned wire header length is rejected."),
+      Rules.check("deadH", |f: SecurityQuantEdgeFacts| f.deadHessianFinite, Rules.isTrue, "DeadH", "GPTQ handles dead zero-Hessian channels without NaN/singular inversion."),
+      Rules.check("outlier", |f: SecurityQuantEdgeFacts| f.outlierFinite, Rules.isTrue, "Outlier", "GPTQ stays finite under 100x activation outlier channels.")
+    ])
+}
+
+fn tokSchedNumSchema() -> Validator.Validator[TokenizerSchedNumFacts] {
+  Rules.schema([
+      Rules.check("empty", |f: TokenizerSchedNumFacts| f.emptyEncEmpty, Rules.isTrue, "Empty", "Empty string encodes to empty token list."),
+      Rules.check("ws", |f: TokenizerSchedNumFacts| f.wsEncEmpty, Rules.isTrue, "Ws", "Whitespace-only string encodes cleanly to empty token list."),
+      Rules.check("unicode", |f: TokenizerSchedNumFacts| f.unicodeBpeRoundTrip, Rules.isTrue, "Unicode", "Multi-byte UTF-8 and emoji round-trip losslessly through BPE."),
+      Rules.check("preempt", |f: TokenizerSchedNumFacts| f.forcedPreemptCount, |n: Int| n == 2, "Preempt", "Tightened batch budget forces preemption of 2 lowest-priority requests."),
+      Rules.check("finish", |f: TokenizerSchedNumFacts| f.allPreemptedFinished, Rules.isTrue, "Finish", "Preempted requests are re-admitted and all 4 complete without starvation."),
+      Rules.check("scaler", |f: TokenizerSchedNumFacts| f.scalerRecovered, Rules.isTrue, "Scaler", "GradScaler halves on NaN/Inf overflow and recovers after clean steps."),
+      Rules.check("eigOrtho", |f: TokenizerSchedNumFacts| f.repeatedEigOrthoErr, |v: Float64| v < 1e-11, "EigOrtho", "Repeated-eigenvalue eigh produces orthonormal eigenvectors (V^T V = I)."),
+      Rules.check("clip", |f: TokenizerSchedNumFacts| f.clipNormFinite, Rules.isTrue, "Clip", "Exploding 1e6 gradients clip cleanly to exact unit L2 norm.")
+    ])
+}
+
+fn main() -> Int {
+  let aFacts = Result.unwrapOr(runAttentionEdges(), AttentionEdgeFacts{extremeLogitsFinite: false, extremePicksWinner: false, allMaskedZeroNoNan: false, slidingWindowIsolated: false})
+  let sFacts = Result.unwrapOr(runSecurityAndQuantEdges(), SecurityQuantEdgeFacts{u64MaxRefused: false, dupKeyRefused: false, overlapRefused: false, truncWireRefused: false, unalignedWireRefused: false, deadHessianFinite: false, outlierFinite: false})
+  let tFacts = Result.unwrapOr(runTokenizerSchedNumEdges(), TokenizerSchedNumFacts{emptyEncEmpty: false, wsEncEmpty: false, unicodeBpeRoundTrip: false, forcedPreemptCount: -1, allPreemptedFinished: false, scalerRecovered: false, repeatedEigOrthoErr: 1e9, clipNormFinite: false})
+  let checks = Test.suite("EdgeCasesStress", &[
+      Test.that("Online softmax extreme logits, all-masked rows, and sliding-window isolation hold", Rules.holds(&attentionEdgeSchema(), aFacts)),
+      Test.that("Safetensors adversarial wire/header vectors and GPTQ dead-Hessian/outlier edges hold", Rules.holds(&securityQuantSchema(), sFacts)),
+      Test.that("BPE empty/Unicode, forced preemption recovery, GradScaler backoff, and repeated-eigenvalue eigh hold", Rules.holds(&tokSchedNumSchema(), tFacts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

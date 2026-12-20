@@ -1,0 +1,292 @@
+/** @Test.Kit.StressTest — frontier stress tests: 64-token KV parity, LM checkpoint resume, pool churn, continuous batching, and API coverage */
+module StressTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Language.Trainable as Trainable
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Arch.Modalities.Vision as Vision
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Engine.Forward as Forward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Compute.Memory.Pool as Pool
+import Kit.Compute.Memory.Pool {PoolConfig}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Schemas.Loader {LoaderConfig}
+import Kit.Data.Schemas.Loader as LoaderSchemas
+import Kit.Data.Table.Columnar as Columnar
+import Kit.Distributed.Collectives.Comm as Comm
+import Kit.Distributed.Config.Topology {ProcessGrid}
+import Kit.Distributed.Parallel.Sharding as Sharding
+import Kit.Distributed.Schemas.Topology as TopoSchemas
+import Kit.Inference.Batching.Scheduler as Scheduler
+import Kit.Inference.Batching.Scheduler {SchedulerConfig}
+import Kit.Inference.Cache.Prefix as PrefixCache
+import Kit.Interop.Schemas.Bundle {BundleManifest}
+import Kit.Interop.Schemas.Bundle as BundleSchemas
+import Kit.Models.Checkpoint.State as Checkpoints
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Nn.Losses.Classification as Classification
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Random.Sources.Stream as Streams
+import Kit.Safetensors.Format.Header {HeaderMeta}
+import Kit.Safetensors.Schemas.Header as HeaderSchemas
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Models.Subword {VocabSpec}
+import Kit.Tokenizers.Schemas.Spec as TokSchemas
+import PuduLangValidator.Validator as Validator
+
+type LongContextFacts = { parity64Err: Float64, lmResumedLossDrop: Bool }
+type ServingPoolFacts = { batch16Completed: Int, prefixChurnHits: Int, poolReuses: Int, poolOomRecovered: Bool }
+type ParallelApiFacts = { tp4ParityErr: Float64, eig8ReconErr: Float64, apiSurfaceOk: Bool }
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  if a.length() != b.length() { return 1e9 }
+
+  var worst = 0.0
+
+  for i in 0..a.length() {
+    let d = F.abs(a[i] - b[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn runLongContextAndResume() -> Result[LongContextFacts, KitError] {
+  let cfg = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 128, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+  let weights = Transformer.initWeights(cfg, 101)?
+  var seq64: Array[Int] = []
+
+  for i in 0..64 { seq64 = seq64.push(i % 16) }
+
+  let full64 = Transformer.forward(&cfg, &weights, &seq64, &[])?
+  let prefix60 = seq64.slice(0, 60)
+  let prefill = Transformer.forward(&cfg, &weights, &prefix60, &[])?
+  var caches = prefill.caches
+  var lastStepLogits: Array[Float64] = []
+
+  for k in 60..64 {
+    let stepOut = Transformer.forward(&cfg, &weights, &[seq64[k]], &caches)?
+
+    caches = stepOut.caches
+    lastStepLogits = Tensors.values(&stepOut.logits)
+  }
+
+  let fullVals = Tensors.values(&full64.logits)
+  let fullLast = fullVals.slice(63 * 16, 64 * 16)
+  let parity64Err = maxDiff(&fullLast, &lastStepLogits)
+
+  let trainCfg = ModelConfig{..cfg, vocabSize: 8, numHeads: 2, tieWordEmbeddings: false}
+  let (_, model) = Trainable.create(&Streams.seeded(11), "stress_lm", trainCfg)?
+  var store = Modules.assemble(&model)
+  let optCfg = Optimizers.create(Optimizers.AdamW, Parameters.Hyper{..Parameters.DEFAULT, learningRate: 0.05}, &[])?
+  var optState = Optimizers.emptyState()
+  let x = tensor([0.0, 1.0, 2.0, 3.0], [1, 4])
+  let y = tensor([1.0, 2.0, 3.0, 4.0], [4])
+  var loss0 = 0.0
+  var lossEnd = 0.0
+
+  for step in 0..6 {
+    if step == 3 {
+      let ckpt = Checkpoints.save(step, 1, lossEnd, trainCfg, &store, &optState)?
+
+      store = Checkpoints.restoreStore(&ckpt)?
+    }
+
+    let (t0, bound) = Stores.bind(&Tapes.empty(), &store)
+    let (t1, xVar) = Tapes.constant(&t0, x)
+    let (t2, yVar) = Tapes.constant(&t1, y)
+    let pass0 = Modules.Pass{tape: t2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(step + 1), prefix: "", updates: []}
+    let (pass1, logits) = Modules.run(&model, &pass0, &xVar)?
+    let (t3, flat) = Structure.reshape(&pass1.tape, &logits, &[4, 8])?
+    let (t4, lossVar) = Classification.crossEntropyIndices(&t3, &flat, &yVar)?
+    let lv = Tensors.item(&lossVar.value)?
+
+    if step == 0 { loss0 = lv }
+
+    lossEnd = lv
+
+    let (_, grads) = Backward.backward(&t4, &lossVar)?
+    let gradStore = Stores.gradientsOf(&grads, &bound, &store)?
+    let (nextStore, nextOpt) = Optimizers.apply(&optCfg, &store, &gradStore, &optState)?
+
+    store = nextStore
+    optState = nextOpt
+  }
+
+  Ok(LongContextFacts{parity64Err: parity64Err, lmResumedLossDrop: F.isFinite(loss0) && F.isFinite(lossEnd) && lossEnd < loss0})
+}
+
+fn runServingAndPoolStress() -> Result[ServingPoolFacts, KitError] {
+  var sched = Scheduler.create(SchedulerConfig{maxBatchSize: 4, maxBatchTokens: 24})?
+
+  for i in 0..16 {
+    sched = Scheduler.enqueue(&sched, "req_" + i.toText(), 2 + (i % 5), 1 + (i % 3), i % 4)?
+  }
+
+  for _ in 0..40 {
+    let (nextSched, _) = Scheduler.scheduleStep(&sched)
+
+    sched = nextSched
+  }
+
+  var pc = PrefixCache.create(4, 8)?
+
+  for i in 0..100 {
+    let base = if i % 10 == 9 { 1000 + i } else { (i % 3) * 10 }
+    let (nextPc, _) = PrefixCache.lookupAndInsert(&pc, &[base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7])
+
+    pc = nextPc
+  }
+
+  var pool = Pool.empty(PoolConfig{pageBytes: 64, limitBytes: 4096})?
+
+  for i in 0..200 {
+    let sz = 128 + (i % 4) * 64
+    let (p1, blkId) = Pool.allocate(&pool, sz)?
+
+    pool = Pool.release(&p1, blkId)?
+  }
+
+  let oomRefused = Result.isErr(&Pool.allocate(&pool, 8192))
+  let (_, recoveredId) = Pool.allocate(&pool, 256)?
+  let frag = Pool.fragmentation(&pool)
+
+  Ok(ServingPoolFacts {
+      batch16Completed: Scheduler.completedCount(&sched),
+      prefixChurnHits: pc.hits,
+      poolReuses: pool.cacheHits,
+      poolOomRecovered: oomRefused && recoveredId > 0 && frag >= 0.0
+    })
+}
+
+fn runParallelAndApiSurface() -> Result[ParallelApiFacts, KitError] {
+  let x = tensor([1.0, 2.0, 3.0, 4.0, 0.5, -1.0, 2.0, 1.5], [2, 4])
+  var wVals: Array[Float64] = []
+
+  for i in 0..16 { wVals = wVals.push(F.sin(0.4 * F.fromInt(i + 1))) }
+
+  let w = tensor(wVals, [4, 4])
+  let refY = Linalg.matmul(&x, &w)?
+  let tpShards = Sharding.columnParallelLinear(&x, &w, 4)?
+  let tpY = Comm.allGather(&tpShards, 1)?
+  let tp4ParityErr = maxDiff(&Tensors.values(&refY), &Tensors.values(&tpY))
+
+  var symVals: Array[Float64] = []
+
+  for r in 0..8 {
+    for c in 0..8 {
+      let v = if r == c { 4.0 + F.fromInt(r) * 0.5 } else { 0.1 / F.fromInt(if r > c { r - c } else { c - r }) }
+
+      symVals = symVals.push(v)
+    }
+  }
+
+  let sym = tensor(symVals, [8, 8])
+  let eig = Eigen.eigh(&sym)?
+  let ev = Tensors.values(&eig.values)
+  let vv = Tensors.values(&eig.vectors)
+  var diagVals: Array[Float64] = []
+  var vtVals: Array[Float64] = []
+
+  for r in 0..8 {
+    for c in 0..8 {
+      diagVals = diagVals.push(if r == c { ev[r] } else { 0.0 })
+      vtVals = vtVals.push(vv[c * 8 + r])
+    }
+  }
+
+  let vd = Linalg.matmul(&eig.vectors, &tensor(diagVals, [8, 8]))?
+  let rec = Linalg.matmul(&vd, &tensor(vtVals, [8, 8]))?
+  let eig8ReconErr = maxDiff(&Tensors.values(&rec), &symVals)
+
+  let eye2 = tensor([1.0, 0.0, 0.0, 1.0], [2, 2])
+  let invRes = Vision.invertedResidualBlock(&tensor([1.0, 2.0], [1, 2]), &eye2, &tensor([1.0, 1.0], [2]), &eye2)?
+  let d1 = Forward.dual(tensor([6.0], [1]), tensor([1.0], [1]))?
+  let d2 = Forward.dual(tensor([2.0], [1]), tensor([0.0], [1]))?
+  let divDual = Forward.div(&d1, &d2)?
+  let (_, leafVar) = Tapes.leaf(&Tapes.empty(), tensor([1.0], [1]))
+  let (_, detVar) = Tapes.detach(&Tapes.empty(), &leafVar)
+  let dtOk = Dtypes.fromName("float64") == Some(Dtypes.Float64)
+  let loaderOk = LoaderSchemas.validateLoaderConfig(&LoaderConfig{batchSize: 4, shuffle: true, dropLast: false, seed: 1}).isValid
+  let fCol = Columnar.floatColumn("x", &[Some(1.0), Some(2.0), Some(3.0)])
+  let sel = Columnar.selectFloatRows(&fCol, &[0, 2])?
+  let gridOk = TopoSchemas.validateGrid(&ProcessGrid{dataParallel: 2, tensorParallel: 2, pipelineParallel: 1}).isValid
+  let bundleOk = BundleSchemas.validateBundle(&BundleManifest{modelId: "m", revision: "r1", weightFiles: ["w.safetensors"], checksum: "abc"}).isValid
+  let cfg = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 1, numHeads: 4, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 16, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+  let groupsOk = Spec.kvGroups(&cfg) == 2
+  let hdrOk = HeaderSchemas.validateHeader(&HeaderMeta{entries: [], metadata: [], dataBytes: 0}).isValid
+  let sq = View.squeeze(&tensor([1.0, 2.0], [1, 2, 1]))
+  let refU = Elementwise.referenceUnary(Elementwise.Negate, 2.0)?
+  let refB = Elementwise.referenceBinary(Elementwise.Add, 2.0, 3.0)?
+  let mf = Elementwise.maskedFill(&tensor([1.0, 2.0], [2]), &tensor([1.0, 0.0], [2]), -9.0)?
+  let bsOk = Tensors.byteSize(&mf) == 16
+  let tokOk = TokSchemas.validateSpec(&VocabSpec{kind: Subword.Bpe, tokens: ["<unk>", "a"], merges: [], scores: [], unkToken: "<unk>", padToken: "<unk>", bosToken: "", eosToken: "", continuationPrefix: ""}).isValid
+  let apiSurfaceOk = invRes.shape == [1, 2] && Tensors.values(&divDual.primal)[0] == 3.0 && detVar.id >= 0 && dtOk && loaderOk && sel.values.length() == 2 && gridOk && bundleOk && groupsOk && hdrOk && sq.shape == [2] && refU == -2.0 && refB == 5.0 && Tensors.values(&mf)[0] == -9.0 && bsOk && tokOk
+
+  Ok(ParallelApiFacts{tp4ParityErr: tp4ParityErr, eig8ReconErr: eig8ReconErr, apiSurfaceOk: apiSurfaceOk})
+}
+
+fn longContextSchema() -> Validator.Validator[LongContextFacts] {
+  Rules.schema([
+      Rules.check("parity64", |f: LongContextFacts| f.parity64Err, |v: Float64| v < 1e-10, "Parity64", "64-token online-softmax GQA KV-cache decode matches full prefill."),
+      Rules.check("lmResume", |f: LongContextFacts| f.lmResumedLossDrop, Rules.isTrue, "LmResume", "Trainable Transformer LM decreases loss across checkpoint save/resume.")
+    ])
+}
+
+fn servingPoolSchema() -> Validator.Validator[ServingPoolFacts] {
+  Rules.schema([
+      Rules.check("batch16", |f: ServingPoolFacts| f.batch16Completed, |n: Int| n == 16, "Batch16", "All 16 queued requests complete under continuous dynamic batching."),
+      Rules.check("prefixHits", |f: ServingPoolFacts| f.prefixChurnHits, |n: Int| n > 50, "PrefixHits", "Prefix cache sustains high hit rate under 100-request churn."),
+      Rules.check("poolReuses", |f: ServingPoolFacts| f.poolReuses, |n: Int| n >= 190, "PoolReuses", "Memory pool reuses freed blocks across 200 alloc/release cycles."),
+      Rules.check("oomRecover", |f: ServingPoolFacts| f.poolOomRecovered, Rules.isTrue, "OomRecover", "Memory pool refuses OOM cleanly and recovers on valid allocation.")
+    ])
+}
+
+fn parallelApiSchema() -> Validator.Validator[ParallelApiFacts] {
+  Rules.schema([
+      Rules.check("tp4", |f: ParallelApiFacts| f.tp4ParityErr, |v: Float64| v < 1e-11, "Tp4", "4-way column-parallel matmul matches single-device reference."),
+      Rules.check("eig8", |f: ParallelApiFacts| f.eig8ReconErr, |v: Float64| v < 1e-10, "Eig8", "8x8 symmetric Jacobi eigh reconstructs A cleanly."),
+      Rules.check("api", |f: ParallelApiFacts| f.apiSurfaceOk, Rules.isTrue, "Api", "Full public validation and utility API surface holds.")
+    ])
+}
+
+fn main() -> Int {
+  let lcFacts = Result.unwrapOr(runLongContextAndResume(), LongContextFacts{parity64Err: 1e9, lmResumedLossDrop: false})
+  let spFacts = Result.unwrapOr(runServingAndPoolStress(), ServingPoolFacts{batch16Completed: 0, prefixChurnHits: 0, poolReuses: 0, poolOomRecovered: false})
+  let paFacts = Result.unwrapOr(runParallelAndApiSurface(), ParallelApiFacts{tp4ParityErr: 1e9, eig8ReconErr: 1e9, apiSurfaceOk: false})
+  let checks = Test.suite("Stress", &[
+      Test.that("64-token online-softmax GQA parity and Transformer LM checkpoint resume hold", Rules.holds(&longContextSchema(), lcFacts)),
+      Test.that("16-request continuous batching, prefix churn, and 200-cycle memory pool stress hold", Rules.holds(&servingPoolSchema(), spFacts)),
+      Test.that("4-way tensor parallelism, 8x8 eigh, and full public API surface hold", Rules.holds(&parallelApiSchema(), paFacts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}
