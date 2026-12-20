@@ -11,6 +11,7 @@ import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -104,6 +105,70 @@ export fn ddimStep(
 @since("0.1.0")
 export fn scaleLatents(latents: &Tensor) -> Result[Tensor, KitError] {
   Elementwise.withScalar(Elementwise.Multiply, latents, VAE_SCALE)
+}
+
+/**
+ * Computes a sinusoidal diffusion timestep embedding `[1, dim]`.
+ *
+ * @param timestep non-negative diffusion timestep
+ * @param dim even embedding dimension (`>= 2`)
+ * @returns `[1, dim]` tensor of `[sin(...), cos(...)]` frequencies
+ */
+
+@since("0.1.0")
+export fn sinusoidalTimeEmbedding(timestep: Int, dim: Int) -> Result[Tensor, KitError] {
+  if timestep < 0 || dim < 2 || dim % 2 != 0 {
+    return Error.fail(Error.InvalidArgument, "sinusoidalTimeEmbedding requires timestep >= 0 and positive even dim")
+  }
+
+  let half = dim / 2
+  let t = F.fromInt(timestep)
+  let logMax = Option.unwrapOr(F.ln(10000.0), 9.21034)
+  var vals: Array[Float64] = []
+
+  for i in 0..half {
+    let freq = F.exp(-logMax * F.fromInt(i) / F.fromInt(half))
+
+    vals = vals.push(F.sin(t * freq))
+  }
+
+  for i in 0..half {
+    let freq = F.exp(-logMax * F.fromInt(i) / F.fromInt(half))
+
+    vals = vals.push(F.cos(t * freq))
+  }
+
+  Tensors.fromValues(&vals, &[1, dim], Dtypes.Float64)
+}
+
+/**
+ * Applies one timestep-conditioned UNet2D residual block with skip connection:
+ * `out = x + L2(SiLU(L1(SiLU(x + skip)) + timeEmb))`.
+ *
+ * @param x spatial feature matrix `[spatial, channels]`
+ * @param skip skip-connection tensor `[spatial, channels]`
+ * @param timeEmb broadcastable timestep embedding `[1, channels]`
+ * @param w1 first channel projection `[channels, channels]`
+ * @param w2 second channel projection `[channels, channels]`
+ * @returns updated feature tensor `[spatial, channels]`
+ */
+
+@since("0.1.0")
+export fn unetBlock(
+  x: &Tensor,
+  skip: &Tensor,
+  timeEmb: &Tensor,
+  w1: &Tensor,
+  w2: &Tensor
+) -> Result[Tensor, KitError] {
+  let merged = Elementwise.binary(Elementwise.Add, x, skip)?
+  let act1 = Elementwise.unary(Elementwise.Silu, &merged)?
+  let h1 = Linalg.matmul(&act1, w1)?
+  let cond = Elementwise.binary(Elementwise.Add, &h1, timeEmb)?
+  let act2 = Elementwise.unary(Elementwise.Silu, &cond)?
+  let h2 = Linalg.matmul(&act2, w2)?
+
+  Elementwise.binary(Elementwise.Add, x, &h2)
 }
 
 /**

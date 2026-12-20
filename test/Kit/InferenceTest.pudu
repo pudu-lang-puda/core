@@ -7,6 +7,8 @@ import Std.Test as Test
 import Kit.Arch.Language.Transformer as Transformer
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Batching.Scheduler as Scheduler
+import Kit.Inference.Batching.Scheduler {SchedulerConfig}
 import Kit.Inference.Cache.Prefix as PrefixCache
 import Kit.Inference.Config.Generation as GenCfg
 import Kit.Inference.Config.Generation {GenerationConfig}
@@ -22,7 +24,9 @@ type InferenceFacts = {
   cancelledEarly: Bool,
   beamLen: Int,
   prefixHits: Int,
-  prefixEvictions: Int
+  prefixEvictions: Int,
+  batchCompleted: Int,
+  batchUtilPositive: Bool
 }
 
 fn runInferenceScenario() -> Result[InferenceFacts, KitError] {
@@ -44,6 +48,19 @@ fn runInferenceScenario() -> Result[InferenceFacts, KitError] {
   let (pc1, _) = PrefixCache.lookupAndInsert(&pc0, &[1, 2, 3, 4])
   let (pc2, hitCount) = PrefixCache.lookupAndInsert(&pc1, &[1, 2, 3, 4])
   let (pc3, _) = PrefixCache.lookupAndInsert(&pc2, &[9, 8, 7, 6])
+  let s0 = Scheduler.create(SchedulerConfig{maxBatchSize: 2, maxBatchTokens: 10})?
+  let s1 = Scheduler.enqueue(&s0, "r1", 4, 2, 10)?
+  let s2 = Scheduler.enqueue(&s1, "r2", 5, 2, 5)?
+  let s3 = Scheduler.enqueue(&s2, "r3", 4, 1, 1)?
+  var curSched = s3
+  var maxUtil = 0.0
+
+  for _ in 0..6 {
+    let (nextSched, step) = Scheduler.scheduleStep(&curSched)
+
+    curSched = nextSched
+    if step.utilization > maxUtil { maxUtil = step.utilization }
+  }
 
   Ok(InferenceFacts {
       greedyCount: greedyRes.tokens.length(),
@@ -52,7 +69,9 @@ fn runInferenceScenario() -> Result[InferenceFacts, KitError] {
       cancelledEarly: cancelled.cancelled && cancelled.tokens.length() == 1,
       beamLen: beamOut.length(),
       prefixHits: hitCount,
-      prefixEvictions: pc3.evictions
+      prefixEvictions: pc3.evictions,
+      batchCompleted: Scheduler.completedCount(&curSched),
+      batchUtilPositive: maxUtil > 0.5
     })
 }
 
@@ -64,12 +83,14 @@ fn inferenceSchema() -> Validator.Validator[InferenceFacts] {
       Rules.check("cancel", |f: InferenceFacts| f.cancelledEarly, Rules.isTrue, "Cancel", "Streaming callback returning false cancels generation immediately."),
       Rules.check("beam", |f: InferenceFacts| f.beamLen, |n: Int| n == 3, "Beam", "Beam search generates requested length."),
       Rules.check("prefixHits", |f: InferenceFacts| f.prefixHits, |n: Int| n == 2, "PrefixHits", "Repeated 4-token prompt hits 2 cached blocks of size 2."),
-      Rules.check("evictions", |f: InferenceFacts| f.prefixEvictions, |n: Int| n == 2, "Evictions", "New blocks evict LRU pages when maxBlocks=2 is exceeded.")
+      Rules.check("evictions", |f: InferenceFacts| f.prefixEvictions, |n: Int| n == 2, "Evictions", "New blocks evict LRU pages when maxBlocks=2 is exceeded."),
+      Rules.check("batchDone", |f: InferenceFacts| f.batchCompleted, |n: Int| n == 3, "BatchDone", "Continuous batching scheduler completes all 3 queued requests."),
+      Rules.check("batchUtil", |f: InferenceFacts| f.batchUtilPositive, Rules.isTrue, "BatchUtil", "Dynamic batching utilizes over 50% of token budget.")
     ])
 }
 
 fn main() -> Int {
-  let facts = Result.unwrapOr(runInferenceScenario(), InferenceFacts{greedyCount: 0, specMatchesGreedy: false, constrainedOnlyAllowed: false, cancelledEarly: false, beamLen: 0, prefixHits: 0, prefixEvictions: 0})
+  let facts = Result.unwrapOr(runInferenceScenario(), InferenceFacts{greedyCount: 0, specMatchesGreedy: false, constrainedOnlyAllowed: false, cancelledEarly: false, beamLen: 0, prefixHits: 0, prefixEvictions: 0, batchCompleted: 0, batchUtilPositive: false})
   let checks = Test.suite("Inference", &[
       Test.that("KV-cache generation, speculative decoding, beam search, constraints, and prefix cache hold", Rules.holds(&inferenceSchema(), facts))
     ])

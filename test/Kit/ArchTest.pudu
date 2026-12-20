@@ -31,9 +31,9 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 import PuduLangValidator.Validator as Validator
 
-type LangFacts = { llamaShape: Array[Int], cacheParityErr: Float64, gemmaOk: Bool, bertOk: Bool, yarnOk: Bool }
+type LangFacts = { llamaShape: Array[Int], cacheParityErr: Float64, gemmaOk: Bool, bertOk: Bool, qwen2Ok: Bool, t5BucketOk: Bool, yarnOk: Bool }
 type TrainableFacts = { logitsShape: Array[Int], paramCount: Int, initialLoss: Float64, finalLoss: Float64, lossDecreased: Bool }
-type ModalityFacts = { vitShape: Array[Int], resnetOk: Bool, audioShape: Array[Int], clipDiagDominant: Bool, vaeRoundTripErr: Float64, ddimFinite: Bool, ppoLossFinite: Bool }
+type ModalityFacts = { vitShape: Array[Int], resnetOk: Bool, audioShape: Array[Int], clipDiagDominant: Bool, vaeRoundTripErr: Float64, ddimFinite: Bool, unetOk: Bool, ppoLossFinite: Bool }
 
 fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
@@ -66,6 +66,10 @@ fn runLangScenario() -> Result[LangFacts, KitError] {
   let gemmaOut = Transformer.forward(&gemmaCfg, &weights, &[1, 2], &[])?
   let bertCfg = ModelConfig{..cfg, family: Spec.Bert}
   let bertOut = Transformer.forward(&bertCfg, &weights, &[1, 2], &[])?
+  let qwenCfg = ModelConfig{..cfg, family: Spec.Qwen2}
+  let qwenWeights = Transformer.initWeights(qwenCfg, 43)?
+  let qwenOut = Transformer.forward(&qwenCfg, &qwenWeights, &[1, 2], &[])?
+  let t5BucketOk = Transformer.t5RelativeBucket(0, false, 32, 128) == 0 && Transformer.t5RelativeBucket(-64, false, 32, 128) > 16
   let yarn = Rope.buildTable(Rope.RopeConfig{kind: Rope.Yarn, headDim: 4, theta: 10000.0, factor: 2.0, maxSeqLen: 16}, 8)?
 
   Ok(LangFacts {
@@ -73,6 +77,8 @@ fn runLangScenario() -> Result[LangFacts, KitError] {
       cacheParityErr: maxDiff(&lastFull, &stepVals),
       gemmaOk: gemmaOut.logits.shape == [2, 16],
       bertOk: bertOut.logits.shape == [2, 16],
+      qwen2Ok: qwenOut.logits.shape == [2, 16] && Transformer.familySpec(Spec.Qwen2).qkvBias,
+      t5BucketOk: t5BucketOk,
       yarnOk: yarn.seqLen == 8 && yarn.halfDim == 2
     })
 }
@@ -107,6 +113,10 @@ fn runModalityScenario() -> Result[ModalityFacts, KitError] {
   let unscaled = DiffRl.unscaleLatents(&scaled)?
   let sched = DiffRl.linearDdimSchedule(10, 0.001, 0.02)?
   let step = DiffRl.ddimStep(&sched, &tensor([0.1, -0.1], [2]), 5, 4, &scaled)?
+  let tEmb = DiffRl.sinusoidalTimeEmbedding(5, 2)?
+  let unetX = tensor([1.0, -0.5, 0.25, 0.75], [2, 2])
+  let unetOut = DiffRl.unetBlock(&unetX, &unetX, &tEmb, &eye2, &eye2)?
+  let unetOk = unetOut.shape == [2, 2] && Tensors.values(&unetOut).filter(|v: Float64| !F.isFinite(v)).isEmpty()
   let adv = DiffRl.gaeAdvantages(&[1.0, 1.0], &[0.5, 0.6, 0.0], 0.99, 0.95)?
   let ppo = DiffRl.ppoClipLoss(&[-0.5, -0.4], &[-0.5, -0.5], &adv, 0.2)?
 
@@ -117,6 +127,7 @@ fn runModalityScenario() -> Result[ModalityFacts, KitError] {
       clipDiagDominant: clipDiagDominant,
       vaeRoundTripErr: maxDiff(&Tensors.values(&unscaled), &[1.0, -2.0]),
       ddimFinite: Tensors.values(&step.prevSample).filter(|v: Float64| !F.isFinite(v)).isEmpty(),
+      unetOk: unetOk,
       ppoLossFinite: F.isFinite(ppo)
     })
 }
@@ -127,6 +138,8 @@ fn langSchema() -> Validator.Validator[LangFacts] {
       Rules.check("cacheParity", |f: LangFacts| f.cacheParityErr, |v: Float64| v < 1e-11, "CacheParity", "KV-cached incremental decode matches full prefill logits."),
       Rules.check("gemma", |f: LangFacts| f.gemmaOk, Rules.isTrue, "Gemma", "Gemma family forward pass succeeds."),
       Rules.check("bert", |f: LangFacts| f.bertOk, Rules.isTrue, "Bert", "BERT bidirectional encoder forward pass succeeds."),
+      Rules.check("qwen2", |f: LangFacts| f.qwen2Ok, Rules.isTrue, "Qwen2", "Qwen2 QKV-bias family forward pass succeeds."),
+      Rules.check("t5", |f: LangFacts| f.t5BucketOk, Rules.isTrue, "T5", "T5 logarithmic relative position buckets map distances cleanly."),
       Rules.check("yarn", |f: LangFacts| f.yarnOk, Rules.isTrue, "Yarn", "YaRN RoPE scaling builds valid cos/sin tables.")
     ])
 }
@@ -139,6 +152,7 @@ fn modalitySchema() -> Validator.Validator[ModalityFacts] {
       Rules.check("clip", |f: ModalityFacts| f.clipDiagDominant, Rules.isTrue, "Clip", "CLIP matched diagonal logits exceed off-diagonal logits."),
       Rules.check("vae", |f: ModalityFacts| f.vaeRoundTripErr, |v: Float64| v < 1e-12, "Vae", "VAE 0.18215 scale/unscale round-trips exactly."),
       Rules.check("ddim", |f: ModalityFacts| f.ddimFinite, Rules.isTrue, "Ddim", "DDIM denoising step produces finite latents."),
+      Rules.check("unet", |f: ModalityFacts| f.unetOk, Rules.isTrue, "Unet", "Timestep-conditioned UNet2D skip block preserves shape and finiteness."),
       Rules.check("ppo", |f: ModalityFacts| f.ppoLossFinite, Rules.isTrue, "Ppo", "GAE + PPO clipped surrogate loss is finite.")
     ])
 }
@@ -200,9 +214,9 @@ fn trainableSchema() -> Validator.Validator[TrainableFacts] {
 }
 
 fn main() -> Int {
-  let lFacts = Result.unwrapOr(runLangScenario(), LangFacts{llamaShape: [], cacheParityErr: 1e9, gemmaOk: false, bertOk: false, yarnOk: false})
+  let lFacts = Result.unwrapOr(runLangScenario(), LangFacts{llamaShape: [], cacheParityErr: 1e9, gemmaOk: false, bertOk: false, qwen2Ok: false, t5BucketOk: false, yarnOk: false})
   let tFacts = Result.unwrapOr(runTrainableScenario(), TrainableFacts{logitsShape: [], paramCount: 0, initialLoss: 0.0, finalLoss: 0.0, lossDecreased: false})
-  let mFacts = Result.unwrapOr(runModalityScenario(), ModalityFacts{vitShape: [], resnetOk: false, audioShape: [], clipDiagDominant: false, vaeRoundTripErr: 1e9, ddimFinite: false, ppoLossFinite: false})
+  let mFacts = Result.unwrapOr(runModalityScenario(), ModalityFacts{vitShape: [], resnetOk: false, audioShape: [], clipDiagDominant: false, vaeRoundTripErr: 1e9, ddimFinite: false, unetOk: false, ppoLossFinite: false})
   let checks = Test.suite("Arch", &[
       Test.that("Llama/Gemma/BERT transformers and KV-cache parity hold", Rules.holds(&langSchema(), lFacts)),
       Test.that("Differentiable causal Transformer LM trains end-to-end with AdamW", Rules.holds(&trainableSchema(), tFacts)),

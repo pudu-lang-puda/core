@@ -246,7 +246,7 @@ status = "active"
 summary = "Autoregressive prefill/decode, KV prefix caching, top-k/top-p/beam/speculative decoding, and streaming generation"
 requires = ["core", "random", "tensor", "nn", "models", "arch"]
 external = ["PuduLangValidator"]
-tiers = ["Config", "Schemas", "Sampling", "Cache", "Engine"]
+tiers = ["Config", "Schemas", "Sampling", "Cache", "Batching", "Engine"]
 
 [[unit]]
 name = "peft"

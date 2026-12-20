@@ -35,6 +35,9 @@ export type FamilySpec = {
   scaleEmbeddings: Bool,
   gatedMlp: Bool,
   useGeluGate: Bool,
+  qkvBias: Bool,
+  parallelResidual: Bool,
+  relativePosBias: Bool,
   slidingWindow: Int
 } derives Show, Ord, Encode, Decode
 
@@ -48,17 +51,60 @@ export type ForwardOutput = { logits: Tensor, caches: Array[LayerCache] }
 
 /// Const factory table mapping each language `ArchFamily` to its architectural specification.
 const FAMILY_SPECS: Map[ArchFamily, FamilySpec] = mapOf([
-    (Spec.Gpt, FamilySpec{causal: true, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, slidingWindow: 0}),
-    (Spec.Llama, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, slidingWindow: 0}),
-    (Spec.Mistral, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, slidingWindow: 4096}),
-    (Spec.Qwen2, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, slidingWindow: 0}),
-    (Spec.Gemma, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: true, scaleEmbeddings: true, gatedMlp: true, useGeluGate: true, slidingWindow: 0}),
-    (Spec.Bert, FamilySpec{causal: false, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, slidingWindow: 0}),
-    (Spec.T5, FamilySpec{causal: true, useRope: false, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: true, slidingWindow: 0})
+    (Spec.Gpt, FamilySpec{causal: true, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.Llama, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.Mistral, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 4096}),
+    (Spec.Qwen2, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: true, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.Gemma, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: true, scaleEmbeddings: true, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.Bert, FamilySpec{causal: false, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
+    (Spec.T5, FamilySpec{causal: true, useRope: false, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, relativePosBias: true, slidingWindow: 0})
   ])
 
 /// Fallback spec; defaults to Llama decoder-only.
-const DEFAULT_SPEC: FamilySpec = FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, slidingWindow: 0}
+const DEFAULT_SPEC: FamilySpec = FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}
+
+/**
+ * Computes the T5 logarithmic relative-position bucket index for `relativePos = keyPos - queryPos`.
+ *
+ * Exact buckets cover distances `< numBuckets / 2`; larger distances are logarithmically compressed
+ * up to `maxDistance`.
+ *
+ * @param relativePos signed distance `keyPos - queryPos`
+ * @param bidirectional when `true`, splits buckets evenly between negative and positive offsets
+ * @param numBuckets total relative bias buckets (default `32`)
+ * @param maxDistance saturation distance (default `128`)
+ * @returns bucket index in `0..numBuckets - 1`
+ */
+
+@since("0.1.0")
+export fn t5RelativeBucket(relativePos: Int, bidirectional: Bool, numBuckets: Int, maxDistance: Int) -> Int {
+  var buckets = numBuckets
+  var offset = 0
+  var n = -relativePos
+
+  if bidirectional {
+    buckets = buckets / 2
+
+    if n < 0 {
+      offset = buckets
+      n = -n
+    }
+  } else {
+    if n < 0 { n = 0 }
+  }
+
+  let maxExact = buckets / 2
+
+  if n < maxExact { return offset + n }
+
+  let logRatio = Option.unwrapOr(F.ln(F.fromInt(n) / F.fromInt(maxExact)), 0.0) / Option.unwrapOr(F.ln(F.fromInt(maxDistance) / F.fromInt(maxExact)), 1.0)
+  let scaled = F.fromInt(maxExact) + logRatio * F.fromInt(buckets - maxExact)
+  var bucket = maxExact
+
+  while bucket < buckets - 1 && F.fromInt(bucket + 1) <= scaled { bucket = bucket + 1 }
+
+  offset + bucket
+}
 
 /**
  * Looks up the `FamilySpec` for `family`.
@@ -109,6 +155,12 @@ export fn initWeights(config: ModelConfig, seed: Int) -> Result[Store, KitError]
     store = Stores.insert(&store, prefix + "attn.wk", wk)?
     store = Stores.insert(&store, prefix + "attn.wv", wv)?
     store = Stores.insert(&store, prefix + "attn.wo", wo)?
+
+    if familySpec(cfg.family).qkvBias {
+      store = Stores.insert(&store, prefix + "attn.bq", zeros1d(d)?)?
+      store = Stores.insert(&store, prefix + "attn.bk", zeros1d(kvDim)?)?
+      store = Stores.insert(&store, prefix + "attn.bv", zeros1d(kvDim)?)?
+    }
     store = Stores.insert(&store, prefix + "mlp.gate", wGate)?
     store = Stores.insert(&store, prefix + "mlp.up", wUp)?
     store = Stores.insert(&store, prefix + "mlp.down", wDown)?
@@ -174,9 +226,15 @@ export fn forward(
     let wv = Stores.get(weights, prefix + "attn.wv")?
     let wo = Stores.get(weights, prefix + "attn.wo")?
     let normed1 = applyNorm(&hidden, &norm1W, cfg.rmsNormEps, fSpec.useRmsNorm, fSpec.gemmaNormShift)?
-    let qFlat = Linalg.matmul(&normed1, &wq)?
-    let kFlat = Linalg.matmul(&normed1, &wk)?
-    let vFlat = Linalg.matmul(&normed1, &wv)?
+    var qFlat = Linalg.matmul(&normed1, &wq)?
+    var kFlat = Linalg.matmul(&normed1, &wk)?
+    var vFlat = Linalg.matmul(&normed1, &wv)?
+
+    if fSpec.qkvBias {
+      qFlat = addOptionalBias(&qFlat, weights, prefix + "attn.bq")?
+      kFlat = addOptionalBias(&kFlat, weights, prefix + "attn.bk")?
+      vFlat = addOptionalBias(&vFlat, weights, prefix + "attn.bv")?
+    }
     var q = View.reshape(&qFlat, &[seqLen, cfg.numHeads, hDim])?
     var k = View.reshape(&kFlat, &[seqLen, cfg.numKvHeads, hDim])?
     let v = View.reshape(&vFlat, &[seqLen, cfg.numKvHeads, hDim])?
@@ -199,16 +257,23 @@ export fn forward(
     let attnOut = Attn.groupedAttention(&q, &fullK, &fullV, fSpec.causal, pastLen, fSpec.slidingWindow)?
     let attnFlat = View.reshape(&attnOut, &[seqLen, d])?
     let attnProj = Linalg.matmul(&attnFlat, &wo)?
-
-    hidden = Elementwise.binary(Elementwise.Add, &hidden, &attnProj)?
-
-    let normed2 = applyNorm(&hidden, &norm2W, cfg.rmsNormEps, fSpec.useRmsNorm, fSpec.gemmaNormShift)?
     let wGate = Stores.get(weights, prefix + "mlp.gate")?
     let wUp = Stores.get(weights, prefix + "mlp.up")?
     let wDown = Stores.get(weights, prefix + "mlp.down")?
-    let mlpOut = runMlp(&normed2, &wGate, &wUp, &wDown, fSpec.gatedMlp, fSpec.useGeluGate)?
 
-    hidden = Elementwise.binary(Elementwise.Add, &hidden, &mlpOut)?
+    if fSpec.parallelResidual {
+      let mlpOut = runMlp(&normed1, &wGate, &wUp, &wDown, fSpec.gatedMlp, fSpec.useGeluGate)?
+      let sum = Elementwise.binary(Elementwise.Add, &attnProj, &mlpOut)?
+
+      hidden = Elementwise.binary(Elementwise.Add, &hidden, &sum)?
+    } else {
+      hidden = Elementwise.binary(Elementwise.Add, &hidden, &attnProj)?
+
+      let normed2 = applyNorm(&hidden, &norm2W, cfg.rmsNormEps, fSpec.useRmsNorm, fSpec.gemmaNormShift)?
+      let mlpOut = runMlp(&normed2, &wGate, &wUp, &wDown, fSpec.gatedMlp, fSpec.useGeluGate)?
+
+      hidden = Elementwise.binary(Elementwise.Add, &hidden, &mlpOut)?
+    }
   }
 
   let finalNormW = Stores.get(weights, "norm.weight")?
@@ -230,6 +295,20 @@ fn ones1d(n: Int) -> Result[Tensor, KitError] {
   for _ in 0..n { vals = vals.push(1.0) }
 
   Tensors.fromValues(&vals, &[n], Dtypes.Float64)
+}
+
+fn zeros1d(n: Int) -> Result[Tensor, KitError] {
+  var vals: Array[Float64] = []
+
+  for _ in 0..n { vals = vals.push(0.0) }
+
+  Tensors.fromValues(&vals, &[n], Dtypes.Float64)
+}
+
+fn addOptionalBias(x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitError] {
+  let Ok(bias) = Stores.get(weights, key) else { return Ok(*x) }
+
+  Elementwise.binary(Elementwise.Add, x, &bias)
 }
 
 fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
