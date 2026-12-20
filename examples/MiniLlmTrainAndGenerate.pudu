@@ -6,7 +6,6 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Kit.Arch.Language.Trainable as Trainable
-import Kit.Arch.Language.Transformer as Transformer
 import Kit.Autograd.Engine.Backward as Backward
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Structure as Structure
@@ -55,7 +54,7 @@ fn runShowcase() -> Result[Str, KitError] {
     hiddenSize: 16,
     numLayers: 2,
     numHeads: 4,
-    numKvHeads: 2,
+    numKvHeads: 4,
     intermediateSize: 32,
     maxSeqLen: 32,
     rmsNormEps: 1e-5,
@@ -72,7 +71,7 @@ fn runShowcase() -> Result[Str, KitError] {
   var firstLoss = 0.0
   var lastLoss = 0.0
 
-  for step in 0..5 {
+  for step in 0..150 {
     let (t0, bound) = Stores.bind(&Tapes.empty(), &store)
     let (t1, xVar) = Tapes.constant(&t0, inputIds)
     let (t2, yVar) = Tapes.constant(&t1, targetIds)
@@ -96,15 +95,17 @@ fn runShowcase() -> Result[Str, KitError] {
   }
 
   // 3. Save & restore a checkpoint.
-  let ckpt = Checkpoints.save(5, 1, lastLoss, cfg, &store, &optState)?
+  let ckpt = Checkpoints.save(150, 1, lastLoss, cfg, &store, &optState)?
   let restored = Checkpoints.restoreStore(&ckpt)?
 
   // 4. Run KV-cached autoregressive generation using the Llama inference engine.
-  let inferWeights = Transformer.initWeights(cfg, 42)?
-  let gen = Generator.generate(&cfg, &inferWeights, &enc.ids, GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 4}, &[], |_tok: Int| true)?
+  let inferWeights = Trainable.exportToInferenceStore("mini_llm", &cfg, &store)?
+  let prompt = enc.ids.slice(0, 2)
+  let gen = Generator.generate(&cfg, &inferWeights, &prompt, GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 2}, &[], |_tok: Int| true)?
   let decoded = Tokenizers.decode(&tok, &gen.tokens, true)
+  let expected = Tokenizers.decode(&tok, &enc.ids.slice(2, 4), true)
 
-  Ok("vocab=" + vocabSize.toText() + " params=" + Stores.names(&restored).length().toText() + " loss=" + firstLoss.toText() + "->" + lastLoss.toText() + " generated=\"" + decoded + "\"")
+  Ok("vocab=" + vocabSize.toText() + " params=" + Stores.names(&restored).length().toText() + " loss=" + firstLoss.toText() + "->" + lastLoss.toText() + " generated=\"" + decoded + "\" expected=\"" + expected + "\"")
 }
 
 fn main() -> Int {
