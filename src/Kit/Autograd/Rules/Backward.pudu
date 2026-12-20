@@ -16,7 +16,7 @@ import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {TryMapper}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Reduce as Reduce
 
@@ -26,7 +26,7 @@ export type Request = { tape: Tape, node: Node, grad: Var }
 
 /** @Kit.Autograd.Rules.Backward.Rule — maps a request to the next tape and one gradient per node input */
 @since("0.1.0")
-export type Rule = Mapper[Request, Result[(Tape, Array[Var]), KitError]]
+export type Rule = TryMapper[Request, (Tape, Array[Var]), KitError]
 
 /// The rule of every operation.
 const RULES: Map[Op, Rule] = mapOf([

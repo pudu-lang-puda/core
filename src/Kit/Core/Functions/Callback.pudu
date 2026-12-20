@@ -15,6 +15,10 @@ export type Callback = fn() -> ()
 @since("0.1.0")
 export type CallbackOf[A] = fn(A) -> ()
 
+/** @Kit.Core.Functions.Callback.Callback2 — two-argument callback that receives a pair of values and runs for its side effect only */
+@since("0.1.0")
+export type Callback2[A, B] = fn(A, B) -> ()
+
 /** @Kit.Core.Functions.Callback.Thunk — zero-argument function producing a value on demand (derivations, loaders, probes) */
 @since("0.1.0")
 export type Thunk[T] = fn() -> T
@@ -31,9 +35,21 @@ export type Combine[T] = fn(T, T) -> T
 @since("0.1.0")
 export type Mapper[I, O] = fn(I) -> O
 
+/** @Kit.Core.Functions.Callback.BiMapper — pure two-argument function converting `(A, B)` into `O` */
+@since("0.1.0")
+export type BiMapper[A, B, O] = fn(A, B) -> O
+
+/** @Kit.Core.Functions.Callback.Reducer — pure left-fold step combining an accumulator and one element */
+@since("0.1.0")
+export type Reducer[Acc, T] = fn(Acc, T) -> Acc
+
 /** @Kit.Core.Functions.Callback.Equality — comparator deciding whether two values are equal */
 @since("0.1.0")
 export type Equality[T] = fn(&T, &T) -> Bool
+
+/** @Kit.Core.Functions.Callback.Comparator — three-way ordering comparator (`< 0`, `0`, `> 0`) over two borrowed values */
+@since("0.1.0")
+export type Comparator[T] = fn(&T, &T) -> Int
 
 /** @Kit.Core.Functions.Callback.Pairwise — pure read of a result from two borrowed values of one type */
 @since("0.1.0")
@@ -50,6 +66,42 @@ export type Projection[S, R] = fn(&S) -> R
 /** @Kit.Core.Functions.Callback.KeyOf — stable identity key extracted from a borrowed value */
 @since("0.1.0")
 export type KeyOf[T] = fn(&T) -> Str
+
+/** @Kit.Core.Functions.Callback.Gate — value-level stop or continue decision returning `Bool` */
+@since("0.1.0")
+export type Gate[T] = Mapper[T, Bool]
+
+/** @Kit.Core.Functions.Callback.TryThunk — fallible zero-argument loader or probe */
+@since("0.1.0")
+export type TryThunk[T, E] = fn() -> Result[T, E]
+
+/** @Kit.Core.Functions.Callback.TryMapper — fallible pure function converting `I` into `Result[O, E]` */
+@since("0.1.0")
+export type TryMapper[I, O, E] = fn(I) -> Result[O, E]
+
+/** @Kit.Core.Functions.Callback.TryBiMapper — fallible two-argument function converting `(A, B)` into `Result[O, E]` */
+@since("0.1.0")
+export type TryBiMapper[A, B, O, E] = fn(A, B) -> Result[O, E]
+
+/** @Kit.Core.Functions.Callback.TryTransform — fallible endomorphism from `T` to `Result[T, E]` */
+@since("0.1.0")
+export type TryTransform[T, E] = fn(T) -> Result[T, E]
+
+/** @Kit.Core.Functions.Callback.TryProjection — fallible pure read from a borrowed source `&S` */
+@since("0.1.0")
+export type TryProjection[S, R, E] = fn(&S) -> Result[R, E]
+
+/** @Kit.Core.Functions.Callback.TryPredicate — fallible predicate over a borrowed value `&T` */
+@since("0.1.0")
+export type TryPredicate[T, E] = fn(&T) -> Result[Bool, E]
+
+/** @Kit.Core.Functions.Callback.OptMapper — partial mapping from `I` to `Option[O]` */
+@since("0.1.0")
+export type OptMapper[I, O] = fn(I) -> Option[O]
+
+/** @Kit.Core.Functions.Callback.OptProjection — partial pure read from a borrowed source `&S` */
+@since("0.1.0")
+export type OptProjection[S, R] = fn(&S) -> Option[R]
 
 /** @Kit.Core.Functions.Callback.Opener — opens one unit of outstanding work and returns the callback that closes it */
 @since("0.1.0")

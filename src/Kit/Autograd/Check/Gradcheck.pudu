@@ -15,7 +15,7 @@ import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {TryMapper}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -26,7 +26,7 @@ export type Inputs = { tape: Tape, vars: Array[Var] }
 
 /** @Kit.Autograd.Check.Gradcheck.Subject — the function under test: inputs to the next tape and its output */
 @since("0.1.0")
-export type Subject = Mapper[Inputs, Result[(Tape, Var), KitError]]
+export type Subject = TryMapper[Inputs, (Tape, Var), KitError]
 
 /** @Kit.Autograd.Check.Gradcheck.Verdict — the largest disagreement found and whether it is within tolerance
  *

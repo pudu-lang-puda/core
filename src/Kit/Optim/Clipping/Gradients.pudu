@@ -15,7 +15,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {TryMapper}
 import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.State.Store {Store}
@@ -44,7 +44,7 @@ export type Invocation = { grads: Store, clip: Clip }
 
 /** @Kit.Optim.Clipping.Gradients.Clipper — one clipping function answering the clipped store and pre-clip measure */
 @since("0.1.0")
-export type Clipper = Mapper[Invocation, Result[(Store, Float64), KitError]]
+export type Clipper = TryMapper[Invocation, (Store, Float64), KitError]
 
 /// Every clipping mode in declaration order.
 @since("0.1.0")

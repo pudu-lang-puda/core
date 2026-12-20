@@ -6,11 +6,11 @@ import Kit.Autograd.Engine.Backward {Gradients}
 import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {TryMapper, TryTransform}
 
 /** @Kit.Autograd.Engine.Control.Hook — transforms a variable's gradient during backward post-processing */
 @since("0.1.0")
-export type Hook = Mapper[Var, Result[Var, KitError]]
+export type Hook = TryTransform[Var, KitError]
 
 /** @Kit.Autograd.Engine.Control.Hooks — registry of gradient hooks keyed by variable identity */
 @since("0.1.0")
@@ -18,7 +18,7 @@ export type Hooks = { byId: Map[Int, Hook] }
 
 /** @Kit.Autograd.Engine.Control.CustomVjp — custom vector-Jacobian product function `(tape, outGrad) -> (tape, inGrad)` */
 @since("0.1.0")
-export type CustomVjp = Mapper[(Tape, Var), Result[(Tape, Var), KitError]]
+export type CustomVjp = TryTransform[(Tape, Var), KitError]
 
 /**
  * Executes `body` with gradient recording paused, then restores the tape's prior recording flag.
@@ -29,7 +29,7 @@ export type CustomVjp = Mapper[(Tape, Var), Result[(Tape, Var), KitError]]
  */
 
 @since("0.1.0")
-export fn noGrad[T](tape: &Tape, body: Mapper[Tape, Result[(Tape, T), KitError]]) -> Result[(Tape, T), KitError] {
+export fn noGrad[T](tape: &Tape, body: TryMapper[Tape, (Tape, T), KitError]) -> Result[(Tape, T), KitError] {
   let wasRecording = tape.recording
   let (after, value) = body(Tapes.pause(tape))?
   let restored = if wasRecording { Tapes.resume(&after) } else { Tapes.pause(&after) }
@@ -94,7 +94,7 @@ export fn applyHooks(grads: &Gradients, hooks: &Hooks) -> Result[Gradients, KitE
  */
 
 @since("0.1.0")
-export fn checkpoint(tape: &Tape, input: &Var, block: Mapper[(Tape, Var), Result[(Tape, Var), KitError]]) -> Result[(Tape, Var), KitError] {
+export fn checkpoint(tape: &Tape, input: &Var, block: TryTransform[(Tape, Var), KitError]) -> Result[(Tape, Var), KitError] {
   if !tape.recording || !input.tracked {
     let (after, out) = block((Tapes.pause(tape), *input))?
     let restored = if tape.recording { Tapes.resume(&after) } else { Tapes.pause(&after) }

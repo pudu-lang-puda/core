@@ -7,7 +7,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {TryTransform}
 
 /** @Kit.Apps.Agents.Loop.ToolSpec — name and description of a registered agent tool */
 @since("0.1.0")
@@ -27,7 +27,7 @@ export type AgentState = { goal: Str, steps: Array[AgentStep], finished: Bool, f
 
 /** @Kit.Apps.Agents.Loop.ToolHandler — fallible tool execution function */
 @since("0.1.0")
-export type ToolHandler = Mapper[Str, Result[Str, KitError]]
+export type ToolHandler = TryTransform[Str, KitError]
 
 /** @Kit.Apps.Agents.Loop.AgentRegistry — registered tools and their handlers */
 @since("0.1.0")

@@ -11,7 +11,8 @@ Folders inside this unit are dependency tiers, lowest first: Functions, Constant
 
 ## Functions
 
-- [[Callback]]: the shared function type aliases (`Callback`, `CallbackOf`, `Thunk`, `Transform`, `Combine`, `Mapper`, `Equality`, `Pairwise`, `Predicate`, `Projection`, `KeyOf`, `Opener`). Every signature names its function shape through these aliases, never inline.
+- [[Callback]]: the shared function type aliases (`Callback`, `CallbackOf`, `Callback2`, `Thunk`, `Transform`, `Combine`, `Mapper`, `BiMapper`, `Reducer`, `Equality`, `Comparator`, `Pairwise`, `Predicate`, `Projection`, `KeyOf`, `Gate`, `TryThunk`, `TryMapper`, `TryBiMapper`, `TryTransform`, `TryProjection`, `TryPredicate`, `OptMapper`, `OptProjection`, `Opener`). Every signature names its function shape through these aliases, never inline.
+- [[Combinators]]: reusable higher-order function builders, predicate algebra, callback chaining, and pure/fallible collection pipelines over [[Callback]].
 
 ## Constants
 

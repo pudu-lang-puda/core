@@ -6,6 +6,9 @@ import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
 import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Callback, CallbackOf, Mapper, Predicate, Reducer, Transform, TryBiMapper, TryMapper, TryTransform}
+import Kit.Core.Functions.Combinators as Comb
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -28,6 +31,29 @@ type StreamFacts = { first: UInt64, second: UInt64, unit: Float64, replayed: Boo
 
 /** @Test.Core.MemoryFacts — held bytes, peak, and allocation counts after allocate and release */
 type MemoryFacts = { held: Int, peak: Int, allocations: Int, total: Int, lines: Int }
+
+/** @Test.Core.FunctionsFacts — combinator pipelines, predicate algebra, callback chaining, and fallible collection ops */
+type FunctionsFacts = {
+  idVal: Int,
+  constVal: Str,
+  composed: Str,
+  piped: Int,
+  tryPipedOk: Int,
+  tryPipedErr: Bool,
+  predBoth: Bool,
+  predNegated: Bool,
+  predAllOf: Bool,
+  predAnyOf: Bool,
+  folded: Int,
+  tryFoldErr: Bool,
+  mapped: Array[Int],
+  tryMapErr: Bool,
+  filtered: Array[Int],
+  found: Option[Int],
+  counted: Int,
+  allPos: Bool,
+  anyBig: Bool
+}
 
 /// Whether `found` lies within `tolerance` of `expected`.
 fn near(found: Float64, expected: Float64, tolerance: Float64) -> Bool { F.abs(found - expected) <= tolerance }
@@ -179,6 +205,95 @@ fn memorySchema() -> Validator.Validator[MemoryFacts] {
     ])
 }
 
+/// Combinator pipelines, predicate algebra, callback chaining, and fallible collection ops.
+fn functionsFacts() -> FunctionsFacts {
+  let idFn: Transform[Int] = Comb.identity()
+  let constFn = Comb.constant("ready")
+  let cb1: Callback = Comb.noop()
+  let cb2: CallbackOf[Int] = Comb.ignore()
+  let chained = Comb.chainCallbacks(cb1, cb1)
+  let chainedOf = Comb.chainCallbacksOf(cb2, cb2)
+
+  chained()
+  chainedOf(1)
+
+  let double: Mapper[Int, Int] = fn(x: Int) -> Int { x * 2 }
+  let toLabel: Mapper[Int, Str] = fn(x: Int) -> Str { "v=" + x.toText() }
+  let composedFn = Comb.compose(double, toLabel)
+  let inc: Transform[Int] = fn(x: Int) -> Int { x + 1 }
+  let dbl: Transform[Int] = fn(x: Int) -> Int { x * 2 }
+  let incDbl = Comb.composeTransform(inc, dbl)
+  let steps: Array[Transform[Int]] = [inc, incDbl]
+  let okStep: TryTransform[Int, KitError] = fn(x: Int) -> Result[Int, KitError] { Ok(x + 3) }
+  let failStep: TryTransform[Int, KitError] = fn(_x: Int) -> Result[Int, KitError] { Error.fail(Error.InvalidArgument, "stop") }
+  let okPipe = Comb.tryPipe(4, &[okStep, okStep])
+  let errPipe = Comb.tryPipe(4, &[okStep, failStep, okStep])
+  let isPos: Predicate[Int] = fn(x: &Int) -> Bool { *x > 0 }
+  let isEven: Predicate[Int] = fn(x: &Int) -> Bool { *x % 2 == 0 }
+  let isBig: Predicate[Int] = fn(x: &Int) -> Bool { *x >= 10 }
+  let posEven = Comb.both(isPos, isEven)
+  let notEven = Comb.negate(isEven)
+  let allPred = Comb.allOf(&[isPos, isEven])
+  let anyPred = Comb.anyOf(&[isBig, isEven])
+  let nums = [1, 2, 3, 4, 5]
+  let sumStep: Reducer[Int, Int] = fn(acc: Int, x: Int) -> Int { acc + x }
+  let failFold: TryBiMapper[Int, Int, Int, KitError] = fn(acc: Int, x: Int) -> Result[Int, KitError] {
+    if x == 3 { Error.fail(Error.InvalidArgument, "hit 3") } else { Ok(acc + x) }
+  }
+  let failMap: TryMapper[Int, Int, KitError] = fn(x: Int) -> Result[Int, KitError] {
+    if x == 4 { Error.fail(Error.InvalidArgument, "hit 4") } else { Ok(x * 10) }
+  }
+
+  let negTwo = -2
+
+  FunctionsFacts {
+    idVal: idFn(42),
+    constVal: constFn(),
+    composed: composedFn(7),
+    piped: Comb.pipe(2, &steps),
+    tryPipedOk: Result.unwrapOr(okPipe, -1),
+    tryPipedErr: Result.isErr(&errPipe),
+    predBoth: posEven(&4) && !posEven(&3),
+    predNegated: notEven(&3) && !notEven(&4),
+    predAllOf: allPred(&6) && !allPred(&negTwo),
+    predAnyOf: anyPred(&12) && !anyPred(&3),
+    folded: Comb.fold(&nums, 0, sumStep),
+    tryFoldErr: Result.isErr(&Comb.tryFold(&nums, 0, failFold)),
+    mapped: Comb.mapAll(&nums, double),
+    tryMapErr: Result.isErr(&Comb.tryMapAll(&nums, failMap)),
+    filtered: Comb.filterBy(&nums, isEven),
+    found: Comb.findBy(&nums, Comb.either(isBig, isEven)),
+    counted: Comb.countBy(&nums, isEven),
+    allPos: Comb.allMatch(&nums, isPos),
+    anyBig: Comb.anyMatch(&nums, isBig)
+  }
+}
+
+/// Rules every function-combinator fact must satisfy.
+fn functionsSchema() -> Validator.Validator[FunctionsFacts] {
+  Rules.schema([
+      Rules.check("idVal", |f: FunctionsFacts| f.idVal, |v: Int| v == 42, "Identity", "identity returns its input."),
+      Rules.check("constVal", |f: FunctionsFacts| f.constVal, |v: Str| v == "ready", "Constant", "constant thunk returns captured value."),
+      Rules.check("composed", |f: FunctionsFacts| f.composed, |v: Str| v == "v=14", "Compose", "compose applies first then second."),
+      Rules.check("piped", |f: FunctionsFacts| f.piped, |v: Int| v == 8, "Pipe", "pipe applies transforms left to right."),
+      Rules.check("tryPipedOk", |f: FunctionsFacts| f.tryPipedOk, |v: Int| v == 10, "TryPipeOk", "tryPipe threads Ok values."),
+      Rules.check("tryPipedErr", |f: FunctionsFacts| f.tryPipedErr, Rules.isTrue, "TryPipeErr", "tryPipe short-circuits on Err."),
+      Rules.check("predBoth", |f: FunctionsFacts| f.predBoth, Rules.isTrue, "Both", "both requires both predicates."),
+      Rules.check("predNegated", |f: FunctionsFacts| f.predNegated, Rules.isTrue, "Negate", "negate inverts predicate."),
+      Rules.check("predAllOf", |f: FunctionsFacts| f.predAllOf, Rules.isTrue, "AllOf", "allOf requires every predicate."),
+      Rules.check("predAnyOf", |f: FunctionsFacts| f.predAnyOf, Rules.isTrue, "AnyOf", "anyOf requires at least one predicate."),
+      Rules.check("folded", |f: FunctionsFacts| f.folded, |v: Int| v == 15, "Fold", "fold sums 1..5 to 15."),
+      Rules.check("tryFoldErr", |f: FunctionsFacts| f.tryFoldErr, Rules.isTrue, "TryFoldErr", "tryFold short-circuits on Err."),
+      Rules.check("mapped", |f: FunctionsFacts| f.mapped, |v: Array[Int]| v == [2, 4, 6, 8, 10], "MapAll", "mapAll transforms every element."),
+      Rules.check("tryMapErr", |f: FunctionsFacts| f.tryMapErr, Rules.isTrue, "TryMapErr", "tryMapAll short-circuits on Err."),
+      Rules.check("filtered", |f: FunctionsFacts| f.filtered, |v: Array[Int]| v == [2, 4], "FilterBy", "filterBy keeps matching elements."),
+      Rules.check("found", |f: FunctionsFacts| f.found, |v: Option[Int]| v == Some(2), "FindBy", "findBy returns first match."),
+      Rules.check("counted", |f: FunctionsFacts| f.counted, |v: Int| v == 2, "CountBy", "countBy counts matching elements."),
+      Rules.check("allPos", |f: FunctionsFacts| f.allPos, Rules.isTrue, "AllMatch", "allMatch checks universal truth."),
+      Rules.check("anyBig", |f: FunctionsFacts| f.anyBig, Rules.isFalse, "AnyMatch", "anyMatch checks existential truth.")
+    ])
+}
+
 /// Runs the foundation suite.
 fn main() -> Int {
   let rendered = Error.render(&Error.raise(Error.ShapeMismatch, "left [2] right [3]"))
@@ -188,6 +303,7 @@ fn main() -> Int {
       Test.that("dtypes promote and parse", Rules.holds(&dtypeSchema(), dtypeFacts())),
       Test.that("seeded streams reproduce the reference sequence", Rules.holds(&streamSchema(), streamFacts())),
       Test.that("memory is accounted by category", Rules.holds(&memorySchema(), memoryFacts())),
+      Test.that("function aliases and combinators compose cleanly", Rules.holds(&functionsSchema(), functionsFacts())),
       Test.equals("errors render with their stable code", &rendered, &"error[AI0101] shape mismatch: left [2] right [3]")
     ])
   let ran = Test.run(&checks)

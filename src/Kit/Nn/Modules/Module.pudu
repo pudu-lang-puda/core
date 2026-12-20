@@ -10,7 +10,7 @@ module Kit.Nn.Modules.Module
 import Std.Result as Result
 import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {TryMapper}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Store {Bound, Store}
@@ -56,7 +56,7 @@ export type Call = { pass: Pass, input: Var }
 
 /** @Kit.Nn.Modules.Module.Step — maps a call to the next pass and output variable */
 @since("0.1.0")
-export type Step = Mapper[Call, Result[(Pass, Var), KitError]]
+export type Step = TryMapper[Call, (Pass, Var), KitError]
 
 /** @Kit.Nn.Modules.Module.Module — a named module owning a local parameter store and a forward step
  *

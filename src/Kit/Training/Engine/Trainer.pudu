@@ -9,7 +9,7 @@ import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {TryMapper}
 import Kit.Data.Loader.Dataset {Batch}
 import Kit.Nn.Modules.Module {Module}
 import Kit.Nn.Modules.Module as Modules
@@ -36,7 +36,7 @@ export type LossInput = { tape: Tape, prediction: Var, target: Var }
 
 /** @Kit.Training.Engine.Trainer.LossFn — maps `(tape, prediction, target)` to `(tape, scalarLoss)` */
 @since("0.1.0")
-export type LossFn = Mapper[LossInput, Result[(Tape, Var), KitError]]
+export type LossFn = TryMapper[LossInput, (Tape, Var), KitError]
 
 /** @Kit.Training.Engine.Trainer.TrainResult — final trained weights, optimizer state, scaler, and epoch history */
 @since("0.1.0")

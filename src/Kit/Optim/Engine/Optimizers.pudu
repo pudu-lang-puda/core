@@ -17,7 +17,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {TryMapper}
 import Kit.Core.Types.Shape as Shape
 import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
@@ -72,7 +72,7 @@ export type Outcome = { param: Tensor, first: Tensor, second: Tensor }
 
 /** @Kit.Optim.Engine.Optimizers.Update — maps one request to the updated parameter and slots */
 @since("0.1.0")
-export type Update = Mapper[Request, Result[Outcome, KitError]]
+export type Update = TryMapper[Request, Outcome, KitError]
 
 /// Every algorithm in declaration order.
 @since("0.1.0")

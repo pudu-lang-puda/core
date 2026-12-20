@@ -24,15 +24,28 @@ Gives the whole package one spelling for each function shape it passes around. A
 ```pudu
 export type Callback = fn() -> ()
 export type CallbackOf[A] = fn(A) -> ()
+export type Callback2[A, B] = fn(A, B) -> ()
 export type Thunk[T] = fn() -> T
 export type Transform[T] = fn(T) -> T
 export type Combine[T] = fn(T, T) -> T
 export type Mapper[I, O] = fn(I) -> O
+export type BiMapper[A, B, O] = fn(A, B) -> O
+export type Reducer[Acc, T] = fn(Acc, T) -> Acc
 export type Equality[T] = fn(&T, &T) -> Bool
+export type Comparator[T] = fn(&T, &T) -> Int
 export type Pairwise[T, R] = fn(&T, &T) -> R
 export type Predicate[T] = fn(&T) -> Bool
 export type Projection[S, R] = fn(&S) -> R
 export type KeyOf[T] = fn(&T) -> Str
+export type Gate[T] = Mapper[T, Bool]
+export type TryThunk[T, E] = fn() -> Result[T, E]
+export type TryMapper[I, O, E] = fn(I) -> Result[O, E]
+export type TryBiMapper[A, B, O, E] = fn(A, B) -> Result[O, E]
+export type TryTransform[T, E] = fn(T) -> Result[T, E]
+export type TryProjection[S, R, E] = fn(&S) -> Result[R, E]
+export type TryPredicate[T, E] = fn(&T) -> Result[Bool, E]
+export type OptMapper[I, O] = fn(I) -> Option[O]
+export type OptProjection[S, R] = fn(&S) -> Option[R]
 export type Opener = Thunk[Callback]
 ```
 
@@ -85,6 +98,9 @@ DEPTH SHALLOW in the metric sense, by design. Twelve aliases with no logic. Dele
 - **Q:** Why is this module in the lowest tier of the core unit?
   **A:** Its aliases depend on nothing, and every module may need one. _Rationale:_ placing it at the bottom lets validation, numeric, and tensor modules import it without breaking the tier gate. _Rejected:_ placing it beside the validation rules, which would prevent the numeric tier from importing it. **Status:** RESOLVED
 
+- **Q:** Why add `TryMapper`, `TryBiMapper`, `TryTransform`, `Gate`, and `Reducer` aliases here?
+  **A:** Over a dozen modules repeated `Mapper[X, Result[Y, KitError]]` and `Orchestrator` spelled `fn(Str, Str) -> Result[Str, KitError]` inline. Naming fallible, two-argument, gate, and reducer roles in `Callback` eliminates every repeated arrow/Result signature across the package. _Rejected:_ keeping repeated `Mapper[I, Result[O, KitError]]` boilerplate in every unit. **Status:** RESOLVED
+
 ## Variants
 
 - A single generic arrow alias used everywhere: rejected, since the role name is what makes a signature readable.
@@ -96,5 +112,7 @@ DEPTH SHALLOW in the metric sense, by design. Twelve aliases with no logic. Dele
 - [[Elementwise]]
 - [[Reduce]]
 - [[Stream]]
+- [[Combinators]]
+- [[Orchestrator]]
 - [[src/Kit/Core/_MOC|Core]]
 - [[grammar/pudu]]

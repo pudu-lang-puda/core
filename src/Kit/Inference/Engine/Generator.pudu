@@ -9,7 +9,7 @@ import Kit.Arch.Language.Transformer {LayerCache}
 import Kit.Arch.Language.Transformer as Transformer
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {Gate}
 import Kit.Inference.Config.Generation {GenerationConfig}
 import Kit.Inference.Sampling.Sampler as Sampler
 import Kit.Inference.Schemas.Generation as GenSchemas
@@ -28,7 +28,7 @@ export type GenerationResult = { tokens: Array[Int], metrics: GenerationMetrics,
 
 /** @Kit.Inference.Engine.Generator.TokenCallback — streaming callback returning `false` to cancel generation */
 @since("0.1.0")
-export type TokenCallback = Mapper[Int, Bool]
+export type TokenCallback = Gate[Int]
 
 type Beam = { tokens: Array[Int], score: Float64, caches: Array[LayerCache] }
 

@@ -1,0 +1,376 @@
+/** @Kit.Core.Functions.Combinators — reusable function builders, predicate algebra, callback chaining, and collection pipelines
+ *
+ * Centralizes higher-order patterns over `Kit.Core.Functions.Callback` so modules compose
+ * transforms, predicates, callbacks, and fallible folds without repeating closure or loop boilerplate.
+ */
+
+@since("0.1.0")
+module Kit.Core.Functions.Combinators
+
+import Kit.Core.Functions.Callback {Callback, CallbackOf, Mapper, Predicate, Reducer, Thunk, Transform, TryBiMapper, TryMapper, TryTransform}
+
+/**
+ * Returns a canonical no-op callback.
+ *
+ * @returns zero-argument callback that performs no work
+ */
+
+@since("0.1.0")
+export fn noop() -> Callback { fn() -> () { () } }
+
+/**
+ * Returns a canonical single-argument callback that ignores its input.
+ *
+ * @returns one-argument no-op callback
+ */
+
+@since("0.1.0")
+export fn ignore[A]() -> CallbackOf[A] { fn(_value: A) -> () { () } }
+
+/**
+ * Returns the identity transform `x -> x`.
+ *
+ * @returns identity `Transform[T]`
+ */
+
+@since("0.1.0")
+export fn identity[T]() -> Transform[T] { fn(value: T) -> T { value } }
+
+/**
+ * Returns a thunk that always yields `value`.
+ *
+ * @param value captured constant result
+ * @returns `Thunk[T]` returning `value`
+ */
+
+@since("0.1.0")
+export fn constant[T](value: T) -> Thunk[T] { fn() -> T { value } }
+
+/**
+ * Composes `first` followed by `second` into a single forward mapper `x -> second(first(x))`.
+ *
+ * @param first first stage mapper
+ * @param second second stage mapper
+ * @returns composed `Mapper[A, C]`
+ */
+
+@since("0.1.0")
+export fn compose[A, B, C](first: Mapper[A, B], second: Mapper[B, C]) -> Mapper[A, C] {
+  fn(input: A) -> C { second(first(input)) }
+}
+
+/**
+ * Composes two same-type transforms in left-to-right order `x -> second(first(x))`.
+ *
+ * @param first first transform
+ * @param second second transform
+ * @returns composed `Transform[T]`
+ */
+
+@since("0.1.0")
+export fn composeTransform[T](first: Transform[T], second: Transform[T]) -> Transform[T] {
+  fn(input: T) -> T { second(first(input)) }
+}
+
+/**
+ * Applies `steps` sequentially to `initial` from left to right.
+ *
+ * @param initial starting value
+ * @param steps ordered transforms to apply
+ * @returns final transformed value
+ */
+
+@since("0.1.0")
+export fn pipe[T](initial: T, steps: &Array[Transform[T]]) -> T {
+  var current = initial
+
+  for step in *steps { current = step(current) }
+
+  current
+}
+
+/**
+ * Applies fallible `steps` sequentially to `initial`, short-circuiting on the first `Err`.
+ *
+ * @param initial starting value
+ * @param steps ordered fallible transforms
+ * @returns final `Ok` value or first `Err`
+ */
+
+@since("0.1.0")
+export fn tryPipe[T, E](initial: T, steps: &Array[TryTransform[T, E]]) -> Result[T, E] {
+  var current = initial
+
+  for step in *steps { current = step(current)? }
+
+  Ok(current)
+}
+
+/**
+ * Returns the logical negation of `pred`.
+ *
+ * @param pred predicate to invert
+ * @returns inverted `Predicate[T]`
+ */
+
+@since("0.1.0")
+export fn negate[T](pred: Predicate[T]) -> Predicate[T] {
+  fn(value: &T) -> Bool { !pred(value) }
+}
+
+/**
+ * Returns the short-circuiting logical conjunction of `left` and `right`.
+ *
+ * @param left first predicate
+ * @param right second predicate
+ * @returns `Predicate[T]` holding when both hold
+ */
+
+@since("0.1.0")
+export fn both[T](left: Predicate[T], right: Predicate[T]) -> Predicate[T] {
+  fn(value: &T) -> Bool { left(value) && right(value) }
+}
+
+/**
+ * Returns the short-circuiting logical disjunction of `left` and `right`.
+ *
+ * @param left first predicate
+ * @param right second predicate
+ * @returns `Predicate[T]` holding when either holds
+ */
+
+@since("0.1.0")
+export fn either[T](left: Predicate[T], right: Predicate[T]) -> Predicate[T] {
+  fn(value: &T) -> Bool { left(value) || right(value) }
+}
+
+/**
+ * Returns a predicate that holds when every predicate in `preds` holds (vacuously true when empty).
+ *
+ * @param preds ordered predicates to test
+ * @returns conjunctive `Predicate[T]`
+ */
+
+@since("0.1.0")
+export fn allOf[T](preds: &Array[Predicate[T]]) -> Predicate[T] {
+  let checks = *preds
+
+  fn(value: &T) -> Bool {
+    for check in checks {
+      if !check(value) { return false }
+    }
+
+    true
+  }
+}
+
+/**
+ * Returns a predicate that holds when at least one predicate in `preds` holds (false when empty).
+ *
+ * @param preds ordered predicates to test
+ * @returns disjunctive `Predicate[T]`
+ */
+
+@since("0.1.0")
+export fn anyOf[T](preds: &Array[Predicate[T]]) -> Predicate[T] {
+  let checks = *preds
+
+  fn(value: &T) -> Bool {
+    for check in checks {
+      if check(value) { return true }
+    }
+
+    false
+  }
+}
+
+/**
+ * Runs `first` then `second` as one combined callback.
+ *
+ * @param first first callback
+ * @param second second callback
+ * @returns chained `Callback`
+ */
+
+@since("0.1.0")
+export fn chainCallbacks(first: Callback, second: Callback) -> Callback {
+  fn() -> () {
+    first()
+    second()
+  }
+}
+
+/**
+ * Fans out one argument to `first` and then `second`.
+ *
+ * @param first first observer
+ * @param second second observer
+ * @returns chained `CallbackOf[A]`
+ */
+
+@since("0.1.0")
+export fn chainCallbacksOf[A](first: CallbackOf[A], second: CallbackOf[A]) -> CallbackOf[A] {
+  fn(value: A) -> () {
+    first(value)
+    second(value)
+  }
+}
+
+/**
+ * Folds `items` from left to right starting from `initial` using `step`.
+ *
+ * @param items input elements
+ * @param initial starting accumulator
+ * @param step pure accumulator reducer
+ * @returns final accumulated value
+ */
+
+@since("0.1.0")
+export fn fold[Acc, T](items: &Array[T], initial: Acc, step: Reducer[Acc, T]) -> Acc {
+  var acc = initial
+
+  for item in *items { acc = step(acc, item) }
+
+  acc
+}
+
+/**
+ * Folds `items` from left to right using fallible `step`, short-circuiting on the first `Err`.
+ *
+ * @param items input elements
+ * @param initial starting accumulator
+ * @param step fallible reducer
+ * @returns final `Ok` accumulator or first `Err`
+ */
+
+@since("0.1.0")
+export fn tryFold[Acc, T, E](items: &Array[T], initial: Acc, step: TryBiMapper[Acc, T, Acc, E]) -> Result[Acc, E] {
+  var acc = initial
+
+  for item in *items { acc = step(acc, item)? }
+
+  Ok(acc)
+}
+
+/**
+ * Maps `mapper` over every element of `items`, preserving order.
+ *
+ * @param items input elements
+ * @param mapper pure element conversion
+ * @returns mapped array
+ */
+
+@since("0.1.0")
+export fn mapAll[I, O](items: &Array[I], mapper: Mapper[I, O]) -> Array[O] {
+  var out: Array[O] = []
+
+  for item in *items { out = out.push(mapper(item)) }
+
+  out
+}
+
+/**
+ * Maps fallible `mapper` over `items`, short-circuiting on the first `Err`.
+ *
+ * @param items input elements
+ * @param mapper fallible element conversion
+ * @returns mapped array or first `Err`
+ */
+
+@since("0.1.0")
+export fn tryMapAll[I, O, E](items: &Array[I], mapper: TryMapper[I, O, E]) -> Result[Array[O], E] {
+  var out: Array[O] = []
+
+  for item in *items { out = out.push(mapper(item)?) }
+
+  Ok(out)
+}
+
+/**
+ * Keeps only elements of `items` for which `pred` returns `true`, preserving order.
+ *
+ * @param items input elements
+ * @param pred inclusion predicate
+ * @returns filtered array
+ */
+
+@since("0.1.0")
+export fn filterBy[T](items: &Array[T], pred: Predicate[T]) -> Array[T] {
+  var out: Array[T] = []
+
+  for item in *items {
+    if pred(&item) { out = out.push(item) }
+  }
+
+  out
+}
+
+/**
+ * Returns the first element of `items` satisfying `pred`, or `None`.
+ *
+ * @param items input elements
+ * @param pred search predicate
+ * @returns `Some(found)` or `None`
+ */
+
+@since("0.1.0")
+export fn findBy[T](items: &Array[T], pred: Predicate[T]) -> Option[T] {
+  for item in *items {
+    if pred(&item) { return Some(item) }
+  }
+
+  None
+}
+
+/**
+ * Counts elements of `items` satisfying `pred`.
+ *
+ * @param items input elements
+ * @param pred counting predicate
+ * @returns number of matching elements
+ */
+
+@since("0.1.0")
+export fn countBy[T](items: &Array[T], pred: Predicate[T]) -> Int {
+  var matches = 0
+
+  for item in *items {
+    if pred(&item) { matches = matches + 1 }
+  }
+
+  matches
+}
+
+/**
+ * Returns `true` when every element of `items` satisfies `pred` (vacuously `true` when empty).
+ *
+ * @param items input elements
+ * @param pred universal predicate
+ * @returns whether all elements match
+ */
+
+@since("0.1.0")
+export fn allMatch[T](items: &Array[T], pred: Predicate[T]) -> Bool {
+  for item in *items {
+    if !pred(&item) { return false }
+  }
+
+  true
+}
+
+/**
+ * Returns `true` when at least one element of `items` satisfies `pred`.
+ *
+ * @param items input elements
+ * @param pred existential predicate
+ * @returns whether any element matches
+ */
+
+@since("0.1.0")
+export fn anyMatch[T](items: &Array[T], pred: Predicate[T]) -> Bool {
+  for item in *items {
+    if pred(&item) { return true }
+  }
+
+  false
+}
