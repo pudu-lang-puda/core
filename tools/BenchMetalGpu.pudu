@@ -8,6 +8,7 @@ import Kit.Compute.Contracts.Backend {Backend}
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Cpu.Backend.Cpu as CpuBackend
+import Kit.Metal.Backend.Bridge as MetalBridge
 import Kit.Metal.Backend.Metal as Metal
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -97,6 +98,55 @@ fn runBench() -> Result[Array[Str], KitError] {
   lines = lines.push(benchRect("matmul_512x512", &gpu, &amx, &cpu, 512, 512, 512, 3)?)
   lines = lines.push(benchRect("smollm2_ffn_4x576x1536", &gpu, &amx, &cpu, 4, 576, 1536, 5)?)
   lines = lines.push(benchRect("smollm2_head_4x576x49152", &gpu, &amx, &cpu, 4, 576, 49152, 2)?)
+
+  // Persistent GPU-resident weight benchmarks (zero weight re-upload, FP16 MPS + GPU argmax)
+  if MetalBridge.isGpuAvailable() {
+    var a512: Array[Float64] = []
+    var b512: Array[Float64] = []
+
+    for i in 0..512 * 512 {
+      a512 = a512.push(F.sin(0.01 * F.fromInt(i)))
+      b512 = b512.push(F.cos(0.013 * F.fromInt(i)))
+    }
+
+    let ta512 = Tensors.fromValues(&a512, &[512, 512], Dtypes.Float32)?
+    let tb512 = Tensors.fromValues(&b512, &[512, 512], Dtypes.Float32)?
+    let h512 = MetalBridge.uploadResident(&Tensors.lanes(&tb512), 512, 512, true)?
+
+    for _ in 0..3 { let _w = MetalBridge.matmulResidentArgmaxGpu(&Tensors.lanes(&ta512), h512, 512, 512, 512)? }
+
+    let tRes512 = Time.monotonicNanos()
+    var lastArg512 = 0
+
+    for _ in 0..10 { lastArg512 = MetalBridge.matmulResidentArgmaxGpu(&Tensors.lanes(&ta512), h512, 512, 512, 512)? }
+
+    let res512Us = F.fromInt(Time.monotonicNanos() - tRes512) / 10000.0
+
+    MetalBridge.releaseResident(h512)
+    lines = lines.push("resident_fp16_gpu_512x512: gpuUs=" + res512Us.toText() + " (" + (res512Us / 1000.0).toText() + " ms, " + (268435456.0 / (res512Us * 1000.0)).toText() + " GF/s) topIdx=" + lastArg512.toText())
+
+    var aLm: Array[Float64] = []
+    var bLm: Array[Float64] = []
+
+    for i in 0..4 * 576 { aLm = aLm.push(F.sin(0.01 * F.fromInt(i))) }
+    for i in 0..576 * 49152 { bLm = bLm.push(F.cos(0.0007 * F.fromInt(i))) }
+
+    let taLm = Tensors.fromValues(&aLm, &[4, 576], Dtypes.Float32)?
+    let tbLm = Tensors.fromValues(&bLm, &[576, 49152], Dtypes.Float32)?
+    let hLm = MetalBridge.uploadResident(&Tensors.lanes(&tbLm), 576, 49152, true)?
+
+    for _ in 0..3 { let _w = MetalBridge.matmulResidentArgmaxGpu(&Tensors.lanes(&taLm), hLm, 4, 576, 49152)? }
+
+    let tResLm = Time.monotonicNanos()
+    var topTok = 0
+
+    for _ in 0..10 { topTok = MetalBridge.matmulResidentArgmaxGpu(&Tensors.lanes(&taLm), hLm, 4, 576, 49152)? }
+
+    let resLmUs = F.fromInt(Time.monotonicNanos() - tResLm) / 10000.0
+
+    MetalBridge.releaseResident(hLm)
+    lines = lines.push("resident_fp16_gpu_smollm2_head_4x576x49152: gpuUs=" + resLmUs.toText() + " (" + (resLmUs / 1000.0).toText() + " ms, " + (226492416.0 / (resLmUs * 1000.0)).toText() + " GF/s) topTok=" + topTok.toText())
+  }
 
   // Parity checks for MSL binary, unary, softmax, and fused RMSNorm
   var xVals: Array[Float64] = []

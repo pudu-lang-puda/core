@@ -47,3 +47,7 @@ export fn rmsNormRowsGpu(input: &Lanes.Lanes, weight: &Lanes.Lanes, rows: Int, c
 
 ## Referenced by
 [[src/Kit/Metal/Backend/Metal]] · [[test/Kit/ComputeTest]]
+
+## Resident GPU weights
+
+`uploadResident` and `releaseResident` manage FP16/FP32 shared-memory weight handles. `matmulResidentGpu` and `matmulResidentArgmaxGpu` multiply against them without re-uploading weights. `swigluGpu` and `ropeGpu` expose the fused compute shaders.
