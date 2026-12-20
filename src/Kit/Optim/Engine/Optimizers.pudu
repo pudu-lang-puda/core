@@ -1,0 +1,489 @@
+/** @Kit.Optim.Engine.Optimizers — the closed optimizer set, metadata and update-rule tables, state, and functional step
+ *
+ * Optimizer algorithms are a closed enum keyed into `INFOS` and `RULES` const tables.
+ * `apply` validates the configuration, assigns hyperparameters to trainable parameters
+ * through `Parameters`, runs the selected rule on each trainable parameter, and returns a
+ * replaced parameter store beside advanced state. Frozen parameters are left untouched.
+ */
+
+@since("0.1.0")
+module Kit.Optim.Engine.Optimizers
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Types.Shape as Shape
+import Kit.Core.Validation.Provider {HasValidator, validate}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Groups.Parameters {Group, Hyper}
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Kit.Optim.Engine.Optimizers.Algorithm — the closed set of optimizer update rules */
+@since("0.1.0")
+export type Algorithm =
+  | Sgd
+  | Momentum
+  | Adagrad
+  | RmsProp
+  | Adam
+  | AdamW
+  | Adamax
+  | RAdam
+  | Lion
+  | Lamb
+
+/** @Kit.Optim.Engine.Optimizers.Info — an algorithm's display name and whether weight decay is decoupled */
+@since("0.1.0")
+export type Info = { name: Str, decoupled: Bool }
+
+/** @Kit.Optim.Engine.Optimizers.Slot — one parameter's first and second moment slots */
+@since("0.1.0")
+export type Slot = { first: Tensor, second: Tensor }
+
+/** @Kit.Optim.Engine.Optimizers.State — the global step and per-parameter moment slots */
+@since("0.1.0")
+export type State = { step: Int, slots: Map[Str, Slot] }
+
+/** @Kit.Optim.Engine.Optimizers.Config — the algorithm, base hyperparameters, and ordered parameter groups */
+@since("0.1.0")
+export type Config = { algorithm: Algorithm, hyper: Hyper, groups: Array[Group] }
+
+/** @Kit.Optim.Engine.Optimizers.Request — every tensor and scalar one parameter update reads */
+@since("0.1.0")
+export type Request = { hyper: Hyper, param: Tensor, grad: Tensor, first: Tensor, second: Tensor, step: Int }
+
+/** @Kit.Optim.Engine.Optimizers.Outcome — the replaced parameter tensor and updated moment slots */
+@since("0.1.0")
+export type Outcome = { param: Tensor, first: Tensor, second: Tensor }
+
+/** @Kit.Optim.Engine.Optimizers.Update — maps one request to the updated parameter and slots */
+@since("0.1.0")
+export type Update = Mapper[Request, Result[Outcome, KitError]]
+
+/// Every algorithm in declaration order.
+@since("0.1.0")
+export const ALGORITHMS: Array[Algorithm] = [Sgd, Momentum, Adagrad, RmsProp, Adam, AdamW, Adamax, RAdam, Lion, Lamb]
+
+/// Metadata for every algorithm.
+const INFOS: Map[Algorithm, Info] = mapOf([
+    (Sgd, Info{name: "sgd", decoupled: false}),
+    (Momentum, Info{name: "momentum", decoupled: false}),
+    (Adagrad, Info{name: "adagrad", decoupled: false}),
+    (RmsProp, Info{name: "rmsprop", decoupled: false}),
+    (Adam, Info{name: "adam", decoupled: false}),
+    (AdamW, Info{name: "adamw", decoupled: true}),
+    (Adamax, Info{name: "adamax", decoupled: false}),
+    (RAdam, Info{name: "radam", decoupled: true}),
+    (Lion, Info{name: "lion", decoupled: true}),
+    (Lamb, Info{name: "lamb", decoupled: true})
+  ])
+
+/// Update rule for every algorithm.
+const RULES: Map[Algorithm, Update] = mapOf([
+    (Sgd, sgdRule),
+    (Momentum, momentumRule),
+    (Adagrad, adagradRule),
+    (RmsProp, rmsPropRule),
+    (Adam, adamRule),
+    (AdamW, adamWRule),
+    (Adamax, adamaxRule),
+    (RAdam, radamRule),
+    (Lion, lionRule),
+    (Lamb, lambRule)
+  ])
+
+/// Fallback metadata for an unknown algorithm; unreachable while the table is complete.
+const UNKNOWN: Info = Info{name: "unknown", decoupled: false}
+
+/// Display name and coupling of `algorithm`.
+@since("0.1.0")
+export fn info(algorithm: Algorithm) -> Info { Option.unwrapOr(INFOS.get(algorithm), UNKNOWN) }
+
+/// State before the first optimizer step.
+@since("0.1.0")
+export fn emptyState() -> State { State{step: 0, slots: mapOf([])} }
+
+/// The configuration rules over hyperparameters and groups.
+fn configValidator() -> Validator.Validator[Config] {
+  Rules.schema([
+      Rules.check(
+        "hyper",
+        |config: Config| config.hyper,
+        |hyper: Hyper| Parameters.validateHyper(&hyper).isValid,
+        "OPT0300",
+        "Optimizer hyperparameters must satisfy every rule."
+      ),
+      Rules.check(
+        "groups",
+        |config: Config| config.groups,
+        |groups: Array[Group]| Parameters.validateGroups(&groups).isValid,
+        "OPT0310",
+        "Optimizer groups must satisfy every rule."
+      )
+    ])
+}
+
+impl HasValidator for Config {
+  fn validator(self: &Self) -> Validator.Validator[Self] { configValidator() }
+}
+
+/// Every rule `config` breaks.
+@since("0.1.0")
+export fn validateConfig(config: &Config) -> Validation.ValidationResult {
+  validate(config)
+}
+
+/// A validated optimizer configuration.
+@since("0.1.0")
+export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> Result[Config, KitError] {
+  let config = Config{algorithm: algorithm, hyper: hyper, groups: *groups}
+  let validator = configValidator()
+
+  Rules.enforce(&validator, config)
+}
+
+/// Runs one optimizer step over the trainable parameters of `params` against `grads`.
+@since("0.1.0")
+export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -> Result[(Store, State), KitError] {
+  let validator = configValidator()
+  let accepted = Rules.enforce(&validator, *config)?
+  let Some(rule) = RULES.get(accepted.algorithm) else {
+    return Error.fail(Error.UnsupportedOperation, "optimizer algorithm has no update rule")
+  }
+  let active = Stores.trainable(params)
+  let names = Stores.names(&active)
+  let assignments = Parameters.assign(&names, accepted.hyper, &accepted.groups)?
+  let nextStep = state.step + 1
+  var updated = *params
+  var slots = state.slots
+
+  for assignment in assignments {
+    let param = Stores.get(params, assignment.name)?
+    let grad = Stores.get(grads, assignment.name)?
+
+    if param.shape != grad.shape {
+      return Error.fail(Error.ShapeMismatch, "gradient shape " + Shape.render(&grad.shape) + " differs from parameter `" + assignment.name + "` shape " + Shape.render(&param.shape))
+    }
+
+    let slot = slotFor(state, assignment.name, &param)?
+    let request = Request{hyper: assignment.hyper, param: param, grad: grad, first: slot.first, second: slot.second, step: nextStep}
+    let outcome = rule(request)?
+
+    updated = Stores.replace(&updated, assignment.name, outcome.param)?
+    slots = slots.insert(assignment.name, Slot{first: outcome.first, second: outcome.second})
+  }
+
+  Ok((updated, State{step: nextStep, slots: slots}))
+}
+
+/// The existing slot of `name`, or zero tensors shaped like `param` on first use.
+fn slotFor(state: &State, name: Str, param: &Tensor) -> Result[Slot, KitError] {
+  match state.slots.get(name) {
+    case Some(found) => Ok(found)
+    case None => {
+      let first = Create.zeros(&param.shape, param.dtype)?
+      let second = Create.zeros(&param.shape, param.dtype)?
+
+      Ok(Slot{first: first, second: second})
+    }
+  }
+}
+
+/// Host values of param, grad, first slot, and second slot after checking equal shapes.
+fn parts(request: &Request) -> Result[(Array[Float64], Array[Float64], Array[Float64], Array[Float64]), KitError] {
+  if request.param.shape != request.grad.shape || request.param.shape != request.first.shape || request.param.shape != request.second.shape {
+    return Error.fail(Error.ShapeMismatch, "optimizer tensors must share the parameter shape " + Shape.render(&request.param.shape))
+  }
+
+  Ok((Tensors.values(&request.param), Tensors.values(&request.grad), Tensors.values(&request.first), Tensors.values(&request.second)))
+}
+
+/// A tensor with `values` shaped and typed like `like`.
+fn tensorOf(values: &Array[Float64], like: &Tensor) -> Result[Tensor, KitError] {
+  Tensors.fromValues(values, &like.shape, like.dtype)
+}
+
+/// `base` raised to integer power `exponent`, or zero for an invalid power.
+fn power(base: Float64, exponent: Int) -> Float64 {
+  Option.unwrapOr(F.powf(base, F.fromInt(exponent)), 0.0)
+}
+
+/// Non-negative square root, or zero when the radicand is negative.
+fn root(value: Float64) -> Float64 { Option.unwrapOr(F.sqrt(value), 0.0) }
+
+/// `g' = g + wd * w`; `w' = w - lr * g'`.
+fn sgdRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, _, _) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  var nextParam: Array[Float64] = []
+
+  for index in 0..w.length() {
+    let adjusted = g[index] + wd * w[index]
+
+    nextParam = nextParam.push(w[index] - lr * adjusted)
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: request.first, second: request.second})
+}
+
+/// `g' = g + wd * w`; `m' = momentum * m + g'`; `w' = w - lr * m'`.
+fn momentumRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, _) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  let momentum = request.hyper.momentum
+  var nextParam: Array[Float64] = []
+  var nextFirst: Array[Float64] = []
+
+  for index in 0..w.length() {
+    let adjusted = g[index] + wd * w[index]
+    let moment = momentum * m[index] + adjusted
+
+    nextFirst = nextFirst.push(moment)
+    nextParam = nextParam.push(w[index] - lr * moment)
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: tensorOf(&nextFirst, &request.param)?, second: request.second})
+}
+
+/// `g' = g + wd * w`; `v' = v + g'^2`; `w' = w - lr * g' / (sqrt(v') + eps)`.
+fn adagradRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, _, v) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  let eps = request.hyper.epsilon
+  var nextParam: Array[Float64] = []
+  var nextSecond: Array[Float64] = []
+
+  for index in 0..w.length() {
+    let adjusted = g[index] + wd * w[index]
+    let accumulator = v[index] + adjusted * adjusted
+
+    nextSecond = nextSecond.push(accumulator)
+    nextParam = nextParam.push(w[index] - lr * adjusted / (root(accumulator) + eps))
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: request.first, second: tensorOf(&nextSecond, &request.param)?})
+}
+
+/// `g' = g + wd * w`; `v' = b2 * v + (1 - b2) * g'^2`; `w' = w - lr * g' / (sqrt(v') + eps)`.
+fn rmsPropRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, _, v) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  let b2 = request.hyper.beta2
+  let eps = request.hyper.epsilon
+  var nextParam: Array[Float64] = []
+  var nextSecond: Array[Float64] = []
+
+  for index in 0..w.length() {
+    let adjusted = g[index] + wd * w[index]
+    let accumulator = b2 * v[index] + (1.0 - b2) * adjusted * adjusted
+
+    nextSecond = nextSecond.push(accumulator)
+    nextParam = nextParam.push(w[index] - lr * adjusted / (root(accumulator) + eps))
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: request.first, second: tensorOf(&nextSecond, &request.param)?})
+}
+
+/// Coupled Adam with bias-corrected moments and coupled weight decay.
+fn adamRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let eps = request.hyper.epsilon
+  let firstCorrection = 1.0 - power(b1, request.step)
+  let secondCorrection = 1.0 - power(b2, request.step)
+  var nextParam: Array[Float64] = []
+  var nextFirst: Array[Float64] = []
+  var nextSecond: Array[Float64] = []
+
+  for index in 0..w.length() {
+    let adjusted = g[index] + wd * w[index]
+    let moment = b1 * m[index] + (1.0 - b1) * adjusted
+    let accumulator = b2 * v[index] + (1.0 - b2) * adjusted * adjusted
+    let correctedM = moment / firstCorrection
+    let correctedV = accumulator / secondCorrection
+
+    nextFirst = nextFirst.push(moment)
+    nextSecond = nextSecond.push(accumulator)
+    nextParam = nextParam.push(w[index] - lr * correctedM / (root(correctedV) + eps))
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: tensorOf(&nextFirst, &request.param)?, second: tensorOf(&nextSecond, &request.param)?})
+}
+
+/// Decoupled Adam: moments on raw gradients, decay added to the update.
+fn adamWRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let eps = request.hyper.epsilon
+  let firstCorrection = 1.0 - power(b1, request.step)
+  let secondCorrection = 1.0 - power(b2, request.step)
+  var nextParam: Array[Float64] = []
+  var nextFirst: Array[Float64] = []
+  var nextSecond: Array[Float64] = []
+
+  for index in 0..w.length() {
+    let gradient = g[index]
+    let moment = b1 * m[index] + (1.0 - b1) * gradient
+    let accumulator = b2 * v[index] + (1.0 - b2) * gradient * gradient
+    let correctedM = moment / firstCorrection
+    let correctedV = accumulator / secondCorrection
+    let update = correctedM / (root(correctedV) + eps) + wd * w[index]
+
+    nextFirst = nextFirst.push(moment)
+    nextSecond = nextSecond.push(accumulator)
+    nextParam = nextParam.push(w[index] - lr * update)
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: tensorOf(&nextFirst, &request.param)?, second: tensorOf(&nextSecond, &request.param)?})
+}
+
+/// Adamax: infinite-norm second slot and first-moment bias correction.
+fn adamaxRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let eps = request.hyper.epsilon
+  let correction = 1.0 - power(b1, request.step)
+  var nextParam: Array[Float64] = []
+  var nextFirst: Array[Float64] = []
+  var nextSecond: Array[Float64] = []
+
+  for index in 0..w.length() {
+    let adjusted = g[index] + wd * w[index]
+    let moment = b1 * m[index] + (1.0 - b1) * adjusted
+    let decayed = b2 * v[index]
+    let magnitude = F.abs(adjusted)
+    let accumulator = if magnitude > decayed { magnitude } else { decayed }
+
+    nextFirst = nextFirst.push(moment)
+    nextSecond = nextSecond.push(accumulator)
+    nextParam = nextParam.push(w[index] - lr * (moment / correction) / (accumulator + eps))
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: tensorOf(&nextFirst, &request.param)?, second: tensorOf(&nextSecond, &request.param)?})
+}
+
+/// Rectified Adam: decoupled decay with variance rectification when `rho_t > 4`.
+fn radamRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let eps = request.hyper.epsilon
+  let firstCorrection = 1.0 - power(b1, request.step)
+  let powerB2 = power(b2, request.step)
+  let secondCorrection = 1.0 - powerB2
+  let rhoInf = 2.0 / (1.0 - b2) - 1.0
+  let rho = rhoInf - 2.0 * F.fromInt(request.step) * powerB2 / secondCorrection
+  let rectified = rho > 4.0
+  let rectification = if rectified {
+    let radicand = (rho - 4.0) * (rho - 2.0) * rhoInf / ((rhoInf - 4.0) * (rhoInf - 2.0) * rho)
+    root(radicand)
+  } else {
+    0.0
+  }
+  var nextParam: Array[Float64] = []
+  var nextFirst: Array[Float64] = []
+  var nextSecond: Array[Float64] = []
+
+  for index in 0..w.length() {
+    let gradient = g[index]
+    let moment = b1 * m[index] + (1.0 - b1) * gradient
+    let accumulator = b2 * v[index] + (1.0 - b2) * gradient * gradient
+    let correctedM = moment / firstCorrection
+    let correctedV = accumulator / secondCorrection
+    let update = if rectified { rectification * correctedM / (root(correctedV) + eps) } else { correctedM }
+
+    nextFirst = nextFirst.push(moment)
+    nextSecond = nextSecond.push(accumulator)
+    nextParam = nextParam.push(w[index] - lr * (update + wd * w[index]))
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: tensorOf(&nextFirst, &request.param)?, second: tensorOf(&nextSecond, &request.param)?})
+}
+
+/// Lion: sign of interpolated momentum with decoupled decay, second slot unchanged.
+fn lionRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, _) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  var nextParam: Array[Float64] = []
+  var nextFirst: Array[Float64] = []
+
+  for index in 0..w.length() {
+    let interpolated = b1 * m[index] + (1.0 - b1) * g[index]
+    let moment = b2 * m[index] + (1.0 - b2) * g[index]
+
+    nextFirst = nextFirst.push(moment)
+    nextParam = nextParam.push(w[index] - lr * (F.sign(interpolated) + wd * w[index]))
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: tensorOf(&nextFirst, &request.param)?, second: request.second})
+}
+
+/// LAMB: Adam moments with layer-wise trust ratio and decoupled decay.
+fn lambRule(request: Request) -> Result[Outcome, KitError] {
+  let (w, g, m, v) = parts(&request)?
+  let lr = request.hyper.learningRate
+  let wd = request.hyper.weightDecay
+  let b1 = request.hyper.beta1
+  let b2 = request.hyper.beta2
+  let eps = request.hyper.epsilon
+  let firstCorrection = 1.0 - power(b1, request.step)
+  let secondCorrection = 1.0 - power(b2, request.step)
+  var nextFirst: Array[Float64] = []
+  var nextSecond: Array[Float64] = []
+  var directions: Array[Float64] = []
+  var weightSquares = 0.0
+  var directionSquares = 0.0
+
+  for index in 0..w.length() {
+    let gradient = g[index]
+    let moment = b1 * m[index] + (1.0 - b1) * gradient
+    let accumulator = b2 * v[index] + (1.0 - b2) * gradient * gradient
+    let correctedM = moment / firstCorrection
+    let correctedV = accumulator / secondCorrection
+    let direction = correctedM / (root(correctedV) + eps) + wd * w[index]
+
+    nextFirst = nextFirst.push(moment)
+    nextSecond = nextSecond.push(accumulator)
+    directions = directions.push(direction)
+    weightSquares = weightSquares + w[index] * w[index]
+    directionSquares = directionSquares + direction * direction
+  }
+
+  let weightNorm = root(weightSquares)
+  let directionNorm = root(directionSquares)
+  let trust = if weightNorm > 0.0 && directionNorm > 0.0 { weightNorm / directionNorm } else { 1.0 }
+  var nextParam: Array[Float64] = []
+
+  for index in 0..w.length() {
+    nextParam = nextParam.push(w[index] - lr * trust * directions[index])
+  }
+
+  Ok(Outcome{param: tensorOf(&nextParam, &request.param)?, first: tensorOf(&nextFirst, &request.param)?, second: tensorOf(&nextSecond, &request.param)?})
+}

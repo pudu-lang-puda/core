@@ -1,0 +1,101 @@
+/** @Kit.Nn.Modules.Compose — sequential and residual composition of modules, with prefixed parameter stores
+ *
+ * A composite copies each child store under the child's dotted name and runs children through
+ * `Modules.run`, so every nested parameter lookup uses one prefix rule and one flat store.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Modules.Compose
+
+import Kit.Autograd.Graph.Tape {Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+
+/// A module running `children` in order; every child name must be unique.
+@since("0.1.0")
+export fn sequential(name: Str, children: &Array[Module]) -> Result[Module, KitError] {
+  if children.isEmpty() { return Error.fail(Error.InvalidArgument, "sequential needs at least one child") }
+
+  var combined = Stores.empty()
+  var seen: Array[Str] = []
+
+  for child in children {
+    if seen.contains(child.name) {
+      return Error.fail(Error.InvalidArgument, "duplicate child module name `" + child.name + "`")
+    }
+
+    seen = seen.push(child.name)
+
+    let childStore = prefixed(child.name + ".", &child.params)?
+    combined = Stores.merge(&combined, &childStore)?
+  }
+
+  let list = *children
+  let step = |call: Call| sequentialStep(&list, call)
+
+  Ok(Modules.build(name, combined, step))
+}
+
+/// A residual module `x + child(x)` with the child's parameters under the child's name.
+@since("0.1.0")
+export fn residual(name: Str, child: Module) -> Result[Module, KitError] {
+  let params = prefixed(child.name + ".", &child.params)?
+  let step = |call: Call| residualStep(&child, call)
+
+  Ok(Modules.build(name, params, step))
+}
+
+/// `store` with every parameter placed under `prefix + name`, preserving frozen flags and order.
+@since("0.1.0")
+export fn prefixed(prefix: Str, store: &Store) -> Result[Store, KitError] {
+  var result = Stores.empty()
+
+  for name in store.order {
+    let qualified = prefix + name
+
+    if Stores.has(&result, qualified) {
+      return Error.fail(Error.InvalidArgument, "parameter `" + qualified + "` already exists")
+    }
+
+    let tensor = Stores.get(store, name)?
+    let inserted = Stores.insert(&result, qualified, tensor)?
+
+    result = if Stores.isFrozen(store, name) { Stores.freeze(&inserted, qualified)? } else { inserted }
+  }
+
+  Ok(result)
+}
+
+/// Threads one pass and variable through every child in order.
+fn sequentialStep(children: &Array[Module], call: Call) -> Result[(Pass, Var), KitError] {
+  var pass = call.pass
+  var output = call.input
+
+  for child in children {
+    let (advancedPass, advancedOutput) = Modules.run(&child, &pass, &output)?
+
+    pass = advancedPass
+    output = advancedOutput
+  }
+
+  Ok((pass, output))
+}
+
+/// Runs `child`, requires an output shape equal to the input, and records `input + child(input)`.
+fn residualStep(child: &Module, call: Call) -> Result[(Pass, Var), KitError] {
+  let (pass, output) = Modules.run(child, &call.pass, &call.input)?
+
+  if output.value.shape != call.input.value.shape {
+    return Error.fail(Error.ShapeMismatch, "residual input " + Shape.render(&call.input.value.shape) + " and output " + Shape.render(&output.value.shape) + " differ")
+  }
+
+  let (tape, sum) = Arith.add(&pass.tape, &output, &call.input)?
+
+  Ok((Pass{..pass, tape: tape}, sum))
+}

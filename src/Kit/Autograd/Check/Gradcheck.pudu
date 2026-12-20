@@ -1,0 +1,118 @@
+/** @Kit.Autograd.Check.Gradcheck — analytic gradients compared against central finite differences
+ *
+ * The function under test is rebuilt on a fresh tape for every probe: once recorded for the
+ * analytic gradient, then twice per input element with that element nudged up and down by
+ * `step`, unrecorded. The output is summed to one value so every output element contributes.
+ * Probes run in binary64, the precision finite differences need to be meaningful.
+ */
+
+@since("0.1.0")
+module Kit.Autograd.Check.Gradcheck
+
+import Std.Math.Float as F
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Autograd.Check.Gradcheck.Inputs — the tape a function under test records on and its input variables */
+@since("0.1.0")
+export type Inputs = { tape: Tape, vars: Array[Var] }
+
+/** @Kit.Autograd.Check.Gradcheck.Subject — the function under test: inputs to the next tape and its output */
+@since("0.1.0")
+export type Subject = Mapper[Inputs, Result[(Tape, Var), KitError]]
+
+/** @Kit.Autograd.Check.Gradcheck.Verdict — the largest disagreement found and whether it is within tolerance
+ *
+ * @field worst  the largest `|analytic - numeric| / max(1, |numeric|)` over every input element
+ * @field probes how many input elements were probed
+ * @field passed whether `worst` stayed within the tolerance
+ */
+
+@since("0.1.0")
+export type Verdict = { worst: Float64, probes: Int, passed: Bool }
+
+/// Nudge used when none is given; balances truncation against rounding error in binary64.
+@since("0.1.0")
+export const STEP: Float64 = 1e-6
+
+/// Disagreement accepted when none is given.
+@since("0.1.0")
+export const TOLERANCE: Float64 = 1e-6
+
+/// The analytic gradient of `subject` at `points` compared with central differences of width `step`.
+@since("0.1.0")
+export fn check(subject: Subject, points: &Array[Tensor], step: Float64, tolerance: Float64) -> Result[Verdict, KitError] {
+  let wide = points.map(|point: Tensor| Tensors.cast(&point, Dtypes.Float64))
+  let analytic = analyticGradients(subject, &wide)?
+  var worst = 0.0
+  var probes = 0
+
+  for input in 0..wide.length() {
+    let base = Tensors.values(&wide[input])
+    let expected = Tensors.values(&analytic[input])
+
+    for element in 0..base.length() {
+      let above = evaluate(subject, &nudged(&wide, input, element, step)?)?
+      let below = evaluate(subject, &nudged(&wide, input, element, -step)?)?
+      let numeric = (above - below) / (2.0 * step)
+      let gap = F.abs(expected[element] - numeric) / (if F.abs(numeric) > 1.0 { F.abs(numeric) } else { 1.0 })
+
+      if gap > worst || F.isNan(gap) { worst = gap }
+      probes = probes + 1
+    }
+  }
+
+  Ok(Verdict{worst: worst, probes: probes, passed: !F.isNan(worst) && worst <= tolerance})
+}
+
+/// The gradient of the summed output with respect to every point, recorded once.
+fn analyticGradients(subject: Subject, points: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+  let (tape, vars) = leaves(Tapes.empty(), points, true)
+  let (recorded, output) = subject(Inputs{tape: tape, vars: vars})?
+  let (summed, total) = Structure.sum(&recorded, &output)?
+  let (_walked, grads) = Engine.grad(&summed, &total, &vars)?
+
+  Ok(grads.map(|found: Var| found.value))
+}
+
+/// The summed output of `subject` at `points`, with nothing recorded.
+fn evaluate(subject: Subject, points: &Array[Tensor]) -> Result[Float64, KitError] {
+  let (tape, vars) = leaves(Tapes.pause(&Tapes.empty()), points, false)
+  let (next, output) = subject(Inputs{tape: tape, vars: vars})?
+  let (_done, total) = Structure.sum(&next, &output)?
+
+  Tensors.item(&total.value)
+}
+
+/// `points` placed on `tape` as leaves, tracked or not.
+fn leaves(tape: Tape, points: &Array[Tensor], tracked: Bool) -> (Tape, Array[Var]) {
+  var current = tape
+  var vars: Array[Var] = []
+
+  for point in *points {
+    let (next, made) = if tracked { Tapes.leaf(&current, point) } else { Tapes.constant(&current, point) }
+
+    current = next
+    vars = vars.push(made)
+  }
+
+  (current, vars)
+}
+
+/// `points` with element `element` of point `input` moved by `delta`.
+fn nudged(points: &Array[Tensor], input: Int, element: Int, delta: Float64) -> Result[Array[Tensor], KitError] {
+  var copy = *points
+  var values = Tensors.values(&points[input])
+
+  values[element] = values[element] + delta
+  copy[input] = Tensors.fromValues(&values, &points[input].shape, Dtypes.Float64)?
+
+  Ok(copy)
+}

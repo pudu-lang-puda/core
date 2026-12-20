@@ -1,0 +1,226 @@
+/** @Kit.Tensor.Storage.Tensor — the strided tensor value and its layout queries
+ *
+ * Storage is packed binary64 lanes shared between views. A view is a new shape, stride, and
+ * offset over the same lanes, so slicing, transposing, and broadcasting move no element.
+ * Every element written is first rounded onto the tensor's dtype (see `Kit.Core.Numeric.Precision`).
+ */
+
+@since("0.1.0")
+module Kit.Tensor.Storage.Tensor
+
+import Std.Lanes as Lanes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Platform.Device {Device}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+
+/** @Kit.Tensor.Storage.Tensor.Tensor — an n-dimensional view over shared lanes
+ *
+ * @field data    packed binary64 storage, possibly shared with other views
+ * @field dtype   the value set every element belongs to
+ * @field shape   extent of each axis
+ * @field strides elements skipped in storage per step along each axis; zero on a broadcast axis
+ * @field offset  storage index of the first element
+ * @field device  where the storage lives
+ */
+
+@since("0.1.0")
+export type Tensor = { data: Lanes.Lanes, dtype: DType, shape: Array[Int], strides: Array[Int], offset: Int, device: Device }
+
+/// A row-major tensor over `values`, which must hold exactly as many elements as `shape` describes; values are rounded onto `dtype`.
+@since("0.1.0")
+export fn fromValues(elements: &Array[Float64], shape: &Array[Int], dtype: DType) -> Result[Tensor, KitError] {
+  let expected = Shape.validate(shape)?
+
+  if expected != elements.length() {
+    return Error.fail(Error.ShapeMismatch, elements.length().toText() + " values cannot fill shape " + Shape.render(shape))
+  }
+
+  Ok(wrap(Lanes.fromArray(&rounded(elements, dtype)), *shape, dtype))
+}
+
+/// A row-major tensor over lanes already rounded onto `dtype`; kernels build their results with it.
+@since("0.1.0")
+export fn wrap(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Tensor {
+  Tensor{data: data, dtype: dtype, strides: Shape.rowMajor(&shape), shape: shape, offset: 0, device: Devices.CPU}
+}
+
+/// A row-major tensor over `data` after rounding every lane onto `dtype`.
+@since("0.1.0")
+export fn wrapRounded(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Tensor {
+  if dtype == Dtypes.Float64 { return wrap(data, shape, dtype) }
+
+  wrap(Lanes.fromArray(&rounded(&Lanes.toArray(&data), dtype)), shape, dtype)
+}
+
+/// `values` rounded onto `dtype`; float64 passes through untouched.
+@since("0.1.0")
+export fn rounded(elements: &Array[Float64], dtype: DType) -> Array[Float64] {
+  if dtype == Dtypes.Float64 { return *elements }
+
+  let fmt = Precision.format(dtype)
+
+  elements.map(|value: Float64| Precision.roundWith(&fmt, value))
+}
+
+/// Number of axes.
+@since("0.1.0")
+export fn rank(tensor: &Tensor) -> Int { tensor.shape.length() }
+
+/// Number of elements.
+@since("0.1.0")
+export fn count(tensor: &Tensor) -> Int { Shape.count(&tensor.shape) }
+
+/// Extent of `axis`, accepting negative axes.
+@since("0.1.0")
+export fn extent(tensor: &Tensor, axis: Int) -> Result[Int, KitError] {
+  let resolved = Shape.normalizeAxis(axis, rank(tensor))?
+
+  Ok(tensor.shape[resolved])
+}
+
+/// Bytes the elements occupy in the tensor's own dtype.
+@since("0.1.0")
+export fn byteSize(tensor: &Tensor) -> Int { count(tensor) * Dtypes.bytes(tensor.dtype) }
+
+/// Whether the view reads its storage row-major from its offset with no gaps.
+@since("0.1.0")
+export fn isContiguous(tensor: &Tensor) -> Bool { Shape.isRowMajor(&tensor.shape, &tensor.strides) }
+
+/// Whether the view covers its whole storage, row-major from index zero.
+@since("0.1.0")
+export fn isDense(tensor: &Tensor) -> Bool {
+  tensor.offset == 0 && isContiguous(tensor) && Lanes.count(&tensor.data) == count(tensor)
+}
+
+/// Storage index of every element in row-major order of the view.
+@since("0.1.0")
+export fn positions(tensor: &Tensor) -> Array[Int] { positionsOf(&tensor.shape, &tensor.strides, tensor.offset) }
+
+/// Storage index of every element of a view with `shape`, `strides`, and `offset`, walked row-major.
+@since("0.1.0")
+export fn positionsOf(shape: &Array[Int], strides: &Array[Int], offset: Int) -> Array[Int] {
+  let total = Shape.count(shape)
+  let axes = shape.length()
+  var found: Array[Int] = []
+
+  if total == 0 { return found }
+  if axes == 0 { return [offset] }
+  if Shape.isRowMajor(shape, strides) { return (offset..offset + total).toArray() }
+
+  var counter: Array[Int] = []
+
+  for _ in 0..axes { counter = counter.push(0) }
+
+  var position = offset
+  let last = axes - 1
+  let innerExtent = shape[last]
+  let innerStride = strides[last]
+
+  for _ in 0..total / innerExtent {
+    var cursor = position
+
+    for _ in 0..innerExtent {
+      found = found.push(cursor)
+      cursor = cursor + innerStride
+    }
+
+    var axis = last - 1
+
+    while axis >= 0 {
+      counter[axis] = counter[axis] + 1
+      position = position + strides[axis]
+      if counter[axis] < shape[axis] { break }
+      position = position - strides[axis] * shape[axis]
+      counter[axis] = 0
+      axis = axis - 1
+    }
+  }
+
+  found
+}
+
+/// The elements in row-major order of the view, as packed lanes.
+@since("0.1.0")
+export fn lanes(tensor: &Tensor) -> Lanes.Lanes {
+  if isDense(tensor) { return tensor.data }
+
+  let total = count(tensor)
+
+  if isContiguous(tensor) {
+    if let Some(window) = Lanes.slice(&tensor.data, tensor.offset, total) { return window }
+  }
+
+  match Lanes.gather(&tensor.data, &positions(tensor)) {
+    case Some(gathered) => gathered
+    case None => Lanes.fromArray(&[])
+  }
+}
+
+/// The elements in row-major order of the view.
+@since("0.1.0")
+export fn values(tensor: &Tensor) -> Array[Float64] { Lanes.toArray(&lanes(tensor)) }
+
+/// A dense copy when the view is not already dense; the same tensor otherwise.
+@since("0.1.0")
+export fn contiguous(tensor: &Tensor) -> Tensor {
+  if isDense(tensor) { return *tensor }
+
+  wrap(lanes(tensor), tensor.shape, tensor.dtype)
+}
+
+/// The single element of a tensor holding exactly one.
+@since("0.1.0")
+export fn item(tensor: &Tensor) -> Result[Float64, KitError] {
+  if count(tensor) != 1 {
+    return Error.fail(Error.ShapeMismatch, "item needs one element, shape is " + Shape.render(&tensor.shape))
+  }
+
+  match Lanes.get(&tensor.data, tensor.offset) {
+    case Some(value) => Ok(value)
+    case None => Error.fail(Error.OutOfBounds, "offset " + tensor.offset.toText() + " outside storage")
+  }
+}
+
+/// The element at `index`, one coordinate per axis, negative coordinates counted from the end.
+@since("0.1.0")
+export fn at(tensor: &Tensor, index: &Array[Int]) -> Result[Float64, KitError] {
+  if index.length() != rank(tensor) {
+    return Error.fail(Error.InvalidArgument, "index of rank " + index.length().toText() + " into shape " + Shape.render(&tensor.shape))
+  }
+
+  var position = tensor.offset
+
+  for axis in 0..index.length() {
+    let size = tensor.shape[axis]
+    let coordinate = if index[axis] < 0 { index[axis] + size } else { index[axis] }
+
+    if coordinate < 0 || coordinate >= size {
+      return Error.fail(Error.OutOfBounds, "coordinate " + index[axis].toText() + " outside extent " + size.toText())
+    }
+    position = position + coordinate * tensor.strides[axis]
+  }
+
+  match Lanes.get(&tensor.data, position) {
+    case Some(value) => Ok(value)
+    case None => Error.fail(Error.OutOfBounds, "position " + position.toText() + " outside storage")
+  }
+}
+
+/// The same elements rounded onto `dtype`.
+@since("0.1.0")
+export fn cast(tensor: &Tensor, dtype: DType) -> Tensor {
+  if dtype == tensor.dtype { return *tensor }
+
+  wrapRounded(lanes(tensor), tensor.shape, dtype)
+}
+
+/// `float32[2, 3] on cpu:0`.
+@since("0.1.0")
+export fn describe(tensor: &Tensor) -> Str {
+  Dtypes.name(tensor.dtype) + Shape.render(&tensor.shape) + " on " + Devices.render(&tensor.device)
+}

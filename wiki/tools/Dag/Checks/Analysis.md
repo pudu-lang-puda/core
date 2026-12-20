@@ -36,7 +36,7 @@ The private `declaredEdges`, `unknownTargets`, `importEdges`, `allowedTargets`, 
 ### Governance
 
 - Findings are emitted in a fixed order: manifest validation, unknown declared targets, import findings, layering, unused declarations, cycles. The diagnostics read in that order.
-- A module belongs to the unit with the longest matching prefix. The package root `Ai` owns only the exact root module, so an unclaimed `Ai.X` module is an unowned-module finding rather than a fall-through to the entry unit.
+- A module belongs to the unit with the longest matching prefix. The package root `Kit` owns only the exact root module, so an unclaimed `Kit.X` module is an unowned-module finding rather than a fall-through to the entry unit.
 - Cycles are searched over declared structural edges together with observed import edges.
 - Layering and build order use declared structural edges only. An undeclared import therefore never reorders the build, but is still reported as undeclared.
 - `passed` is true exactly when no fatal finding exists; advisory findings never fail the gate.
@@ -53,8 +53,8 @@ The private `declaredEdges`, `unknownTargets`, `importEdges`, `allowedTargets`, 
 3. For each source, find its owner. A module with no owner is an unowned-module finding and is skipped. A planned owner with source is a planned-has-source finding. Placement in an undeclared folder is checked by the tier module.
 4. For each import of the source:
    - skip `Std` and `Core` roots;
-   - a root other than `Ai` is an undeclared-external finding unless the owner lists it under `external`;
-   - an `Ai` import with no owning unit is an unknown-unit finding;
+   - a root other than `Kit` is an undeclared-external finding unless the owner lists it under `external`;
+   - an `Kit` import with no owning unit is an unknown-unit finding;
    - an import that resolves to the same unit is checked for tier order and adds no edge;
    - an import of another unit adds an observed requires edge; if the provider is not among the owner's structural declared targets, it is an undeclared finding; if the import path contains the `Internal` segment, it is also a private-access finding.
 5. Layering: for every structural declared edge, flag a target on a higher layer, or a same-layer target when that layer is isolated.

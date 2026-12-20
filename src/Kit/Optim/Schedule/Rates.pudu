@@ -1,0 +1,188 @@
+/** @Kit.Optim.Schedule.Rates — learning-rate plans and the kind-keyed const table that evaluates them
+ *
+ * A plan is a value record validated by one flat schema; evaluation clamps a negative step to
+ * zero, validates the plan, and dispatches through `CURVES` keyed by the plan kind.
+ */
+
+@since("0.1.0")
+module Kit.Optim.Schedule.Rates
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Validation.Provider {HasValidator, validate}
+import Kit.Core.Validation.Rules as Rules
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Kit.Optim.Schedule.Rates.Kind — the closed set of learning-rate curve shapes */
+@since("0.1.0")
+export type Kind =
+  | Constant
+  | Step
+  | Exponential
+  | Cosine
+  | WarmupCosine
+
+/** @Kit.Optim.Schedule.Rates.Plan — a complete learning-rate plan; unused fields keep neutral values */
+@since("0.1.0")
+export type Plan = { kind: Kind, base: Float64, minimum: Float64, stepSize: Int, decay: Float64, warmup: Int, total: Int }
+
+/** @Kit.Optim.Schedule.Rates.Point — a plan evaluated at a step index */
+@since("0.1.0")
+export type Point = { plan: Plan, step: Int }
+
+/** @Kit.Optim.Schedule.Rates.Curve — evaluates one plan at one step */
+@since("0.1.0")
+export type Curve = Mapper[Point, Float64]
+
+/// Every curve kind in declaration order.
+@since("0.1.0")
+export const ALL: Array[Kind] = [Constant, Step, Exponential, Cosine, WarmupCosine]
+
+/// The curve function of every kind.
+const CURVES: Map[Kind, Curve] = mapOf([
+    (Constant, constantCurve),
+    (Step, stepCurve),
+    (Exponential, exponentialCurve),
+    (Cosine, cosineCurve),
+    (WarmupCosine, warmupCosineCurve)
+  ])
+
+/// A constant plan holding `base` at every step.
+@since("0.1.0")
+export fn constant(base: Float64) -> Plan {
+  Plan{kind: Constant, base: base, minimum: 0.0, stepSize: 1, decay: 1.0, warmup: 0, total: 1}
+}
+
+/// A step-decay plan multiplying by `decay` every `stepSize` steps down to `minimum`.
+@since("0.1.0")
+export fn step(base: Float64, stepSize: Int, decay: Float64, minimum: Float64) -> Plan {
+  Plan{kind: Step, base: base, minimum: minimum, stepSize: stepSize, decay: decay, warmup: 0, total: 1}
+}
+
+/// An exponential-decay plan multiplying by `decay` every step down to `minimum`.
+@since("0.1.0")
+export fn exponential(base: Float64, decay: Float64, minimum: Float64) -> Plan {
+  Plan{kind: Exponential, base: base, minimum: minimum, stepSize: 1, decay: decay, warmup: 0, total: 1}
+}
+
+/// A cosine-decay plan from `base` to `minimum` over `total` steps.
+@since("0.1.0")
+export fn cosine(base: Float64, total: Int, minimum: Float64) -> Plan {
+  Plan{kind: Cosine, base: base, minimum: minimum, stepSize: 1, decay: 1.0, warmup: 0, total: total}
+}
+
+/// A linear warmup over `warmup` steps followed by cosine decay over the remaining steps.
+@since("0.1.0")
+export fn warmupCosine(base: Float64, warmup: Int, total: Int, minimum: Float64) -> Plan {
+  Plan{kind: WarmupCosine, base: base, minimum: minimum, stepSize: 1, decay: 1.0, warmup: warmup, total: total}
+}
+
+/// Every rule every plan must satisfy.
+fn planValidator() -> Validator.Validator[Plan] {
+  Rules.schema([
+      Rules.check("base", |plan: Plan| plan.base, |value: Float64| finitePositive(value), "OPT0101", "Learning-rate base must be finite and positive."),
+      Rules.check("minimum", |plan: Plan| plan.minimum, |value: Float64| finiteNonNegative(value), "OPT0102", "Learning-rate minimum must be finite and non-negative."),
+      Rules.check("decay", |plan: Plan| plan.decay, |value: Float64| finitePositive(value), "OPT0103", "Learning-rate decay must be finite and positive."),
+      Rules.check("stepSize", |plan: Plan| plan, |plan: Plan| stepSizeValid(plan), "OPT0104", "Step plans need a positive step size."),
+      Rules.check("total", |plan: Plan| plan, |plan: Plan| totalValid(plan), "OPT0105", "Cosine plans need a positive total."),
+      Rules.check("warmup", |plan: Plan| plan, |plan: Plan| warmupValid(plan), "OPT0106", "Warmup must lie between zero and the total.")
+    ])
+}
+
+impl HasValidator for Plan {
+  fn validator(self: &Self) -> Validator.Validator[Self] { planValidator() }
+}
+
+/// Every rule `plan` breaks.
+@since("0.1.0")
+export fn validatePlan(plan: &Plan) -> Validation.ValidationResult {
+  validate(plan)
+}
+
+/// `plan` when every rule holds, else an invalid-argument error naming each broken rule.
+@since("0.1.0")
+export fn checked(plan: Plan) -> Result[Plan, KitError] {
+  let validator = planValidator()
+
+  Rules.enforce(&validator, plan)
+}
+
+/// The learning rate of `plan` at `step`, with negative steps clamped to zero.
+@since("0.1.0")
+export fn rate(plan: &Plan, index: Int) -> Result[Float64, KitError] {
+  let accepted = checked(*plan)?
+  let at = if index < 0 { 0 } else { index }
+  let Some(curve) = CURVES.get(accepted.kind) else {
+    return Error.fail(Error.UnsupportedOperation, "learning-rate plan kind has no curve")
+  }
+
+  Ok(curve(Point{plan: accepted, step: at}))
+}
+
+/// Constant growth factor `base`.
+fn constantCurve(point: Point) -> Float64 { point.plan.base }
+
+/// Piecewise constant decay `max(minimum, base * decay ^ floor(step / stepSize))`.
+fn stepCurve(point: Point) -> Float64 {
+  let power = Option.unwrapOr(F.powf(point.plan.decay, F.fromInt(point.step / point.plan.stepSize)), 0.0)
+  let value = point.plan.base * power
+
+  if value < point.plan.minimum { point.plan.minimum } else { value }
+}
+
+/// Per-step decay `max(minimum, base * decay ^ step)`.
+fn exponentialCurve(point: Point) -> Float64 {
+  let power = Option.unwrapOr(F.powf(point.plan.decay, F.fromInt(point.step)), 0.0)
+  let value = point.plan.base * power
+
+  if value < point.plan.minimum { point.plan.minimum } else { value }
+}
+
+/// Cosine interpolation from `base` to `minimum` over `total` steps.
+fn cosineCurve(point: Point) -> Float64 {
+  let capped = if point.step < point.plan.total { point.step } else { point.plan.total }
+  let angle = F.pi() * F.fromInt(capped) / F.fromInt(point.plan.total)
+  let blend = 0.5 * (point.plan.base - point.plan.minimum) * (1.0 + F.cos(angle))
+
+  point.plan.minimum + blend
+}
+
+/// Linear warmup over `warmup` steps, then cosine decay over `total - warmup` steps.
+fn warmupCosineCurve(point: Point) -> Float64 {
+  let plan = point.plan
+
+  if plan.warmup > 0 && point.step < plan.warmup {
+    return plan.base * F.fromInt(point.step + 1) / F.fromInt(plan.warmup)
+  }
+  if point.step >= plan.total || plan.total - plan.warmup <= 0 { return plan.minimum }
+
+  let remaining = plan.total - plan.warmup
+  let elapsed = point.step - plan.warmup
+  let angle = F.pi() * F.fromInt(elapsed) / F.fromInt(remaining)
+  let blend = 0.5 * (plan.base - plan.minimum) * (1.0 + F.cos(angle))
+
+  plan.minimum + blend
+}
+
+/// A finite strictly positive value.
+fn finitePositive(value: Float64) -> Bool { F.isFinite(value) && value > 0.0 }
+
+/// A finite non-negative value.
+fn finiteNonNegative(value: Float64) -> Bool { F.isFinite(value) && value >= 0.0 }
+
+/// Step plans require a positive step size; other kinds ignore it.
+fn stepSizeValid(plan: Plan) -> Bool { if plan.kind == Step { plan.stepSize > 0 } else { true } }
+
+/// Cosine and warmup plans require a positive total; other kinds ignore it.
+fn totalValid(plan: Plan) -> Bool {
+  if plan.kind == Cosine || plan.kind == WarmupCosine { plan.total > 0 } else { true }
+}
+
+/// Warmup plans require `0 <= warmup <= total`; other kinds ignore the warmup field.
+fn warmupValid(plan: Plan) -> Bool {
+  if plan.kind == WarmupCosine { plan.warmup >= 0 && plan.warmup <= plan.total } else { true }
+}

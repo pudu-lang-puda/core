@@ -1,0 +1,85 @@
+/** @Kit.Autograd.Graph.Tape — the record of differentiable work: variables, the nodes that made them, and the recording switch
+ *
+ * A tape is a value. Every operation answers the next tape beside its result, so the order
+ * of `nodes` is an execution order and therefore a topological one: a node's inputs were
+ * recorded before it. A node is kept only while recording is on and some input is tracked;
+ * everything else is plain tensor arithmetic carried in an untracked variable.
+ */
+
+@since("0.1.0")
+module Kit.Autograd.Graph.Tape
+
+import Kit.Autograd.Graph.Op {Op}
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Autograd.Graph.Tape.Var — a tensor value with its identity on the tape and whether gradients flow to it */
+@since("0.1.0")
+export type Var = { id: Int, value: Tensor, tracked: Bool }
+
+/** @Kit.Autograd.Graph.Tape.Params — the non-tensor arguments an operation was recorded with
+ *
+ * @field scalar  the constant of scale, shift, and power
+ * @field axis    the axis of an axis reduction or a gather
+ * @field keep    whether an axis reduction kept its axis
+ * @field shape   the target or source shape of shape-changing operations
+ * @field order   an axis permutation, or the row indices of a gather
+ */
+
+@since("0.1.0")
+export type Params = { scalar: Float64, axis: Int, keep: Bool, shape: Array[Int], order: Array[Int] }
+
+/// Parameters of an operation that takes none.
+@since("0.1.0")
+export const NO_PARAMS: Params = Params{scalar: 0.0, axis: 0, keep: false, shape: [], order: []}
+
+/** @Kit.Autograd.Graph.Tape.Node — one recorded operation: what ran, on which variables, producing which */
+@since("0.1.0")
+export type Node = { op: Op, inputs: Array[Var], output: Var, params: Params }
+
+/** @Kit.Autograd.Graph.Tape.Tape — recorded nodes in execution order, the next free identity, and the recording switch */
+@since("0.1.0")
+export type Tape = { nodes: Array[Node], next: Int, recording: Bool }
+
+/// A tape with nothing recorded that records from now on.
+@since("0.1.0")
+export fn empty() -> Tape { Tape{nodes: [], next: 0, recording: true} }
+
+/// `value` as a variable gradients flow to.
+@since("0.1.0")
+export fn leaf(tape: &Tape, value: Tensor) -> (Tape, Var) { fresh(tape, value, true) }
+
+/// `value` as a variable no gradient reaches.
+@since("0.1.0")
+export fn constant(tape: &Tape, value: Tensor) -> (Tape, Var) { fresh(tape, value, false) }
+
+/// `variable`'s value as a new constant; gradients stop there.
+@since("0.1.0")
+export fn detach(tape: &Tape, variable: &Var) -> (Tape, Var) { constant(tape, variable.value) }
+
+/// A variable with the next identity.
+fn fresh(tape: &Tape, value: Tensor, tracked: Bool) -> (Tape, Var) {
+  (Tape{..*tape, next: tape.next + 1}, Var{id: tape.next, value: value, tracked: tracked})
+}
+
+/// The tape with recording switched off; operations then answer untracked variables.
+@since("0.1.0")
+export fn pause(tape: &Tape) -> Tape { Tape{..*tape, recording: false} }
+
+/// The tape with recording switched back on.
+@since("0.1.0")
+export fn resume(tape: &Tape) -> Tape { Tape{..*tape, recording: true} }
+
+/// The result of `op` on `inputs` as a new variable, with a node recorded when gradients can flow through it.
+@since("0.1.0")
+export fn record(tape: &Tape, op: Op, inputs: Array[Var], value: Tensor, params: Params) -> (Tape, Var) {
+  let tracked = tape.recording && !inputs.filter(|input: Var| input.tracked).isEmpty()
+  let (next, output) = fresh(tape, value, tracked)
+
+  if !tracked { return (next, output) }
+
+  (Tape{..next, nodes: next.nodes.push(Node{op: op, inputs: inputs, output: output, params: params})}, output)
+}
+
+/// How many nodes the tape holds.
+@since("0.1.0")
+export fn length(tape: &Tape) -> Int { tape.nodes.length() }

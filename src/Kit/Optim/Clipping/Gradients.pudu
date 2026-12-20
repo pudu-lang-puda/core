@@ -1,0 +1,207 @@
+/** @Kit.Optim.Clipping.Gradients — global-norm, per-tensor-norm, and element-value gradient clipping
+ *
+ * A closed `Mode` enum keys the const `CLIPPERS` table. Every clipper walks a gradient store,
+ * excludes frozen entries from both measurement and modification, and returns the pre-clip
+ * measure beside a rebuilt store that preserves order and frozen flags.
+ */
+
+@since("0.1.0")
+module Kit.Optim.Clipping.Gradients
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Validation.Provider {HasValidator, validate}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Kit.Optim.Clipping.Gradients.Mode — the closed set of gradient clipping rules */
+@since("0.1.0")
+export type Mode =
+  | GlobalNorm
+  | PerTensorNorm
+  | Value
+
+/** @Kit.Optim.Clipping.Gradients.Clip — a clipping mode and its positive threshold */
+@since("0.1.0")
+export type Clip = { mode: Mode, threshold: Float64 }
+
+/** @Kit.Optim.Clipping.Gradients.Invocation — a gradient store and the clip to apply */
+@since("0.1.0")
+export type Invocation = { grads: Store, clip: Clip }
+
+/** @Kit.Optim.Clipping.Gradients.Clipper — one clipping function answering the clipped store and pre-clip measure */
+@since("0.1.0")
+export type Clipper = Mapper[Invocation, Result[(Store, Float64), KitError]]
+
+/// Every clipping mode in declaration order.
+@since("0.1.0")
+export const ALL: Array[Mode] = [GlobalNorm, PerTensorNorm, Value]
+
+/// The clipper function of every mode.
+const CLIPPERS: Map[Mode, Clipper] = mapOf([
+    (GlobalNorm, clipGlobal),
+    (PerTensorNorm, clipPerTensor),
+    (Value, clipValue)
+  ])
+
+/// A clip by the Euclidean norm of all trainable gradients together.
+@since("0.1.0")
+export fn globalNorm(threshold: Float64) -> Clip { Clip{mode: GlobalNorm, threshold: threshold} }
+
+/// A clip by each trainable tensor's Euclidean norm.
+@since("0.1.0")
+export fn perTensorNorm(threshold: Float64) -> Clip { Clip{mode: PerTensorNorm, threshold: threshold} }
+
+/// A clip clamping each trainable element to the threshold magnitude.
+@since("0.1.0")
+export fn value(threshold: Float64) -> Clip { Clip{mode: Value, threshold: threshold} }
+
+/// Every rule every clip must satisfy.
+fn clipValidator() -> Validator.Validator[Clip] {
+  Rules.schema([
+      Rules.check(
+        "threshold",
+        |setting: Clip| setting.threshold,
+        |threshold: Float64| F.isFinite(threshold) && threshold > 0.0,
+        "OPT0201",
+        "Clip threshold must be finite and positive."
+      )
+    ])
+}
+
+impl HasValidator for Clip {
+  fn validator(self: &Self) -> Validator.Validator[Self] { clipValidator() }
+}
+
+/// Every rule `clip` breaks.
+@since("0.1.0")
+export fn validateClip(setting: &Clip) -> Validation.ValidationResult {
+  validate(setting)
+}
+
+/// `setting` when every rule holds, else an invalid-argument error naming each broken rule.
+@since("0.1.0")
+export fn checkedClip(setting: Clip) -> Result[Clip, KitError] {
+  let validator = clipValidator()
+
+  Rules.enforce(&validator, setting)
+}
+
+/// `grads` clipped by `limit`, with the measured norm or magnitude before clipping.
+@since("0.1.0")
+export fn clip(grads: &Store, limit: &Clip) -> Result[(Store, Float64), KitError] {
+  let accepted = checkedClip(*limit)?
+  let Some(clipper) = CLIPPERS.get(accepted.mode) else {
+    return Error.fail(Error.UnsupportedOperation, "gradient clipping mode has no clipper")
+  }
+
+  clipper(Invocation{grads: *grads, clip: accepted})
+}
+
+/// Scales every trainable gradient by `threshold / globalNorm` when the global norm exceeds it.
+fn clipGlobal(invocation: Invocation) -> Result[(Store, Float64), KitError] {
+  let source = invocation.grads
+  let threshold = invocation.clip.threshold
+  var squares = 0.0
+
+  for name in source.order {
+    if !Stores.isFrozen(&source, name) {
+      let tensor = Stores.get(&source, name)?
+      let partial = sumOfSquares(&tensor)
+
+      squares = squares + partial
+    }
+  }
+
+  let norm = Option.unwrapOr(F.sqrt(squares), 0.0)
+
+  if norm <= threshold { return Ok((source, norm)) }
+
+  var updated = source
+
+  for name in source.order {
+    if !Stores.isFrozen(&source, name) {
+      let tensor = Stores.get(&source, name)?
+      let scaled = Elementwise.withScalar(Elementwise.Multiply, &tensor, threshold / norm)?
+
+      updated = Stores.replace(&updated, name, scaled)?
+    }
+  }
+
+  Ok((updated, norm))
+}
+
+/// Scales each trainable tensor whose own norm exceeds the threshold and answers the largest norm.
+fn clipPerTensor(invocation: Invocation) -> Result[(Store, Float64), KitError] {
+  let source = invocation.grads
+  let threshold = invocation.clip.threshold
+  var updated = source
+  var largest = 0.0
+
+  for name in source.order {
+    if !Stores.isFrozen(&source, name) {
+      let tensor = Stores.get(&source, name)?
+      let norm = tensorNorm(&tensor)
+
+      if norm > largest { largest = norm }
+
+      if norm > threshold {
+        let scaled = Elementwise.withScalar(Elementwise.Multiply, &tensor, threshold / norm)?
+
+        updated = Stores.replace(&updated, name, scaled)?
+      }
+    }
+  }
+
+  Ok((updated, largest))
+}
+
+/// Clamps every trainable element to `[-threshold, threshold]` and answers the largest magnitude.
+fn clipValue(invocation: Invocation) -> Result[(Store, Float64), KitError] {
+  let source = invocation.grads
+  let threshold = invocation.clip.threshold
+  var updated = source
+  var largest = 0.0
+
+  for name in source.order {
+    if !Stores.isFrozen(&source, name) {
+      let tensor = Stores.get(&source, name)?
+      var clamped: Array[Float64] = []
+
+      for element in Tensors.values(&tensor) {
+        let magnitude = F.abs(element)
+
+        if magnitude > largest { largest = magnitude }
+
+        clamped = clamped.push(F.clamp(element, -threshold, threshold))
+      }
+
+      let replacement = Tensors.fromValues(&clamped, &tensor.shape, tensor.dtype)?
+
+      updated = Stores.replace(&updated, name, replacement)?
+    }
+  }
+
+  Ok((updated, largest))
+}
+
+/// Sum of squared elements of `tensor`.
+fn sumOfSquares(tensor: &Tensor) -> Float64 {
+  var total = 0.0
+
+  for element in Tensors.values(tensor) { total = total + element * element }
+
+  total
+}
+
+/// Euclidean norm of `tensor`.
+fn tensorNorm(tensor: &Tensor) -> Float64 { Option.unwrapOr(F.sqrt(sumOfSquares(tensor)), 0.0) }

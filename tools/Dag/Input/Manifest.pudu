@@ -3,10 +3,10 @@ module Dag.Input.Manifest
 
 import Std.Toml.Read as TomlRead
 import Std.Toml as Toml
-import Ai.Core.Validation.Predicates as Predicates
-import Ai.Core.Validation.Rules as Rules
 import Dag.Domain.Model {Layer, Spec}
 import Dag.Domain.Model as Model
+import Kit.Core.Validation.Predicates as Predicates
+import Kit.Core.Validation.Rules as Rules
 import PuduLangValidator.Validator as Validator
 
 /** @Tools.Dag.Input.Manifest.Manifest — the declared architecture: ranked layers and the units placed on them */
@@ -16,7 +16,7 @@ export type Manifest = { layers: Array[Layer], units: Array[Spec] }
 const STATUSES: Set[Str] = #{"active", "planned"}
 
 /// The package root every unit's module prefix must sit under.
-export const ROOT: Str = "Ai"
+export const ROOT: Str = "Kit"
 
 /// The manifest in `text`, or why it cannot be read.
 export fn parse(source: Str) -> Result[Manifest, Str] {

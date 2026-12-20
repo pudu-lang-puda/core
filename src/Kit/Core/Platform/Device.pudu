@@ -1,0 +1,54 @@
+/** @Kit.Core.Platform.Device — where tensor storage lives and which accelerator families exist */
+@since("0.1.0")
+module Kit.Core.Platform.Device
+
+/** @Kit.Core.Platform.Device.DeviceKind — the closed set of execution device families */
+@since("0.1.0")
+export type DeviceKind =
+  | Cpu
+  | Metal
+  | Cuda
+  | OpenCl
+  | Vulkan
+
+/** @Kit.Core.Platform.Device.Device — one device: its family and ordinal within the family */
+@since("0.1.0")
+export type Device = { kind: DeviceKind, ordinal: Int }
+
+/** @Kit.Core.Platform.Device.KindInfo — the name and memory model of a device family
+ *
+ * @field name    lowercase name, such as `metal`
+ * @field unified whether the family shares memory with the host, making transfers a no-copy hand-off
+ */
+
+@since("0.1.0")
+export type KindInfo = { name: Str, unified: Bool }
+
+/// Facts of every device family.
+const KINDS: Map[DeviceKind, KindInfo] = mapOf([
+    (Cpu, KindInfo{name: "cpu", unified: true}),
+    (Metal, KindInfo{name: "metal", unified: true}),
+    (Cuda, KindInfo{name: "cuda", unified: false}),
+    (OpenCl, KindInfo{name: "opencl", unified: false}),
+    (Vulkan, KindInfo{name: "vulkan", unified: false})
+  ])
+
+/// Facts of a family missing from the table; unreachable while the table is complete.
+const UNKNOWN: KindInfo = KindInfo{name: "unknown", unified: false}
+
+/// The host processor.
+@since("0.1.0")
+export const CPU: Device = Device{kind: Cpu, ordinal: 0}
+
+/// The facts of `kind`.
+@since("0.1.0")
+export fn info(kind: DeviceKind) -> KindInfo {
+  match KINDS.get(kind) {
+    case Some(found) => found
+    case None => UNKNOWN
+  }
+}
+
+/// `cpu:0`, `metal:1`.
+@since("0.1.0")
+export fn render(device: &Device) -> Str { info(device.kind).name + ":" + device.ordinal.toText() }

@@ -1,0 +1,123 @@
+/** @Kit.Nn.Layers.Activation — stateless activation modules dispatched through a const table
+ *
+ * The closed kind enum keys a const table of prebuilt steps; adding an activation adds one
+ * variant, one step, and one table entry.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Activation
+
+import Std.Result as Result
+import Kit.Autograd.Composite.Functions as Functions
+import Kit.Autograd.Graph.Tape {Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Step}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+
+/** @Kit.Nn.Layers.Activation.Kind — the closed set of pointwise activation modules */
+@since("0.1.0")
+export type Kind =
+  | Identity
+  | Relu
+  | Sigmoid
+  | Tanh
+  | Silu
+  | Gelu
+
+/// Every activation kind in declaration order.
+@since("0.1.0")
+export const ALL: Array[Kind] = [Identity, Relu, Sigmoid, Tanh, Silu, Gelu]
+
+/// The prebuilt step of every activation kind.
+const STEPS: Map[Kind, Step] = mapOf([
+    (Identity, identityStep),
+    (Relu, reluStep),
+    (Sigmoid, sigmoidStep),
+    (Tanh, tanhStep),
+    (Silu, siluStep),
+    (Gelu, geluStep)
+  ])
+
+/// A parameter-free module applying `kind` under `name`.
+@since("0.1.0")
+export fn create(kind: Kind, name: Str) -> Result[Module, KitError] {
+  match STEPS.get(kind) {
+    case Some(step) => Ok(Modules.build(name, Stores.empty(), step))
+    case None => Error.fail(Error.UnsupportedOperation, "activation kind has no step")
+  }
+}
+
+/// A rectifier activation module.
+@since("0.1.0")
+export fn relu(name: Str) -> Module { known(Relu, name) }
+
+/// A logistic sigmoid activation module.
+@since("0.1.0")
+export fn sigmoid(name: Str) -> Module { known(Sigmoid, name) }
+
+/// A hyperbolic tangent activation module.
+@since("0.1.0")
+export fn tanh(name: Str) -> Module { known(Tanh, name) }
+
+/// A sigmoid-weighted linear unit activation module.
+@since("0.1.0")
+export fn silu(name: Str) -> Module { known(Silu, name) }
+
+/// A tanh-approximation gaussian error linear unit activation module.
+@since("0.1.0")
+export fn gelu(name: Str) -> Module { known(Gelu, name) }
+
+/// An identity activation module.
+@since("0.1.0")
+export fn identity(name: Str) -> Module { known(Identity, name) }
+
+/// The activation module for `kind`, or an empty pass-through when the table were incomplete.
+fn known(kind: Kind, name: Str) -> Module {
+  Result.unwrapOrElse(create(kind, name), |_problem: KitError| Modules.empty(name))
+}
+
+/// Passes the call through untouched.
+fn identityStep(call: Call) -> Result[(Pass, Var), KitError] { Ok((call.pass, call.input)) }
+
+/// Applies the recorded rectifier.
+fn reluStep(call: Call) -> Result[(Pass, Var), KitError] {
+  let (tape, output) = Arith.relu(&call.pass.tape, &call.input)?
+  let pass = call.pass
+
+  Ok((Pass{..pass, tape: tape}, output))
+}
+
+/// Applies the recorded logistic sigmoid.
+fn sigmoidStep(call: Call) -> Result[(Pass, Var), KitError] {
+  let (tape, output) = Arith.sigmoid(&call.pass.tape, &call.input)?
+  let pass = call.pass
+
+  Ok((Pass{..pass, tape: tape}, output))
+}
+
+/// Applies the recorded hyperbolic tangent.
+fn tanhStep(call: Call) -> Result[(Pass, Var), KitError] {
+  let (tape, output) = Arith.tanh(&call.pass.tape, &call.input)?
+  let pass = call.pass
+
+  Ok((Pass{..pass, tape: tape}, output))
+}
+
+/// Applies the recorded sigmoid-weighted linear unit.
+fn siluStep(call: Call) -> Result[(Pass, Var), KitError] {
+  let (tape, output) = Functions.silu(&call.pass.tape, &call.input)?
+  let pass = call.pass
+
+  Ok((Pass{..pass, tape: tape}, output))
+}
+
+/// Applies the recorded tanh-approximation gaussian error linear unit.
+fn geluStep(call: Call) -> Result[(Pass, Var), KitError] {
+  let (tape, output) = Functions.gelu(&call.pass.tape, &call.input)?
+  let pass = call.pass
+
+  Ok((Pass{..pass, tape: tape}, output))
+}

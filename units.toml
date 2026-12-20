@@ -75,7 +75,7 @@ name = "Entry"
 
 [[unit]]
 name = "core"
-module = "Ai.Core"
+module = "Kit.Core"
 layer = 0
 status = "active"
 summary = "Shared function types, errors, dtypes, shapes, devices, precision, versions, and validation rules"
@@ -85,7 +85,7 @@ tiers = ["Functions", "Constants", "Errors", "Validation", "Types", "Platform", 
 
 [[unit]]
 name = "random"
-module = "Ai.Random"
+module = "Kit.Random"
 layer = 0
 status = "active"
 summary = "Seeded, reproducible random streams"
@@ -94,7 +94,7 @@ tiers = ["Sources"]
 
 [[unit]]
 name = "metrics"
-module = "Ai.Metrics"
+module = "Kit.Metrics"
 layer = 0
 status = "active"
 summary = "Counters, memory accounting by category, and trace events"
@@ -103,7 +103,7 @@ tiers = ["Accounting"]
 
 [[unit]]
 name = "tensor"
-module = "Ai.Tensor"
+module = "Kit.Tensor"
 layer = 1
 status = "active"
 summary = "Strided tensors, views, broadcasting, and the reference kernels"
@@ -112,7 +112,7 @@ tiers = ["Storage", "Layout", "Construct", "Ops", "Compose"]
 
 [[unit]]
 name = "compute"
-module = "Ai.Compute"
+module = "Kit.Compute"
 layer = 2
 status = "active"
 summary = "Backend contract, capability negotiation, and the backend registry"
@@ -121,7 +121,7 @@ tiers = ["Contracts", "Dispatch"]
 
 [[unit]]
 name = "compute-cpu"
-module = "Ai.Cpu"
+module = "Kit.Cpu"
 layer = 3
 status = "active"
 summary = "Native CPU backend over packed binary64 lanes"
@@ -131,7 +131,7 @@ tiers = ["Constants", "Config", "Backend"]
 
 [[unit]]
 name = "compute-metal"
-module = "Ai.Metal"
+module = "Kit.Metal"
 layer = 3
 status = "planned"
 summary = "Apple GPU backend"
@@ -140,31 +140,35 @@ platform = ["macos"]
 
 [[unit]]
 name = "autograd"
-module = "Ai.Autograd"
+module = "Kit.Autograd"
 layer = 4
-status = "planned"
-summary = "Reverse- and forward-mode differentiation over tensor operations"
+status = "active"
+summary = "Tape-recorded reverse-mode differentiation, differentiable to any order, with gradient checking"
 requires = ["core", "tensor"]
+tiers = ["Graph", "Ops", "Rules", "Engine", "Composite", "Check"]
 
 [[unit]]
 name = "nn"
-module = "Ai.Nn"
+module = "Kit.Nn"
 layer = 5
-status = "planned"
+status = "active"
 summary = "Modules, layers, parameters, and state dictionaries"
 requires = ["core", "tensor", "autograd", "random"]
+tiers = ["Init", "State", "Losses", "Modules", "Layers", "Attention", "Recurrent"]
 
 [[unit]]
 name = "optim"
-module = "Ai.Optim"
+module = "Kit.Optim"
 layer = 5
-status = "planned"
+status = "active"
 summary = "Optimizers, parameter groups, schedulers, and gradient clipping"
-requires = ["core", "tensor", "autograd"]
+requires = ["core", "tensor", "nn"]
+external = ["PuduLangValidator"]
+tiers = ["Schedule", "Clipping", "Groups", "Engine"]
 
 [[unit]]
 name = "tokenizers"
-module = "Ai.Tokenizers"
+module = "Kit.Tokenizers"
 layer = 6
 status = "planned"
 summary = "Byte-level BPE, WordPiece, and Unigram tokenizers"
@@ -172,7 +176,7 @@ requires = ["core"]
 
 [[unit]]
 name = "safetensors"
-module = "Ai.Safetensors"
+module = "Kit.Safetensors"
 layer = 7
 status = "planned"
 summary = "Safetensors reading and writing with bounded, validated headers"
@@ -180,7 +184,7 @@ requires = ["core", "tensor"]
 
 [[unit]]
 name = "entry"
-module = "Ai"
+module = "Kit"
 layer = 15
 status = "active"
 summary = "The package entry: version, the default runtime, and capability reports"

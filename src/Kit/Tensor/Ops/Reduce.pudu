@@ -1,0 +1,248 @@
+/** @Kit.Tensor.Ops.Reduce — reductions along one axis or over every element
+ *
+ * The reduced axis is moved last and the view made contiguous, so every row is one native
+ * lane run reduced in a single pass. Accumulation is binary64 whatever the dtype.
+ */
+
+@since("0.1.0")
+module Kit.Tensor.Ops.Reduce
+
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Projection}
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.Reduce.Reduction — the closed set of reductions */
+@since("0.1.0")
+export type Reduction =
+  | Sum
+  | Mean
+  | Max
+  | Min
+  | Product
+
+/** @Kit.Tensor.Ops.Reduce.RowReducer — reduces one contiguous run to one value */
+@since("0.1.0")
+export type RowReducer = Projection[Lanes.Lanes, Float64]
+
+/// The row kernel of every reduction.
+const REDUCERS: Map[Reduction, RowReducer] = mapOf([
+    (Sum, Lanes.sum),
+    (Mean, meanRow),
+    (Max, maxRow),
+    (Min, minRow),
+    (Product, productRow)
+  ])
+
+/// `op` along `axis`; the axis is kept with extent one when `keep` is set.
+@since("0.1.0")
+export fn along(op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] {
+  let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor))?
+  let reducer = reducerOf(op)?
+  let rows = rowsAlong(tensor, resolved)?
+  let length = tensor.shape[resolved]
+  var out: Array[Float64] = []
+
+  if length == 0 && (op == Max || op == Min) {
+    return Error.fail(Error.InvalidArgument, "cannot take the extreme of an empty axis")
+  }
+
+  for row in 0..outerCount(tensor, resolved) {
+    let run = rowAt(&rows, row, length)
+
+    out = out.push(reducer(&run))
+  }
+
+  let shape = reducedShape(&tensor.shape, resolved, keep)
+
+  Ok(Tensors.wrapRounded(Lanes.fromArray(&out), shape, tensor.dtype))
+}
+
+/// `op` over every element, answering a rank-zero tensor.
+@since("0.1.0")
+export fn all(op: Reduction, tensor: &Tensor) -> Result[Tensor, KitError] {
+  let reducer = reducerOf(op)?
+
+  if Tensors.count(tensor) == 0 && (op == Max || op == Min) {
+    return Error.fail(Error.InvalidArgument, "cannot take the extreme of an empty tensor")
+  }
+
+  let value = reducer(&Tensors.lanes(tensor))
+
+  Ok(Tensors.wrap(Lanes.fromArray(&[Precision.round(tensor.dtype, value)]), [], tensor.dtype))
+}
+
+/// The position of the largest element along `axis`, first on ties, as an int64 tensor.
+@since("0.1.0")
+export fn argmax(tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] { argExtreme(tensor, axis, keep, true) }
+
+/// The position of the smallest element along `axis`, first on ties, as an int64 tensor.
+@since("0.1.0")
+export fn argmin(tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] { argExtreme(tensor, axis, keep, false) }
+
+/// Shared walk of `argmax` and `argmin`.
+fn argExtreme(tensor: &Tensor, axis: Int, keep: Bool, largest: Bool) -> Result[Tensor, KitError] {
+  let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor))?
+  let length = tensor.shape[resolved]
+
+  if length == 0 { return Error.fail(Error.InvalidArgument, "cannot locate the extreme of an empty axis") }
+
+  let rows = Lanes.toArray(&rowsAlong(tensor, resolved)?)
+  var out: Array[Float64] = []
+
+  for row in 0..outerCount(tensor, resolved) {
+    let base = row * length
+    var best = 0
+    var bestValue = rows[base]
+
+    for column in 1..length {
+      let candidate = rows[base + column]
+      let better = if largest { candidate > bestValue } else { candidate < bestValue }
+
+      if better || (F.isNan(candidate) && !F.isNan(bestValue)) {
+        best = column
+        bestValue = candidate
+      }
+    }
+
+    out = out.push(F.fromInt(best))
+  }
+
+  Ok(Tensors.wrap(Lanes.fromArray(&out), reducedShape(&tensor.shape, resolved, keep), Dtypes.Int64))
+}
+
+/// The tensor's elements with `axis` moved last, row-major.
+@since("0.1.0")
+export fn rowsAlong(tensor: &Tensor, axis: Int) -> Result[Lanes.Lanes, KitError] {
+  let last = Tensors.rank(tensor) - 1
+
+  if axis == last { return Ok(Tensors.lanes(tensor)) }
+
+  let moved = View.permute(tensor, &moveLast(Tensors.rank(tensor), axis))?
+
+  Ok(Tensors.lanes(&moved))
+}
+
+/// The permutation that moves `axis` to the end and keeps the others in order.
+@since("0.1.0")
+export fn moveLast(axes: Int, axis: Int) -> Array[Int] {
+  var order: Array[Int] = []
+
+  for index in 0..axes {
+    if index != axis { order = order.push(index) }
+  }
+
+  order.push(axis)
+}
+
+/// Number of rows when `axis` is reduced.
+fn outerCount(tensor: &Tensor, axis: Int) -> Int {
+  let length = tensor.shape[axis]
+
+  if length == 0 { Shape.count(&tensor.shape.remove(axis)) } else { Tensors.count(tensor) / length }
+}
+
+/// Row `row` of length `length` from row-major `rows`.
+fn rowAt(rows: &Lanes.Lanes, row: Int, length: Int) -> Lanes.Lanes {
+  match Lanes.slice(rows, row * length, length) {
+    case Some(run) => run
+    case None => Lanes.fromArray(&[])
+  }
+}
+
+/// The sum of `tensor` down to `target`, the shape it was broadcast from: leading axes and stretched axes are summed away.
+@since("0.1.0")
+export fn sumTo(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError] {
+  let axes = Tensors.rank(tensor)
+  let lead = axes - target.length()
+
+  if lead < 0 {
+    return Error.fail(Error.ShapeMismatch, "cannot sum " + Shape.render(&tensor.shape) + " down to " + Shape.render(target))
+  }
+
+  var current = *tensor
+
+  for axis in 0..axes {
+    let wanted = if axis < lead { 1 } else { target[axis - lead] }
+    let have = tensor.shape[axis]
+
+    if wanted != have {
+      if wanted != 1 {
+        return Error.fail(Error.ShapeMismatch, "cannot sum " + Shape.render(&tensor.shape) + " down to " + Shape.render(target))
+      }
+
+      current = along(Sum, &current, axis, true)?
+    }
+  }
+
+  View.reshape(&current, target)
+}
+
+/// `shape` with `axis` removed, or set to one when kept.
+@since("0.1.0")
+export fn reducedShape(shape: &Array[Int], axis: Int, keep: Bool) -> Array[Int] {
+  if keep {
+    var kept = *shape
+
+    kept[axis] = 1
+
+    kept
+  } else {
+    shape.remove(axis)
+  }
+}
+
+/// The row kernel of `op`.
+fn reducerOf(op: Reduction) -> Result[RowReducer, KitError] {
+  match REDUCERS.get(op) {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.UnsupportedOperation, "reduction has no definition")
+  }
+}
+
+/// Arithmetic mean of a run; NaN for an empty run.
+fn meanRow(run: &Lanes.Lanes) -> Float64 { Lanes.sum(run) / F.fromInt(Lanes.count(run)) }
+
+/// Largest element of a run, NaN propagating.
+fn maxRow(run: &Lanes.Lanes) -> Float64 {
+  match Lanes.largest(run) {
+    case Some(found) => if hasNan(run) { 0.0 / 0.0 } else { found }
+    case None => -Precision.infinity()
+  }
+}
+
+/// Smallest element of a run, NaN propagating.
+fn minRow(run: &Lanes.Lanes) -> Float64 {
+  match Lanes.smallest(run) {
+    case Some(found) => if hasNan(run) { 0.0 / 0.0 } else { found }
+    case None => Precision.infinity()
+  }
+}
+
+/// Whether any element of a run is NaN; a NaN sum is the one-pass witness.
+fn hasNan(run: &Lanes.Lanes) -> Bool { F.isNan(Lanes.sum(run)) && containsNan(run) }
+
+/// Element-by-element NaN search, reached only when the sum already turned NaN.
+fn containsNan(run: &Lanes.Lanes) -> Bool {
+  for value in Lanes.toArray(run) {
+    if F.isNan(value) { return true }
+  }
+
+  false
+}
+
+/// Product of a run, one for an empty run.
+fn productRow(run: &Lanes.Lanes) -> Float64 {
+  var product = 1.0
+
+  for value in Lanes.toArray(run) { product = product * value }
+
+  product
+}

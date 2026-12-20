@@ -1,0 +1,208 @@
+/** @Kit.Nn.State.Store — named parameter tensors: the state dictionary a model trains, saves, and loads
+ *
+ * Parameters live outside any tape. A training step binds the store onto a fresh tape as
+ * tracked leaves, runs the forward pass against the bound variables, and reads the gradients
+ * back by name into a store of the same shape, which the optimizer consumes. Frozen names are
+ * buffers and excluded parameters: optimizers filter them out through `trainable`, and load
+ * and replace preserve their flags.
+ */
+
+@since("0.1.0")
+module Kit.Nn.State.Store
+
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Engine.Backward {Gradients}
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Nn.State.Store.Store — parameter tensors by name, in insertion order, with a frozen-name set */
+@since("0.1.0")
+export type Store = { order: Array[Str], tensors: Map[Str, Tensor], frozen: Set[Str] }
+
+/** @Kit.Nn.State.Store.Bound — a store's parameters as tracked variables on one tape */
+@since("0.1.0")
+export type Bound = { vars: Map[Str, Var] }
+
+/// A store with no parameters.
+@since("0.1.0")
+export fn empty() -> Store { Store{order: [], tensors: mapOf([]), frozen: #{}} }
+
+/// `store` with `tensor` added under `name`; a name may be used once.
+@since("0.1.0")
+export fn insert(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitError] {
+  if store.tensors.containsKey(name) { return Error.fail(Error.InvalidArgument, "parameter `" + name + "` already exists") }
+
+  Ok(Store{order: store.order.push(name), tensors: store.tensors.insert(name, tensor), frozen: store.frozen})
+}
+
+/// `store` with `name` set to `tensor`: replaces an existing entry of equal shape or appends a new unfrozen name.
+@since("0.1.0")
+export fn upsert(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitError] {
+  if has(store, name) { return replace(store, name, tensor) }
+
+  insert(store, name, tensor)
+}
+
+/// `store` with the parameter `name` replaced by `tensor` of the same shape.
+@since("0.1.0")
+export fn replace(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitError] {
+  let current = get(store, name)?
+
+  if current.shape != tensor.shape {
+    return Error.fail(Error.ShapeMismatch, "parameter `" + name + "` is " + Shape.render(&current.shape) + ", not " + Shape.render(&tensor.shape))
+  }
+
+  Ok(Store{..*store, tensors: store.tensors.insert(name, tensor)})
+}
+
+/// The parameter `name`.
+@since("0.1.0")
+export fn get(store: &Store, name: Str) -> Result[Tensor, KitError] {
+  match store.tensors.get(name) {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.InvalidArgument, "no parameter `" + name + "`")
+  }
+}
+
+/// Whether the store holds `name`.
+@since("0.1.0")
+export fn has(store: &Store, name: Str) -> Bool { store.tensors.containsKey(name) }
+
+/// Every parameter name, in insertion order.
+@since("0.1.0")
+export fn names(store: &Store) -> Array[Str] { store.order }
+
+/// How many scalar parameters the store holds.
+@since("0.1.0")
+export fn count(store: &Store) -> Int {
+  var total = 0
+
+  for name in store.order {
+    if let Some(tensor) = store.tensors.get(name) { total = total + Tensors.count(&tensor) }
+  }
+
+  total
+}
+
+/// `store` with `name` frozen; the name must exist.
+@since("0.1.0")
+export fn freeze(store: &Store, name: Str) -> Result[Store, KitError] {
+  let _ = get(store, name)?
+
+  Ok(Store{..*store, frozen: store.frozen.insert(name)})
+}
+
+/// `store` with `name` made trainable again; the name must exist.
+@since("0.1.0")
+export fn unfreeze(store: &Store, name: Str) -> Result[Store, KitError] {
+  let _ = get(store, name)?
+
+  Ok(Store{..*store, frozen: store.frozen.remove(name)})
+}
+
+/// Whether `name` is frozen; unknown names read as not frozen.
+@since("0.1.0")
+export fn isFrozen(store: &Store, name: Str) -> Bool { store.frozen.contains(name) }
+
+/// `store` keeping only its unfrozen entries, in order.
+@since("0.1.0")
+export fn trainable(store: &Store) -> Store {
+  var kept = empty()
+
+  for name in store.order {
+    if !isFrozen(store, name) {
+      if let Some(tensor) = store.tensors.get(name) {
+        match insert(&kept, name, tensor) {
+          case Ok(next) => { kept = next }
+          case Err(_) => {}
+        }
+      }
+    }
+  }
+
+  kept
+}
+
+/// `store` with every entry of `incoming` loaded; each incoming name must exist with the same shape.
+@since("0.1.0")
+export fn load(store: &Store, incoming: &Store) -> Result[Store, KitError] {
+  var current = *store
+
+  for name in incoming.order {
+    let tensor = get(incoming, name)?
+
+    current = replace(&current, name, tensor)?
+  }
+
+  Ok(current)
+}
+
+/// `store` with every entry and frozen flag of `other` added; colliding names fail.
+@since("0.1.0")
+export fn merge(store: &Store, other: &Store) -> Result[Store, KitError] {
+  for name in other.order {
+    if has(store, name) { return Error.fail(Error.InvalidArgument, "parameter `" + name + "` already exists") }
+  }
+
+  var current = *store
+
+  for name in other.order {
+    let tensor = get(other, name)?
+
+    current = insert(&current, name, tensor)?
+    if isFrozen(other, name) { current = freeze(&current, name)? }
+  }
+
+  Ok(current)
+}
+
+/// Every parameter of `store` placed on `tape` as a tracked leaf.
+@since("0.1.0")
+export fn bind(tape: &Tape, store: &Store) -> (Tape, Bound) {
+  var current = *tape
+  var vars: Map[Str, Var] = mapOf([])
+
+  for name in store.order {
+    if let Some(tensor) = store.tensors.get(name) {
+      let (next, made) = Tapes.leaf(&current, tensor)
+
+      current = next
+      vars = vars.insert(name, made)
+    }
+  }
+
+  (current, Bound{vars: vars})
+}
+
+/// The bound variable of parameter `name`.
+@since("0.1.0")
+export fn varOf(bound: &Bound, name: Str) -> Result[Var, KitError] {
+  match bound.vars.get(name) {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.InvalidArgument, "parameter `" + name + "` is not bound")
+  }
+}
+
+/// The gradient of every parameter of `store`, by name; zero for a parameter the output did not reach.
+@since("0.1.0")
+export fn gradientsOf(grads: &Gradients, bound: &Bound, store: &Store) -> Result[Store, KitError] {
+  var found = empty()
+
+  for name in store.order {
+    let variable = varOf(bound, name)?
+    let gradient = match Engine.gradOf(grads, &variable) {
+      case Some(reached) => reached.value
+      case None => Create.fullLike(&variable.value, 0.0)?
+    }
+
+    found = insert(&found, name, gradient)?
+  }
+
+  Ok(found)
+}

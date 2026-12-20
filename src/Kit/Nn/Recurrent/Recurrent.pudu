@@ -1,0 +1,243 @@
+/** @Kit.Nn.Recurrent.Recurrent — single-layer LSTM and GRU sequence modules over recorded timestep operations
+ *
+ * Each gate owns separate input weights, hidden weights, and a bias. Time-major inputs
+ * are gathered per timestep, hidden and cell states stay as variables on the tape, and
+ * each timestep output is scattered into a sequence slot and summed with recorded adds.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Recurrent.Recurrent
+
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Construct.Create as Create
+
+/// A single-layer LSTM over `[batch, time, inputSize]` sequences.
+@since("0.1.0")
+export fn lstm(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Stream, Module), KitError] {
+  validateSizes(inputSize, hidden, dtype)?
+
+  let gates = ["input", "forget", "output", "cell"]
+  var current = *stream
+  var params = Stores.empty()
+
+  for gate in gates {
+    let (advanced, next) = addGate(&current, &params, gate, inputSize, hidden, dtype)?
+
+    current = advanced
+    params = next
+  }
+
+  let step = |call: Call| lstmForward(&call.pass, &call.input, inputSize, hidden, dtype)
+
+  Ok((current, Modules.build(name, params, step)))
+}
+
+/// A single-layer GRU over `[batch, time, inputSize]` sequences.
+@since("0.1.0")
+export fn gru(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Stream, Module), KitError] {
+  validateSizes(inputSize, hidden, dtype)?
+
+  let gates = ["reset", "update", "candidate"]
+  var current = *stream
+  var params = Stores.empty()
+
+  for gate in gates {
+    let (advanced, next) = addGate(&current, &params, gate, inputSize, hidden, dtype)?
+
+    current = advanced
+    params = next
+  }
+
+  let step = |call: Call| gruForward(&call.pass, &call.input, inputSize, hidden, dtype)
+
+  Ok((current, Modules.build(name, params, step)))
+}
+
+/// Draws one gate's input weights, hidden weights, and zero bias into `params`.
+fn addGate(stream: &Stream, params: &Store, gate: Str, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Stream, Store), KitError] {
+  let inputShape = [inputSize, hidden]
+  let inputRequest = Schemes.Draw{stream: *stream, shape: inputShape, fanIn: inputSize, fanOut: hidden, dtype: dtype}
+  let (afterInput, inputWeight) = Schemes.draw(Schemes.FanInUniform, inputRequest)?
+  let hiddenShape = [hidden, hidden]
+  let hiddenRequest = Schemes.Draw{stream: afterInput, shape: hiddenShape, fanIn: hidden, fanOut: hidden, dtype: dtype}
+  let (afterHidden, hiddenWeight) = Schemes.draw(Schemes.FanInUniform, hiddenRequest)?
+  var next = Stores.insert(params, "input_" + gate, inputWeight)?
+
+  next = Stores.insert(&next, "hidden_" + gate, hiddenWeight)?
+  next = Stores.insert(&next, "bias_" + gate, Create.zeros(&[hidden], dtype)?)?
+
+  Ok((afterHidden, next))
+}
+
+/// LSTM recurrence over gathered timestep inputs.
+fn lstmForward(pass: &Pass, input: &Var, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Pass, Var), KitError] {
+  let shape = input.value.shape
+
+  if shape.length() != 3 || shape[2] != inputSize {
+    return Error.fail(Error.ShapeMismatch, "lstm expects [batch, time, " + inputSize.toText() + "], got " + Shape.render(&shape))
+  }
+
+  let batch = shape[0]
+  let time = shape[1]
+
+  if time < 1 { return Error.fail(Error.InvalidArgument, "lstm requires a non-empty sequence") }
+
+  let stateShape = [batch, hidden]
+  let (tape1, initialHidden) = Tapes.constant(&pass.tape, Create.zeros(&stateShape, dtype)?)
+  let (tape2, initialCell) = Tapes.constant(&tape1, Create.zeros(&stateShape, dtype)?)
+  let (tape3, timeFirst) = Structure.permute(&tape2, input, &[1, 0, 2])?
+  var tape = tape3
+  var hiddenState = initialHidden
+  var cellState = initialCell
+  var rows: Array[Var] = []
+
+  for index in 0..time {
+    let (tapeGather, slot) = Structure.gather(&tape, &timeFirst, &[index])?
+    let (tapeX, current) = Structure.reshape(&tapeGather, &slot, &[batch, inputSize])?
+    let (tapeA, inputPre) = combinedGate(&tapeX, pass, "input", &current, &hiddenState)?
+    let (tapeB, inputGate) = Arith.sigmoid(&tapeA, &inputPre)?
+    let (tapeC, forgetPre) = combinedGate(&tapeB, pass, "forget", &current, &hiddenState)?
+    let (tapeD, forgetGate) = Arith.sigmoid(&tapeC, &forgetPre)?
+    let (tapeE, outputPre) = combinedGate(&tapeD, pass, "output", &current, &hiddenState)?
+    let (tapeF, outputGate) = Arith.sigmoid(&tapeE, &outputPre)?
+    let (tapeG, cellPre) = combinedGate(&tapeF, pass, "cell", &current, &hiddenState)?
+    let (tapeH, cellGate) = Arith.tanh(&tapeG, &cellPre)?
+    let (tapeI, kept) = Arith.multiply(&tapeH, &forgetGate, &cellState)?
+    let (tapeJ, written) = Arith.multiply(&tapeI, &inputGate, &cellGate)?
+    let (tapeK, nextCell) = Arith.add(&tapeJ, &kept, &written)?
+    let (tapeL, bentCell) = Arith.tanh(&tapeK, &nextCell)?
+    let (tapeM, nextHidden) = Arith.multiply(&tapeL, &outputGate, &bentCell)?
+    let (tapeR, row) = Structure.reshape(&tapeM, &nextHidden, &[1, batch * hidden])?
+    let (tapeS, scattered) = Structure.scatterAdd(&tapeR, &row, &[index], time)?
+
+    tape = tapeS
+    hiddenState = nextHidden
+    cellState = nextCell
+    rows = rows.push(scattered)
+  }
+
+  let (finalTape, output) = finishSequence(&tape, &rows, time, batch, hidden)?
+
+  Ok((Pass{..*pass, tape: finalTape}, output))
+}
+
+/// GRU recurrence over gathered timestep inputs.
+fn gruForward(pass: &Pass, input: &Var, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Pass, Var), KitError] {
+  let shape = input.value.shape
+
+  if shape.length() != 3 || shape[2] != inputSize {
+    return Error.fail(Error.ShapeMismatch, "gru expects [batch, time, " + inputSize.toText() + "], got " + Shape.render(&shape))
+  }
+
+  let batch = shape[0]
+  let time = shape[1]
+
+  if time < 1 { return Error.fail(Error.InvalidArgument, "gru requires a non-empty sequence") }
+
+  let stateShape = [batch, hidden]
+  let (tape1, initialHidden) = Tapes.constant(&pass.tape, Create.zeros(&stateShape, dtype)?)
+  let (tape2, timeFirst) = Structure.permute(&tape1, input, &[1, 0, 2])?
+  var tape = tape2
+  var hiddenState = initialHidden
+  var rows: Array[Var] = []
+
+  for index in 0..time {
+    let (tapeGather, slot) = Structure.gather(&tape, &timeFirst, &[index])?
+    let (tapeX, current) = Structure.reshape(&tapeGather, &slot, &[batch, inputSize])?
+    let (tapeA, resetPre) = combinedGate(&tapeX, pass, "reset", &current, &hiddenState)?
+    let (tapeB, resetGate) = Arith.sigmoid(&tapeA, &resetPre)?
+    let (tapeC, updatePre) = combinedGate(&tapeB, pass, "update", &current, &hiddenState)?
+    let (tapeD, updateGate) = Arith.sigmoid(&tapeC, &updatePre)?
+    let (tapeE, candidateInput) = candidateInputProjection(&tapeD, pass, &current)?
+    let (tapeF, candidateHidden) = candidateHiddenProjection(&tapeE, pass, &hiddenState)?
+    let (tapeG, gatedHidden) = Arith.multiply(&tapeF, &resetGate, &candidateHidden)?
+    let (tapeH, candidatePre) = Arith.add(&tapeG, &candidateInput, &gatedHidden)?
+    let (tapeI, candidateValue) = Arith.tanh(&tapeH, &candidatePre)?
+    let (tapeJ, negativeUpdate) = Arith.scale(&tapeI, &updateGate, -1.0)?
+    let (tapeK, oneMinusUpdate) = Arith.shift(&tapeJ, &negativeUpdate, 1.0)?
+    let (tapeL, candidatePart) = Arith.multiply(&tapeK, &oneMinusUpdate, &candidateValue)?
+    let (tapeM, hiddenPart) = Arith.multiply(&tapeL, &updateGate, &hiddenState)?
+    let (tapeN, nextHidden) = Arith.add(&tapeM, &candidatePart, &hiddenPart)?
+    let (tapeR, row) = Structure.reshape(&tapeN, &nextHidden, &[1, batch * hidden])?
+    let (tapeS, scattered) = Structure.scatterAdd(&tapeR, &row, &[index], time)?
+
+    tape = tapeS
+    hiddenState = nextHidden
+    rows = rows.push(scattered)
+  }
+
+  let (finalTape, output) = finishSequence(&tape, &rows, time, batch, hidden)?
+
+  Ok((Pass{..*pass, tape: finalTape}, output))
+}
+
+/// `input @ inputWeight + hidden @ hiddenWeight + bias`.
+fn combinedGate(tape: &Tape, pass: &Pass, gate: Str, input: &Var, hidden: &Var) -> Result[(Tape, Var), KitError] {
+  let inputWeight = Stores.varOf(&pass.bound, pass.prefix + "input_" + gate)?
+  let hiddenWeight = Stores.varOf(&pass.bound, pass.prefix + "hidden_" + gate)?
+  let bias = Stores.varOf(&pass.bound, pass.prefix + "bias_" + gate)?
+  let (tape1, inputPart) = Structure.matmul(tape, input, &inputWeight)?
+  let (tape2, hiddenPart) = Structure.matmul(&tape1, hidden, &hiddenWeight)?
+  let (tape3, combined) = Arith.add(&tape2, &inputPart, &hiddenPart)?
+
+  Arith.add(&tape3, &combined, &bias)
+}
+
+/// The biased input projection of the GRU candidate gate.
+fn candidateInputProjection(tape: &Tape, pass: &Pass, input: &Var) -> Result[(Tape, Var), KitError] {
+  let weight = Stores.varOf(&pass.bound, pass.prefix + "input_candidate")?
+  let bias = Stores.varOf(&pass.bound, pass.prefix + "bias_candidate")?
+  let (tape1, projected) = Structure.matmul(tape, input, &weight)?
+
+  Arith.add(&tape1, &projected, &bias)
+}
+
+/// The hidden projection of the GRU candidate gate, scaled later by the reset gate.
+fn candidateHiddenProjection(tape: &Tape, pass: &Pass, hidden: &Var) -> Result[(Tape, Var), KitError] {
+  let weight = Stores.varOf(&pass.bound, pass.prefix + "hidden_candidate")?
+
+  Structure.matmul(tape, hidden, &weight)
+}
+
+/// Sums per-timestep scattered rows into `[T, B, H]` and returns `[B, T, H]`.
+fn finishSequence(tape: &Tape, rows: &Array[Var], time: Int, batch: Int, hidden: Int) -> Result[(Tape, Var), KitError] {
+  var currentTape = *tape
+  var total = rows[0]
+
+  for index in 1..rows.length() {
+    let (nextTape, summed) = Arith.add(&currentTape, &total, &rows[index])?
+
+    currentTape = nextTape
+    total = summed
+  }
+
+  let (tape1, sequence) = Structure.reshape(&currentTape, &total, &[time, batch, hidden])?
+
+  Structure.permute(&tape1, &sequence, &[1, 0, 2])
+}
+
+/// Refuses non-positive sizes and non-floating dtypes.
+fn validateSizes(inputSize: Int, hidden: Int, dtype: DType) -> Result[(), KitError] {
+  if inputSize < 1 || hidden < 1 {
+    return Error.fail(Error.InvalidArgument, "recurrent input and hidden sizes must be positive, got " + inputSize.toText() + " and " + hidden.toText())
+  }
+  if !Dtypes.isFloating(dtype) {
+    return Error.fail(Error.InvalidArgument, "recurrent parameters must have a floating dtype, got " + Dtypes.name(dtype))
+  }
+
+  Ok(())
+}

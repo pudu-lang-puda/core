@@ -1,0 +1,66 @@
+/** @Kit.Nn.Layers.Dropout — inverted dropout with stream-threaded masks
+ *
+ * During training each kept element is scaled by `1 / (1 - rate)`, so evaluation is the
+ * identity. Masks come from the pass's seeded stream and the advanced stream is returned on
+ * the pass.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Dropout
+
+import Std.Math.Float as F
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Graph.Tape {Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// A parameter-free dropout module with drop probability `rate`.
+@since("0.1.0")
+export fn create(name: Str, rate: Float64) -> Result[Module, KitError] {
+  let _ = checkedRate(rate)?
+  let step = |call: Call| apply(&call.pass, &call.input, rate)
+
+  Ok(Modules.build(name, Stores.empty(), step))
+}
+
+/// Inverted dropout of `input` under `pass`; evaluation and zero rate pass through unchanged.
+@since("0.1.0")
+export fn apply(pass: &Pass, input: &Var, rate: Float64) -> Result[(Pass, Var), KitError] {
+  let _ = checkedRate(rate)?
+
+  if !pass.settings.training || rate == 0.0 { return Ok((*pass, *input)) }
+
+  let keep = 1.0 - rate
+  let scale = 1.0 / keep
+  let total = Tensors.count(&input.value)
+  var stream = pass.stream
+  var values: Array[Float64] = []
+
+  for _index in 0..total {
+    let (advanced, draw) = Streams.uniform(&stream)
+
+    stream = advanced
+    values = values.push(if draw < keep { scale } else { 0.0 })
+  }
+
+  let maskTensor = Tensors.fromValues(&values, &input.value.shape, input.value.dtype)?
+  let (recorded, mask) = Tapes.constant(&pass.tape, maskTensor)
+  let (tape, output) = Arith.multiply(&recorded, input, &mask)?
+
+  Ok((Pass{..*pass, tape: tape, stream: stream}, output))
+}
+
+/// `rate` when finite and in `[0, 1)`, else an invalid-argument error.
+fn checkedRate(rate: Float64) -> Result[Float64, KitError] {
+  if F.isNan(rate) || F.isInfinite(rate) || rate < 0.0 || rate >= 1.0 {
+    return Error.fail(Error.InvalidArgument, "dropout rate must lie in [0, 1), got " + rate.toText())
+  }
+
+  Ok(rate)
+}

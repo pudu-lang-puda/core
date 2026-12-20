@@ -36,7 +36,7 @@ fn main() -> Int
 
 ### Linkage
 
-- **Requires:** `Std.Io`, `Std.Test` (standard library); `Ai.Core.Validation.Rules` (`@root/src/Ai/Core/Validation/Rules.pudu`) for the assertion schemas; [[tools/Dag/Checks/Analysis]] (`@root/wiki/tools/Dag/Checks/Analysis.md`), [[tools/Dag/Domain/Model]] (`@root/wiki/tools/Dag/Domain/Model.md`), [[tools/Dag/Graph/Algorithms]] (`@root/wiki/tools/Dag/Graph/Algorithms.md`), [[tools/Dag/Input/Manifest]] (`@root/wiki/tools/Dag/Input/Manifest.md`); external `PuduLangValidator`.
+- **Requires:** `Std.Io`, `Std.Test` (standard library); `Kit.Core.Validation.Rules` (`@root/src/Kit/Core/Validation/Rules.pudu`) for the assertion schemas; [[tools/Dag/Checks/Analysis]] (`@root/wiki/tools/Dag/Checks/Analysis.md`), [[tools/Dag/Domain/Model]] (`@root/wiki/tools/Dag/Domain/Model.md`), [[tools/Dag/Graph/Algorithms]] (`@root/wiki/tools/Dag/Graph/Algorithms.md`), [[tools/Dag/Input/Manifest]] (`@root/wiki/tools/Dag/Input/Manifest.md`); external `PuduLangValidator`.
 - **Consumed by:** none. The suite is run as its own program.
 
 ## Algorithm

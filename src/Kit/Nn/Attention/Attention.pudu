@@ -1,0 +1,144 @@
+/** @Kit.Nn.Attention.Attention — multi-head self-attention and a pre-norm transformer block
+ *
+ * Attention projects its input to queries, keys, and values through child linear modules,
+ * reshapes them into heads, scales the dot-product scores, applies optional training
+ * dropout and stabilized softmax, and projects the merged context back to the model width.
+ * The block composes two pre-norm residual stages through `Compose` and `Activation`.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Attention.Attention
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Autograd.Composite.Functions as Functions
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Layers.Activation as Activation
+import Kit.Nn.Layers.Dropout as Dropout
+import Kit.Nn.Layers.Linear as Linear
+import Kit.Nn.Layers.Norm as Norm
+import Kit.Nn.Modules.Compose as Compose
+import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Stream}
+
+/// The epsilon inside block layer norms.
+const LAYER_NORM_EPSILON: Float64 = 1e-5
+
+/// Multi-head self-attention over `[batch, time, embed]` inputs.
+@since("0.1.0")
+export fn create(stream: &Stream, name: Str, embed: Int, heads: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+  validateHeads(embed, heads, dropout, dtype)?
+
+  let (afterQuery, query) = Linear.create(stream, "query", embed, embed, useBias, dtype)?
+  let (afterKey, key) = Linear.create(&afterQuery, "key", embed, embed, useBias, dtype)?
+  let (afterValue, value) = Linear.create(&afterKey, "value", embed, embed, useBias, dtype)?
+  let (advanced, output) = Linear.create(&afterValue, "output", embed, embed, useBias, dtype)?
+  var params = Stores.empty()
+  let queryParams = Compose.prefixed("query.", &query.params)?
+  let keyParams = Compose.prefixed("key.", &key.params)?
+  let valueParams = Compose.prefixed("value.", &value.params)?
+  let outputParams = Compose.prefixed("output.", &output.params)?
+
+  params = Stores.merge(&params, &queryParams)?
+  params = Stores.merge(&params, &keyParams)?
+  params = Stores.merge(&params, &valueParams)?
+  params = Stores.merge(&params, &outputParams)?
+
+  let step = |call: Call| forward(&call.pass, &call.input, &query, &key, &value, &output, embed, heads, dropout)
+
+  Ok((advanced, Modules.build(name, params, step)))
+}
+
+/// A pre-norm transformer block: attention residual followed by a feed-forward residual.
+@since("0.1.0")
+export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+  validateHeads(embed, heads, dropout, dtype)?
+
+  if hidden < 1 {
+    return Error.fail(Error.InvalidArgument, "feed-forward hidden size must be positive, got " + hidden.toText())
+  }
+
+  let norm1 = Norm.layerNorm("norm1", embed, LAYER_NORM_EPSILON, dtype)?
+  let norm2 = Norm.layerNorm("norm2", embed, LAYER_NORM_EPSILON, dtype)?
+  let (afterAttention, attention) = create(stream, "attention", embed, heads, dropout, useBias, dtype)?
+  let (afterExpand, expand) = Linear.create(&afterAttention, "expand", embed, hidden, useBias, dtype)?
+  let (advanced, project) = Linear.create(&afterExpand, "project", hidden, embed, useBias, dtype)?
+  let activation = Activation.gelu("activation")
+  let attentionPath = Compose.sequential("attention_path", &[norm1, attention])?
+  let attentionStage = Compose.residual("attention_stage", attentionPath)?
+  let feedForwardPath = Compose.sequential("feed_forward_path", &[norm2, expand, activation, project])?
+  let feedForwardStage = Compose.residual("feed_forward_stage", feedForwardPath)?
+  let stages = [attentionStage, feedForwardStage]
+  let composed = Compose.sequential(name, &stages)?
+
+  Ok((advanced, composed))
+}
+
+/// The attention forward pass over already scoped projections and head geometry.
+fn forward(pass: &Pass, input: &Var, query: &Module, key: &Module, value: &Module, output: &Module, embed: Int, heads: Int, dropout: Float64) -> Result[(Pass, Var), KitError] {
+  let shape = input.value.shape
+
+  if shape.length() != 3 || shape[2] != embed {
+    return Error.fail(Error.ShapeMismatch, "attention expects [batch, time, " + embed.toText() + "], got " + Shape.render(&shape))
+  }
+
+  let batch = shape[0]
+  let time = shape[1]
+  let dimension = embed / heads
+  let (passQ, queries) = Modules.run(query, pass, input)?
+  let (passK, keys) = Modules.run(key, &passQ, input)?
+  let (passV, values) = Modules.run(value, &passK, input)?
+  let (tape1, qHeads) = splitHeads(&passV.tape, &queries, batch, time, heads, dimension)?
+  let (tape2, kHeads) = splitHeads(&tape1, &keys, batch, time, heads, dimension)?
+  let (tape3, vHeads) = splitHeads(&tape2, &values, batch, time, heads, dimension)?
+  let (tape4, kTransposed) = Structure.transpose(&tape3, &kHeads)?
+  let (tape5, product) = Structure.matmul(&tape4, &qHeads, &kTransposed)?
+  let (tape6, scores) = Arith.scale(&tape5, &product, 1.0 / root(F.fromInt(dimension)))?
+  let scorePass = Pass{..passV, tape: tape6}
+  let (dropPass, dropped) = Dropout.apply(&scorePass, &scores, dropout)?
+  let (tape7, probabilities) = Functions.softmax(&dropPass.tape, &dropped, 3)?
+  let (tape8, context) = Structure.matmul(&tape7, &probabilities, &vHeads)?
+  let (tape9, merged) = Structure.permute(&tape8, &context, &[0, 2, 1, 3])?
+  let (tape10, flat) = Structure.reshape(&tape9, &merged, &[batch, time, embed])?
+  let projectionPass = Pass{..dropPass, tape: tape10}
+  let (finalPass, projected) = Modules.run(output, &projectionPass, &flat)?
+
+  Ok((finalPass, projected))
+}
+
+/// Reshapes `[B, T, H * D]` into `[B, H, T, D]`.
+fn splitHeads(tape: &Tape, input: &Var, batch: Int, time: Int, heads: Int, dimension: Int) -> Result[(Tape, Var), KitError] {
+  let (tape1, grouped) = Structure.reshape(tape, input, &[batch, time, heads, dimension])?
+
+  Structure.permute(&tape1, &grouped, &[0, 2, 1, 3])
+}
+
+/// Shared validation of head geometry, dropout rate, and dtype.
+fn validateHeads(embed: Int, heads: Int, dropout: Float64, dtype: DType) -> Result[(), KitError] {
+  if embed < 1 || heads < 1 {
+    return Error.fail(Error.InvalidArgument, "attention embed and head counts must be positive, got " + embed.toText() + " and " + heads.toText())
+  }
+  if embed % heads != 0 {
+    return Error.fail(Error.InvalidArgument, "embed " + embed.toText() + " is not divisible by heads " + heads.toText())
+  }
+  if F.isNan(dropout) || F.isInfinite(dropout) || dropout < 0.0 || dropout >= 1.0 {
+    return Error.fail(Error.InvalidArgument, "attention dropout must lie in [0, 1), got " + dropout.toText())
+  }
+  if !Dtypes.isFloating(dtype) {
+    return Error.fail(Error.InvalidArgument, "attention parameters must have a floating dtype, got " + Dtypes.name(dtype))
+  }
+
+  Ok(())
+}
+
+/// The square root of a positive value; head dimensions are positive.
+fn root(value: Float64) -> Float64 { Option.unwrapOr(F.sqrt(value), 1.0) }

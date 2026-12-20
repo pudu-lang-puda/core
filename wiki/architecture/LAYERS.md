@@ -14,14 +14,14 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 
 | Rank | Layer | Units | Status | Tiers |
 | --- | --- | --- | --- | --- |
-| 0 | Foundation | [[subsystems/Foundation|core]] (`Ai.Core`), random (`Ai.Random`), metrics (`Ai.Metrics`) | active | core: Functions, Constants, Errors, Validation, Types, Platform, Numeric. random: Sources. metrics: Accounting. |
-| 1 | Numerical primitives | tensor (`Ai.Tensor`) | active | Storage, Layout, Construct, Ops, Compose |
-| 2 | Execution abstractions | compute (`Ai.Compute`) | active | Contracts, Dispatch |
-| 3 | Hardware backends (isolated) | compute-cpu (`Ai.Cpu`), compute-metal (`Ai.Metal`) | cpu active, metal planned | cpu: Constants, Config, Backend. metal: none yet. |
-| 4 | Differentiation | autograd (`Ai.Autograd`) | planned | none yet |
-| 5 | Neural primitives | nn (`Ai.Nn`), optim (`Ai.Optim`) | planned | none yet |
-| 6 | Data | tokenizers (`Ai.Tokenizers`) | planned | none yet |
-| 7 | Model infrastructure | safetensors (`Ai.Safetensors`) | planned | none yet |
+| 0 | Foundation | [[subsystems/Foundation|core]] (`Kit.Core`), random (`Kit.Random`), metrics (`Kit.Metrics`) | active | core: Functions, Constants, Errors, Validation, Types, Platform, Numeric. random: Sources. metrics: Accounting. |
+| 1 | Numerical primitives | tensor (`Kit.Tensor`) | active | Storage, Layout, Construct, Ops, Compose |
+| 2 | Execution abstractions | compute (`Kit.Compute`) | active | Contracts, Dispatch |
+| 3 | Hardware backends (isolated) | compute-cpu (`Kit.Cpu`), compute-metal (`Kit.Metal`) | cpu active, metal planned | cpu: Constants, Config, Backend. metal: none yet. |
+| 4 | Differentiation | autograd (`Kit.Autograd`) | active | Graph, Ops, Rules, Engine, Composite, Check |
+| 5 | Neural primitives | nn (`Kit.Nn`), optim (`Kit.Optim`) | active | nn: Init, State, Losses, Modules, Layers, Attention, Recurrent. optim: Schedule, Clipping, Groups, Engine. |
+| 6 | Data | tokenizers (`Kit.Tokenizers`) | planned | none yet |
+| 7 | Model infrastructure | safetensors (`Kit.Safetensors`) | planned | none yet |
 | 8 | Training | none declared | not started | none |
 | 9 | Architectures | none declared | not started | none |
 | 10 | Inference | none declared | not started | none |
@@ -29,7 +29,7 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 | 12 | Distributed computing | none declared | not started | none |
 | 13 | Interoperability | none declared | not started | none |
 | 14 | Applications | none declared | not started | none |
-| 15 | Entry | entry (`Ai`) | active | facade only |
+| 15 | Entry | entry (`Kit`) | active | facade only |
 
 Layer names are the subsystem names in [[subsystems/_MOC]]. The "Foundation" subsystem is layer 0; "Numerical primitives" is layer 1; "Execution abstractions" is layer 2; "Hardware backends" is layer 3; "Entry" is layer 15.
 
@@ -37,19 +37,19 @@ Layer names are the subsystem names in [[subsystems/_MOC]]. The "Foundation" sub
 
 | Unit | Module prefix | Requires | External | Platform | Summary |
 | --- | --- | --- | --- | --- | --- |
-| core | `Ai.Core` | none | PuduLangValidator | any | Errors, dtypes, shapes, devices, precision, versions, validation rules |
-| random | `Ai.Random` | core | none | any | Seeded, reproducible random streams |
-| metrics | `Ai.Metrics` | core | none | any | Counters, memory accounting by category, trace events |
-| tensor | `Ai.Tensor` | core, random | none | any | Strided tensors, views, broadcasting, reference kernels |
-| compute | `Ai.Compute` | core, tensor | none | any | Backend contract, capability negotiation, backend registry |
-| compute-cpu | `Ai.Cpu` | core, tensor, compute | PuduLangValidator | any | Native CPU backend over packed binary64 lanes |
-| compute-metal | `Ai.Metal` | core, tensor, compute | none | macos | Apple GPU backend (planned) |
-| autograd | `Ai.Autograd` | core, tensor | none | any | Reverse and forward differentiation (planned) |
-| nn | `Ai.Nn` | core, tensor, autograd, random | none | any | Modules, layers, parameters, state dictionaries (planned) |
-| optim | `Ai.Optim` | core, tensor, autograd | none | any | Optimizers, parameter groups, schedulers, clipping (planned) |
-| tokenizers | `Ai.Tokenizers` | core | none | any | Byte-level BPE, WordPiece, Unigram (planned) |
-| safetensors | `Ai.Safetensors` | core, tensor | none | any | Bounded, validated headers for reading and writing (planned) |
-| entry | `Ai` | core, compute, compute-cpu | none | any | Version, default runtime, capability report |
+| core | `Kit.Core` | none | PuduLangValidator | any | Errors, dtypes, shapes, devices, precision, versions, validation rules |
+| random | `Kit.Random` | core | none | any | Seeded, reproducible random streams |
+| metrics | `Kit.Metrics` | core | none | any | Counters, memory accounting by category, trace events |
+| tensor | `Kit.Tensor` | core, random | none | any | Strided tensors, views, broadcasting, reference kernels |
+| compute | `Kit.Compute` | core, tensor | none | any | Backend contract, capability negotiation, backend registry |
+| compute-cpu | `Kit.Cpu` | core, tensor, compute | PuduLangValidator | any | Native CPU backend over packed binary64 lanes |
+| compute-metal | `Kit.Metal` | core, tensor, compute | none | macos | Apple GPU backend (planned) |
+| autograd | `Kit.Autograd` | core, tensor | none | any | Tape-recorded reverse-mode differentiation, differentiated to any order, with gradient checking |
+| nn | `Kit.Nn` | core, tensor, autograd, random | none | any | Modules, layers, parameters, state dictionaries, losses, attention, recurrence |
+| optim | `Kit.Optim` | core, tensor, nn | PuduLangValidator | any | Optimizers, parameter groups, schedulers, gradient clipping |
+| tokenizers | `Kit.Tokenizers` | core | none | any | Byte-level BPE, WordPiece, Unigram (planned) |
+| safetensors | `Kit.Safetensors` | core, tensor | none | any | Bounded, validated headers for reading and writing (planned) |
+| entry | `Kit` | core, compute, compute-cpu | none | any | Version, default runtime, capability report |
 
 ## Category kinds
 
@@ -64,7 +64,7 @@ The manifest keeps dependency categories apart so that an edge is always justifi
 | `build` | Needed only at build time. | Reserved. |
 | `platform` | Needed only on one operating system. | `compute-metal` declares `macos`. |
 | `backend` | Needed only for one accelerator family. | Reserved for accelerator units. |
-| `external` | A package root from the dependency list in `pudu.toml`, not a unit. | `core` and `compute-cpu` declare `PuduLangValidator`. |
+| `external` | A package root from the dependency list in `pudu.toml`, not a unit. | `core`, `compute-cpu`, and `optim` declare `PuduLangValidator`. |
 
 An undeclared import is a finding, and so is a declared edge that no import uses.
 

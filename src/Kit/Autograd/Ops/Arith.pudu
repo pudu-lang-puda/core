@@ -1,0 +1,111 @@
+/** @Kit.Autograd.Ops.Arith — differentiable pointwise arithmetic and activations
+ *
+ * Each operation computes its value with the tensor kernels and records one node. Binary
+ * operations broadcast; their backward rules sum each gradient back to its input's shape.
+ */
+
+@since("0.1.0")
+module Kit.Autograd.Ops.Arith
+
+import Kit.Autograd.Graph.Op as Ops
+import Kit.Autograd.Graph.Tape {Params, Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// `left + right`, broadcast.
+@since("0.1.0")
+export fn add(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError] {
+  let value = Elementwise.binary(Elementwise.Add, &left.value, &right.value)?
+
+  Ok(Tapes.record(tape, Ops.Add, [*left, *right], value, Tapes.NO_PARAMS))
+}
+
+/// `left - right`, broadcast.
+@since("0.1.0")
+export fn subtract(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError] {
+  let value = Elementwise.binary(Elementwise.Subtract, &left.value, &right.value)?
+
+  Ok(Tapes.record(tape, Ops.Subtract, [*left, *right], value, Tapes.NO_PARAMS))
+}
+
+/// `left * right`, broadcast.
+@since("0.1.0")
+export fn multiply(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError] {
+  let value = Elementwise.binary(Elementwise.Multiply, &left.value, &right.value)?
+
+  Ok(Tapes.record(tape, Ops.Multiply, [*left, *right], value, Tapes.NO_PARAMS))
+}
+
+/// `left / right`, broadcast.
+@since("0.1.0")
+export fn divide(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError] {
+  let value = Elementwise.binary(Elementwise.Divide, &left.value, &right.value)?
+
+  Ok(Tapes.record(tape, Ops.Divide, [*left, *right], value, Tapes.NO_PARAMS))
+}
+
+/// `-input`.
+@since("0.1.0")
+export fn negate(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] { pointwise(tape, Ops.Negate, Elementwise.Negate, input) }
+
+/// `input * factor`.
+@since("0.1.0")
+export fn scale(tape: &Tape, input: &Var, factor: Float64) -> Result[(Tape, Var), KitError] {
+  let value = Elementwise.withScalar(Elementwise.Multiply, &input.value, factor)?
+
+  Ok(Tapes.record(tape, Ops.Scale, [*input], value, Params{..Tapes.NO_PARAMS, scalar: factor}))
+}
+
+/// `input + offset`.
+@since("0.1.0")
+export fn shift(tape: &Tape, input: &Var, offset: Float64) -> Result[(Tape, Var), KitError] {
+  let value = Elementwise.withScalar(Elementwise.Add, &input.value, offset)?
+
+  Ok(Tapes.record(tape, Ops.Shift, [*input], value, Params{..Tapes.NO_PARAMS, scalar: offset}))
+}
+
+/// `input` raised to the constant `exponent`.
+@since("0.1.0")
+export fn power(tape: &Tape, input: &Var, exponent: Float64) -> Result[(Tape, Var), KitError] {
+  let value = Elementwise.withScalar(Elementwise.Power, &input.value, exponent)?
+
+  Ok(Tapes.record(tape, Ops.Power, [*input], value, Params{..Tapes.NO_PARAMS, scalar: exponent}))
+}
+
+/// `e` raised to every element.
+@since("0.1.0")
+export fn exp(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] { pointwise(tape, Ops.Exp, Elementwise.Exp, input) }
+
+/// The natural logarithm of every element.
+@since("0.1.0")
+export fn log(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] { pointwise(tape, Ops.Log, Elementwise.Log, input) }
+
+/// The hyperbolic tangent of every element.
+@since("0.1.0")
+export fn tanh(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] { pointwise(tape, Ops.Tanh, Elementwise.Tanh, input) }
+
+/// The logistic function of every element.
+@since("0.1.0")
+export fn sigmoid(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] { pointwise(tape, Ops.Sigmoid, Elementwise.Sigmoid, input) }
+
+/// Every element clamped below at zero.
+@since("0.1.0")
+export fn relu(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] { pointwise(tape, Ops.Relu, Elementwise.Relu, input) }
+
+/// One for every positive element of `input` and zero elsewhere, as a constant; the slope of `relu`.
+@since("0.1.0")
+export fn positiveMask(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+  let mask = Elementwise.compare(Elementwise.Greater, &input.value, &Create.scalar(0.0, input.value.dtype))?
+
+  Ok(Tapes.constant(tape, Tensors.cast(&mask, input.value.dtype)))
+}
+
+/// A unary kernel applied and recorded as `op`.
+fn pointwise(tape: &Tape, op: Ops.Op, kernel: Elementwise.Unary, input: &Var) -> Result[(Tape, Var), KitError] {
+  let value = Elementwise.unary(kernel, &input.value)?
+
+  Ok(Tapes.record(tape, op, [*input], value, Tapes.NO_PARAMS))
+}

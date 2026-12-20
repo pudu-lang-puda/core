@@ -1,0 +1,11 @@
+/** @Kit.Core.Validation.Predicates — the predicates every unit's validators compose */
+@since("0.1.0")
+module Kit.Core.Validation.Predicates
+
+/// Whether `text` holds something other than whitespace.
+@since("0.1.0")
+export fn isNonEmptyText(text: Str) -> Bool { !text.trim().isEmpty() }
+
+/// Whether `value` lies in the closed range from `low` to `high`.
+@since("0.1.0")
+export fn isWithin(value: Int, low: Int, high: Int) -> Bool { value >= low && value <= high }

@@ -1,0 +1,52 @@
+/** @Kit.Core.Validation.Provider — the trait-keyed validation entry point and its type-level field companions
+ *
+ * A validated type owns its private schema builder beside its declaration and exposes that
+ * builder through `HasValidator`. `validate` and `validateOk` are the one generic runtime
+ * path; `run` executes explicit validators whose schemas depend on context or whose target
+ * is a built-in container. `Validator.validate` is called only in this module.
+ */
+
+@since("0.1.0")
+module Kit.Core.Validation.Provider
+
+import Std.Types.Record {FormErrors, ResultFields}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** Per-field form error bag: every field of `T` mapped to an optional message. */
+@since("0.1.0")
+export template FieldErrors[T] {
+  FormErrors[T]
+}
+
+/** Per-field parse or validation result surface for `T`, with error type `E`. */
+@since("0.1.0")
+export template FieldResults[T, E = Str] {
+  ResultFields[T, E]
+}
+
+/// Types that own a validator; implementations live beside the type declaration.
+@since("0.1.0")
+export trait HasValidator {
+  fn validator(self: &Self) -> Validator.Validator[Self]
+}
+
+/// Every rule `value` breaks under its own validator.
+@since("0.1.0")
+export fn validate[T: HasValidator](value: &T) -> Validation.ValidationResult {
+  let built = value.validator()
+  Validator.validate(&built, *value)
+}
+
+/// `value` when it satisfies its validator, else every validation failure unchanged.
+@since("0.1.0")
+export fn validateOk[T: HasValidator](value: &T) -> Result[T, Validation.ValidationResult] {
+  let outcome = validate(value)
+  if outcome.isValid { Ok(*value) } else { Err(outcome) }
+}
+
+/// Every rule a value breaks under an explicit validator, for context-dependent schemas and containers.
+@since("0.1.0")
+export fn run[T](validator: &Validator.Validator[T], value: T) -> Validation.ValidationResult {
+  Validator.validate(validator, value)
+}

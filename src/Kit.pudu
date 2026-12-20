@@ -1,0 +1,21 @@
+/** @Kit.Entry — the package entry: the release, the default runtime, and its capability report */
+@since("0.1.0")
+module Kit
+
+import Kit.Compute.Contracts.Backend {Capability}
+import Kit.Compute.Dispatch.Runtime {Runtime}
+import Kit.Compute.Dispatch.Runtime as Runtimes
+import Kit.Core.Constants.Version as Version
+import Kit.Cpu.Backend.Cpu as Cpu
+
+/// The release this build carries.
+@since("0.1.0")
+export fn version() -> Str { Version.VERSION }
+
+/// A runtime holding the CPU backend, refusing operations it cannot run rather than guessing.
+@since("0.1.0")
+export fn runtime() -> Runtime { Runtimes.register(&Runtimes.empty(Runtimes.Refuse), Cpu.host()) }
+
+/// What every backend of the default runtime reports.
+@since("0.1.0")
+export fn capabilities() -> Array[Capability] { Runtimes.capabilities(&runtime()) }

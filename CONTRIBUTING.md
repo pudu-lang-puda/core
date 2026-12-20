@@ -28,7 +28,7 @@ Every commit names its issue. A commit that touches several units is split by un
 
 - Folders are dependency layers and tiers declared in `units.toml`. A module imports only what its unit and layer allow.
 - Every closed kind dispatches through a `const` factory table keyed by the enum.
-- Every file and exported type starts with `/** @Ai.<Unit>.<Folder>.<Entity> — intent */`, and every function and constant carries a `///` comment.
+- Every file and exported type starts with `/** @Kit.<Unit>.<Folder>.<Entity> — intent */`, and every function and constant carries a `///` comment.
 - Every export carries `@since("0.1.0")`.
 - Keep every source file below 500 lines.
 

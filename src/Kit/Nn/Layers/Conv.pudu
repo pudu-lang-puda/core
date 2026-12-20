@@ -1,0 +1,169 @@
+/** @Kit.Nn.Layers.Conv — one, two, and three dimensional convolutions built from recorded gather and matrix products
+ *
+ * Windows expand through `Patches`, padding is masked to zero before the contraction, and
+ * the weight `[outChannels, inChannels, *kernel]` is reshaped and transposed into the same
+ * row as the patch rows. Gradients flow to input, weight, and bias through recorded nodes.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Conv
+
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Graph.Tape {Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.Layers.Patches as Patches
+import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// A one-dimensional convolution over `[N, inChannels, L]` inputs.
+@since("0.1.0")
+export fn create1d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: Int, stride: Int, padding: Int, dilation: Int, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+  let kernels = [kernel]
+  let strides = [stride]
+  let paddings = [padding]
+  let dilations = [dilation]
+
+  build(stream, name, inChannels, outChannels, &kernels, &strides, &paddings, &dilations, useBias, dtype)
+}
+
+/// A two-dimensional convolution over `[N, inChannels, H, W]` inputs.
+@since("0.1.0")
+export fn create2d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+  build(stream, name, inChannels, outChannels, kernel, stride, padding, dilation, useBias, dtype)
+}
+
+/// A three-dimensional convolution over `[N, inChannels, D, H, W]` inputs.
+@since("0.1.0")
+export fn create3d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+  build(stream, name, inChannels, outChannels, kernel, stride, padding, dilation, useBias, dtype)
+}
+
+/// Shared constructor over the spatial parameter arrays.
+fn build(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+  if inChannels < 1 || outChannels < 1 {
+    return Error.fail(Error.InvalidArgument, "convolution channel counts must be positive, got " + inChannels.toText() + " and " + outChannels.toText())
+  }
+  if !Dtypes.isFloating(dtype) {
+    return Error.fail(Error.UnsupportedDType, "convolution parameters must have a floating dtype, got " + Dtypes.name(dtype))
+  }
+
+  let spatialRank = kernel.length()
+
+  safeExtents("kernel", kernel, spatialRank, 1)?
+  safeExtents("stride", stride, spatialRank, 1)?
+  safeExtents("padding", padding, spatialRank, 0)?
+  safeExtents("dilation", dilation, spatialRank, 0)?
+
+  let span = Shape.count(kernel)
+  let weightShape = append([outChannels, inChannels], kernel)
+  let request = Schemes.Draw{stream: *stream, shape: weightShape, fanIn: inChannels * span, fanOut: outChannels * span, dtype: dtype}
+  let (advanced, weight) = Schemes.draw(Schemes.FanInUniform, request)?
+  var params = Stores.insert(&Stores.empty(), "weight", weight)?
+
+  if useBias {
+    let bias = Create.zeros(&[outChannels], dtype)?
+
+    params = Stores.insert(&params, "bias", bias)?
+  }
+
+  let kernels = *kernel
+  let strides = *stride
+  let paddings = *padding
+  let dilations = *dilation
+  let step = |call: Call| forward(call, &kernels, &strides, &paddings, &dilations, inChannels, outChannels, useBias)
+
+  Ok((advanced, Modules.build(name, params, step)))
+}
+
+/// Runs the recorded patch expansion, contraction, ordering, and bias addition.
+fn forward(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], inChannels: Int, outChannels: Int, useBias: Bool) -> Result[(Pass, Var), KitError] {
+  let pass = call.pass
+  let inputShape = call.input.value.shape
+  let wantedRank = 2 + kernel.length()
+
+  if inputShape.length() != wantedRank {
+    return Error.fail(Error.ShapeMismatch, "convolution needs rank " + wantedRank.toText() + ", got " + Shape.render(&inputShape))
+  }
+  if inputShape[1] != inChannels {
+    return Error.fail(Error.ShapeMismatch, "convolution expects " + inChannels.toText() + " channels, got " + inputShape[1].toText())
+  }
+
+  let window = Patches.windows(&inputShape, kernel, stride, padding, dilation)?
+  let batch = inputShape[0]
+  let channels = window.channels
+  let total = Tensors.count(&call.input.value)
+  let weight = Stores.varOf(&pass.bound, pass.prefix + "weight")?
+  let (flatTape, flat) = Structure.reshape(&pass.tape, &call.input, &[total])?
+  let (gatherTape, gathered) = Structure.gather(&flatTape, &flat, &window.indices)?
+  let (windowTape, windows) = Structure.reshape(&gatherTape, &gathered, &[batch, channels, window.positions, window.span])?
+  let maskTensor = Tensors.fromValues(&window.mask, &[window.positions, window.span], call.input.value.dtype)?
+  let (maskTape, mask) = Tapes.constant(&windowTape, maskTensor)
+  let (maskedTape, masked) = Arith.multiply(&maskTape, &windows, &mask)?
+  let (permuteTape, permuted) = Structure.permute(&maskedTape, &masked, &[0, 2, 1, 3])?
+  let (patchesTape, rows) = Structure.reshape(&permuteTape, &permuted, &[batch * window.positions, channels * window.span])?
+  let (weightRowsTape, weightRows) = Structure.reshape(&patchesTape, &weight, &[outChannels, channels * window.span])?
+  let (weightTape, weightMatrix) = Structure.transpose(&weightRowsTape, &weightRows)?
+  let (productTape, product) = Structure.matmul(&weightTape, &rows, &weightMatrix)?
+  let (tripletTape, triplet) = Structure.reshape(&productTape, &product, &[batch, window.positions, outChannels])?
+  let (orderedTape, ordered) = Structure.permute(&tripletTape, &triplet, &[0, 2, 1])?
+  let outputShape = append([batch, outChannels], &window.spatial)
+  let (outputTape, output) = Structure.reshape(&orderedTape, &ordered, &outputShape)?
+  var tape = outputTape
+  var result = output
+
+  if useBias {
+    let bias = Stores.varOf(&pass.bound, pass.prefix + "bias")?
+    let biasShape = biasBroadcast(outChannels, window.spatial.length())
+    let (biasTape, reshapedBias) = Structure.reshape(&tape, &bias, &biasShape)?
+    let (addedTape, added) = Arith.add(&biasTape, &result, &reshapedBias)?
+
+    tape = addedTape
+    result = added
+  }
+
+  Ok((Pass{..pass, tape: tape}, result))
+}
+
+/// Validates a spatial extent list has exactly `wanted` entries each at least `minimum`.
+fn safeExtents(name: Str, values: &Array[Int], wanted: Int, minimum: Int) -> Result[(), KitError] {
+  if values.length() != wanted {
+    return Error.fail(Error.InvalidArgument, name + " needs " + wanted.toText() + " extents, got " + values.length().toText())
+  }
+
+  for value in values {
+    if value < minimum {
+      return Error.fail(Error.InvalidArgument, name + " extents must be at least " + minimum.toText() + ", got " + value.toText())
+    }
+  }
+
+  Ok(())
+}
+
+/// `prefix` followed by every extent of `spatial`.
+fn append(prefix: Array[Int], spatial: &Array[Int]) -> Array[Int] {
+  var result = prefix
+
+  for extent in spatial { result = result.push(extent) }
+
+  result
+}
+
+/// A bias shape `[1, channels, 1, ...]` broadcasting over batch and spatial axes.
+fn biasBroadcast(channels: Int, spatialRank: Int) -> Array[Int] {
+  var shape: Array[Int] = [1, channels]
+
+  for _axis in 0..spatialRank { shape = shape.push(1) }
+
+  shape
+}

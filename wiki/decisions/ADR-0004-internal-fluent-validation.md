@@ -14,7 +14,7 @@ Units accept configuration, manifests, and fact records. Each needs the same gua
 
 ## Decision
 
-Validators are built with `schema` from `check` rules in [[src/Ai/Core/Validation/Rules]]. Each unit exports `validateX` for inspection and enforces at its boundary, converting a failure into `AiError` through `enforce`. Shared predicates live in [[src/Ai/Core/Validation/Predicates]].
+Validators are built with `schema` from `check` rules in [[src/Kit/Core/Validation/Rules]]. Each unit exports `validateX` for inspection and enforces at its boundary, converting a failure into `KitError` through `enforce`. Shared predicates live in [[src/Kit/Core/Validation/Predicates]].
 
 ## Consequences
 

@@ -11,7 +11,7 @@ aliases: [Data Type, Element Type]
 - **Not:** Type, kind. The Pudu type of a value is not a dtype.
 - **Promotion:** Two dtypes combine to the wider of their ranks through `promote`. The order is fixed in the module, not derived.
 - **Interchange:** Each dtype has an interchange name used when artifacts are read and written. Unknown names are refused, not coerced.
-- **Implemented in:** [[src/Ai/Core/Types/DType]]. Rounding onto the value set is in [[domain/Precision]].
+- **Implemented in:** [[src/Kit/Core/Types/DType]]. Rounding onto the value set is in [[domain/Precision]].
 
 ## Referenced by
 
