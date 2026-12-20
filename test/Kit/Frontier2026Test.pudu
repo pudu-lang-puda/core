@@ -1,0 +1,282 @@
+/** @Test.Kit.Frontier2026Test — verification of 2026 frontier ML/AI: MLA, MoE, SSD/Gated DeltaNet, Muon, FP8/MXFP4/Hadamard, and chunked prefill */
+module Frontier2026Test
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Blocks.LatentAttention as Mla
+import Kit.Arch.Blocks.LatentAttention {MlaConfig, MlaWeights}
+import Kit.Arch.Blocks.Moe {ExpertWeights, MoeConfig}
+import Kit.Arch.Blocks.Moe as Moe
+import Kit.Arch.Blocks.StateSpace as StateSpace
+import Kit.Arch.Language.Trainable as Trainable
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Batching.Scheduler as Sched
+import Kit.Inference.Batching.Scheduler {SchedulerConfig}
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Nn.Losses.Classification as Classification
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Engine.Muon as Muon
+import Kit.Quantization.Engine.Microscale as Micro
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Arch2026Facts = {
+  mlaCompressionGt2: Bool,
+  mlaCacheParityErr: Float64,
+  moeBalancedSpread: Bool,
+  ssdFinite: Bool,
+  deltaNetOverwriteErr: Float64
+}
+
+type OptimQuantSchedFacts = {
+  nsEqualized: Bool,
+  muonLossDecreased: Bool,
+  fp8Accurate: Bool,
+  hadamardInvolutionErr: Float64,
+  hadamardReducesMxfp4Err: Bool,
+  chunkedPrefillAllDone: Bool
+}
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  if a.length() != b.length() { return 1e9 }
+
+  var worst = 0.0
+
+  for i in 0..a.length() {
+    let d = F.abs(a[i] - b[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn fillSin(n: Int, freq: Float64, phase: Float64) -> Array[Float64] {
+  var out: Array[Float64] = []
+
+  for i in 0..n { out = out.push(0.25 * F.sin(freq * F.fromInt(i) + phase)) }
+
+  out
+}
+
+fn runArch2026Scenario() -> Result[Arch2026Facts, KitError] {
+  // 1. Multi-Head Latent Attention (MLA) with compressed KV cache + decoupled RoPE parity
+  let mlaCfg = MlaConfig{hiddenSize: 8, numHeads: 4, nopeHeadDim: 4, ropeHeadDim: 2, vHeadDim: 4, kvLoraRank: 4, ropeTheta: 10000.0}
+  let mlaWeights = MlaWeights {
+    wQ: tensor(fillSin(8 * 24, 0.3, 0.1), [8, 24]),
+    wDkv: tensor(fillSin(8 * 4, 0.5, 0.2), [8, 4]),
+    wKr: tensor(fillSin(8 * 2, 0.7, 0.3), [8, 2]),
+    wUk: tensor(fillSin(4 * 16, 0.4, 0.4), [4, 16]),
+    wUv: tensor(fillSin(4 * 16, 0.6, 0.5), [4, 16]),
+    wO: tensor(fillSin(16 * 8, 0.2, 0.6), [16, 8])
+  }
+  let seq8 = tensor(fillSin(8 * 8, 0.25, 0.0), [8, 8])
+  let fullMla = Mla.forward(&mlaCfg, &mlaWeights, &seq8, None, true)?
+  let pre6 = tensor(Tensors.values(&seq8).slice(0, 6 * 8), [6, 8])
+  let dec2 = tensor(Tensors.values(&seq8).slice(6 * 8, 8 * 8), [2, 8])
+  let preMla = Mla.forward(&mlaCfg, &mlaWeights, &pre6, None, true)?
+  let stepMla = Mla.forward(&mlaCfg, &mlaWeights, &dec2, Some(preMla.cache), true)?
+  let fullLast2 = Tensors.values(&fullMla.output).slice(6 * 8, 8 * 8)
+  let mlaCacheParityErr = maxDiff(&fullLast2, &Tensors.values(&stepMla.output))
+
+  // 2. Fine-grained MoE + shared expert + auxiliary-loss-free dynamic bias balancing
+  let moeCfg = MoeConfig{numExperts: 4, topK: 2, biasUpdateRate: 0.25}
+  let mkExp = |p: Float64| ExpertWeights {
+    wGate: tensor(fillSin(4 * 6, 0.3, p), [4, 6]),
+    wUp: tensor(fillSin(4 * 6, 0.4, p + 1.0), [4, 6]),
+    wDown: tensor(fillSin(6 * 4, 0.5, p + 2.0), [6, 4])
+  }
+  let experts = [mkExp(0.1), mkExp(0.7), mkExp(1.3), mkExp(1.9)]
+  let shared = mkExp(2.5)
+  let routerW = tensor([3.0, 2.0, -2.0, -3.0, 3.0, 2.0, -2.0, -3.0, 3.0, 2.0, -2.0, -3.0, 3.0, 2.0, -2.0, -3.0], [4, 4])
+  let moeX = tensor([1.0, 1.0, 1.0, 1.0, 0.8, 1.2, 0.9, 1.1, 1.1, 0.9, 1.0, 1.0, 0.7, 1.3, 1.0, 1.0], [4, 4])
+  var bias = [0.0, 0.0, 0.0, 0.0]
+
+  for _ in 0..8 {
+    let mOut = Moe.forward(&moeCfg, &moeX, &routerW, &experts, &shared, &bias)?
+
+    bias = mOut.updatedBias
+  }
+
+  let moeBalancedSpread = bias[0] < 0.0 && bias[3] > 0.0
+
+  // 3. Mamba-2 State Space Duality (SSD) over 32 tokens
+  var decays: Array[Float64] = []
+
+  for _ in 0..32 { decays = decays.push(-0.15) }
+
+  let ssdOut = StateSpace.ssdForward(&tensor(fillSin(32 * 4, 0.2, 0.0), [32, 4]), &tensor(decays, [32]), &tensor(fillSin(32 * 6, 0.3, 0.1), [32, 6]), &tensor(fillSin(32 * 6, 0.4, 0.2), [32, 6]), 0.5)?
+  let ssdFinite = ssdOut.finalState.shape == [4, 6] && Tensors.values(&ssdOut.output).filter(|v: Float64| !F.isFinite(v)).isEmpty()
+
+  // 4. Gated DeltaNet exact associative memory overwrite on orthonormal keys k1=[1,0], k2=[0,1]
+  let dnQ = tensor([1.0, 0.0, 0.0, 1.0, 1.0, 0.0], [3, 2])
+  let dnK = tensor([1.0, 0.0, 0.0, 1.0, 1.0, 0.0], [3, 2])
+  let dnV = tensor([10.0, 20.0, 3.0, 4.0, -7.0, 99.0], [3, 2])
+  let ones3 = tensor([1.0, 1.0, 1.0], [3])
+  let dnOut = StateSpace.gatedDeltaNetForward(&dnQ, &dnK, &dnV, &ones3, &ones3)?
+  let dnVals = Tensors.values(&dnOut.output)
+  let lastQuery = dnVals.slice(4, 6)
+  let deltaNetOverwriteErr = maxDiff(&lastQuery, &[-7.0, 99.0])
+
+  Ok(Arch2026Facts {
+      mlaCompressionGt2: Mla.kvCompressionRatio(&mlaCfg) > 2.0,
+      mlaCacheParityErr: mlaCacheParityErr,
+      moeBalancedSpread: moeBalancedSpread,
+      ssdFinite: ssdFinite,
+      deltaNetOverwriteErr: deltaNetOverwriteErr
+    })
+}
+
+fn runOptimQuantSchedScenario() -> Result[OptimQuantSchedFacts, KitError] {
+  // 1. Muon Newton-Schulz equalizes skewed singular values [50, 5, 1, 0.2] toward ~1.0
+  let skewed = tensor([50.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.2], [4, 4])
+  let ortho = Muon.newtonSchulz(&skewed, 5)?
+  let svdRes = Eigen.svd(&ortho)?
+  let sv = Tensors.values(&svdRes.s)
+  let nsEqualized = sv[0] < 1.35 && sv[1] > 0.65 && sv[2] > 0.65
+
+  // 2. Real Transformer LM training with Muon optimizer
+  let lmCfg = ModelConfig{family: Spec.Llama, vocabSize: 8, hiddenSize: 8, numLayers: 1, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 16, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
+  let (_, model) = Trainable.create(&Streams.seeded(3), "muon_lm", lmCfg)?
+  var store = Modules.assemble(&model)
+  var mState = Muon.emptyState()
+  let mCfg = Muon.MuonConfig{..Muon.DEFAULT, learningRate: 0.08}
+  let x = tensor([0.0, 1.0, 2.0, 3.0], [1, 4])
+  let y = tensor([1.0, 2.0, 3.0, 4.0], [4])
+  var loss0 = 0.0
+  var lossEnd = 0.0
+
+  for step in 0..5 {
+    let (t0, bound) = Stores.bind(&Tapes.empty(), &store)
+    let (t1, xVar) = Tapes.constant(&t0, x)
+    let (t2, yVar) = Tapes.constant(&t1, y)
+    let pass0 = Modules.Pass{tape: t2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(step + 1), prefix: "", updates: []}
+    let (pass1, logits) = Modules.run(&model, &pass0, &xVar)?
+    let (t3, flat) = Structure.reshape(&pass1.tape, &logits, &[4, 8])?
+    let (t4, lossVar) = Classification.crossEntropyIndices(&t3, &flat, &yVar)?
+    let lv = Tensors.item(&lossVar.value)?
+
+    if step == 0 { loss0 = lv }
+
+    lossEnd = lv
+
+    let (_, grads) = Backward.backward(&t4, &lossVar)?
+    let gradStore = Stores.gradientsOf(&grads, &bound, &store)?
+    let (nextStore, nextState) = Muon.apply(&mCfg, &store, &gradStore, &mState)?
+
+    store = nextStore
+    mState = nextState
+  }
+
+  // 3. FP8 E4M3/E5M2 + MXFP4 + Walsh-Hadamard outlier rotation
+  var outlierVals: Array[Float64] = []
+
+  for i in 0..16 { outlierVals = outlierVals.push(if i == 0 { 50.0 } else { 0.3 * F.sin(F.fromInt(i)) }) }
+
+  let outlierT = tensor(outlierVals, [1, 16])
+  let fp8e4 = Micro.quantize(&outlierT, Micro.Fp8E4M3, 16)?
+  let fp8e4Dec = Micro.dequantize(&fp8e4)?
+  let fp8e5 = Micro.quantize(&outlierT, Micro.Fp8E5M2, 16)?
+  let fp8e5Dec = Micro.dequantize(&fp8e5)?
+  let fp8Accurate = maxDiff(&Tensors.values(&fp8e4Dec), &outlierVals) < 2.0 && maxDiff(&Tensors.values(&fp8e5Dec), &outlierVals) < 4.0
+
+  // Plain MXFP4 vs Hadamard-rotated MXFP4 on 50x outlier channel
+  let plainMx = Micro.quantize(&outlierT, Micro.MxFp4, 16)?
+  let plainMxDec = Micro.dequantize(&plainMx)?
+  let plainMse = meanSqErr(&Tensors.values(&plainMxDec), &outlierVals)
+  let rotated = Micro.hadamardRotate(&outlierT)?
+  let doubleRot = Micro.hadamardRotate(&rotated)?
+  let hadamardInvolutionErr = maxDiff(&Tensors.values(&doubleRot), &outlierVals)
+  let rotMx = Micro.quantize(&rotated, Micro.MxFp4, 16)?
+  let rotMxDec = Micro.dequantize(&rotMx)?
+  let unrotated = Micro.hadamardRotate(&rotMxDec)?
+  let rotMse = meanSqErr(&Tensors.values(&unrotated), &outlierVals)
+
+  // 4. Chunked prefill: 40-token prompt (> 3x maxBatchTokens=12) interleaved with 2 short requests
+  var sched = Sched.create(SchedulerConfig{maxBatchSize: 3, maxBatchTokens: 12})?
+
+  sched = Sched.enqueue(&sched, "long_40tok", 40, 2, 10)?
+  sched = Sched.enqueue(&sched, "short_a", 2, 2, 5)?
+  sched = Sched.enqueue(&sched, "short_b", 2, 2, 5)?
+
+  for _ in 0..12 {
+    let (nextSched, _) = Sched.scheduleStep(&sched)
+
+    sched = nextSched
+  }
+
+  Ok(OptimQuantSchedFacts {
+      nsEqualized: nsEqualized,
+      muonLossDecreased: F.isFinite(loss0) && F.isFinite(lossEnd) && lossEnd < loss0,
+      fp8Accurate: fp8Accurate,
+      hadamardInvolutionErr: hadamardInvolutionErr,
+      hadamardReducesMxfp4Err: rotMse < plainMse,
+      chunkedPrefillAllDone: Sched.completedCount(&sched) == 3
+    })
+}
+
+fn meanSqErr(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  var acc = 0.0
+
+  for i in 0..a.length() {
+    let d = a[i] - b[i]
+
+    acc = acc + d * d
+  }
+
+  acc / F.fromInt(a.length())
+}
+
+fn arch2026Schema() -> Validator.Validator[Arch2026Facts] {
+  Rules.schema([
+      Rules.check("mlaComp", |f: Arch2026Facts| f.mlaCompressionGt2, Rules.isTrue, "MlaComp", "MLA compresses KV cache by more than 2x over MHA."),
+      Rules.check("mlaParity", |f: Arch2026Facts| f.mlaCacheParityErr, |v: Float64| v < 1e-11, "MlaParity", "MLA incremental latent cache matches full prefill exactly."),
+      Rules.check("moeBal", |f: Arch2026Facts| f.moeBalancedSpread, Rules.isTrue, "MoeBal", "Auxiliary-loss-free dynamic bias penalizes overloaded experts and boosts underloaded ones."),
+      Rules.check("ssd", |f: Arch2026Facts| f.ssdFinite, Rules.isTrue, "Ssd", "Mamba-2 SSD produces finite outputs and constant-size final state."),
+      Rules.check("deltaNet", |f: Arch2026Facts| f.deltaNetOverwriteErr, |v: Float64| v < 1e-11, "DeltaNet", "Gated DeltaNet exactly overwrites an existing key association without interference.")
+    ])
+}
+
+fn optimQuantSchedSchema() -> Validator.Validator[OptimQuantSchedFacts] {
+  Rules.schema([
+      Rules.check("nsEq", |f: OptimQuantSchedFacts| f.nsEqualized, Rules.isTrue, "NsEq", "5-step Newton-Schulz equalizes skewed singular values toward 1.0."),
+      Rules.check("muonLoss", |f: OptimQuantSchedFacts| f.muonLossDecreased, Rules.isTrue, "MuonLoss", "Muon optimizer decreases Transformer LM cross-entropy loss."),
+      Rules.check("fp8", |f: OptimQuantSchedFacts| f.fp8Accurate, Rules.isTrue, "Fp8", "Blockwise FP8 E4M3 and E5M2 quantize and dequantize accurately."),
+      Rules.check("hadInv", |f: OptimQuantSchedFacts| f.hadamardInvolutionErr, |v: Float64| v < 1e-12, "HadInv", "Normalized Walsh-Hadamard transform is an exact orthogonal involution."),
+      Rules.check("hadMxfp4", |f: OptimQuantSchedFacts| f.hadamardReducesMxfp4Err, Rules.isTrue, "HadMxfp4", "Hadamard rotation strictly reduces MXFP4 MSE on 50x outlier channels."),
+      Rules.check("chunked", |f: OptimQuantSchedFacts| f.chunkedPrefillAllDone, Rules.isTrue, "Chunked", "Chunked prefill completes 40-token prompt under maxBatchTokens=12 alongside short requests.")
+    ])
+}
+
+fn main() -> Int {
+  let aFacts = Result.unwrapOr(runArch2026Scenario(), Arch2026Facts{mlaCompressionGt2: false, mlaCacheParityErr: 1e9, moeBalancedSpread: false, ssdFinite: false, deltaNetOverwriteErr: 1e9})
+  let oFacts = Result.unwrapOr(runOptimQuantSchedScenario(), OptimQuantSchedFacts{nsEqualized: false, muonLossDecreased: false, fp8Accurate: false, hadamardInvolutionErr: 1e9, hadamardReducesMxfp4Err: false, chunkedPrefillAllDone: false})
+  let checks = Test.suite("Frontier2026", &[
+      Test.that("MLA compressed KV cache, fine-grained MoE aux-loss-free balancing, Mamba-2 SSD, and Gated DeltaNet hold", Rules.holds(&arch2026Schema(), aFacts)),
+      Test.that("Muon Newton-Schulz training, FP8/MXFP4/Hadamard microscaling, and chunked prefill hold", Rules.holds(&optimQuantSchedSchema(), oFacts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

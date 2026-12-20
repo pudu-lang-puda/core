@@ -26,7 +26,8 @@ tags: [architecture, capabilities, backends, roadmap]
 
 ## 3. Supported Model Families & Modalities
 
-- **Language Models**: GPT, Llama, Mistral (sliding window), Qwen2 (QKV bias), Gemma (shifted RMSNorm + embedding scale), BERT (bidirectional), T5 (logarithmic relative position buckets), plus differentiable `Trainable` causal Transformer LM.
+- **Language & Sequence Models**: GPT, Llama, Mistral (sliding window), Qwen2 (QKV bias), Gemma (shifted RMSNorm + embedding scale), BERT (bidirectional), T5 (logarithmic relative position buckets), differentiable `Trainable` causal Transformer LM, Multi-Head Latent Attention (MLA), fine-grained MoE with auxiliary-loss-free load balancing, Mamba-2 State Space Duality (SSD), and Gated DeltaNet.
+- **Optimization & Quantization**: All 10 vectorized standard optimizers + Muon (5-step quintic Newton-Schulz matrix orthogonalization); Int8, Affine4, NF4, double quantization, GPTQ Hessian compensation, blockwise FP8 (`E4M3`/`E5M2`), OCP `MXFP4` (`E2M1` + `E8M0`), and Walsh-Hadamard outlier rotation.
 - **Vision**: ViT patch embedding, ResNet residual block, MobileNetV2 inverted residual block, global average pooling.
 - **Audio & Multimodal**: Log-mel spectrogram, Conv1d downsampling audio stem, contrastive CLIP logits.
 - **Diffusion & RL**: Linear-beta DDIM noise schedule & step, VAE `0.18215` scaling, sinusoidal timestep embedding + UNet2D skip block, GAE-lambda, PPO clipped surrogate, DPO preference loss, GRPO group-relative advantages.
