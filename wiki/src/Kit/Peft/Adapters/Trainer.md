@@ -23,6 +23,7 @@ Trains LoRA `(A, B)` adapters over frozen base activations and logits with exact
 export type LoraGrad = { loss: Float64, gradA: Tensor, gradB: Tensor, gradNorm: Float64 }
 export type LoraAdamState = { mA: Tensor, vA: Tensor, mB: Tensor, vB: Tensor, step: Int }
 
+export fn loraLinearGrad(input: &Tensor, dOut: &Tensor, adapter: &LoraAdapter) -> Result[(LoraGrad, Tensor), KitError]
 export fn loraCrossEntropyGrad(hidden: &Tensor, baseLogits: &Tensor, targets: &Array[Int], adapter: &LoraAdapter) -> Result[LoraGrad, KitError]
 export fn accumulateLoraGrads(accum: &LoraGrad, incoming: &LoraGrad) -> Result[LoraGrad, KitError]
 export fn scaleLoraGrad(grad: &LoraGrad, factor: Float64) -> Result[LoraGrad, KitError]

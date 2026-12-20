@@ -25,6 +25,40 @@ export type LoraGrad = { loss: Float64, gradA: Tensor, gradB: Tensor, gradNorm: 
 export type LoraAdamState = { mA: Tensor, vA: Tensor, mB: Tensor, vB: Tensor, step: Int }
 
 /**
+ * Computes exact analytical gradients `(LoraGrad, dInputLora)` for a LoRA adapter attached to any
+ * linear projection `y = x @ W_base + (alpha / rank) * ((x @ A) @ B)` given upstream gradient `dOut`.
+ *
+ * Enables native explicit-gradient LoRA backpropagation across attention (`q_proj`, `v_proj`, `o_proj`),
+ * MLP (`gate_proj`, `up_proj`, `down_proj`), and output-head projections.
+ *
+ * @param input layer input activation `[T, inDim]`
+ * @param dOut upstream gradient with respect to layer output `[T, outDim]`
+ * @param adapter LoRA adapter with `A [inDim, r]` and `B [r, outDim]`
+ * @returns `(LoraGrad, dInputLora [T, inDim])`
+ */
+
+@since("0.1.0")
+export fn loraLinearGrad(input: &Tensor, dOut: &Tensor, adapter: &LoraAdapter) -> Result[(LoraGrad, Tensor), KitError] {
+  if Tensors.rank(input) != 2 || Tensors.rank(dOut) != 2 || input.shape[0] != dOut.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "loraLinearGrad requires matching 2D [T, inDim] and [T, outDim] tensors")
+  }
+
+  let scale = adapter.alpha / F.fromInt(adapter.rank)
+  let z = Linalg.matmul(input, &adapter.a)?
+  let zT = Tensors.contiguous(&View.t(&z)?)
+  let gradB = Elementwise.withScalar(Elementwise.Multiply, &Linalg.matmul(&zT, dOut)?, scale)?
+  let dZ = Elementwise.withScalar(Elementwise.Multiply, &Linalg.matmulT(dOut, &adapter.b)?, scale)?
+  let xT = Tensors.contiguous(&View.t(input)?)
+  let gradA = Linalg.matmul(&xT, &dZ)?
+  let dInputLora = Linalg.matmulT(&dZ, &adapter.a)?
+  let gaL = Tensors.lanes(&gradA)
+  let gbL = Tensors.lanes(&gradB)
+  let sqNorm = Option.unwrapOr(Lanes.dot(&gaL, &gaL), 0.0) + Option.unwrapOr(Lanes.dot(&gbL, &gbL), 0.0)
+
+  Ok((LoraGrad{loss: 0.0, gradA: gradA, gradB: gradB, gradNorm: Option.unwrapOr(F.sqrt(sqNorm), 0.0)}, dInputLora))
+}
+
+/**
  * Computes exact mean cross-entropy loss and analytical gradients `(gradA, gradB)` for a LoRA
  * adapter applied over frozen `baseLogits [T, V]` and frozen `hidden [T, d]`:
  * `logits = baseLogits + (alpha / rank) * ((hidden @ A) @ B)`.

@@ -48,6 +48,7 @@ type PeftFacts = {
   qloraFinite: Bool,
   gradCheckAOk: Bool,
   gradCheckBOk: Bool,
+  linearGradOk: Bool,
   loraLossDropped: Bool
 }
 
@@ -116,6 +117,9 @@ fn checkPeftPipeline() -> Result[PeftFacts, KitError] {
   let gBp = LoraTrainer.loraCrossEntropyGrad(&x, &baseLogits, &targets, &LoraAdapter{..ad, b: tensor(bPlus, ad.b.shape)})?
   let gBm = LoraTrainer.loraCrossEntropyGrad(&x, &baseLogits, &targets, &LoraAdapter{..ad, b: tensor(bMinus, ad.b.shape)})?
   let numB = (gBp.loss - gBm.loss) / (2.0 * eps)
+  let dOutProbe = tensor([0.5, -0.25, 0.75, -0.5, 0.25, 0.5], [2, 3])
+  let (linGrad, dInLora) = LoraTrainer.loraLinearGrad(&x, &dOutProbe, &ad)?
+  let linearGradOk = linGrad.gradA.shape == ad.a.shape && linGrad.gradB.shape == ad.b.shape && dInLora.shape == x.shape && Tensors.allFinite(&dInLora) && linGrad.gradNorm > 0.0
   var curAd = ad0
   var st = LoraTrainer.initialAdamState(&curAd)?
   var l0 = 0.0
@@ -144,6 +148,7 @@ fn checkPeftPipeline() -> Result[PeftFacts, KitError] {
       qloraFinite: Tensors.allFinite(&qOut),
       gradCheckAOk: F.abs(numA - Tensors.values(&grad.gradA)[0]) < 1e-6,
       gradCheckBOk: F.abs(numB - Tensors.values(&grad.gradB)[0]) < 1e-6,
+      linearGradOk: linearGradOk,
       loraLossDropped: lEnd < l0 * 0.5
     })
 }
@@ -151,7 +156,7 @@ fn checkPeftPipeline() -> Result[PeftFacts, KitError] {
 fn peftFacts() -> PeftFacts {
   match checkPeftPipeline() {
     case Ok(facts) => facts
-    case Err(_) => PeftFacts{frozenParams: 0, adapterParams: 0, mergeParityOk: false, unmergeExact: false, storeRoundTripOk: false, qloraFinite: false, gradCheckAOk: false, gradCheckBOk: false, loraLossDropped: false}
+    case Err(_) => PeftFacts{frozenParams: 0, adapterParams: 0, mergeParityOk: false, unmergeExact: false, storeRoundTripOk: false, qloraFinite: false, gradCheckAOk: false, gradCheckBOk: false, linearGradOk: false, loraLossDropped: false}
   }
 }
 
@@ -165,6 +170,7 @@ fn peftSchema() -> Validator.Validator[PeftFacts] {
       Rules.check("qloraFinite", |f: PeftFacts| f.qloraFinite, Rules.isTrue, "Qlora", "NF4 QLoRA forward produces finite outputs."),
       Rules.check("gradCheckAOk", |f: PeftFacts| f.gradCheckAOk, Rules.isTrue, "GradA", "Analytical gradA matches finite differences."),
       Rules.check("gradCheckBOk", |f: PeftFacts| f.gradCheckBOk, Rules.isTrue, "GradB", "Analytical gradB matches finite differences."),
+      Rules.check("linearGradOk", |f: PeftFacts| f.linearGradOk, Rules.isTrue, "LinGrad", "loraLinearGrad produces finite gradients and dInputLora."),
       Rules.check("loraLossDropped", |f: PeftFacts| f.loraLossDropped, Rules.isTrue, "LoraDrop", "LoRA AdamW training cuts loss by >50%.")
     ])
 }
