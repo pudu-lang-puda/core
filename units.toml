@@ -193,9 +193,31 @@ tiers = ["Formats", "Table", "Schemas", "Loader"]
 name = "safetensors"
 module = "Kit.Safetensors"
 layer = 7
-status = "planned"
-summary = "Safetensors reading and writing with bounded, validated headers"
+status = "active"
+summary = "Safetensors reading and writing with bounded, validated headers and exact offset tiling"
 requires = ["core", "tensor"]
+external = ["PuduLangValidator"]
+tiers = ["Format", "Schemas", "Codec"]
+
+[[unit]]
+name = "quantization"
+module = "Kit.Quantization"
+layer = 7
+status = "active"
+summary = "Symmetric Int8, affine 4-bit, and NF4 quantization with double quantization and quantized matmul"
+requires = ["core", "tensor"]
+external = ["PuduLangValidator"]
+tiers = ["Schemes", "Schemas", "Engine"]
+
+[[unit]]
+name = "models"
+module = "Kit.Models"
+layer = 7
+status = "active"
+summary = "Model configuration schemas, artifact catalog, weight key remapping, and checkpoint persistence"
+requires = ["core", "tensor", "nn", "optim"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Registry", "Checkpoint"]
 
 [[unit]]
 name = "entry"

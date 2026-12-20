@@ -1,0 +1,89 @@
+/** @Kit.Models.Checkpoint.State — serializable training checkpoints for model weights, config, and optimizer step */
+@since("0.1.0")
+module Kit.Models.Checkpoint.State
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Schemas.Config as ConfigSchemas
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Models.Checkpoint.State.ParamRecord — one serialized parameter tensor inside a checkpoint */
+@since("0.1.0")
+export type ParamRecord = { name: Str, dtype: Str, shape: Array[Int], values: Array[Float64], frozen: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Checkpoint.State.Checkpoint — full JSON-serializable training checkpoint */
+@since("0.1.0")
+export type Checkpoint = {
+  step: Int,
+  epoch: Int,
+  loss: Float64,
+  config: ModelConfig,
+  params: Array[ParamRecord],
+  optimizerStep: Int
+} derives Show, Ord, Encode, Decode
+
+/**
+ * Captures `config`, `params`, and `optState` into a validated, serializable `Checkpoint`.
+ *
+ * @param step global optimization step
+ * @param epoch completed epoch index
+ * @param loss latest scalar loss
+ * @param config model configuration
+ * @param params parameter store
+ * @param optState optimizer state
+ * @returns `Checkpoint` or `KitError`
+ */
+
+@since("0.1.0")
+export fn save(step: Int, epoch: Int, loss: Float64, config: ModelConfig, params: &Store, optState: &Optimizers.State) -> Result[Checkpoint, KitError] {
+  let validCfg = ConfigSchemas.enforceConfig(config)?
+  var records: Array[ParamRecord] = []
+
+  for name in params.order {
+    let tensor = Stores.get(params, name)?
+
+    records = records.push(ParamRecord {
+        name: name,
+        dtype: Dtypes.info(tensor.dtype).interchange,
+        shape: tensor.shape,
+        values: Tensors.values(&tensor),
+        frozen: Stores.isFrozen(params, name)
+      })
+  }
+
+  Ok(Checkpoint{step: step, epoch: epoch, loss: loss, config: validCfg, params: records, optimizerStep: optState.step})
+}
+
+/**
+ * Restores a `Store` from `checkpoint`, preserving dtypes, shapes, values, and frozen flags.
+ *
+ * @param checkpoint saved checkpoint
+ * @returns reconstructed `Store` or `KitError`
+ */
+
+@since("0.1.0")
+export fn restoreStore(checkpoint: &Checkpoint) -> Result[Store, KitError] {
+  let _ = ConfigSchemas.enforceConfig(checkpoint.config)?
+  var store = Stores.empty()
+
+  for rec in checkpoint.params {
+    let Some(dt) = Dtypes.fromInterchange(rec.dtype) else {
+      return Error.fail(Error.UnsupportedDType, "checkpoint parameter `" + rec.name + "` has unknown dtype `" + rec.dtype + "`")
+    }
+    let tensor = Tensors.fromValues(&rec.values, &rec.shape, dt)?
+
+    store = Stores.insert(&store, rec.name, tensor)?
+
+    if rec.frozen { store = Stores.freeze(&store, rec.name)? }
+  }
+
+  Ok(store)
+}

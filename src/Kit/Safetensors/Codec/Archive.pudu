@@ -1,0 +1,121 @@
+/** @Kit.Safetensors.Codec.Archive — Safetensors archive writer (8-byte space-padded JSON header) and validated reader */
+@since("0.1.0")
+module Kit.Safetensors.Codec.Archive
+
+import Std.Json {Decode, Encode}
+import Std.Json as Json
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Safetensors.Format.Header {HeaderMeta, MetaPair, TensorEntry}
+import Kit.Safetensors.Format.Header as Headers
+import Kit.Safetensors.Schemas.Header as HeaderSchemas
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Safetensors.Codec.Archive.NamedTensor — one named tensor bound for safetensors IO */
+@since("0.1.0")
+export type NamedTensor = { name: Str, tensor: Tensor }
+
+/** @Kit.Safetensors.Codec.Archive.Archive — serialized safetensors archive with 8-byte aligned JSON header */
+@since("0.1.0")
+export type Archive = { headerBytes: Int, headerJson: Str, entries: Array[TensorEntry], metadata: Array[MetaPair], dataBytes: Int, payload: Array[Float64] } derives Show, Ord, Encode, Decode
+
+/**
+ * Serializes `tensors` and optional `metadata` into a validated, 8-byte space-padded Safetensors `Archive`.
+ *
+ * @param tensors ordered array of named tensors
+ * @param metadata flat string-to-string metadata pairs
+ * @returns serialized `Archive` or `KitError`
+ */
+
+@since("0.1.0")
+export fn writeArchive(tensors: &Array[NamedTensor], metadata: &Array[MetaPair]) -> Result[Archive, KitError] {
+  var entries: Array[TensorEntry] = []
+  var payload: Array[Float64] = []
+  var byteCursor = 0
+
+  for item in *tensors {
+    let info = Dtypes.info(item.tensor.dtype)
+    let vals = Tensors.values(&item.tensor)
+    let span = vals.length() * info.bytes
+
+    entries = entries.push(TensorEntry{name: item.name, dtype: info.interchange, shape: item.tensor.shape, beginOffset: byteCursor, endOffset: byteCursor + span})
+    payload = payload.concat(vals)
+    byteCursor = byteCursor + span
+  }
+
+  let meta = HeaderSchemas.enforceHeader(HeaderMeta{entries: entries, metadata: *metadata, dataBytes: byteCursor})?
+
+  Headers.validateTiling(&meta.entries, meta.dataBytes)?
+
+  let encoded = meta.encode()
+  let rawJson = Json.encode(&encoded)
+  let paddedJson = padToEight(rawJson)
+  let headerBytes = paddedJson.length()
+
+  if headerBytes > Headers.MAX_HEADER_BYTES {
+    return Error.fail(Error.CorruptArtifact, "safetensors header exceeds 100 MB limit")
+  }
+
+  Ok(Archive{headerBytes: headerBytes, headerJson: paddedJson, entries: meta.entries, metadata: meta.metadata, dataBytes: meta.dataBytes, payload: payload})
+}
+
+/**
+ * Validates security bounds and offset tiling of `archive`, then reconstructs every named tensor.
+ *
+ * @param archive safetensors archive to read
+ * @returns array of reconstructed `NamedTensor` values or `KitError`
+ */
+
+@since("0.1.0")
+export fn readArchive(archive: &Archive) -> Result[Array[NamedTensor], KitError] {
+  if archive.headerBytes < 2 || archive.headerBytes > Headers.MAX_HEADER_BYTES {
+    return Error.fail(Error.CorruptArtifact, "safetensors headerBytes " + archive.headerBytes.toText() + " out of allowed bounds")
+  }
+  if !archive.headerJson.startsWith("\{") {
+    return Error.fail(Error.CorruptArtifact, "safetensors JSON header must begin with opening brace")
+  }
+
+  let meta = HeaderSchemas.enforceHeader(HeaderMeta{entries: archive.entries, metadata: archive.metadata, dataBytes: archive.dataBytes})?
+
+  Headers.validateTiling(&meta.entries, meta.dataBytes)?
+
+  var out: Array[NamedTensor] = []
+  var elemCursor = 0
+
+  for entry in meta.entries {
+    let Some(dt) = Dtypes.fromInterchange(entry.dtype) else {
+      return Error.fail(Error.UnsupportedDType, "unknown dtype `" + entry.dtype + "`")
+    }
+    let count = Shape.count(&entry.shape)
+
+    if elemCursor + count > archive.payload.length() {
+      return Error.fail(Error.CorruptArtifact, "safetensors payload truncated at `" + entry.name + "`")
+    }
+
+    let slice = archive.payload.slice(elemCursor, elemCursor + count)
+    let tensor = Tensors.fromValues(&slice, &entry.shape, dt)?
+
+    out = out.push(NamedTensor{name: entry.name, tensor: tensor})
+    elemCursor = elemCursor + count
+  }
+
+  Ok(out)
+}
+
+/// Pads `text` with trailing ASCII spaces so its length is a multiple of 8 bytes.
+fn padToEight(text: Str) -> Str {
+  let rem = text.length() % 8
+
+  if rem == 0 { return text }
+
+  var out = text
+
+  for _ in 0..8 - rem { out = out + " " }
+
+  out
+}

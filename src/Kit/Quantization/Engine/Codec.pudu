@@ -1,0 +1,298 @@
+/** @Kit.Quantization.Engine.Codec — const-table dispatched Int8, Affine4Bit, and NF4 quantizers with double quantization */
+@since("0.1.0")
+module Kit.Quantization.Engine.Codec
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Quantization.Schemas.Config as ConfigSchemas
+import Kit.Quantization.Schemes.Types as QTypes
+import Kit.Quantization.Schemes.Types {QuantConfig, QuantKind, QuantizedTensor}
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+type QuantRequest = { values: Array[Float64], shape: Array[Int], config: QuantConfig }
+
+/// Const factory table dispatching each `QuantKind` to its quantizer.
+const QUANTIZERS: Map[QuantKind, Mapper[QuantRequest, QuantizedTensor]] = mapOf([
+    (QTypes.Int8Symmetric, quantizeInt8),
+    (QTypes.Affine4Bit, quantizeAffine4),
+    (QTypes.Nf4, quantizeNf4)
+  ])
+
+/// Const factory table dispatching each `QuantKind` to its dequantizer.
+const DEQUANTIZERS: Map[QuantKind, Mapper[QuantizedTensor, Array[Float64]]] = mapOf([
+    (QTypes.Int8Symmetric, dequantizeInt8),
+    (QTypes.Affine4Bit, dequantizeAffine4),
+    (QTypes.Nf4, dequantizeNf4)
+  ])
+
+/**
+ * Quantizes `tensor` according to `config` (supporting optional double quantization of block scales).
+ *
+ * @param tensor dense input tensor
+ * @param config validated quantization configuration
+ * @returns `QuantizedTensor` or `KitError`
+ */
+
+@since("0.1.0")
+export fn quantize(tensor: &Tensor, config: QuantConfig) -> Result[QuantizedTensor, KitError] {
+  let cfg = ConfigSchemas.enforceConfig(config)?
+  let Some(fnQuant) = QUANTIZERS.get(cfg.kind) else {
+    return Error.fail(Error.UnsupportedOperation, "quantization kind has no encoder")
+  }
+  let base = fnQuant(QuantRequest{values: Tensors.values(tensor), shape: tensor.shape, config: cfg})
+
+  if cfg.doubleQuant { return Ok(compressScales(&base)) }
+
+  Ok(base)
+}
+
+/**
+ * Dequantizes `qt` back into a `Float64` tensor with original shape.
+ *
+ * @param qt quantized tensor
+ * @returns reconstructed dense tensor
+ */
+
+@since("0.1.0")
+export fn dequantize(qt: &QuantizedTensor) -> Result[Tensor, KitError] {
+  let Some(fnDequant) = DEQUANTIZERS.get(qt.kind) else {
+    return Error.fail(Error.UnsupportedOperation, "quantization kind has no decoder")
+  }
+  let restored = if qt.doubleQuant { decompressScales(qt) } else { *qt }
+  let vals = fnDequant(restored)
+
+  Tensors.fromValues(&vals, &qt.shape, Dtypes.Float64)
+}
+
+/**
+ * Computes `input @ dequantize(weightQt)` for quantized linear projection.
+ *
+ * @param input activation tensor
+ * @param weightQt quantized weight matrix
+ * @returns output tensor
+ */
+
+@since("0.1.0")
+export fn quantizedMatmul(input: &Tensor, weightQt: &QuantizedTensor) -> Result[Tensor, KitError] {
+  let weight = dequantize(weightQt)?
+
+  Linalg.matmul(input, &weight)
+}
+
+/**
+ * Computes theoretical storage compression ratio relative to FP32 weights.
+ *
+ * @param qt quantized tensor
+ * @returns compression ratio (> 1.0 means smaller than FP32)
+ */
+
+@since("0.1.0")
+export fn compressionRatio(qt: &QuantizedTensor) -> Float64 {
+  let n = qt.codes.length()
+
+  if n == 0 { return 1.0 }
+
+  let fp32Bits = F.fromInt(n * 32)
+  let weightBits = F.fromInt(n * QTypes.bitWidth(qt.kind))
+  let scaleBits = if qt.doubleQuant { F.fromInt(qt.scaleCodes.length() * 8 + 64) } else { F.fromInt(qt.scales.length() * 32) }
+
+  fp32Bits / (weightBits + scaleBits)
+}
+
+/// Blockwise symmetric Int8 quantization in `[-127, 127]`.
+fn quantizeInt8(req: QuantRequest) -> QuantizedTensor {
+  let n = req.values.length()
+  let gs = req.config.groupSize
+  var codes: Array[Int] = []
+  var scales: Array[Float64] = []
+  var start = 0
+
+  while start < n {
+    let stop = minInt(start + gs, n)
+    let absmax = blockAbsMax(&req.values, start, stop)
+    let scale = if absmax == 0.0 { 1.0 } else { absmax / 127.0 }
+
+    scales = scales.push(scale)
+
+    for i in start..stop { codes = codes.push(roundClamp(req.values[i] / scale, -127, 127)) }
+
+    start = stop
+  }
+
+  QuantizedTensor{kind: QTypes.Int8Symmetric, shape: req.shape, groupSize: gs, codes: codes, scales: scales, zeros: [], doubleQuant: false, scaleCodes: [], doubleScale: 1.0, doubleOffset: 0.0}
+}
+
+fn dequantizeInt8(qt: QuantizedTensor) -> Array[Float64] {
+  let n = qt.codes.length()
+  var out: Array[Float64] = []
+
+  for i in 0..n {
+    let block = i / qt.groupSize
+
+    out = out.push(F.fromInt(qt.codes[i]) * qt.scales[block])
+  }
+
+  out
+}
+
+/// Blockwise affine 4-bit quantization in `[0, 15]` with per-block `(scale, zero)`.
+fn quantizeAffine4(req: QuantRequest) -> QuantizedTensor {
+  let n = req.values.length()
+  let gs = req.config.groupSize
+  var codes: Array[Int] = []
+  var scales: Array[Float64] = []
+  var zeros: Array[Float64] = []
+  var start = 0
+
+  while start < n {
+    let stop = minInt(start + gs, n)
+    var lo = req.values[start]
+    var hi = req.values[start]
+
+    for i in start + 1..stop {
+      if req.values[i] < lo { lo = req.values[i] }
+      if req.values[i] > hi { hi = req.values[i] }
+    }
+
+    let span = hi - lo
+    let scale = if span == 0.0 { 1.0 } else { span / 15.0 }
+
+    scales = scales.push(scale)
+    zeros = zeros.push(lo)
+
+    for i in start..stop { codes = codes.push(roundClamp((req.values[i] - lo) / scale, 0, 15)) }
+
+    start = stop
+  }
+
+  QuantizedTensor{kind: QTypes.Affine4Bit, shape: req.shape, groupSize: gs, codes: codes, scales: scales, zeros: zeros, doubleQuant: false, scaleCodes: [], doubleScale: 1.0, doubleOffset: 0.0}
+}
+
+fn dequantizeAffine4(qt: QuantizedTensor) -> Array[Float64] {
+  let n = qt.codes.length()
+  var out: Array[Float64] = []
+
+  for i in 0..n {
+    let block = i / qt.groupSize
+
+    out = out.push(qt.zeros[block] + F.fromInt(qt.codes[i]) * qt.scales[block])
+  }
+
+  out
+}
+
+/// Blockwise NF4 quantization onto the 16-level normal quantile codebook.
+fn quantizeNf4(req: QuantRequest) -> QuantizedTensor {
+  let n = req.values.length()
+  let gs = req.config.groupSize
+  var codes: Array[Int] = []
+  var scales: Array[Float64] = []
+  var start = 0
+
+  while start < n {
+    let stop = minInt(start + gs, n)
+    let absmax = blockAbsMax(&req.values, start, stop)
+    let scale = if absmax == 0.0 { 1.0 } else { absmax }
+
+    scales = scales.push(scale)
+
+    for i in start..stop { codes = codes.push(nearestNf4(req.values[i] / scale)) }
+
+    start = stop
+  }
+
+  QuantizedTensor{kind: QTypes.Nf4, shape: req.shape, groupSize: gs, codes: codes, scales: scales, zeros: [], doubleQuant: false, scaleCodes: [], doubleScale: 1.0, doubleOffset: 0.0}
+}
+
+fn dequantizeNf4(qt: QuantizedTensor) -> Array[Float64] {
+  let n = qt.codes.length()
+  var out: Array[Float64] = []
+
+  for i in 0..n {
+    let block = i / qt.groupSize
+
+    out = out.push(QTypes.NF4_CODEBOOK[qt.codes[i]] * qt.scales[block])
+  }
+
+  out
+}
+
+/// Compresses per-block scales to 8-bit codes (double quantization).
+fn compressScales(qt: &QuantizedTensor) -> QuantizedTensor {
+  let m = qt.scales.length()
+
+  if m == 0 { return *qt }
+
+  var sum = 0.0
+
+  for s in qt.scales { sum = sum + s }
+
+  let offset = sum / F.fromInt(m)
+  var absmax = 0.0
+
+  for s in qt.scales {
+    let d = F.abs(s - offset)
+
+    if d > absmax { absmax = d }
+  }
+
+  let dScale = if absmax == 0.0 { 1.0 } else { absmax / 127.0 }
+  var sCodes: Array[Int] = []
+
+  for s in qt.scales { sCodes = sCodes.push(roundClamp((s - offset) / dScale, -127, 127)) }
+
+  QuantizedTensor{..*qt, doubleQuant: true, scales: [], scaleCodes: sCodes, doubleScale: dScale, doubleOffset: offset}
+}
+
+/// Restores per-block scales from 8-bit double-quantized codes.
+fn decompressScales(qt: &QuantizedTensor) -> QuantizedTensor {
+  var restored: Array[Float64] = []
+
+  for c in qt.scaleCodes { restored = restored.push(qt.doubleOffset + F.fromInt(c) * qt.doubleScale) }
+
+  QuantizedTensor{..*qt, scales: restored}
+}
+
+fn blockAbsMax(values: &Array[Float64], start: Int, stop: Int) -> Float64 {
+  var best = 0.0
+
+  for i in start..stop {
+    let v = F.abs(values[i])
+
+    if v > best { best = v }
+  }
+
+  best
+}
+
+fn nearestNf4(normalized: Float64) -> Int {
+  var bestIdx = 0
+  var bestDist = F.abs(normalized - QTypes.NF4_CODEBOOK[0])
+
+  for i in 1..16 {
+    let dist = F.abs(normalized - QTypes.NF4_CODEBOOK[i])
+
+    if dist < bestDist {
+      bestDist = dist
+      bestIdx = i
+    }
+  }
+
+  bestIdx
+}
+
+fn minInt(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
+fn roundClamp(value: Float64, lo: Int, hi: Int) -> Int {
+  let shifted = if value >= 0.0 { F.floor(value + 0.5) } else { F.floor(value - 0.5) }
+  var k = lo
+
+  while k < hi && F.fromInt(k + 1) <= shifted { k = k + 1 }
+
+  k
+}

@@ -1,0 +1,77 @@
+/** @Kit.Quantization.Schemes.Types — quantization kinds, NF4 normal-quantile codebook, config, and quantized tensor */
+@since("0.1.0")
+module Kit.Quantization.Schemes.Types
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Quantization.Schemes.Types.QuantKind — closed set of supported quantization schemes */
+@since("0.1.0")
+export type QuantKind =
+  | Int8Symmetric
+  | Affine4Bit
+  | Nf4
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Quantization.Schemes.Types.QuantConfig — block-wise quantization settings */
+@since("0.1.0")
+export type QuantConfig = { kind: QuantKind, groupSize: Int, doubleQuant: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Quantization.Schemes.Types.QuantizedTensor — compact block-quantized weights and scale factors */
+@since("0.1.0")
+export type QuantizedTensor = {
+  kind: QuantKind,
+  shape: Array[Int],
+  groupSize: Int,
+  codes: Array[Int],
+  scales: Array[Float64],
+  zeros: Array[Float64],
+  doubleQuant: Bool,
+  scaleCodes: Array[Int],
+  doubleScale: Float64,
+  doubleOffset: Float64
+} derives Show, Ord, Encode, Decode
+
+/// Exact 16-level asymmetric NormalFloat4 (NF4) normal-quantile codebook in `[-1.0, 1.0]`.
+@since("0.1.0")
+export const NF4_CODEBOOK: Array[Float64] = [
+    -1.0,
+    -0.6961928009986877,
+    -0.5250730514526367,
+    -0.39491748809814453,
+    -0.28444138169288635,
+    -0.18477343022823334,
+    -0.09105003625154495,
+  0.0,
+  0.07958029955625534,
+  0.16093020141124725,
+  0.24611230194568634,
+  0.33791524171829224,
+  0.44070982933044434,
+  0.5626170039176941,
+  0.7229568362236023,
+  1.0
+]
+
+/// Bit width of each quantization kind, keyed by enum.
+const BITS: Map[QuantKind, Int] = mapOf([
+    (Int8Symmetric, 8),
+    (Affine4Bit, 4),
+    (Nf4, 4)
+  ])
+
+/**
+ * Returns the bit width per weight element for `kind`.
+ *
+ * @param kind quantization scheme
+ * @returns bit width (4 or 8)
+ */
+
+@since("0.1.0")
+export fn bitWidth(kind: QuantKind) -> Int {
+  match BITS.get(kind) {
+    case Some(b) => b
+    case None => 8
+  }
+}

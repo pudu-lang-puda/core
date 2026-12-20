@@ -1,0 +1,162 @@
+/** @Test.Kit.ModelInfraTest — fact-record tests for Safetensors, Quantization (Int8/Affine4/NF4), Catalog, and Checkpoints */
+module ModelInfraTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Models.Checkpoint.State as Checkpoints
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as ModelSpec
+import Kit.Models.Registry.Catalog {ArtifactEntry, WeightRename}
+import Kit.Models.Registry.Catalog as Catalog
+import Kit.Models.Schemas.Config as ModelSchemas
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Quantization.Engine.Codec as QuantCodec
+import Kit.Quantization.Schemes.Types as QTypes
+import Kit.Quantization.Schemes.Types {QuantConfig}
+import Kit.Safetensors.Codec.Archive as Archives
+import Kit.Safetensors.Codec.Archive {NamedTensor}
+import Kit.Safetensors.Format.Header as Headers
+import Kit.Safetensors.Format.Header {MetaPair, TensorEntry}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type SafetensorsFacts = { aligned8: Bool, roundTripExact: Bool, gapRefused: Bool, oversizeRefused: Bool }
+type QuantFacts = { int8Err: Float64, affine4Err: Float64, nf4Err: Float64, doubleNf4Err: Float64, ratioGt4: Bool, badGroupRefused: Bool }
+type ModelInfraFacts = { catalogFound: Bool, tiedRestored: Bool, ckptExact: Bool, badGqaRefused: Bool }
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  if a.length() != b.length() { return 1e9 }
+
+  var worst = 0.0
+
+  for i in 0..a.length() {
+    let d = F.abs(a[i] - b[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn runSafetensorsScenario() -> Result[SafetensorsFacts, KitError] {
+  let w = tensor([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let b = tensor([0.5, -0.5], [2])
+  let arch = Archives.writeArchive(&[NamedTensor{name: "weight", tensor: w}, NamedTensor{name: "bias", tensor: b}], &[MetaPair{key: "format", value: "kit"}])?
+  let loaded = Archives.readArchive(&arch)?
+  let roundTripExact = loaded.length() == 2 && Tensors.values(&loaded[0].tensor) == Tensors.values(&w) && Tensors.values(&loaded[1].tensor) == Tensors.values(&b)
+  let gapEntry = TensorEntry{name: "bad", dtype: "F64", shape: [2], beginOffset: 8, endOffset: 24}
+  let gapRefused = Result.isErr(&Headers.validateTiling(&[gapEntry], 24))
+  let badArch = Archives.Archive{..arch, headerBytes: Headers.MAX_HEADER_BYTES + 1}
+  let oversizeRefused = Result.isErr(&Archives.readArchive(&badArch))
+
+  Ok(SafetensorsFacts{aligned8: arch.headerBytes % 8 == 0, roundTripExact: roundTripExact, gapRefused: gapRefused, oversizeRefused: oversizeRefused})
+}
+
+fn runQuantScenario() -> Result[QuantFacts, KitError] {
+  var vals: Array[Float64] = []
+
+  for i in 0..64 { vals = vals.push(F.sin(0.2 * F.fromInt(i))) }
+
+  let w = tensor(vals, [8, 8])
+  let q8 = QuantCodec.quantize(&w, QuantConfig{kind: QTypes.Int8Symmetric, groupSize: 32, doubleQuant: false})?
+  let d8 = QuantCodec.dequantize(&q8)?
+  let q4 = QuantCodec.quantize(&w, QuantConfig{kind: QTypes.Affine4Bit, groupSize: 32, doubleQuant: false})?
+  let d4 = QuantCodec.dequantize(&q4)?
+  let qn = QuantCodec.quantize(&w, QuantConfig{kind: QTypes.Nf4, groupSize: 64, doubleQuant: false})?
+  let dn = QuantCodec.dequantize(&qn)?
+  let qnd = QuantCodec.quantize(&w, QuantConfig{kind: QTypes.Nf4, groupSize: 32, doubleQuant: true})?
+  let dnd = QuantCodec.dequantize(&qnd)?
+  let badGroupRefused = Result.isErr(&QuantCodec.quantize(&w, QuantConfig{kind: QTypes.Nf4, groupSize: 13, doubleQuant: false}))
+
+  Ok(QuantFacts {
+      int8Err: maxDiff(&Tensors.values(&d8), &vals),
+      affine4Err: maxDiff(&Tensors.values(&d4), &vals),
+      nf4Err: maxDiff(&Tensors.values(&dn), &vals),
+      doubleNf4Err: maxDiff(&Tensors.values(&dnd), &vals),
+      ratioGt4: QuantCodec.compressionRatio(&qn) > 4.0,
+      badGroupRefused: badGroupRefused
+    })
+}
+
+fn runModelInfraScenario() -> Result[ModelInfraFacts, KitError] {
+  let cat0 = Catalog.empty()
+  let entry = ArtifactEntry{id: "small-lm", revision: "rev-1", family: ModelSpec.Llama, parameterCount: 135000000, checksum: "abc123", memoryMb: 270}
+  let cat1 = Catalog.register(&cat0, entry)?
+  let catalogFound = match Catalog.find(&cat1, "small-lm") {
+    case Some(e) => e.revision == "rev-1"
+    case None => false
+  }
+  let emb = tensor([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let st0 = Stores.insert(&Stores.empty(), "model.embed_tokens.weight", emb)?
+  let remapped = Catalog.remapStore(&st0, &[WeightRename{sourceKey: "model.embed_tokens.weight", targetKey: "embed.weight"}], &[WeightRename{sourceKey: "embed.weight", targetKey: "lm_head.weight"}])?
+  let head = Stores.get(&remapped, "lm_head.weight")?
+  let tiedRestored = Tensors.values(&head) == Tensors.values(&emb)
+  let cfg = ModelConfig{family: ModelSpec.Llama, vocabSize: 128, hiddenSize: 16, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 32, maxSeqLen: 64, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+  let ckpt = Checkpoints.save(10, 1, 0.42, cfg, &remapped, &Optimizers.emptyState())?
+  let restored = Checkpoints.restoreStore(&ckpt)?
+  let restoredEmb = Stores.get(&restored, "embed.weight")?
+  let ckptExact = Tensors.values(&restoredEmb) == Tensors.values(&emb)
+  let badCfg = ModelConfig{..cfg, numKvHeads: 3}
+  let badGqaRefused = !ModelSchemas.validateConfig(&badCfg).isValid
+
+  Ok(ModelInfraFacts{catalogFound: catalogFound, tiedRestored: tiedRestored, ckptExact: ckptExact, badGqaRefused: badGqaRefused})
+}
+
+fn safetensorsSchema() -> Validator.Validator[SafetensorsFacts] {
+  Rules.schema([
+      Rules.check("aligned", |f: SafetensorsFacts| f.aligned8, Rules.isTrue, "Align8", "Safetensors header is 8-byte aligned."),
+      Rules.check("roundTrip", |f: SafetensorsFacts| f.roundTripExact, Rules.isTrue, "RoundTrip", "Safetensors write/read round-trips tensors exactly."),
+      Rules.check("gap", |f: SafetensorsFacts| f.gapRefused, Rules.isTrue, "Gap", "Offset gaps are rejected."),
+      Rules.check("oversize", |f: SafetensorsFacts| f.oversizeRefused, Rules.isTrue, "Oversize", "Headers above 100 MB cap are rejected.")
+    ])
+}
+
+fn quantSchema() -> Validator.Validator[QuantFacts] {
+  Rules.schema([
+      Rules.check("int8", |f: QuantFacts| f.int8Err, |v: Float64| v < 0.02, "Int8", "Int8 symmetric quantization stays within 0.02."),
+      Rules.check("affine4", |f: QuantFacts| f.affine4Err, |v: Float64| v < 0.1, "Affine4", "Affine 4-bit quantization stays within 0.1."),
+      Rules.check("nf4", |f: QuantFacts| f.nf4Err, |v: Float64| v < 0.15, "Nf4", "NF4 quantization stays within 0.15."),
+      Rules.check("doubleNf4", |f: QuantFacts| f.doubleNf4Err, |v: Float64| v < 0.16, "DoubleNf4", "Double-quantized NF4 stays within 0.16."),
+      Rules.check("ratio", |f: QuantFacts| f.ratioGt4, Rules.isTrue, "Ratio", "4-bit quantization exceeds 4x compression over FP32."),
+      Rules.check("badGroup", |f: QuantFacts| f.badGroupRefused, Rules.isTrue, "BadGroup", "Non-power-of-two groupSize is refused.")
+    ])
+}
+
+fn modelInfraSchema() -> Validator.Validator[ModelInfraFacts] {
+  Rules.schema([
+      Rules.check("catalog", |f: ModelInfraFacts| f.catalogFound, Rules.isTrue, "Catalog", "Registered artifact resolves by ID."),
+      Rules.check("tied", |f: ModelInfraFacts| f.tiedRestored, Rules.isTrue, "Tied", "Remap resolves tied weight aliases."),
+      Rules.check("ckpt", |f: ModelInfraFacts| f.ckptExact, Rules.isTrue, "Ckpt", "Checkpoint save and restore round-trip weights."),
+      Rules.check("badGqa", |f: ModelInfraFacts| f.badGqaRefused, Rules.isTrue, "BadGqa", "Invalid GQA head divisibility is refused.")
+    ])
+}
+
+fn main() -> Int {
+  let stFacts = Result.unwrapOr(runSafetensorsScenario(), SafetensorsFacts{aligned8: false, roundTripExact: false, gapRefused: false, oversizeRefused: false})
+  let qFacts = Result.unwrapOr(runQuantScenario(), QuantFacts{int8Err: 1e9, affine4Err: 1e9, nf4Err: 1e9, doubleNf4Err: 1e9, ratioGt4: false, badGroupRefused: false})
+  let mFacts = Result.unwrapOr(runModelInfraScenario(), ModelInfraFacts{catalogFound: false, tiedRestored: false, ckptExact: false, badGqaRefused: false})
+  let checks = Test.suite("ModelInfra", &[
+      Test.that("Safetensors bounded headers, tiling, and archive round-trip hold", Rules.holds(&safetensorsSchema(), stFacts)),
+      Test.that("Int8, Affine4, NF4, and double quantization hold", Rules.holds(&quantSchema(), qFacts)),
+      Test.that("Model catalog, weight remapping, tied weights, and checkpoints hold", Rules.holds(&modelInfraSchema(), mFacts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}
