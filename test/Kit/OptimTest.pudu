@@ -486,32 +486,25 @@ fn tensorValuesOf(store: &Store, name: Str) -> Array[Float64] {
 
 /// The first scalar of `name` in `store`, or minus one when absent or not scalar.
 fn scalarValue(store: &Store, name: Str) -> Float64 {
-  match Stores.get(store, name) {
-    case Ok(found) => match Tensors.item(&found) {
-      case Ok(value) => value
-      case Err(_) => -1.0
-    }
-    case Err(_) => -1.0
-  }
+  let Ok(found) = Stores.get(store, name) else { return -1.0 }
+  let Ok(value) = Tensors.item(&found) else { return -1.0 }
+
+  value
 }
 
 /// The first and second slot scalars of `name`.
 fn slotValues(state: &Optimizers.State, name: Str) -> Array[Float64] {
-  match Map.get(&state.slots, name) {
-    case Some(slot) => {
-      let first = match Tensors.item(&slot.first) {
-        case Ok(value) => value
-        case Err(_) => 0.0
-      }
-      let second = match Tensors.item(&slot.second) {
-        case Ok(value) => value
-        case Err(_) => 0.0
-      }
-
-      [first, second]
-    }
-    case None => []
+  let Some(slot) = Map.get(&state.slots, name) else { return [] }
+  let first = match Tensors.item(&slot.first) {
+    case Ok(value) => value
+    case Err(_) => 0.0
   }
+  let second = match Tensors.item(&slot.second) {
+    case Ok(value) => value
+    case Err(_) => 0.0
+  }
+
+  [first, second]
 }
 
 /// Whether optimizer state contains a slot for `name`.
@@ -531,14 +524,10 @@ fn step(algorithm: Optimizers.Algorithm, hyper: Hyper, params: &Store, grads: &S
 /// Two consecutive steps of `algorithm`, answering the parameter, slots, and resulting step.
 fn repeatTwo(algorithm: Optimizers.Algorithm, hyper: Hyper, params: &Store, grads: &Store) -> (Float64, Array[Float64], Int) {
   let empty = Optimizers.emptyState()
+  let Ok((firstUpdated, firstState)) = step(algorithm, hyper, params, grads, &empty) else { return (-1.0, [], -1) }
+  let Ok((secondUpdated, secondState)) = step(algorithm, hyper, &firstUpdated, grads, &firstState) else { return (-1.0, [], -1) }
 
-  match step(algorithm, hyper, params, grads, &empty) {
-    case Ok((firstUpdated, firstState)) => match step(algorithm, hyper, &firstUpdated, grads, &firstState) {
-      case Ok((secondUpdated, secondState)) => (scalarValue(&secondUpdated, "w"), slotValues(&secondState, "w"), secondState.step)
-      case Err(_) => (-1.0, [], -1)
-    }
-    case Err(_) => (-1.0, [], -1)
-  }
+  (scalarValue(&secondUpdated, "w"), slotValues(&secondState, "w"), secondState.step)
 }
 
 /// Whether a frozen parameter stays at its value without gaining a slot, while `w` updates.
@@ -547,6 +536,15 @@ fn frozenSkippedStep(updated: &Store, next: &Optimizers.State) -> Bool {
   if F.abs(scalarValue(updated, "w") - 1.58) >= 1e-12 { return false }
 
   !hasSlot(next, "f")
+}
+
+/// Builds a store with a live `w` and a frozen `f`.
+fn frozenParamStore() -> Store {
+  let base = scalarStore("w", 2.0)
+  let Ok(found) = Stores.insert(&base, "f", scalar(5.0)) else { return Stores.empty() }
+  let Ok(ready) = Stores.freeze(&found, "f") else { return Stores.empty() }
+
+  ready
 }
 
 /// The common step count when both repeated runs advanced twice, or minus one otherwise.
@@ -592,14 +590,7 @@ fn optimizerFacts() -> OptimizerFacts {
   let (momentumParam, momentumSlots, momentumStep) = repeatTwo(Optimizers.Momentum, hyper, &params, &grads)
   let (adamParam, adamSlots, adamStep) = repeatTwo(Optimizers.Adam, hyper, &params, &grads)
 
-  let frozenBase = scalarStore("w", 2.0)
-  let withFrozen = match Stores.insert(&frozenBase, "f", scalar(5.0)) {
-    case Ok(found) => match Stores.freeze(&found, "f") {
-      case Ok(ready) => ready
-      case Err(_) => Stores.empty()
-    }
-    case Err(_) => Stores.empty()
-  }
+  let withFrozen = frozenParamStore()
   let frozenGrads = match Stores.insert(&scalarStore("w", 4.0), "f", scalar(100.0)) {
     case Ok(found) => found
     case Err(_) => Stores.empty()

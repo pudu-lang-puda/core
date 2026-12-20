@@ -90,13 +90,16 @@ fn readSources() -> (Array[Source], Array[Str]) {
   var unreadable: Array[Str] = []
 
   for path in Scan.sources(SOURCE_ROOT) {
-    match Io.read(path) {
-      case Ok(text) => match Scan.read(path, text) {
-        case Some(source) => { sources = sources.push(source) }
-        case None => { unreadable = unreadable.push(path) }
-      }
-      case Err(_) => { unreadable = unreadable.push(path) }
+    let Ok(text) = Io.read(path) else {
+      unreadable = unreadable.push(path)
+      continue
     }
+    let Some(source) = Scan.read(path, text) else {
+      unreadable = unreadable.push(path)
+      continue
+    }
+
+    sources = sources.push(source)
   }
 
   (sources, unreadable)

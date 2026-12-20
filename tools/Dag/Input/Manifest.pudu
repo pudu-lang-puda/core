@@ -1,6 +1,7 @@
 /** @Tools.Dag.Input.Manifest — reads units.toml into layers and unit specs and validates every entry */
 module Dag.Input.Manifest
 
+import Std.Option as Option
 import Std.Toml.Read as TomlRead
 import Std.Toml as Toml
 import Dag.Domain.Model {Layer, Spec}
@@ -36,13 +37,9 @@ export fn parse(source: Str) -> Result[Manifest, Str] {
 
 /// The tables of the array of tables named `key`.
 fn listAt(document: &Toml.Toml, key: Str) -> Array[Toml.Toml] {
-  match Toml.field(document, key) {
-    case Some(found) => match Toml.asList(&found) {
-      case Some(items) => items
-      case None => []
-    }
-    case None => []
-  }
+  let Some(found) = Toml.field(document, key) else { return [] }
+
+  Option.unwrapOr(Toml.asList(&found), [])
 }
 
 /// One layer entry.
@@ -73,49 +70,31 @@ fn specOf(entry: &Toml.Toml) -> Spec {
 
 /// The text at `key`, empty when absent.
 fn text(entry: &Toml.Toml, key: Str) -> Str {
-  match Toml.field(entry, key) {
-    case Some(found) => match Toml.asText(&found) {
-      case Some(value) => value
-      case None => ""
-    }
-    case None => ""
-  }
+  let Some(found) = Toml.field(entry, key) else { return "" }
+
+  Option.unwrapOr(Toml.asText(&found), "")
 }
 
 /// The whole number at `key`, `fallback` when absent.
 fn whole(entry: &Toml.Toml, key: Str, fallback: Int) -> Int {
-  match Toml.field(entry, key) {
-    case Some(found) => match Toml.asWhole(&found) {
-      case Some(value) => value
-      case None => fallback
-    }
-    case None => fallback
-  }
+  let Some(found) = Toml.field(entry, key) else { return fallback }
+
+  Option.unwrapOr(Toml.asWhole(&found), fallback)
 }
 
 /// The boolean at `key`, false when absent.
 fn flag(entry: &Toml.Toml, key: Str) -> Bool {
-  match Toml.field(entry, key) {
-    case Some(found) => match Toml.asBoolean(&found) {
-      case Some(value) => value
-      case None => false
-    }
-    case None => false
-  }
+  let Some(found) = Toml.field(entry, key) else { return false }
+
+  Option.unwrapOr(Toml.asBoolean(&found), false)
 }
 
 /// The texts of the array at `key`, empty when absent.
 fn texts(entry: &Toml.Toml, key: Str) -> Array[Str] {
-  match Toml.field(entry, key) {
-    case Some(found) => match Toml.asList(&found) {
-      case Some(items) => items.map(|item: Toml.Toml| match Toml.asText(&item) {
-          case Some(value) => value
-          case None => ""
-        })
-      case None => []
-    }
-    case None => []
-  }
+  let Some(found) = Toml.field(entry, key) else { return [] }
+  let items = Option.unwrapOr(Toml.asList(&found), [])
+
+  items.map(|item: Toml.Toml| Option.unwrapOr(Toml.asText(&item), ""))
 }
 
 /// Rules every unit entry must satisfy, given the ranks the manifest declares.

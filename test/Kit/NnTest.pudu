@@ -178,15 +178,28 @@ fn containsAll(found: &Array[Str], wanted: &Array[Str]) -> Bool {
   true
 }
 
+/// Commits `batchResult` updates to `store` when successful.
+fn commitBatchResult(batchResult: &Result[(Pass, Var), KitError], store: &Store) -> Store {
+  let Ok((pass, _)) = *batchResult else { return *store }
+  let Ok(found) = Modules.commit(&pass, store) else { return *store }
+
+  found
+}
+
+/// Computes the MSE gradient values for `prediction` against `target`.
+fn mseGradValues(tape: &Tape, prediction: &Var, target: &Var) -> Array[Float64] {
+  let Ok((outTape, output)) = Regression.mse(tape, prediction, target) else { return [] }
+  let Ok((_, grads)) = Engine.grad(&outTape, &output, &[*prediction]) else { return [] }
+
+  Tensors.values(&grads[0].value)
+}
+
 /// The scalar value of a loss result, or minus one on refusal.
 fn scalarOf(result: Result[(Tape, Var), KitError]) -> Float64 {
-  match result {
-    case Ok((_, found)) => match Tensors.item(&found.value) {
-      case Ok(value) => value
-      case Err(_) => -1.0
-    }
-    case Err(_) => -1.0
-  }
+  let Ok((_, found)) = result else { return -1.0 }
+  let Ok(value) = Tensors.item(&found.value) else { return -1.0 }
+
+  value
 }
 
 /// The values of a forward result, empty on refusal.
@@ -935,13 +948,7 @@ fn normFacts() -> NormFacts {
     case Ok((pass, _)) => pass.updates.map(|item: Update| item.name)
     case Err(_) => []
   }
-  let committed = match batchResult {
-    case Ok((pass, _)) => match Modules.commit(&pass, &batchStore) {
-      case Ok(found) => found
-      case Err(_) => batchStore
-    }
-    case Err(_) => batchStore
-  }
+  let committed = commitBatchResult(&batchResult, &batchStore)
 
   NormFacts {
     layerAffine: valuesOf(layerResult),
@@ -1466,13 +1473,7 @@ fn lossFacts() -> LossFacts {
   let mse = scalarOf(Regression.mse(&regTape, &prediction, &target))
   let mae = scalarOf(Regression.mae(&regTape, &prediction, &target))
   let huber = scalarOf(Regression.huber(&regTape, &prediction, &target, 1.0))
-  let mseGrad = match Regression.mse(&regTape, &prediction, &target) {
-    case Ok((outTape, output)) => match Engine.grad(&outTape, &output, &[prediction]) {
-      case Ok((_, grads)) => Tensors.values(&grads[0].value)
-      case Err(_) => []
-    }
-    case Err(_) => []
-  }
+  let mseGrad = mseGradValues(&regTape, &prediction, &target)
   let huberInvalid = codeOf(Regression.huber(&regTape, &prediction, &target, 0.0))
 
   let (softTape, logits) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 0.0], [1, 2]))

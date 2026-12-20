@@ -6,6 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
+import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Tensor.Ops.Decomp as Decomp
@@ -40,48 +41,42 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
   worst
 }
 
+fn choleskyReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+  let l = Decomp.cholesky(spd)?
+  let lv = Tensors.values(&l)
+  let lt = tensor([lv[0], lv[2], lv[1], lv[3]], [2, 2])
+  let prod = Linalg.matmul(&l, &lt)?
+
+  Ok(maxDiff(&Tensors.values(&prod), &Tensors.values(spd)))
+}
+
+fn solveReconErr(spd: &Tensor, rhs: &Tensor) -> Result[Float64, KitError] {
+  let x = Decomp.solve(spd, rhs)?
+  let ax = Linalg.matmul(spd, &x)?
+
+  Ok(maxDiff(&Tensors.values(&ax), &Tensors.values(rhs)))
+}
+
+fn qrReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+  let factor = Decomp.qr(spd)?
+  let prod = Linalg.matmul(&factor.q, &factor.r)?
+
+  Ok(maxDiff(&Tensors.values(&prod), &Tensors.values(spd)))
+}
+
+fn invReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+  let inverse = Decomp.inv(spd)?
+  let prod = Linalg.matmul(spd, &inverse)?
+
+  Ok(maxDiff(&Tensors.values(&prod), &[1.0, 0.0, 0.0, 1.0]))
+}
+
 fn decompFacts() -> DecompFacts {
   let spd = tensor([4.0, 2.0, 2.0, 3.0], [2, 2])
   let nonSpd = tensor([1.0, 2.0, 2.0, 1.0], [2, 2])
   let rhs = tensor([8.0, 7.0], [2])
   let v1 = tensor([1.0, 2.0], [2])
   let v2 = tensor([3.0, 4.0], [2])
-
-  let cholErr = match Decomp.cholesky(&spd) {
-    case Ok(l) => {
-      let lv = Tensors.values(&l)
-      let lt = tensor([lv[0], lv[2], lv[1], lv[3]], [2, 2])
-      match Linalg.matmul(&l, &lt) {
-        case Ok(prod) => maxDiff(&Tensors.values(&prod), &Tensors.values(&spd))
-        case Err(_) => 1e9
-      }
-    }
-    case Err(_) => 1e9
-  }
-
-  let solveErr = match Decomp.solve(&spd, &rhs) {
-    case Ok(x) => match Linalg.matmul(&spd, &x) {
-      case Ok(ax) => maxDiff(&Tensors.values(&ax), &Tensors.values(&rhs))
-      case Err(_) => 1e9
-    }
-    case Err(_) => 1e9
-  }
-
-  let qrErr = match Decomp.qr(&spd) {
-    case Ok(factor) => match Linalg.matmul(&factor.q, &factor.r) {
-      case Ok(prod) => maxDiff(&Tensors.values(&prod), &Tensors.values(&spd))
-      case Err(_) => 1e9
-    }
-    case Err(_) => 1e9
-  }
-
-  let invErr = match Decomp.inv(&spd) {
-    case Ok(inverse) => match Linalg.matmul(&spd, &inverse) {
-      case Ok(prod) => maxDiff(&Tensors.values(&prod), &[1.0, 0.0, 0.0, 1.0])
-      case Err(_) => 1e9
-    }
-    case Err(_) => 1e9
-  }
 
   DecompFacts {
     traceVal: Result.unwrapOr(Decomp.trace(&spd), -1.0),
@@ -93,10 +88,10 @@ fn decompFacts() -> DecompFacts {
       case Ok(t) => Tensors.values(&t)
       case Err(_) => []
     },
-    cholErr: cholErr,
-    solveErr: solveErr,
-    qrErr: qrErr,
-    invErr: invErr,
+    cholErr: Result.unwrapOr(choleskyReconErr(&spd), 1e9),
+    solveErr: Result.unwrapOr(solveReconErr(&spd, &rhs), 1e9),
+    qrErr: Result.unwrapOr(qrReconErr(&spd), 1e9),
+    invErr: Result.unwrapOr(invReconErr(&spd), 1e9),
     nonSpdRefused: Result.isErr(&Decomp.cholesky(&nonSpd))
   }
 }
@@ -155,23 +150,18 @@ fn statsSchema() -> Validator.Validator[StatsFacts] {
     ])
 }
 
+fn fftRoundTripErr(sig: &Tensor) -> Result[Float64, KitError] {
+  let spec = Signal.rfft(sig)?
+  let rec = Signal.ifft(&spec.real, &spec.imag)?
+
+  Ok(maxDiff(&Tensors.values(&rec.real), &Tensors.values(sig)))
+}
+
 fn signalFacts() -> SignalFacts {
   let sig8 = tensor([1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0], [8])
   let sig5 = tensor([1.0, 2.0, 3.0, 2.0, 1.0], [5])
-  let fftErr = match Signal.rfft(&sig8) {
-    case Ok(spec) => match Signal.ifft(&spec.real, &spec.imag) {
-      case Ok(rec) => maxDiff(&Tensors.values(&rec.real), &Tensors.values(&sig8))
-      case Err(_) => 1e9
-    }
-    case Err(_) => 1e9
-  }
-  let dftErr = match Signal.rfft(&sig5) {
-    case Ok(spec) => match Signal.ifft(&spec.real, &spec.imag) {
-      case Ok(rec) => maxDiff(&Tensors.values(&rec.real), &Tensors.values(&sig5))
-      case Err(_) => 1e9
-    }
-    case Err(_) => 1e9
-  }
+  let fftErr = Result.unwrapOr(fftRoundTripErr(&sig8), 1e9)
+  let dftErr = Result.unwrapOr(fftRoundTripErr(&sig5), 1e9)
   let hannVals = match Signal.window(Signal.Hann, 5) {
     case Ok(w) => Tensors.values(&w)
     case Err(_) => [1.0]
@@ -222,34 +212,26 @@ fn signalSchema() -> Validator.Validator[SignalFacts] {
     ])
 }
 
-fn sparseFacts() -> SparseFacts {
+fn runSparseFacts() -> Result[SparseFacts, KitError] {
   let dense = tensor([1.0, 0.0, 2.0, 0.0, 0.0, 3.0], [2, 3])
   let vec = tensor([4.0, 5.0, 6.0], [3])
   let rhs = tensor([1.0, 0.0, 0.0, 1.0, 2.0, 3.0], [3, 2])
+  let csr = Csr.fromDense(&dense, 0.0)?
+  let rec = Csr.toDense(&csr)?
+  let spmvY = Csr.spmv(&csr, &vec)?
+  let spmmY = Csr.spmm(&csr, &rhs)?
 
-  match Csr.fromDense(&dense, 0.0) {
-    case Ok(csr) => {
-      let roundTrip = match Csr.toDense(&csr) {
-        case Ok(rec) => Tensors.values(&rec) == Tensors.values(&dense)
-        case Err(_) => false
-      }
+  Ok(SparseFacts {
+      nnzCount: Csr.nnz(&csr),
+      densityVal: Csr.density(&csr),
+      spmvVal: Tensors.values(&spmvY),
+      spmmVal: Tensors.values(&spmmY),
+      roundTripExact: Tensors.values(&rec) == Tensors.values(&dense)
+    })
+}
 
-      SparseFacts {
-        nnzCount: Csr.nnz(&csr),
-        densityVal: Csr.density(&csr),
-        spmvVal: match Csr.spmv(&csr, &vec) {
-          case Ok(y) => Tensors.values(&y)
-          case Err(_) => []
-        },
-        spmmVal: match Csr.spmm(&csr, &rhs) {
-          case Ok(y) => Tensors.values(&y)
-          case Err(_) => []
-        },
-        roundTripExact: roundTrip
-      }
-    }
-    case Err(_) => SparseFacts{nnzCount: -1, densityVal: -1.0, spmvVal: [], spmmVal: [], roundTripExact: false}
-  }
+fn sparseFacts() -> SparseFacts {
+  Result.unwrapOr(runSparseFacts(), SparseFacts{nnzCount: -1, densityVal: -1.0, spmvVal: [], spmmVal: [], roundTripExact: false})
 }
 
 fn sparseSchema() -> Validator.Validator[SparseFacts] {
