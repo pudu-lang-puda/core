@@ -2,8 +2,10 @@
 @since("0.1.0")
 module Kit.Arch.Language.Bert
 
+import Std.Io as Io
 import Std.Json {Decode, Encode}
 import Std.Lanes as Lanes
+import Std.Map as Map
 import Std.Math.Float as F
 import Std.Option as Option
 import Std.Order {Ord}
@@ -39,6 +41,150 @@ export type BertOutput = {
   finalHidden: Tensor,
   pooled: Option[Tensor],
   mlmLogits: Option[Tensor]
+}
+
+/** @Kit.Arch.Language.Bert.BertEncoded — WordPiece-encoded input IDs, segment IDs, and attention mask */
+@since("0.1.0")
+export type BertEncoded = { inputIds: Array[Int], tokenTypeIds: Array[Int], attentionMask: Array[Int] } derives Show, Ord, Encode, Decode
+
+/**
+ * Loads a newline-delimited WordPiece `vocab.txt` file into a token-to-ID map.
+ *
+ * @param path path to `vocab.txt`
+ * @returns `Map[Str, Int]` mapping each vocabulary token to its 0-based ID
+ */
+
+@since("0.1.0")
+export fn loadWordPieceVocab(path: Str) -> Result[Map[Str, Int], KitError] {
+  let Ok(lines) = Io.readLines(path) else {
+    return Error.fail(Error.CorruptArtifact, "failed to read WordPiece vocab `" + path + "`")
+  }
+  var vocab: Map[Str, Int] = Map.empty()
+
+  for i in 0..lines.length() {
+    let tok = lines[i].trim()
+
+    if !tok.isEmpty() { vocab = Map.insert(&vocab, tok, i) }
+  }
+
+  Ok(vocab)
+}
+
+/**
+ * Encodes a single sentence (`textB == ""`) or sentence pair (`textA`, `textB`) using uncased
+ * greedy WordPiece tokenization (`[CLS] A [SEP] [B [SEP]]`), padding with `[PAD]` up to `padToLen`.
+ *
+ * @param vocab WordPiece token-to-ID map
+ * @param textA first sequence (whitespace-separated tokens; `[MASK]` preserved atomically)
+ * @param textB optional second sequence (`""` for single-sentence encoding)
+ * @param padToLen target padded length (`0` disables padding)
+ * @returns `BertEncoded` with `inputIds`, `tokenTypeIds`, and `attentionMask`
+ */
+
+@since("0.1.0")
+export fn encodeSentencePair(vocab: &Map[Str, Int], textA: Str, textB: Str, padToLen: Int) -> Result[BertEncoded, KitError] {
+  let clsId = Option.unwrapOr(Map.get(vocab, "[CLS]"), 101)
+  let sepId = Option.unwrapOr(Map.get(vocab, "[SEP]"), 102)
+  let padId = Option.unwrapOr(Map.get(vocab, "[PAD]"), 0)
+  let unkId = Option.unwrapOr(Map.get(vocab, "[UNK]"), 100)
+  var ids: Array[Int] = [clsId]
+  var types: Array[Int] = [0]
+  var mask: Array[Int] = [1]
+  let idsA = wordPieceText(vocab, textA, unkId)
+
+  for id in idsA {
+    ids = ids.push(id)
+    types = types.push(0)
+    mask = mask.push(1)
+  }
+
+  ids = ids.push(sepId)
+  types = types.push(0)
+  mask = mask.push(1)
+
+  if !textB.trim().isEmpty() {
+    let idsB = wordPieceText(vocab, textB, unkId)
+
+    for id in idsB {
+      ids = ids.push(id)
+      types = types.push(1)
+      mask = mask.push(1)
+    }
+
+    ids = ids.push(sepId)
+    types = types.push(1)
+    mask = mask.push(1)
+  }
+
+  while ids.length() < padToLen {
+    ids = ids.push(padId)
+    types = types.push(0)
+    mask = mask.push(0)
+  }
+
+  Ok(BertEncoded{inputIds: ids, tokenTypeIds: types, attentionMask: mask})
+}
+
+fn wordPieceText(vocab: &Map[Str, Int], text: Str, unkId: Int) -> Array[Int] {
+  var out: Array[Int] = []
+
+  for rawWord in text.trim().split(" ") {
+    let w = rawWord.trim()
+
+    if w.isEmpty() { continue }
+    if let Some(exact) = Map.get(vocab, w) {
+      out = out.push(exact)
+      continue
+    }
+
+    let lower = w.toLower()
+
+    if let Some(exactLower) = Map.get(vocab, lower) {
+      out = out.push(exactLower)
+      continue
+    }
+
+    let chars = lower.chars()
+    let n = chars.length()
+    var start = 0
+    var pieces: Array[Int] = []
+    var ok = true
+
+    while start < n {
+      var end = n
+      var found = -1
+
+      while end > start {
+        var sub = ""
+
+        for k in start..end { sub = sub + chars[k].toText() }
+
+        let cand = if start > 0 { "##" + sub } else { sub }
+
+        if let Some(cid) = Map.get(vocab, cand) {
+          found = cid
+          break
+        }
+        end = end - 1
+      }
+
+      if found < 0 {
+        ok = false
+        break
+      }
+
+      pieces = pieces.push(found)
+      start = end
+    }
+
+    if ok {
+      for pid in pieces { out = out.push(pid) }
+    } else {
+      out = out.push(unkId)
+    }
+  }
+
+  out
 }
 
 /**

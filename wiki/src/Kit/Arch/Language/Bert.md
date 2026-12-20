@@ -25,6 +25,10 @@ Executes full bidirectional BERT encoder inference over real pretrained weights 
 export type BertConfig = { vocabSize: Int, hiddenSize: Int, numLayers: Int, numHeads: Int, intermediateSize: Int, maxPositionEmbeddings: Int, typeVocabSize: Int, layerNormEps: Float64 }
 export type BertOutput = { embeddings: Tensor, layerHiddenStates: Array[Tensor], finalHidden: Tensor, pooled: Option[Tensor], mlmLogits: Option[Tensor] }
 
+export type BertEncoded = { inputIds: Array[Int], tokenTypeIds: Array[Int], attentionMask: Array[Int] }
+
+export fn loadWordPieceVocab(path: Str) -> Result[Map[Str, Int], KitError]
+export fn encodeSentencePair(vocab: &Map[Str, Int], textA: Str, textB: Str, padToLen: Int) -> Result[BertEncoded, KitError]
 export fn forward(config: &BertConfig, weights: &Store, inputIds: &Array[Int], tokenTypeIds: &Array[Int], attentionMask: &Array[Int]) -> Result[BertOutput, KitError]
 ```
 

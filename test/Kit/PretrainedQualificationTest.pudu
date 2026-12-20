@@ -8,9 +8,12 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Test as Test
 import Kit.Arch.Language.Bert as Bert
+import Kit.Arch.Modalities.ImagePreprocess as ImgPrep
 import Kit.Arch.Modalities.MobileNet as MobileNet
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
+import Kit.Models.Checkpoint.Verify as CkptVerify
+import Kit.Models.Config.Parser as ConfigParser
 import Kit.Models.Registry.Manifest as Manifest
 import Kit.Nn.State.Store as Stores
 import Kit.Safetensors.Codec.Binary as BinSt
@@ -34,6 +37,9 @@ type QualFacts = {
   matmulOddPairExact: Bool,
   matmulTExact: Bool,
   binaryCodecExact: Bool,
+  configParsersValid: Bool,
+  checkpointDiffExact: Bool,
+  wordPieceAndImagePipeOk: Bool,
   finiteGuardWorks: Bool
 }
 
@@ -53,6 +59,9 @@ fn qualSchema() -> Validator.Validator[QualFacts] {
       Rules.check("oddPair", |x: QualFacts| x.matmulOddPairExact, Rules.isTrue, "OddPair", "Matmul paired+tail rows match exact reference."),
       Rules.check("matmulT", |x: QualFacts| x.matmulTExact, Rules.isTrue, "MatmulT", "Zero-copy matmulT matches left @ right^T."),
       Rules.check("binCodec", |x: QualFacts| x.binaryCodecExact, Rules.isTrue, "BinCodec", "IEEE-754 F32 and BF16 binary decoders preserve exact values including negatives."),
+      Rules.check("cfgParse", |x: QualFacts| x.configParsersValid, Rules.isTrue, "CfgParse", "Upstream Llama, BERT, MobileNetV2, and preprocessor JSON parsers accept valid configs and reject unknown families."),
+      Rules.check("ckptDiff", |x: QualFacts| x.checkpointDiffExact, Rules.isTrue, "CkptDiff", "Checkpoint replay verifier accepts exact stores and localizes single-element perturbations."),
+      Rules.check("wpImg", |x: QualFacts| x.wordPieceAndImagePipeOk, Rules.isTrue, "WpImg", "WordPiece sentence-pair encoding and bilinear shortest-edge resize + center-crop hold."),
       Rules.check("finite", |x: QualFacts| x.finiteGuardWorks, Rules.isTrue, "Finite", "allFinite and allBounded detect NaN and overflow.")
     ])
 }
@@ -181,6 +190,41 @@ fn testBinaryAndMatmulT() -> (Bool, Bool) {
   (mtOk, binOk)
 }
 
+fn testParsersAndVerify() -> (Bool, Bool, Bool) {
+  let llamaJson = "\{\"model_type\":\"llama\",\"vocab_size\":49152,\"hidden_size\":576,\"num_hidden_layers\":30,\"num_attention_heads\":9,\"num_key_value_heads\":3,\"intermediate_size\":1536,\"max_position_embeddings\":8192,\"rms_norm_eps\":1e-5,\"rope_theta\":100000,\"tie_word_embeddings\":true\}"
+  let bertJson = "\{\"model_type\":\"bert\",\"vocab_size\":30522,\"hidden_size\":128,\"num_hidden_layers\":2,\"num_attention_heads\":2,\"intermediate_size\":512,\"max_position_embeddings\":512,\"type_vocab_size\":2,\"layer_norm_eps\":1e-12\}"
+  let mobJson = "\{\"model_type\":\"mobilenet_v2\",\"image_size\":224,\"num_channels\":3,\"layer_norm_eps\":0.001,\"tf_padding\":true\}"
+  let prepJson = "\{\"size\":\{\"shortest_edge\":256\},\"crop_size\":\{\"height\":224,\"width\":224\},\"rescale_factor\":0.00392156862745098,\"image_mean\":[0.5,0.5,0.5],\"image_std\":[0.5,0.5,0.5]\}"
+  let badJson = "\{\"model_type\":\"unknown_arch\",\"vocab_size\":10\}"
+  let Ok(lCfg) = ConfigParser.parseLlamaConfigJson(llamaJson) else { return (false, false, false) }
+  let Ok(bCfg) = ConfigParser.parseBertConfigJson(bertJson) else { return (false, false, false) }
+  let Ok(mCfg) = ConfigParser.parseMobileNetConfigJson(mobJson) else { return (false, false, false) }
+  let Ok(pCfg) = ConfigParser.parseImagePreprocessJson(prepJson) else { return (false, false, false) }
+  let badRejected = match ConfigParser.parseLlamaConfigJson(badJson) {
+    case Err(_) => true
+    case Ok(_) => false
+  }
+  let parseOk = lCfg.numLayers == 30 && lCfg.numKvHeads == 3 && bCfg.hiddenSize == 128 && mCfg.tfPadding && pCfg.shortestEdge == 256 && badRejected
+  // Checkpoint bit-exact replay verification + single-element diff localization
+  let Ok(w0) = Tensors.fromValues(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Dtypes.Float64) else { return (parseOk, false, false) }
+  let Ok(w1) = Tensors.fromValues(&[1.0, 2.0, 3.0001, 4.0], &[2, 2], Dtypes.Float64) else { return (parseOk, false, false) }
+  let Ok(sA) = Stores.insert(&Stores.empty(), "layer.bias", w0) else { return (parseOk, false, false) }
+  let Ok(sB) = Stores.insert(&Stores.empty(), "layer.bias", w1) else { return (parseOk, false, false) }
+  let diffRep = CkptVerify.diffStores(&sA, &sB, 0.0)
+  let diffOk = CkptVerify.verifyExactMatch(&sA, &sA) && !diffRep.exactMatch && diffRep.diffs.length() == 1 && diffRep.diffs[0].firstDiffIndex == 2 && diffRep.diffs[0].diffCount == 1
+  // WordPiece sentence pair + bilinear shortest-edge resize + center crop
+  let vocab = mapOf([("[PAD]", 0), ("[UNK]", 100), ("[CLS]", 101), ("[SEP]", 102), ("pudu", 500), ("##lang", 501), ("ai", 502)])
+  let Ok(enc) = Bert.encodeSentencePair(&vocab, "pudulang", "ai", 7) else { return (parseOk, diffOk, false) }
+  var rgb8: Array[Float64] = []
+
+  for i in 0..8 * 10 * 3 { rgb8 = rgb8.push(F.fromInt((i * 13) % 256)) }
+
+  let Ok(croppedT) = ImgPrep.preprocessShortestEdgeCrop(&rgb8, 8, 10, 6, 4, 4, 1.0 / 255.0, &[0.5, 0.5, 0.5], &[0.5, 0.5, 0.5]) else { return (parseOk, diffOk, false) }
+  let wpImgOk = enc.inputIds == [101, 500, 501, 102, 502, 102, 0] && enc.tokenTypeIds == [0, 0, 0, 0, 1, 1, 0] && enc.attentionMask == [1, 1, 1, 1, 1, 1, 0] && croppedT.shape == [1, 3, 4, 4]
+
+  (parseOk, diffOk, wpImgOk)
+}
+
 fn main() -> Int {
   let catalog = Manifest.qualificationCatalog()
   let Some(mobMan) = Manifest.findManifest("mobilenet-v2-1.0-224") else {
@@ -204,6 +248,7 @@ fn main() -> Int {
   let (mobShape, mobClamp) = testMobileNetOps()
   let (cancelOk, oddOk, guardOk) = testDifferentialMatmul()
   let (mtOk, binOk) = testBinaryAndMatmulT()
+  let (parseOk, diffOk, wpImgOk) = testParsersAndVerify()
   let facts = QualFacts {
     catalogCount: catalog.length(),
     mobileNetNotRedistributable: !mobMan.licenseRedistributable && mobMan.licenseId == "other",
@@ -219,6 +264,9 @@ fn main() -> Int {
     matmulOddPairExact: oddOk,
     matmulTExact: mtOk,
     binaryCodecExact: binOk,
+    configParsersValid: parseOk,
+    checkpointDiffExact: diffOk,
+    wordPieceAndImagePipeOk: wpImgOk,
     finiteGuardWorks: guardOk
   }
   let checks = Test.suite("PretrainedQualification", &[

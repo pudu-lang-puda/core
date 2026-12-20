@@ -54,6 +54,21 @@ export type MemoryAccounting = {
   runtimeComputeDtype: Str
 } derives Show, Ord, Encode, Decode
 
+/** @Kit.Training.Ops.Qualification.CapabilityMatrix — evidence-backed per-model capability matrix */
+@since("0.1.0")
+export type CapabilityMatrix = {
+  configParsing: Bool,
+  safetensorsLoad: Bool,
+  sha256Verified: Bool,
+  weightMapping: Bool,
+  forwardPass: Bool,
+  numericalParity: Bool,
+  inferenceTask: Bool,
+  memoryProfiling: Bool,
+  benchmarkMeasured: Bool,
+  trainingSmoke: Bool
+} derives Show, Ord, Encode, Decode
+
 /** @Kit.Training.Ops.Qualification.QualificationReport — machine-readable qualification summary */
 @since("0.1.0")
 export type QualificationReport = {

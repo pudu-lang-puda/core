@@ -27,6 +27,7 @@ export type ParityMetrics = { maxAbsError: Float64, meanAbsError: Float64, rmse:
 export type ToleranceSpec = { maxAbsTol: Float64, meanAbsTol: Float64, minCosineSim: Float64, rationale: Str }
 export type StageParity = { stageName: Str, metrics: ParityMetrics, passed: Bool }
 export type MemoryAccounting = { logicalParamBytes: Int, physicalParamBytes: Int, storageOverheadRatio: Float64, checkpointDtype: Str, runtimeComputeDtype: Str }
+export type CapabilityMatrix = { configParsing: Bool, safetensorsLoad: Bool, sha256Verified: Bool, weightMapping: Bool, forwardPass: Bool, numericalParity: Bool, inferenceTask: Bool, memoryProfiling: Bool, benchmarkMeasured: Bool, trainingSmoke: Bool }
 export type QualificationReport = { modelId: Str, status: QualificationStatus, statusText: Str, stages: Array[StageParity], memory: MemoryAccounting, limitations: Array[Str], notes: Str }
 
 export fn statusLabel(status: QualificationStatus) -> Str

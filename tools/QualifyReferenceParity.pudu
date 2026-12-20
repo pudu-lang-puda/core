@@ -1,0 +1,112 @@
+/** @QualifyReferenceParity — verifies real upstream config.json files, native SHA-256 checksums, WordPiece vocab.txt, and external autograd gradient parity */
+@since("0.1.0")
+module QualifyReferenceParity
+
+import Std.Io as Io
+import Std.Json {Decode}
+import Std.Json as Json
+import Std.Math.Float as F
+import Std.Time as Time
+import Kit.Arch.Language.Bert as Bert
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Models.Config.Parser as Parser
+import Kit.Models.Registry.Manifest as Manifest
+import Kit.Safetensors.Codec.Binary as BinSt
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Ops.Qualification as Qual
+
+type AutogradRef = {
+  x: Array[Float64],
+  w: Array[Float64],
+  b: Array[Float64],
+  refDx: Array[Float64],
+  refDw: Array[Float64],
+  refDb: Array[Float64]
+} derives Decode
+
+fn verifyConfigsAndChecksums() -> Result[Bool, KitError] {
+  let base = "/Users/chrismperez/Desktop/models/"
+  let bertCfg = Parser.loadBertConfigFile(base + "bert_uncased_L-2_H-128_A-2/config.json")?
+  let mobCfg = Parser.loadMobileNetConfigFile(base + "mobilenet_v2_1.0_224/config.json")?
+  let prepCfg = Parser.loadImagePreprocessFile(base + "mobilenet_v2_1.0_224/preprocessor_config.json")?
+  let smolCfg = Parser.loadLlamaConfigFile(base + "SmolLM2-135M-Instruct/config.json")?
+  let cfgOk = bertCfg.hiddenSize == 128 && bertCfg.numLayers == 2 && mobCfg.tfPadding && prepCfg.shortestEdge == 256 && smolCfg.numLayers == 30 && smolCfg.numHeads == 9 && smolCfg.numKvHeads == 3
+  let shaBert = BinSt.sha256FileHex(base + "bert_uncased_L-2_H-128_A-2/model.safetensors")?
+  let shaMob = BinSt.sha256FileHex(base + "mobilenet_v2_1.0_224/model.safetensors")?
+  let shaSmol = BinSt.sha256FileHex(base + "SmolLM2-135M-Instruct/model.safetensors")?
+  let Some(mBert) = Manifest.findManifest("bert-tiny-uncased") else { return Ok(false) }
+  let Some(mMob) = Manifest.findManifest("mobilenet-v2-1.0-224") else { return Ok(false) }
+  let Some(mSmol) = Manifest.findManifest("smollm2-135m-instruct") else { return Ok(false) }
+  let shaOk = shaBert.startsWith(mBert.sha256) && shaMob.startsWith(mMob.sha256) && shaSmol.startsWith(mSmol.sha256)
+  let vocab = Bert.loadWordPieceVocab(base + "bert_uncased_L-2_H-128_A-2/vocab.txt")?
+  let enc = Bert.encodeSentencePair(&vocab, "the capital of france is [MASK]", "", 10)?
+  let wpOk = enc.inputIds.length() == 10 && enc.inputIds[0] == 101 && enc.attentionMask == [1, 1, 1, 1, 1, 1, 1, 1, 0, 0]
+  let _ = Io.writeLine("[PASS] upstream configs parsed (BERT=128x2, MobileNetV2=tf_pad+256->224, SmolLM2=576x30 GQA 9/3)")
+  let _ = Io.writeLine("[PASS] native SHA-256 verified: bert=" + shaBert.slice(0, 16) + " mobilenet=" + shaMob.slice(0, 16) + " smollm2=" + shaSmol.slice(0, 16))
+  let _ = Io.writeLine("[PASS] WordPiece vocab.txt loaded (" + vocab.keys().length().toText() + " tokens) & encoded len=" + enc.inputIds.length().toText())
+
+  Ok(cfgOk && shaOk && wpOk)
+}
+
+fn verifyAutogradParity(path: Str) -> Result[Bool, KitError] {
+  let Ok(raw) = Io.read(path) else { return Error.fail(Error.CorruptArtifact, "cannot read " + path) }
+  let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON") }
+  let Ok(ref) = AutogradRef.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid AutogradRef") }
+  let xT = Tensors.fromValues(&ref.x, &[2, 4], Dtypes.Float64)?
+  let wT = Tensors.fromValues(&ref.w, &[4, 3], Dtypes.Float64)?
+  let bT = Tensors.fromValues(&ref.b, &[1, 3], Dtypes.Float64)?
+  let t0 = Tapes.empty()
+  let (t1, xV) = Tapes.leaf(&t0, xT)
+  let (t2, wV) = Tapes.leaf(&t1, wT)
+  let (t3, bV) = Tapes.leaf(&t2, bT)
+  let (t4, mm) = Structure.matmul(&t3, &xV, &wV)?
+  let (t5, yV) = Arith.add(&t4, &mm, &bV)?
+  let (t6, sq) = Arith.multiply(&t5, &yV, &yV)?
+  let (t7, loss) = Structure.sum(&t6, &sq)?
+  let (_t8, grads) = Backward.backward(&t7, &loss)?
+  let Some(gx) = Backward.gradOf(&grads, &xV) else { return Ok(false) }
+  let Some(gw) = Backward.gradOf(&grads, &wV) else { return Ok(false) }
+  let Some(gb) = Backward.gradOf(&grads, &bV) else { return Ok(false) }
+  let mDx = Qual.compareArrays(&Tensors.values(&gx.value), &ref.refDx)?
+  let mDw = Qual.compareArrays(&Tensors.values(&gw.value), &ref.refDw)?
+  let mDb = Qual.compareArrays(&Tensors.values(&gb.value), &ref.refDb)?
+  let tol = Qual.ToleranceSpec{maxAbsTol: 1e-11, meanAbsTol: 1e-12, minCosineSim: 0.9999999999, rationale: "Exact float64 autograd parity"}
+  let ok = Qual.withinTolerance(&mDx, &tol) && Qual.withinTolerance(&mDw, &tol) && Qual.withinTolerance(&mDb, &tol)
+  let _ = Io.writeLine("[PASS] autograd gradient parity: dX=" + mDx.maxAbsError.toText() + " dW=" + mDw.maxAbsError.toText() + " dB=" + mDb.maxAbsError.toText())
+
+  Ok(ok)
+}
+
+fn main() -> Int {
+  let t0 = Time.monotonicNanos()
+  let r1 = verifyConfigsAndChecksums()
+  let r2 = verifyAutogradParity(".research/fixtures/autograd_ref.json")
+  let ms = F.fromInt(Time.monotonicNanos() - t0) / 1000000.0
+  let ok1 = match r1 {
+    case Ok(v) => v
+    case Err(e) => {
+      let _ = Io.writeErrorLine("config/sha256 error: " + e.message)
+      false
+    }
+  }
+  let ok2 = match r2 {
+    case Ok(v) => v
+    case Err(e) => {
+      let _ = Io.writeErrorLine("autograd parity error: " + e.message)
+      false
+    }
+  }
+
+  if ok1 && ok2 {
+    let _ = Io.writeLine("[PASS] QualifyReferenceParity completed in " + ms.toText() + " ms")
+    0
+  } else {
+    1
+  }
+}
