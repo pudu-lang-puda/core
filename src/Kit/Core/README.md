@@ -20,7 +20,7 @@ $$
 
 | Tier | Module | Scope |
 |---|---|---|
-| `Functions` | `Callback` | Shared higher-order function type aliases |
+| `Functions` | `Callback`, `Combinators` | Shared higher-order function type aliases and combinators |
 | `Constants` | `Limits`, `Version` | Package version and bounded domain constants |
 | `Errors` | `Error` | Closed `KitError` taxonomy and diagnostic constructors |
 | `Validation` | `Predicates`, `Rules`, `Provider` | Fluent rule schemas and generic `HasValidator` enforcement |

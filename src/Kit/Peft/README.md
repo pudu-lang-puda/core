@@ -2,7 +2,7 @@
 
 **Layer 11 — Parameter-Efficient Fine-Tuning** · `Requires: core, random, tensor, nn, quantization`
 
-> Low-Rank Adaptation (LoRA) and quantized QLoRA adapters with base-weight freezing, exact merge/unmerge parity, and standalone adapter persistence.
+> Generic trait-keyed `ParameterAdapter` provider, Low-Rank Adaptation (LoRA) and QLoRA adapters, base-weight freezing, explicit-gradient AdamW training, exact merge/unmerge parity, and standalone adapter persistence.
 
 ## Formulation
 
@@ -16,6 +16,8 @@ $$
 
 | Tier | Module | Scope |
 |---|---|---|
-| `Config` | `Lora` | Rank $r$, scaling $\alpha$, target module filters, quantization toggle |
+| `Config` | `Lora` | Rank $r$, scaling $\alpha$, target module filters, base-freeze toggle |
 | `Schemas` | `Lora` | Boundary validation schemas for `LoraConfig` |
-| `Adapters` | `Lora` | Attachment, base freezing, forward pass, exact `merge` / `unmerge`, QLoRA |
+| `Adapters` | `Lora` | Attachment, base freezing, forward pass, `merge`/`unmerge`, QLoRA, `bundleToStore`/`storeToBundle`, `parameterStats` |
+| `Adapters` | `Provider` | Generic `ParameterAdapter` trait, `AdapterErrors`/`AdapterResults` templates, `apply`/`mergeAll`/`unmergeAll`/`verifyMergeParity`/`statsFor` |
+| `Adapters` | `Trainer` | Explicit-gradient `loraLinearGrad`, `loraCrossEntropyGrad`, gradient accumulation, clipping, decoupled `loraAdamWStep` |

@@ -1,8 +1,8 @@
 # `Kit.Training`
 
-**Layer 8 — Training & Evaluation** · `Requires: core, tensor, autograd, nn, optim, data`
+**Layer 8 — Training & Evaluation** · `Requires: core, random, tensor, autograd, nn, optim, data`
 
-> End-to-end training and evaluation loops, dynamic loss scaling, early stopping, experiment tracking, hyperparameter optimization, and multi-task benchmark harnesses.
+> End-to-end training and checkpoint-resumable evaluation loops, explicit-gradient native trainers, transfer-learning heads, pretrained qualification metrics, dynamic loss scaling, early stopping, experiment tracking, ablation comparison, and UCB hyperparameter optimization.
 
 ## Formulation
 
@@ -21,5 +21,8 @@ $$
 | `Precision` | `Scaler` | Dynamic `GradScaler` overflow detection, backoff, and growth recovery |
 | `Metrics` | `Eval` | Perplexity, accuracy, precision, recall, F1, MSE, MAE |
 | `Callbacks` | `Hooks` | Early-stopping patience monitor and lifecycle hooks |
-| `Engine` | `Trainer` | `fit` and `noGrad` `evaluate` loops with gradient accumulation |
-| `Ops` | `Experiment` | `ExperimentRun` ledger, `ucbSuggest` HPO, `summarizeHarness` |
+| `Engine` | `Trainer` | `fit`, bit-exact `resumeFit`, and `noGrad` `evaluate` loops with gradient accumulation |
+| `Engine` | `FastLinear` | Zero-tape hoisted explicit-gradient Linear, momentum SGD, 2-layer ReLU MLP, checked permutations |
+| `Engine` | `Transfer` | Multi-class cross-entropy classification head training and top-1 accuracy evaluation |
+| `Ops` | `Experiment` | `ExperimentRun` ledger, `compareRuns` ablation comparison, `ucbSuggest` HPO, `summarizeHarness` |
+| `Ops` | `Qualification` | Numerical parity metrics, tolerance gates, JSON qualification reports, `CapabilityMatrix` |
