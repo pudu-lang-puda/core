@@ -15,7 +15,7 @@ aliases: [AdapterProvider, Kit.Peft.Adapters.Provider]
 
 ## Purpose
 
-Mirrors `Kit.Core.Validation.Provider` for parameter-efficient fine-tuning: every adapter family (`LoraAdapter`, and future DoRA/IA3/Prefix adapters) implements `ParameterAdapter`, while one scalable generic runtime path handles forward dispatch, store-wide merge/unmerge, merge-parity verification, parameter accounting, and batch serialization.
+Every adapter family (`LoraAdapter`, and future DoRA/IA3/Prefix adapters) implements `ParameterAdapter`, while one scalable generic runtime path handles forward dispatch, store-wide merge/unmerge, merge-parity verification, parameter accounting, and batch serialization.
 
 ## Interface
 
@@ -45,7 +45,7 @@ export fn statsFor[A: ParameterAdapter](baseStore: &Store, adapters: &Array[A]) 
 ## Grill Log
 
 - **Q:** Why introduce a generic `ParameterAdapter` trait and `Provider` module instead of calling `Lora.*` functions directly everywhere?
-  **A:** Mirrors `Kit.Core.Validation.Provider`: generic callers write against `ParameterAdapter` once, type-level templates (`AdapterErrors`, `AdapterResults`) project structured result surfaces, and new PEFT families plug in by implementing `ParameterAdapter` without duplicating store merge/unmerge, parity checks, or parameter accounting. **Status:** RESOLVED
+  **A:** Generic callers write against `ParameterAdapter` once, type-level templates (`AdapterErrors`, `AdapterResults`) project structured result surfaces, and new PEFT families plug in by implementing `ParameterAdapter` without duplicating store merge/unmerge, parity checks, or parameter accounting. **Status:** RESOLVED
 
 ## Referenced by
 [[src/Kit/Peft/Adapters/Lora]] · [[test/Kit/TrainingDevTest]] · [[tools/TrainSmolLm2Lora]]

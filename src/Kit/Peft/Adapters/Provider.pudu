@@ -1,8 +1,8 @@
 /** @Kit.Peft.Adapters.Provider — generic trait-keyed PEFT adapter provider and type-level companions
  *
- * Mirrors `Kit.Core.Validation.Provider`: every adapter family implements `ParameterAdapter`,
- * while `apply`, `merge`, `unmerge`, `mergeAll`, `unmergeAll`, `exportAll`, `verifyMergeParity`,
- * and `statsFor` provide one scalable generic runtime path over any `[A: ParameterAdapter]`.
+ * Every adapter family implements `ParameterAdapter`, while `apply`, `merge`, `unmerge`,
+ * `mergeAll`, `unmergeAll`, `exportAll`, `verifyMergeParity`, and `statsFor` provide one
+ * scalable generic runtime path over any `[A: ParameterAdapter]`.
  */
 
 @since("0.1.0")
