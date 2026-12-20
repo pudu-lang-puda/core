@@ -43,6 +43,13 @@ export fn item(tensor: &Tensor) -> Result[Float64, KitError]
 export fn at(tensor: &Tensor, index: &Array[Int]) -> Result[Float64, KitError]
 export fn cast(tensor: &Tensor, dtype: DType) -> Tensor
 export fn describe(tensor: &Tensor) -> Str
+export fn physicalByteSize(tensor: &Tensor) -> Int
+export fn storageOverheadRatio(tensor: &Tensor) -> Float64
+export fn allFinite(tensor: &Tensor) -> Bool
+export fn allBounded(tensor: &Tensor, limit: Float64) -> Bool
+export type ComplexTensor = { real: Tensor, imag: Tensor }
+export fn complexFromParts(real: Tensor, imag: Tensor) -> Result[ComplexTensor, KitError]
+export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Result[ComplexTensor, KitError]
 ```
 
 `wrap` trusts its caller: the lanes must already be rounded onto `dtype`. `wrapRounded` performs that rounding. `fromValues` is the only entry that accepts caller-supplied `Float64` values and rounds them.

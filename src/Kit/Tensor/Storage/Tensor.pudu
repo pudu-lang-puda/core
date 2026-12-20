@@ -227,7 +227,7 @@ export fn describe(tensor: &Tensor) -> Str {
 }
 
 /**
- * Returns the actual physical backing storage size in bytes (`Lanes.length(data) * 8`), reflecting
+ * Returns the actual physical backing storage size in bytes (`Lanes.count(data) * 8`), reflecting
  * the underlying packed `binary64` lane allocation (distinct from logical `byteSize`).
  *
  * @param tensor target tensor
@@ -235,7 +235,50 @@ export fn describe(tensor: &Tensor) -> Str {
  */
 
 @since("0.1.0")
-export fn physicalByteSize(tensor: &Tensor) -> Int { Lanes.toArray(&tensor.data).length() * 8 }
+export fn physicalByteSize(tensor: &Tensor) -> Int { Lanes.count(&tensor.data) * 8 }
+
+/**
+ * Returns `true` when every element in the tensor view is finite (neither NaN nor infinite).
+ *
+ * @param tensor target tensor
+ * @returns whether all elements are finite
+ */
+
+@since("0.1.0")
+export fn allFinite(tensor: &Tensor) -> Bool {
+  let vals = values(tensor)
+
+  for i in 0..vals.length() {
+    let v = vals[i]
+
+    if F.isNan(v) || F.isInfinite(v) { return false }
+  }
+
+  true
+}
+
+/**
+ * Returns `true` when every element satisfies `|v| <= limit`; unordered NaN values return `false`.
+ *
+ * @param tensor target tensor
+ * @param limit  non-negative upper magnitude bound
+ * @returns whether all elements lie within `[-limit, limit]`
+ */
+
+@since("0.1.0")
+export fn allBounded(tensor: &Tensor, limit: Float64) -> Bool {
+  if !(limit >= 0.0) { return false }
+
+  let vals = values(tensor)
+
+  for i in 0..vals.length() {
+    let v = vals[i]
+
+    if !(v >= -limit && v <= limit) { return false }
+  }
+
+  true
+}
 
 /**
  * Returns the ratio `physicalByteSize / logicalByteSize` (`>= 1.0`) quantifying backing-storage

@@ -48,8 +48,8 @@ export fn logSoftmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
 2. **Inner dimension check.** The right operand's second-to-last extent must equal `k`, else `ShapeMismatch`.
 3. **Batch broadcast.** Broadcast the leading axes of both operands. Expand each operand to batch plus its matrix shape.
 4. **Kernel choice.** If `n <= k`, run the dot path; otherwise run the row path.
-5. **Dot path.** Transpose the right operand so its columns are contiguous. For each batch, row, and column, take the dot of the left row and right column. A dot whose operands differ in length is `ShapeMismatch`; no zero is substituted.
-6. **Row path.** For each batch and output row, start from a zero run of length `n`. For each inner index, take the left factor and add the factor times the right operand's row into the accumulator. The factor is used whether or not it is zero. An axpy whose lengths differ is `ShapeMismatch`. Assemble the output rows with `concatAll`.
+5. **Dot path.** Transpose the right operand so its columns are contiguous. Pre-slice the `n` right columns once per batch, then for each row and column take the dot of the left row and pre-sliced right column. A dot whose operands differ in length is `ShapeMismatch`; no zero is substituted.
+6. **Row path.** Pre-slice the `k` right rows once per batch. Process output rows in pairs `(row, row + 1)` when two rows remain so each right row slice is reused across both accumulators in exact left-to-right order, with a single-row tail for odd `m`. Start from zero runs of length `n`, apply every left factor including zero via `Lanes.axpy`, and assemble output rows with `concatAll`.
 7. **Restore shape.** Remove the axis inserted for a rank-one left operand and the axis inserted for a rank-one right operand. Round onto the promoted dtype.
 8. **Concatenation by halving.** `concatAll` repeatedly joins adjacent pairs until one run remains. An odd trailing run is carried to the next level. Each lane is copied once per level.
 9. **Softmax.** Subtract the maximum along the axis (kept), exponentiate, sum along the axis (kept), and divide.
