@@ -1,0 +1,144 @@
+/** @Kit.Distributed.Parallel.Sharding — data-parallel averaging, Column/Row tensor parallelism, and 1F1B pipeline schedule */
+@since("0.1.0")
+module Kit.Distributed.Parallel.Sharding
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Distributed.Collectives.Comm as Comm
+import Kit.Distributed.Config.Topology as Topo
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Distributed.Parallel.Sharding.PipelineStep — one scheduled micro-batch step on a pipeline stage */
+@since("0.1.0")
+export type PipelineStep = { stage: Int, microBatch: Int, isBackward: Bool } derives Show, Ord, Encode, Decode
+
+/**
+ * Averages gradient stores across all data-parallel replicas via `AllReduce(Mean)`.
+ *
+ * @param replicaGrads gradient store from each data-parallel rank
+ * @returns synchronized averaged gradient `Store`
+ */
+
+@since("0.1.0")
+export fn dataParallelAverage(replicaGrads: &Array[Store]) -> Result[Store, KitError] {
+  if replicaGrads.isEmpty() { return Error.fail(Error.InvalidArgument, "dataParallelAverage requires at least one replica") }
+
+  let first = replicaGrads[0]
+  var out = Stores.empty()
+
+  for name in first.order {
+    var perRank: Array[Tensor] = []
+
+    for store in *replicaGrads { perRank = perRank.push(Stores.get(&store, name)?) }
+
+    let reduced = Comm.allReduce(Topo.Mean, &perRank)?
+
+    out = Stores.insert(&out, name, reduced[0])?
+  }
+
+  Ok(out)
+}
+
+/**
+ * Executes a column-parallel linear projection: shards `weight` (`[inDim, outDim]`) into `tpSize`
+ * column slices and computes local `x @ W_i` per tensor-parallel rank.
+ *
+ * @param x full input activation `[N, inDim]`
+ * @param weight full weight matrix `[inDim, outDim]` where `outDim % tpSize == 0`
+ * @param tpSize tensor parallel world size
+ * @returns array of `tpSize` sharded outputs `[N, outDim / tpSize]`
+ */
+
+@since("0.1.0")
+export fn columnParallelLinear(x: &Tensor, weight: &Tensor, tpSize: Int) -> Result[Array[Tensor], KitError] {
+  if Tensors.rank(weight) != 2 || tpSize <= 0 || weight.shape[1] % tpSize != 0 {
+    return Error.fail(Error.ShapeMismatch, "columnParallelLinear requires rank-2 weight with outDim divisible by tpSize")
+  }
+
+  let shardWidth = weight.shape[1] / tpSize
+  var sizes: Array[Int] = []
+
+  for _ in 0..tpSize { sizes = sizes.push(shardWidth) }
+
+  let weightShards = Join.split(weight, 1, &sizes)?
+  var outputs: Array[Tensor] = []
+
+  for wShard in weightShards { outputs = outputs.push(Linalg.matmul(x, &wShard)?) }
+
+  Ok(outputs)
+}
+
+/**
+ * Executes a row-parallel linear projection: shards `weight` (`[inDim, outDim]`) into `tpSize`
+ * row slices, computes local `X_i @ W_i` on each rank, and synchronizes via `AllReduce(Sum)`.
+ *
+ * @param shardedInputs `tpSize` column-sharded activations `[N, inDim / tpSize]`
+ * @param weight full weight matrix `[inDim, outDim]` where `inDim % tpSize == 0`
+ * @param tpSize tensor parallel world size
+ * @returns synchronized output tensor `[N, outDim]`
+ */
+
+@since("0.1.0")
+export fn rowParallelLinear(shardedInputs: &Array[Tensor], weight: &Tensor, tpSize: Int) -> Result[Tensor, KitError] {
+  if shardedInputs.length() != tpSize || Tensors.rank(weight) != 2 || tpSize <= 0 || weight.shape[0] % tpSize != 0 {
+    return Error.fail(Error.ShapeMismatch, "rowParallelLinear requires tpSize shards matching row-divisible weight")
+  }
+
+  let shardHeight = weight.shape[0] / tpSize
+  var sizes: Array[Int] = []
+
+  for _ in 0..tpSize { sizes = sizes.push(shardHeight) }
+
+  let weightShards = Join.split(weight, 0, &sizes)?
+  var partials: Array[Tensor] = []
+
+  for r in 0..tpSize { partials = partials.push(Linalg.matmul(&shardedInputs[r], &weightShards[r])?) }
+
+  let synced = Comm.allReduce(Topo.Sum, &partials)?
+
+  Ok(synced[0])
+}
+
+/**
+ * Generates a 1F1B (One-Forward, One-Backward) pipeline schedule for `numStages` stages and `numMicroBatches` micro-batches.
+ *
+ * @param numStages pipeline parallel stages
+ * @param numMicroBatches micro-batches per global step
+ * @returns ordered array of `PipelineStep` actions
+ */
+
+@since("0.1.0")
+export fn schedule1F1B(numStages: Int, numMicroBatches: Int) -> Array[PipelineStep] {
+  if numStages <= 0 || numMicroBatches <= 0 { return [] }
+
+  var steps: Array[PipelineStep] = []
+
+  for stage in 0..numStages {
+    let warmup = if numStages - stage < numMicroBatches { numStages - stage } else { numMicroBatches }
+
+    for mb in 0..warmup { steps = steps.push(PipelineStep{stage: stage, microBatch: mb, isBackward: false}) }
+
+    var bIdx = 0
+
+    for fIdx in warmup..numMicroBatches {
+      steps = steps.push(PipelineStep{stage: stage, microBatch: fIdx, isBackward: false})
+      steps = steps.push(PipelineStep{stage: stage, microBatch: bIdx, isBackward: true})
+      bIdx = bIdx + 1
+    }
+
+    while bIdx < numMicroBatches {
+      steps = steps.push(PipelineStep{stage: stage, microBatch: bIdx, isBackward: true})
+      bIdx = bIdx + 1
+    }
+  }
+
+  steps
+}

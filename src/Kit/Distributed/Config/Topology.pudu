@@ -1,0 +1,29 @@
+/** @Kit.Distributed.Config.Topology — collective reduction kinds and 3D parallelism process grid */
+@since("0.1.0")
+module Kit.Distributed.Config.Topology
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Distributed.Config.Topology.ReduceOp — closed set of collective reduction operators */
+@since("0.1.0")
+export type ReduceOp =
+  | Sum
+  | Mean
+  | Max
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Distributed.Config.Topology.ProcessGrid — 3D parallelism dimensions (DP x TP x PP) */
+@since("0.1.0")
+export type ProcessGrid = { dataParallel: Int, tensorParallel: Int, pipelineParallel: Int } derives Show, Ord, Encode, Decode
+
+/**
+ * Computes total world size `dataParallel * tensorParallel * pipelineParallel`.
+ *
+ * @param grid process grid
+ * @returns total number of ranks
+ */
+
+@since("0.1.0")
+export fn worldSize(grid: &ProcessGrid) -> Int { grid.dataParallel * grid.tensorParallel * grid.pipelineParallel }

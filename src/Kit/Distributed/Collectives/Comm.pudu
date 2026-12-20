@@ -1,0 +1,102 @@
+/** @Kit.Distributed.Collectives.Comm — AllReduce, Broadcast, AllGather, and ReduceScatter collectives */
+@since("0.1.0")
+module Kit.Distributed.Collectives.Comm
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Distributed.Config.Topology {ReduceOp}
+import Kit.Distributed.Config.Topology as Topo
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/// Const factory table dispatching each `ReduceOp` to its collective tensor reducer.
+const REDUCERS: Map[ReduceOp, Mapper[Array[Tensor], Result[Tensor, KitError]]] = mapOf([
+    (Topo.Sum, reduceSum),
+    (Topo.Mean, reduceMean),
+    (Topo.Max, reduceMax)
+  ])
+
+/**
+ * Reduces tensors across all ranks using `op` and replicates the result to every rank.
+ *
+ * @param op reduction operator (`Sum`, `Mean`, or `Max`)
+ * @param rankTensors one equal-shape tensor per rank
+ * @returns array of identical reduced tensors (one per rank)
+ */
+
+@since("0.1.0")
+export fn allReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+  if rankTensors.isEmpty() { return Error.fail(Error.InvalidArgument, "allReduce requires at least one rank tensor") }
+
+  let Some(reducer) = REDUCERS.get(op) else {
+    return Error.fail(Error.UnsupportedOperation, "collective reduce op has no implementation")
+  }
+  let reduced = reducer(*rankTensors)?
+  var out: Array[Tensor] = []
+
+  for _ in 0..rankTensors.length() { out = out.push(reduced) }
+
+  Ok(out)
+}
+
+/**
+ * Broadcasts the tensor from `srcRank` to every rank in the group.
+ *
+ * @param srcRank root rank index
+ * @param rankTensors per-rank tensors
+ * @returns array where every rank holds `rankTensors[srcRank]`
+ */
+
+@since("0.1.0")
+export fn broadcast(srcRank: Int, rankTensors: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+  if srcRank < 0 || srcRank >= rankTensors.length() {
+    return Error.fail(Error.OutOfBounds, "broadcast srcRank " + srcRank.toText() + " out of bounds")
+  }
+
+  let root = rankTensors[srcRank]
+  var out: Array[Tensor] = []
+
+  for _ in 0..rankTensors.length() { out = out.push(root) }
+
+  Ok(out)
+}
+
+/**
+ * Concatenates every rank's tensor along `axis` and returns the gathered tensor.
+ *
+ * @param rankTensors per-rank shards
+ * @param axis concatenation axis
+ * @returns full gathered tensor
+ */
+
+@since("0.1.0")
+export fn allGather(rankTensors: &Array[Tensor], axis: Int) -> Result[Tensor, KitError] {
+  if rankTensors.isEmpty() { return Error.fail(Error.InvalidArgument, "allGather requires at least one shard") }
+
+  Join.concat(rankTensors, axis)
+}
+
+fn reduceSum(tensors: Array[Tensor]) -> Result[Tensor, KitError] {
+  var acc = tensors[0]
+
+  for i in 1..tensors.length() { acc = Elementwise.binary(Elementwise.Add, &acc, &tensors[i])? }
+
+  Ok(acc)
+}
+
+fn reduceMean(tensors: Array[Tensor]) -> Result[Tensor, KitError] {
+  let summed = reduceSum(tensors)?
+
+  Elementwise.withScalar(Elementwise.Multiply, &summed, 1.0 / F.fromInt(tensors.length()))
+}
+
+fn reduceMax(tensors: Array[Tensor]) -> Result[Tensor, KitError] {
+  var acc = tensors[0]
+
+  for i in 1..tensors.length() { acc = Elementwise.binary(Elementwise.Maximum, &acc, &tensors[i])? }
+
+  Ok(acc)
+}

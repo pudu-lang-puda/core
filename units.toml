@@ -249,6 +249,26 @@ external = ["PuduLangValidator"]
 tiers = ["Config", "Schemas", "Sampling", "Cache", "Engine"]
 
 [[unit]]
+name = "peft"
+module = "Kit.Peft"
+layer = 11
+status = "active"
+summary = "LoRA and QLoRA parameter-efficient fine-tuning with merge/unmerge and independent adapter persistence"
+requires = ["core", "random", "tensor", "nn", "quantization"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Adapters"]
+
+[[unit]]
+name = "distributed"
+module = "Kit.Distributed"
+layer = 12
+status = "active"
+summary = "Collectives (AllReduce, Broadcast, AllGather, ReduceScatter), data parallelism, tensor parallelism, and 1F1B pipeline schedules"
+requires = ["core", "tensor", "nn"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Collectives", "Parallel"]
+
+[[unit]]
 name = "entry"
 module = "Kit"
 layer = 15

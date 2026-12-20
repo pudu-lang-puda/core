@@ -1,0 +1,22 @@
+/** @Kit.Peft.Config.Lora — LoRA / QLoRA adapter configuration */
+@since("0.1.0")
+module Kit.Peft.Config.Lora
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Peft.Config.Lora.LoraConfig — low-rank adaptation rank, alpha scaling, target suffixes, and base freeze flag */
+@since("0.1.0")
+export type LoraConfig = { rank: Int, alpha: Float64, targetSuffixes: Array[Str], freezeBase: Bool, seed: Int } derives Show, Ord, Encode, Decode
+
+/**
+ * Computes the rank-normalized scaling factor `alpha / rank`.
+ *
+ * @param config LoRA configuration
+ * @returns scaling multiplier
+ */
+
+@since("0.1.0")
+export fn scaling(config: &LoraConfig) -> Float64 { config.alpha / F.fromInt(config.rank) }

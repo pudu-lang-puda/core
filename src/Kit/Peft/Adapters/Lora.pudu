@@ -1,0 +1,189 @@
+/** @Kit.Peft.Adapters.Lora — LoRA and QLoRA attachment, forward pass, merge/unmerge, and adapter persistence */
+@since("0.1.0")
+module Kit.Peft.Adapters.Lora
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Peft.Schemas.Lora as LoraSchemas
+import Kit.Quantization.Engine.Codec as QuantCodec
+import Kit.Quantization.Schemes.Types {QuantizedTensor}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Peft.Adapters.Lora.LoraAdapter — one low-rank adapter `(A, B)` attached to a 2D weight matrix */
+@since("0.1.0")
+export type LoraAdapter = { name: Str, rank: Int, alpha: Float64, a: Tensor, b: Tensor }
+
+/** @Kit.Peft.Adapters.Lora.LoraBundle — collection of attached adapters and their config */
+@since("0.1.0")
+export type LoraBundle = { config: LoraConfig, adapters: Array[LoraAdapter] }
+
+/** @Kit.Peft.Adapters.Lora.AdapterRecord — JSON-serializable standalone adapter artifact */
+@since("0.1.0")
+export type AdapterRecord = { name: Str, rank: Int, alpha: Float64, aShape: Array[Int], aVals: Array[Float64], bShape: Array[Int], bVals: Array[Float64] } derives Show, Ord, Encode, Decode
+
+/**
+ * Attaches LoRA `(A, B)` adapters to every rank-2 parameter in `baseStore` matching `config.targetSuffixes`.
+ * Optionally freezes all base parameters when `config.freezeBase` is true.
+ *
+ * @param baseStore pretrained base parameter store
+ * @param config LoRA configuration
+ * @returns `(updatedBaseStore, LoraBundle)` pair
+ */
+
+@since("0.1.0")
+export fn attach(baseStore: &Store, config: LoraConfig) -> Result[(Store, LoraBundle), KitError] {
+  let cfg = LoraSchemas.enforceConfig(config)?
+  var store = *baseStore
+  var stream = Streams.seeded(cfg.seed)
+  var adapters: Array[LoraAdapter] = []
+
+  for name in store.order {
+    if cfg.freezeBase { store = Stores.freeze(&store, name)? }
+
+    if matchesAny(name, &cfg.targetSuffixes) {
+      let weight = Stores.get(&store, name)?
+
+      if Tensors.rank(&weight) == 2 {
+        let inDim = weight.shape[0]
+        let outDim = weight.shape[1]
+        let (nextStream, a) = Schemes.draw(Schemes.FanInUniform, Schemes.Draw{stream: stream, shape: [inDim, cfg.rank], fanIn: inDim, fanOut: cfg.rank, dtype: Dtypes.Float64})?
+
+        stream = nextStream
+
+        let b = Create.zeros(&[cfg.rank, outDim], Dtypes.Float64)?
+
+        adapters = adapters.push(LoraAdapter{name: name, rank: cfg.rank, alpha: cfg.alpha, a: a, b: b})
+      }
+    }
+  }
+
+  Ok((store, LoraBundle{config: cfg, adapters: adapters}))
+}
+
+/**
+ * Evaluates a LoRA-adapted linear layer: `x @ baseWeight + (alpha / rank) * ((x @ A) @ B)`.
+ *
+ * @param x input activation `[N, inDim]`
+ * @param baseWeight frozen base weight `[inDim, outDim]`
+ * @param adapter attached LoRA adapter
+ * @returns output activation `[N, outDim]`
+ */
+
+@since("0.1.0")
+export fn forwardLora(x: &Tensor, baseWeight: &Tensor, adapter: &LoraAdapter) -> Result[Tensor, KitError] {
+  let baseOut = Linalg.matmul(x, baseWeight)?
+  let lowRank = Linalg.matmul(&Linalg.matmul(x, &adapter.a)?, &adapter.b)?
+  let scaled = Elementwise.withScalar(Elementwise.Multiply, &lowRank, adapter.alpha / F.fromInt(adapter.rank))?
+
+  Elementwise.binary(Elementwise.Add, &baseOut, &scaled)
+}
+
+/**
+ * Evaluates a QLoRA-adapted linear layer over a quantized base weight:
+ * `quantizedMatmul(x, baseQuantized) + (alpha / rank) * ((x @ A) @ B)`.
+ *
+ * @param x input activation `[N, inDim]`
+ * @param baseQuantized NF4/4-bit/Int8 quantized base weight
+ * @param adapter attached LoRA adapter
+ * @returns output activation `[N, outDim]`
+ */
+
+@since("0.1.0")
+export fn forwardQlora(x: &Tensor, baseQuantized: &QuantizedTensor, adapter: &LoraAdapter) -> Result[Tensor, KitError] {
+  let baseOut = QuantCodec.quantizedMatmul(x, baseQuantized)?
+  let lowRank = Linalg.matmul(&Linalg.matmul(x, &adapter.a)?, &adapter.b)?
+  let scaled = Elementwise.withScalar(Elementwise.Multiply, &lowRank, adapter.alpha / F.fromInt(adapter.rank))?
+
+  Elementwise.binary(Elementwise.Add, &baseOut, &scaled)
+}
+
+/**
+ * Merges `adapter` into `baseWeight`: `W_merged = W + (alpha / rank) * (A @ B)`.
+ *
+ * @param baseWeight base weight `[inDim, outDim]`
+ * @param adapter LoRA adapter to merge
+ * @returns merged weight matrix
+ */
+
+@since("0.1.0")
+export fn merge(baseWeight: &Tensor, adapter: &LoraAdapter) -> Result[Tensor, KitError] {
+  let delta = Elementwise.withScalar(Elementwise.Multiply, &Linalg.matmul(&adapter.a, &adapter.b)?, adapter.alpha / F.fromInt(adapter.rank))?
+
+  Elementwise.binary(Elementwise.Add, baseWeight, &delta)
+}
+
+/**
+ * Unmerges `adapter` from `mergedWeight`: `W = W_merged - (alpha / rank) * (A @ B)`.
+ *
+ * @param mergedWeight merged weight `[inDim, outDim]`
+ * @param adapter LoRA adapter to subtract
+ * @returns restored base weight matrix
+ */
+
+@since("0.1.0")
+export fn unmerge(mergedWeight: &Tensor, adapter: &LoraAdapter) -> Result[Tensor, KitError] {
+  let delta = Elementwise.withScalar(Elementwise.Multiply, &Linalg.matmul(&adapter.a, &adapter.b)?, adapter.alpha / F.fromInt(adapter.rank))?
+
+  Elementwise.binary(Elementwise.Subtract, mergedWeight, &delta)
+}
+
+/**
+ * Serializes `adapter` into a standalone JSON-encodable `AdapterRecord`.
+ *
+ * @param adapter adapter to save
+ * @returns `AdapterRecord`
+ */
+
+@since("0.1.0")
+export fn saveAdapter(adapter: &LoraAdapter) -> AdapterRecord {
+  AdapterRecord {
+    name: adapter.name,
+    rank: adapter.rank,
+    alpha: adapter.alpha,
+    aShape: adapter.a.shape,
+    aVals: Tensors.values(&adapter.a),
+    bShape: adapter.b.shape,
+    bVals: Tensors.values(&adapter.b)
+  }
+}
+
+/**
+ * Reconstructs a `LoraAdapter` from a saved `AdapterRecord`.
+ *
+ * @param record serialized adapter record
+ * @returns reconstructed `LoraAdapter` or `KitError`
+ */
+
+@since("0.1.0")
+export fn loadAdapter(record: &AdapterRecord) -> Result[LoraAdapter, KitError] {
+  if record.rank < 1 || record.alpha <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "invalid saved LoRA adapter rank or alpha")
+  }
+
+  let a = Tensors.fromValues(&record.aVals, &record.aShape, Dtypes.Float64)?
+  let b = Tensors.fromValues(&record.bVals, &record.bShape, Dtypes.Float64)?
+
+  Ok(LoraAdapter{name: record.name, rank: record.rank, alpha: record.alpha, a: a, b: b})
+}
+
+fn matchesAny(name: Str, suffixes: &Array[Str]) -> Bool {
+  for suffix in *suffixes {
+    if name.endsWith(suffix) { return true }
+  }
+
+  false
+}
