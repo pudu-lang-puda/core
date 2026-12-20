@@ -1,0 +1,238 @@
+/** @Kit.Autograd.Engine.Forward — forward-mode automatic differentiation via dual tensors and JVP */
+@since("0.1.0")
+module Kit.Autograd.Engine.Forward
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Autograd.Engine.Forward.Dual — primal value paired with its directional tangent
+ *
+ * @field primal  value tensor
+ * @field tangent directional derivative tensor with identical shape
+ */
+
+@since("0.1.0")
+export type Dual = { primal: Tensor, tangent: Tensor }
+
+/**
+ * Constructs a dual tensor after verifying matching primal and tangent shapes.
+ *
+ * @param primal value tensor
+ * @param tangent tangent tensor of identical shape
+ * @returns validated dual tensor
+ */
+
+@since("0.1.0")
+export fn dual(primal: Tensor, tangent: Tensor) -> Result[Dual, KitError] {
+  if primal.shape != tangent.shape {
+    return Error.fail(Error.ShapeMismatch, "dual tangent shape " + Shape.render(&tangent.shape) + " does not match primal " + Shape.render(&primal.shape))
+  }
+
+  Ok(Dual{primal: primal, tangent: tangent})
+}
+
+/**
+ * Constructs a constant dual tensor with zero tangent.
+ *
+ * @param primal value tensor
+ * @returns dual tensor with zero tangent
+ */
+
+@since("0.1.0")
+export fn constant(primal: Tensor) -> Result[Dual, KitError] {
+  let zeros = Create.fullLike(&primal, 0.0)?
+
+  Ok(Dual{primal: primal, tangent: zeros})
+}
+
+/**
+ * Dual addition `(a + b, da + db)`.
+ *
+ * @param a left dual operand
+ * @param b right dual operand
+ * @returns sum dual tensor
+ */
+
+@since("0.1.0")
+export fn add(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+  let p = Elementwise.binary(Elementwise.Add, &a.primal, &b.primal)?
+  let t = Elementwise.binary(Elementwise.Add, &a.tangent, &b.tangent)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Dual subtraction `(a - b, da - db)`.
+ *
+ * @param a left dual operand
+ * @param b right dual operand
+ * @returns difference dual tensor
+ */
+
+@since("0.1.0")
+export fn sub(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+  let p = Elementwise.binary(Elementwise.Subtract, &a.primal, &b.primal)?
+  let t = Elementwise.binary(Elementwise.Subtract, &a.tangent, &b.tangent)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Dual elementwise multiplication `(a * b, da * b + a * db)`.
+ *
+ * @param a left dual operand
+ * @param b right dual operand
+ * @returns product dual tensor
+ */
+
+@since("0.1.0")
+export fn mul(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+  let p = Elementwise.binary(Elementwise.Multiply, &a.primal, &b.primal)?
+  let t1 = Elementwise.binary(Elementwise.Multiply, &a.tangent, &b.primal)?
+  let t2 = Elementwise.binary(Elementwise.Multiply, &a.primal, &b.tangent)?
+  let t = Elementwise.binary(Elementwise.Add, &t1, &t2)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Dual elementwise division `(a / b, (da * b - a * db) / b^2)`.
+ *
+ * @param a numerator dual operand
+ * @param b denominator dual operand
+ * @returns quotient dual tensor
+ */
+
+@since("0.1.0")
+export fn div(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+  let p = Elementwise.binary(Elementwise.Divide, &a.primal, &b.primal)?
+  let num1 = Elementwise.binary(Elementwise.Multiply, &a.tangent, &b.primal)?
+  let num2 = Elementwise.binary(Elementwise.Multiply, &a.primal, &b.tangent)?
+  let num = Elementwise.binary(Elementwise.Subtract, &num1, &num2)?
+  let den = Elementwise.binary(Elementwise.Multiply, &b.primal, &b.primal)?
+  let t = Elementwise.binary(Elementwise.Divide, &num, &den)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Dual exponential `(exp(x), exp(x) * dx)`.
+ *
+ * @param x dual input
+ * @returns exponential dual tensor
+ */
+
+@since("0.1.0")
+export fn exp(x: &Dual) -> Result[Dual, KitError] {
+  let p = Elementwise.unary(Elementwise.Exp, &x.primal)?
+  let t = Elementwise.binary(Elementwise.Multiply, &p, &x.tangent)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Dual natural logarithm `(log(x), dx / x)`.
+ *
+ * @param x dual input
+ * @returns logarithm dual tensor
+ */
+
+@since("0.1.0")
+export fn log(x: &Dual) -> Result[Dual, KitError] {
+  let p = Elementwise.unary(Elementwise.Log, &x.primal)?
+  let t = Elementwise.binary(Elementwise.Divide, &x.tangent, &x.primal)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Dual hyperbolic tangent `(tanh(x), (1 - tanh(x)^2) * dx)`.
+ *
+ * @param x dual input
+ * @returns tanh dual tensor
+ */
+
+@since("0.1.0")
+export fn tanh(x: &Dual) -> Result[Dual, KitError] {
+  let p = Elementwise.unary(Elementwise.Tanh, &x.primal)?
+  let sq = Elementwise.binary(Elementwise.Multiply, &p, &p)?
+  let negSq = Elementwise.unary(Elementwise.Negate, &sq)?
+  let deriv = Elementwise.withScalar(Elementwise.Add, &negSq, 1.0)?
+  let t = Elementwise.binary(Elementwise.Multiply, &deriv, &x.tangent)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Dual logistic sigmoid `(s(x), s(x) * (1 - s(x)) * dx)`.
+ *
+ * @param x dual input
+ * @returns sigmoid dual tensor
+ */
+
+@since("0.1.0")
+export fn sigmoid(x: &Dual) -> Result[Dual, KitError] {
+  let p = Elementwise.unary(Elementwise.Sigmoid, &x.primal)?
+  let negP = Elementwise.unary(Elementwise.Negate, &p)?
+  let oneMinus = Elementwise.withScalar(Elementwise.Add, &negP, 1.0)?
+  let deriv = Elementwise.binary(Elementwise.Multiply, &p, &oneMinus)?
+  let t = Elementwise.binary(Elementwise.Multiply, &deriv, &x.tangent)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Dual matrix product `(A @ B, dA @ B + A @ dB)`.
+ *
+ * @param a left dual matrix
+ * @param b right dual matrix
+ * @returns product dual matrix
+ */
+
+@since("0.1.0")
+export fn matmul(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+  let p = Linalg.matmul(&a.primal, &b.primal)?
+  let t1 = Linalg.matmul(&a.tangent, &b.primal)?
+  let t2 = Linalg.matmul(&a.primal, &b.tangent)?
+  let t = Elementwise.binary(Elementwise.Add, &t1, &t2)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Dual full sum reduction `(sum(x), sum(dx))`.
+ *
+ * @param x dual input
+ * @returns scalar dual tensor
+ */
+
+@since("0.1.0")
+export fn sum(x: &Dual) -> Result[Dual, KitError] {
+  let p = Reduce.all(Reduce.Sum, &x.primal)?
+  let t = Reduce.all(Reduce.Sum, &x.tangent)?
+
+  Ok(Dual{primal: p, tangent: t})
+}
+
+/**
+ * Evaluates `f` at `primal` with directional `tangent`, returning both `f(primal)` and `J(primal) * tangent`.
+ *
+ * @param f differentiable function over dual tensors
+ * @param primal evaluation point
+ * @param tangent directional input tangent
+ * @returns output primal and Jacobian-vector product
+ */
+
+@since("0.1.0")
+export fn jvp(f: Mapper[Dual, Result[Dual, KitError]], primal: Tensor, tangent: Tensor) -> Result[Dual, KitError] {
+  let input = dual(primal, tangent)?
+
+  f(input)
+}

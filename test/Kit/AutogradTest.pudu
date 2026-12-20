@@ -2,11 +2,16 @@
 module Kit.AutogradTest
 
 import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
 import Std.Test as Test
 import Kit.Autograd.Check.Gradcheck as Gradcheck
 import Kit.Autograd.Check.Gradcheck {Inputs}
 import Kit.Autograd.Composite.Functions as Functions
 import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Engine.Control as Control
+import Kit.Autograd.Engine.Forward {Dual}
+import Kit.Autograd.Engine.Forward as Forward
 import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
@@ -262,11 +267,99 @@ fn checkSchema() -> Validator.Validator[CheckFacts] {
     ])
 }
 
+type ForwardControlFacts = { jvpVal: Float64, jvpMatmul: Float64, noGradLen: Int, noGradRestored: Bool, hookVal: Float64, checkpointVal: Float64, customVal: Float64 }
+
+fn forwardControlFacts() -> ForwardControlFacts {
+  let x = tensor([2.0, 3.0], [2])
+  let v = tensor([1.0, -1.0], [2])
+  let jvpVal = match Forward.jvp(|d: Dual| {
+      let sq = Forward.mul(&d, &d)?
+      let ex = Forward.exp(&d)?
+      let both = Forward.add(&sq, &ex)?
+      Forward.sum(&both)
+    }, x, v) {
+    case Ok(out) => Result.unwrapOr(Tensors.item(&out.tangent), -1.0)
+    case Err(_) => -1.0
+  }
+  let a = tensor([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let da = tensor([1.0, 0.0, 0.0, 1.0], [2, 2])
+  let b = tensor([2.0, 0.0, 0.0, 2.0], [2, 2])
+  let jvpMatmul = match Forward.dual(a, da) {
+    case Ok(dualA) => match Forward.constant(b) {
+      case Ok(dualB) => match Forward.matmul(&dualA, &dualB) {
+        case Ok(prod) => match Forward.sum(&prod) {
+          case Ok(s) => Result.unwrapOr(Tensors.item(&s.tangent), -1.0)
+          case Err(_) => -1.0
+        }
+        case Err(_) => -1.0
+      }
+      case Err(_) => -1.0
+    }
+    case Err(_) => -1.0
+  }
+  let baseTape = Tapes.empty()
+  let (t1, leafX) = Tapes.leaf(&baseTape, tensor([3.0], [1]))
+  let (noGradLen, noGradRestored) = match Control.noGrad(&t1, |t: Tape| Arith.multiply(&t, &leafX, &leafX)) {
+    case Ok((after, _)) => (Tapes.length(&after), after.recording)
+    case Err(_) => (-1, false)
+  }
+  let hookVal = match Arith.multiply(&t1, &leafX, &leafX) {
+    case Ok((t2, sq)) => match Engine.backward(&t2, &sq) {
+      case Ok((_, grads)) => {
+        let hooks = Control.registerHook(&Control.emptyHooks(), &leafX, |g: Var| {
+            let (_, scaled) = Arith.scale(&t2, &g, 2.0)?
+            Ok(scaled)
+          })
+        match Control.applyHooks(&grads, &hooks) {
+          case Ok(hooked) => match Engine.gradOf(&hooked, &leafX) {
+            case Some(gx) => Result.unwrapOr(Tensors.item(&gx.value), -1.0)
+            case None => -1.0
+          }
+          case Err(_) => -1.0
+        }
+      }
+      case Err(_) => -1.0
+    }
+    case Err(_) => -1.0
+  }
+  let checkpointVal = match Control.checkpoint(&t1, &leafX, |pair: (Tape, Var)| Arith.multiply(&pair[0], &pair[1], &pair[1])) {
+    case Ok((t2, out)) => match Engine.backward(&t2, &out) {
+      case Ok((_, grads)) => match Engine.gradOf(&grads, &leafX) {
+        case Some(gx) => Result.unwrapOr(Tensors.item(&gx.value), -1.0)
+        case None => -1.0
+      }
+      case Err(_) => -1.0
+    }
+    case Err(_) => -1.0
+  }
+  let customVal = match Control.customBackward(&t1, &leafX, |pair: (Tape, Var)| Arith.scale(&pair[0], &pair[1], 5.0)) {
+    case Ok((_, out)) => Result.unwrapOr(Tensors.item(&out.value), -1.0)
+    case Err(_) => -1.0
+  }
+
+  ForwardControlFacts{jvpVal: jvpVal, jvpMatmul: jvpMatmul, noGradLen: noGradLen, noGradRestored: noGradRestored, hookVal: hookVal, checkpointVal: checkpointVal, customVal: customVal}
+}
+
+fn forwardControlSchema() -> Validator.Validator[ForwardControlFacts] {
+  let expectedJvp = (4.0 + F.exp(2.0)) * 1.0 + (6.0 + F.exp(3.0)) * -1.0
+
+  Rules.schema([
+      Rules.check("jvp", |f: ForwardControlFacts| f.jvpVal, |v: Float64| F.abs(v - expectedJvp) < 1e-12, "Jvp", "Forward-mode JVP matches analytical directional derivative."),
+      Rules.check("jvpMatmul", |f: ForwardControlFacts| f.jvpMatmul, |v: Float64| F.abs(v - 4.0) < 1e-12, "JvpMatmul", "Dual matmul propagates tangent through matrix product."),
+      Rules.check("noGradLen", |f: ForwardControlFacts| f.noGradLen, |v: Int| v == 0, "NoGradLen", "noGrad records zero tape nodes."),
+      Rules.check("noGradRestored", |f: ForwardControlFacts| f.noGradRestored, Rules.isTrue, "NoGradRestored", "noGrad restores prior recording state."),
+      Rules.check("hook", |f: ForwardControlFacts| f.hookVal, |v: Float64| F.abs(v - 12.0) < 1e-12, "Hook", "Registered hook scales gradient by 2."),
+      Rules.check("checkpoint", |f: ForwardControlFacts| f.checkpointVal, |v: Float64| F.abs(v - 6.0) < 1e-12, "Checkpoint", "Checkpointed block preserves exact gradient."),
+      Rules.check("custom", |f: ForwardControlFacts| f.customVal, |v: Float64| F.abs(v - 15.0) < 1e-12, "CustomVjp", "Custom VJP computes custom backward output.")
+    ])
+}
+
 /// Runs the autograd suite.
 fn main() -> Int {
   let checks = Test.suite("Autograd", &[
       Test.that("gradients match hand-derived values", Rules.holds(&gradSchema(), gradFacts())),
-      Test.that("gradients match central differences", Rules.holds(&checkSchema(), checkFacts()))
+      Test.that("gradients match central differences", Rules.holds(&checkSchema(), checkFacts())),
+      Test.that("forward-mode JVP, hooks, no-grad, and checkpointing hold", Rules.holds(&forwardControlSchema(), forwardControlFacts()))
     ])
   let ran = Test.run(&checks)
 
