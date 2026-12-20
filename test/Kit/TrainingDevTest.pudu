@@ -1,0 +1,234 @@
+/** @Test.TrainingDev.Suite — generic PEFT Adapter Provider, LoRA gradient parity vs finite diff, QLoRA, resumeFit bit-exact parity, Transfer head training, and Experiment ablation comparison */
+module Kit.TrainingDevTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Loader.Dataset {Batch}
+import Kit.Models.Checkpoint.Verify as Verify
+import Kit.Nn.Layers.Linear as Linear
+import Kit.Nn.Losses.Regression as Regression
+import Kit.Nn.Modules.Compose as Compose
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters {Hyper}
+import Kit.Optim.Schedule.Rates as Rates
+import Kit.Peft.Adapters.Lora as Lora
+import Kit.Peft.Adapters.Lora {LoraAdapter, LoraBundle}
+import Kit.Peft.Adapters.Provider as AdapterProvider
+import Kit.Peft.Adapters.Trainer as LoraTrainer
+import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Quantization.Engine.Codec as QuantCodec
+import Kit.Quantization.Schemes.Types as QTypes
+import Kit.Quantization.Schemes.Types {QuantConfig}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Config.Options {TrainerConfig}
+import Kit.Training.Engine.Trainer {LossInput}
+import Kit.Training.Engine.Trainer as Trainer
+import Kit.Training.Engine.Transfer as Transfer
+import Kit.Training.Ops.Experiment as Experiment
+import PuduLangValidator.Validator as Validator
+
+type PeftFacts = {
+  frozenParams: Int,
+  adapterParams: Int,
+  mergeParityOk: Bool,
+  unmergeExact: Bool,
+  storeRoundTripOk: Bool,
+  qloraFinite: Bool,
+  gradCheckAOk: Bool,
+  gradCheckBOk: Bool,
+  loraLossDropped: Bool
+}
+
+type ResumeAndTransferFacts = {
+  resumeExact: Bool,
+  transferAcc: Float64,
+  transferImproved: Bool,
+  ablationWinner: Str
+}
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn maxDiff(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var worst = 0.0
+
+  for i in 0..av.length() {
+    let d = F.abs(av[i] - bv[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn checkPeftPipeline() -> Result[PeftFacts, KitError] {
+  let baseW = tensor([0.2, -0.3, 0.5, 0.1, -0.4, 0.2, 0.3, 0.6, -0.1, 0.2, 0.4, -0.2], [4, 3])
+  let x = tensor([1.0, -0.5, 0.25, 0.8, -0.4, 0.7, 0.3, -0.2], [2, 4])
+  let baseStore = Stores.insert(&Stores.empty(), "proj.weight", baseW)?
+  let cfg = LoraConfig{rank: 2, alpha: 4.0, targetSuffixes: ["proj.weight"], freezeBase: true, seed: 5}
+  let (frozenStore, bundle) = Lora.attach(&baseStore, cfg)?
+  let ad0 = bundle.adapters[0]
+  let bNonZero = tensor([0.1, -0.2, 0.15, -0.05, 0.2, -0.1], [2, 3])
+  let ad = LoraAdapter{..ad0, b: bNonZero}
+  let stats = AdapterProvider.statsFor(&frozenStore, &[ad])
+  let mergeDiff = AdapterProvider.verifyMergeParity(&ad, &x, &baseW, 1e-12)?
+  let mergedStore = AdapterProvider.mergeAll(&[ad], &frozenStore)?
+  let restoredStore = AdapterProvider.unmergeAll(&[ad], &mergedStore)?
+  let restoredW = Stores.get(&restoredStore, "proj.weight")?
+  let adStore = Lora.bundleToStore(&LoraBundle{config: cfg, adapters: [ad]})?
+  let reloadedBundle = Lora.storeToBundle(&adStore, cfg)?
+  let qw = QuantCodec.quantize(&baseW, QuantConfig{kind: QTypes.Nf4, groupSize: 16, doubleQuant: false})?
+  let qOut = Lora.forwardQlora(&x, &qw, &ad)?
+  let baseLogits = Linalg.matmul(&x, &baseW)?
+  let targets = [2, 0]
+  let grad = LoraTrainer.loraCrossEntropyGrad(&x, &baseLogits, &targets, &ad)?
+  let eps = 1e-6
+  var aPlus = Tensors.values(&ad.a)
+  var aMinus = Tensors.values(&ad.a)
+
+  aPlus[0] = aPlus[0] + eps
+  aMinus[0] = aMinus[0] - eps
+
+  let gAp = LoraTrainer.loraCrossEntropyGrad(&x, &baseLogits, &targets, &LoraAdapter{..ad, a: tensor(aPlus, ad.a.shape)})?
+  let gAm = LoraTrainer.loraCrossEntropyGrad(&x, &baseLogits, &targets, &LoraAdapter{..ad, a: tensor(aMinus, ad.a.shape)})?
+  let numA = (gAp.loss - gAm.loss) / (2.0 * eps)
+  var bPlus = Tensors.values(&ad.b)
+  var bMinus = Tensors.values(&ad.b)
+
+  bPlus[0] = bPlus[0] + eps
+  bMinus[0] = bMinus[0] - eps
+
+  let gBp = LoraTrainer.loraCrossEntropyGrad(&x, &baseLogits, &targets, &LoraAdapter{..ad, b: tensor(bPlus, ad.b.shape)})?
+  let gBm = LoraTrainer.loraCrossEntropyGrad(&x, &baseLogits, &targets, &LoraAdapter{..ad, b: tensor(bMinus, ad.b.shape)})?
+  let numB = (gBp.loss - gBm.loss) / (2.0 * eps)
+  var curAd = ad0
+  var st = LoraTrainer.initialAdamState(&curAd)?
+  var l0 = 0.0
+  var lEnd = 0.0
+
+  for step in 0..8 {
+    let g = LoraTrainer.loraCrossEntropyGrad(&x, &baseLogits, &targets, &curAd)?
+    let accG = LoraTrainer.accumulateLoraGrads(&g, &g)?
+    let avgG = LoraTrainer.scaleLoraGrad(&accG, 0.5)?
+
+    if step == 0 { l0 = avgG.loss }
+    lEnd = avgG.loss
+
+    let (na, ns) = LoraTrainer.loraAdamWStep(&curAd, &avgG, &st, 0.1, 0.9, 0.999, 1e-8, 0.01, 1.0)?
+
+    curAd = na
+    st = ns
+  }
+
+  Ok(PeftFacts {
+      frozenParams: stats.frozenParams,
+      adapterParams: stats.adapterParams,
+      mergeParityOk: mergeDiff <= 1e-12,
+      unmergeExact: maxDiff(&baseW, &restoredW) < 1e-12,
+      storeRoundTripOk: reloadedBundle.adapters.length() == 1 && maxDiff(&reloadedBundle.adapters[0].b, &ad.b) == 0.0,
+      qloraFinite: Tensors.allFinite(&qOut),
+      gradCheckAOk: F.abs(numA - Tensors.values(&grad.gradA)[0]) < 1e-6,
+      gradCheckBOk: F.abs(numB - Tensors.values(&grad.gradB)[0]) < 1e-6,
+      loraLossDropped: lEnd < l0 * 0.5
+    })
+}
+
+fn peftFacts() -> PeftFacts {
+  match checkPeftPipeline() {
+    case Ok(facts) => facts
+    case Err(_) => PeftFacts{frozenParams: 0, adapterParams: 0, mergeParityOk: false, unmergeExact: false, storeRoundTripOk: false, qloraFinite: false, gradCheckAOk: false, gradCheckBOk: false, loraLossDropped: false}
+  }
+}
+
+fn peftSchema() -> Validator.Validator[PeftFacts] {
+  Rules.schema([
+      Rules.check("frozenParams", |f: PeftFacts| f.frozenParams, |v: Int| v == 12, "Frozen", "Base weight must be frozen."),
+      Rules.check("adapterParams", |f: PeftFacts| f.adapterParams, |v: Int| v == 14, "Adapter", "Rank-2 adapter on 4x3 holds 8+6=14 params."),
+      Rules.check("mergeParityOk", |f: PeftFacts| f.mergeParityOk, Rules.isTrue, "MergeParity", "Generic AdapterProvider merge parity must hold."),
+      Rules.check("unmergeExact", |f: PeftFacts| f.unmergeExact, Rules.isTrue, "Unmerge", "mergeAll then unmergeAll restores exact base weight."),
+      Rules.check("storeRoundTripOk", |f: PeftFacts| f.storeRoundTripOk, Rules.isTrue, "RoundTrip", "bundleToStore/storeToBundle preserves adapters."),
+      Rules.check("qloraFinite", |f: PeftFacts| f.qloraFinite, Rules.isTrue, "Qlora", "NF4 QLoRA forward produces finite outputs."),
+      Rules.check("gradCheckAOk", |f: PeftFacts| f.gradCheckAOk, Rules.isTrue, "GradA", "Analytical gradA matches finite differences."),
+      Rules.check("gradCheckBOk", |f: PeftFacts| f.gradCheckBOk, Rules.isTrue, "GradB", "Analytical gradB matches finite differences."),
+      Rules.check("loraLossDropped", |f: PeftFacts| f.loraLossDropped, Rules.isTrue, "LoraDrop", "LoRA AdamW training cuts loss by >50%.")
+    ])
+}
+
+fn mseLoss(input: LossInput) -> Result[(Tape, Var), KitError] {
+  Regression.mse(&input.tape, &input.prediction, &input.target)
+}
+
+fn checkResumeAndTransfer() -> Result[ResumeAndTransferFacts, KitError] {
+  let (_, lin) = Linear.create(&Streams.seeded(3), "lin", 3, 2, true, Dtypes.Float64)?
+  let initParams = Compose.prefixed("lin.", &lin.params)?
+  let x = tensor([1.0, 0.0, -1.0, 0.5, 1.0, 0.5], [2, 3])
+  let y = tensor([1.0, -1.0, -0.5, 1.5], [2, 2])
+  let batches = [Batch{features: x, labels: y, size: 2}]
+  let optCfg = Optimizers.Config{algorithm: Optimizers.AdamW, hyper: Hyper{learningRate: 0.05, weightDecay: 0.01, momentum: 0.0, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}, groups: []}
+  let lrPlan = Rates.Plan{kind: Rates.Cosine, base: 0.05, minimum: 0.005, stepSize: 1, decay: 1.0, warmup: 1, total: 6}
+  let clipCfg = Clipping.Clip{mode: Clipping.GlobalNorm, threshold: 2.0}
+  let fullCfg = TrainerConfig{epochs: 6, gradAccumSteps: 1, mixedPrecision: false, earlyStopPatience: 0, earlyStopMinDelta: 0.0, seed: 9}
+  let halfCfg = TrainerConfig{epochs: 3, gradAccumSteps: 1, mixedPrecision: false, earlyStopPatience: 0, earlyStopMinDelta: 0.0, seed: 9}
+  let fullR = Trainer.fit(&lin, &initParams, &batches, &[], mseLoss, &optCfg, &lrPlan, &clipCfg, fullCfg)?
+  let firstR = Trainer.fit(&lin, &initParams, &batches, &[], mseLoss, &optCfg, &lrPlan, &clipCfg, halfCfg)?
+  let resumedR = Trainer.resumeFit(&lin, &firstR.params, &firstR.optState, &firstR.scaler, firstR.finalStep, 3, &batches, &[], mseLoss, &optCfg, &lrPlan, &clipCfg, halfCfg)?
+  let feat = tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [3, 3])
+  let targets = [0, 1, 2]
+  let head0 = Transfer.initHead(3, 3, 7)?
+  let (loss0, _) = Transfer.evaluateAccuracy(&feat, &targets, &head0)?
+  let (head1, _) = Transfer.fitHead(&feat, &targets, &head0, 30, 0.3, 0.001, 2.0)?
+  let (loss1, acc1) = Transfer.evaluateAccuracy(&feat, &targets, &head1)?
+  let r0 = Experiment.logMetric(&Experiment.startRun("baseline", "v1", "d1")?, "val_loss", 0, loss0)?
+  let r1 = Experiment.logMetric(&Experiment.startRun("tuned", "v1", "d1")?, "val_loss", 30, loss1)?
+  let cmp = Experiment.compareRuns(&r0, &r1, "val_loss", true)?
+
+  Ok(ResumeAndTransferFacts {
+      resumeExact: Verify.verifyExactMatch(&fullR.params, &resumedR.params),
+      transferAcc: acc1,
+      transferImproved: cmp.improved,
+      ablationWinner: cmp.winnerRunId
+    })
+}
+
+fn resumeAndTransferFacts() -> ResumeAndTransferFacts {
+  match checkResumeAndTransfer() {
+    case Ok(facts) => facts
+    case Err(_) => ResumeAndTransferFacts{resumeExact: false, transferAcc: 0.0, transferImproved: false, ablationWinner: ""}
+  }
+}
+
+fn resumeAndTransferSchema() -> Validator.Validator[ResumeAndTransferFacts] {
+  Rules.schema([
+      Rules.check("resumeExact", |f: ResumeAndTransferFacts| f.resumeExact, Rules.isTrue, "Resume", "resumeFit must match uninterrupted fit bit-for-bit."),
+      Rules.check("transferAcc", |f: ResumeAndTransferFacts| f.transferAcc, |v: Float64| v == 1.0, "TransferAcc", "Transfer head must reach 100% accuracy."),
+      Rules.check("transferImproved", |f: ResumeAndTransferFacts| f.transferImproved, Rules.isTrue, "Improved", "compareRuns must report improvement."),
+      Rules.check("ablationWinner", |f: ResumeAndTransferFacts| f.ablationWinner, |v: Str| v == "tuned", "Winner", "compareRuns must select tuned run as winner.")
+    ])
+}
+
+fn main() -> Int {
+  let checks = Test.suite("TrainingDev", &[
+      Test.that("generic PEFT provider, LoRA gradcheck, QLoRA, and adapter persistence hold", Rules.holds(&peftSchema(), peftFacts())),
+      Test.that("resumeFit bit-exact parity, transfer head training, and ablation comparison hold", Rules.holds(&resumeAndTransferSchema(), resumeAndTransferFacts()))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) { let _w = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

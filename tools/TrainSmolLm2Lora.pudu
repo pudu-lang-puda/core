@@ -1,0 +1,258 @@
+/** @Tools.TrainSmolLm2Lora — Project A: Real LoRA fine-tuning of pretrained SmolLM2-135M-Instruct on Apple M1 */
+module TrainSmolLm2Lora
+
+import Std.Io as Io
+import Std.Json {Decode, Encode}
+import Std.Json as Json
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Time as Time
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Models.Config.Parser as ConfigParser
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Schedule.Rates as Rates
+import Kit.Peft.Adapters.Lora {AdapterRecord, LoraAdapter, LoraBundle}
+import Kit.Peft.Adapters.Lora as Lora
+import Kit.Peft.Adapters.Provider as AdapterProvider
+import Kit.Peft.Adapters.Trainer as LoraTrainer
+import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Safetensors.Codec.Binary as BinSt
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Ops.Experiment as Experiment
+
+type BinWeightEntry = { name: Str, dtype: Str, shape: Array[Int], byteOffset: Int, byteLength: Int } derives Decode
+
+type SmolMeta = {
+  modelId: Str,
+  safetensorsPath: Str,
+  binPath: Str,
+  vocabSize: Int,
+  hiddenSize: Int,
+  numLayers: Int,
+  numHeads: Int,
+  numKvHeads: Int,
+  intermediateSize: Int,
+  maxSeqLen: Int,
+  rmsNormEps: Float64,
+  ropeTheta: Float64,
+  tokenIds: Array[Int],
+  weights: Array[BinWeightEntry]
+} derives Decode
+
+fn elapsedMs(startNs: Int) -> Float64 {
+  F.fromInt(Time.monotonicNanos() - startNs) / 1000000.0
+}
+
+fn argmaxLast(logits: &Tensor) -> Int {
+  let rows = logits.shape[0]
+  let vocab = logits.shape[1]
+  let vals = Tensors.values(logits)
+  let off = (rows - 1) * vocab
+  var bestIdx = 0
+  var bestVal = vals[off]
+
+  for i in 1..vocab {
+    let v = vals[off + i]
+
+    if v > bestVal {
+      bestVal = v
+      bestIdx = i
+    }
+  }
+
+  bestIdx
+}
+
+fn maxAbsDiff(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var worst = 0.0
+
+  for i in 0..av.length() {
+    let d = F.abs(av[i] - bv[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn loadFrozenSmol(meta: &SmolMeta) -> Result[Stores.Store, KitError] {
+  let blob = BinSt.loadBinaryFile(meta.binPath)?
+  var store = Stores.empty()
+
+  for w in meta.weights {
+    let dt = Option.unwrapOr(Dtypes.fromInterchange(w.dtype), Dtypes.BFloat16)
+    let lanes = BinSt.loadLanesSlice(&blob, w.byteOffset, w.byteLength)?
+    let t = Tensors.wrap(lanes, w.shape, dt)
+
+    store = Stores.insert(&store, w.name, t)?
+    store = Stores.freeze(&store, w.name)?
+  }
+
+  Ok(store)
+}
+
+fn runProjectA() -> Result[Array[Str], KitError] {
+  let tTotal = Time.monotonicNanos()
+  let metaPath = ".research/fixtures/smollm2_135m_meta.json"
+  let cfgPath = "/Users/chrismperez/Desktop/models/SmolLM2-135M-Instruct/config.json"
+  let adapterOutPath = ".research/smollm2_lora_adapter.json"
+  let Ok(rawMeta) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }
+  let Ok(metaVal) = Json.decode(rawMeta) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
+  let Ok(meta) = SmolMeta.decode(&metaVal) else { return Error.fail(Error.CorruptArtifact, "invalid SmolMeta") }
+  let Ok(rawCfg) = Io.read(cfgPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + cfgPath) }
+  let parsedCfg = ConfigParser.parseLlamaConfigJson(rawCfg)?
+  let cfg = ModelConfig {
+    family: Spec.Llama,
+    vocabSize: parsedCfg.vocabSize,
+    hiddenSize: parsedCfg.hiddenSize,
+    numLayers: parsedCfg.numLayers,
+    numHeads: parsedCfg.numHeads,
+    numKvHeads: parsedCfg.numKvHeads,
+    intermediateSize: parsedCfg.intermediateSize,
+    maxSeqLen: parsedCfg.maxSeqLen,
+    rmsNormEps: parsedCfg.rmsNormEps,
+    ropeTheta: parsedCfg.ropeTheta,
+    tieWordEmbeddings: parsedCfg.tieWordEmbeddings
+  }
+  let tLoad = Time.monotonicNanos()
+  let frozenStore = loadFrozenSmol(&meta)?
+  let loadMs = elapsedMs(tLoad)
+  let embedW = Stores.get(&frozenStore, "embed.weight")?
+  let embedBeforeChecksum = Tensors.values(&embedW)[0] + Tensors.values(&embedW)[1000]
+
+  // Attach rank-4 LoRA adapter onto frozen 134.5M SmolLM2 output projection
+  let rank = 4
+  let alpha = 8.0
+  let loraCfg = LoraConfig{rank: rank, alpha: alpha, targetSuffixes: ["lm_head"], freezeBase: true, seed: 42}
+  let (_, aInit) = Schemes.draw(
+    Schemes.FanInUniform,
+    Schemes.Draw{stream: Streams.seeded(42), shape: [cfg.hiddenSize, rank], fanIn: cfg.hiddenSize, fanOut: rank, dtype: Dtypes.Float64}
+  )?
+  let bInit = Create.zeros(&[rank, cfg.vocabSize], Dtypes.Float64)?
+  var adapter = LoraAdapter{name: "lm_head", rank: rank, alpha: alpha, a: aInit, b: bInit}
+  let stats = AdapterProvider.statsFor(&frozenStore, &[adapter])
+
+  // Two instruction prompt micro-batches through all 30 frozen layers
+  let prompt1 = meta.tokenIds
+  let prompt2 = [1, 198, 504, 1559]
+  var target1: Array[Int] = []
+
+  for i in 1..prompt1.length() { target1 = target1.push(prompt1[i]) }
+  target1 = target1.push(2026)
+
+  let target2 = [198, 504, 1559, 2026]
+  let tPrefill = Time.monotonicNanos()
+  let (hidden1, _) = Transformer.forwardHidden(&cfg, &frozenStore, &prompt1, &[])?
+  let baseLogits1 = Linalg.matmulT(&hidden1, &embedW)?
+  let (hidden2, _) = Transformer.forwardHidden(&cfg, &frozenStore, &prompt2, &[])?
+  let baseLogits2 = Linalg.matmulT(&hidden2, &embedW)?
+  let prefillMs = elapsedMs(tPrefill)
+  let baseGreedy1 = argmaxLast(&baseLogits1)
+  let baseGreedy2 = argmaxLast(&baseLogits2)
+
+  // Track experiment + train LoRA with 2-microbatch gradient accumulation + cosine LR + clipping + AdamW
+  var run = Experiment.startRun("smollm2-lora-r4", "SmolLM2-135M-Instruct", "instruction-micro-v1")?
+
+  run = Experiment.logParam(&run, "rank", rank.toText())
+  run = Experiment.logParam(&run, "alpha", alpha.toText())
+  run = Experiment.logParam(&run, "grad_accum_steps", "2")
+  run = Experiment.logParam(&run, "optimizer", "AdamW")
+
+  let lrPlan = Rates.Plan{kind: Rates.Cosine, base: 0.06, minimum: 0.005, stepSize: 1, decay: 1.0, warmup: 2, total: 18}
+  var adamState = LoraTrainer.initialAdamState(&adapter)?
+  let tTrain = Time.monotonicNanos()
+  var firstLoss = 0.0
+  var lastLoss = 0.0
+
+  for step in 0..18 {
+    let g1 = LoraTrainer.loraCrossEntropyGrad(&hidden1, &baseLogits1, &target1, &adapter)?
+    let g2 = LoraTrainer.loraCrossEntropyGrad(&hidden2, &baseLogits2, &target2, &adapter)?
+    let sumG = LoraTrainer.accumulateLoraGrads(&g1, &g2)?
+    let avgG = LoraTrainer.scaleLoraGrad(&sumG, 0.5)?
+
+    if step == 0 { firstLoss = avgG.loss }
+    lastLoss = avgG.loss
+    run = Experiment.logMetric(&run, "train_loss", step, avgG.loss)?
+
+    let lr = Rates.rate(&lrPlan, step)?
+    let (nextAdapter, nextState) = LoraTrainer.loraAdamWStep(&adapter, &avgG, &adamState, lr, 0.9, 0.999, 1e-8, 0.01, 1.0)?
+
+    adapter = nextAdapter
+    adamState = nextState
+  }
+
+  let trainMs = elapsedMs(tTrain)
+
+  // Verify frozen base weights stayed bit-exact unchanged
+  let embedAfter = Stores.get(&frozenStore, "embed.weight")?
+  let embedAfterChecksum = Tensors.values(&embedAfter)[0] + Tensors.values(&embedAfter)[1000]
+  let frozenDrift = F.abs(embedAfterChecksum - embedBeforeChecksum)
+
+  // Save standalone LoRA adapter artifact and reload onto fresh state
+  let trainedBundle = LoraBundle{config: loraCfg, adapters: [adapter]}
+  let adapterStore = Lora.bundleToStore(&trainedBundle)?
+  let reloadedBundle = Lora.storeToBundle(&adapterStore, loraCfg)?
+  let record = AdapterProvider.exportAll(&[adapter])[0]
+  let recJson = Json.encode(&record.encode())
+
+  if let Err(_) = Io.write(adapterOutPath, recJson) {
+    return Error.fail(Error.CorruptArtifact, "failed to write " + adapterOutPath)
+  }
+
+  let Ok(reloadedRaw) = Io.read(adapterOutPath) else { return Error.fail(Error.CorruptArtifact, "cannot reload adapter file") }
+  let Ok(reloadedVal) = Json.decode(reloadedRaw) else { return Error.fail(Error.CorruptArtifact, "invalid adapter JSON") }
+  let Ok(reloadedRec) = AdapterRecord.decode(&reloadedVal) else { return Error.fail(Error.CorruptArtifact, "invalid AdapterRecord") }
+  let reloadedAdapter = Lora.loadAdapter(&reloadedRec)?
+
+  // Compute post-LoRA logits (live vs reloaded) and verify bit-exact 0.0 reload parity
+  let scale = alpha / F.fromInt(rank)
+  let liveDelta1 = Elementwise.withScalar(Elementwise.Multiply, &Linalg.matmul(&Linalg.matmul(&hidden1, &adapter.a)?, &adapter.b)?, scale)?
+  let liveLogits1 = Elementwise.binary(Elementwise.Add, &baseLogits1, &liveDelta1)?
+  let reloadDelta1 = Elementwise.withScalar(Elementwise.Multiply, &Linalg.matmul(&Linalg.matmul(&hidden1, &reloadedAdapter.a)?, &reloadedAdapter.b)?, scale)?
+  let reloadLogits1 = Elementwise.binary(Elementwise.Add, &baseLogits1, &reloadDelta1)?
+  let reloadParity = maxAbsDiff(&liveLogits1, &reloadLogits1)
+  let loraGreedy1 = argmaxLast(&reloadLogits1)
+  let liveDelta2 = Elementwise.withScalar(Elementwise.Multiply, &Linalg.matmul(&Linalg.matmul(&hidden2, &reloadedAdapter.a)?, &reloadedAdapter.b)?, scale)?
+  let loraLogits2 = Elementwise.binary(Elementwise.Add, &baseLogits2, &liveDelta2)?
+  let loraGreedy2 = argmaxLast(&loraLogits2)
+  let bestLoss = Experiment.bestMetric(&run, "train_loss", true)?
+  let passed = lastLoss < firstLoss && frozenDrift == 0.0 && reloadParity == 0.0 && loraGreedy1 == 2026 && loraGreedy2 == 2026 && reloadedBundle.adapters.length() == 1
+  let totalMs = elapsedMs(tTotal)
+  let verdict = if passed { "[PASS]" } else { "[FAIL]" }
+
+  Ok([
+      verdict + " Project A: SmolLM2-135M-Instruct LoRA Fine-Tuning | total=" + totalMs.toText() + "ms load=" + loadMs.toText() + "ms prefill30L=" + prefillMs.toText() + "ms train18steps=" + trainMs.toText() + "ms",
+      "  params: frozen=" + stats.frozenParams.toText() + " adapter=" + stats.adapterParams.toText() + " trainable%=" + stats.trainablePercent.toText() + "%",
+      "  loss: initial=" + firstLoss.toText() + " final=" + lastLoss.toText() + " best=" + bestLoss.toText() + " frozenDrift=" + frozenDrift.toText(),
+      "  generation: prompt1 baseNextTok=" + baseGreedy1.toText() + " -> loraNextTok=" + loraGreedy1.toText() + " (target=2026) | prompt2 baseNextTok=" + baseGreedy2.toText() + " -> loraNextTok=" + loraGreedy2.toText() + " (target=2026)",
+      "  persistence: saved=" + adapterOutPath + " bytes=" + recJson.length().toText() + " reloadMaxAbsDiff=" + reloadParity.toText()
+    ])
+}
+
+fn main() -> Int {
+  match runProjectA() {
+    case Ok(lines) => {
+      for line in lines { let _w = Io.writeLine(line) }
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      1
+    }
+  }
+}

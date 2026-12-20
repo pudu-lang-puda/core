@@ -1,0 +1,237 @@
+/** @Tools.TrainMobileNetTransfer — Project C: Transfer learning on real pretrained MobileNetV2 (frozen backbone vs adapted head) */
+module TrainMobileNetTransfer
+
+import Std.Io as Io
+import Std.Json {Decode}
+import Std.Json as Json
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Time as Time
+import Kit.Arch.Modalities.ImagePreprocess as ImgPrep
+import Kit.Arch.Modalities.MobileNet as MobileNet
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.State.Store as Stores
+import Kit.Peft.Adapters.Lora {LoraAdapter}
+import Kit.Peft.Adapters.Provider as AdapterProvider
+import Kit.Peft.Adapters.Trainer as LoraTrainer
+import Kit.Random.Sources.Stream as Streams
+import Kit.Safetensors.Codec.Archive as Archive
+import Kit.Safetensors.Codec.Archive {NamedTensor}
+import Kit.Safetensors.Codec.Binary as BinSt
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Engine.Transfer as Transfer
+import Kit.Training.Ops.Experiment as Experiment
+
+type BinWeightEntry = { name: Str, dtype: Str, shape: Array[Int], byteOffset: Int, byteLength: Int } derives Decode
+
+type MobileNetMeta = {
+  modelId: Str,
+  safetensorsPath: Str,
+  binPath: Str,
+  weights: Array[BinWeightEntry]
+} derives Decode
+
+fn elapsedMs(startNs: Int) -> Float64 {
+  F.fromInt(Time.monotonicNanos() - startNs) / 1000000.0
+}
+
+fn loadFrozenMobileNet(meta: &MobileNetMeta) -> Result[Stores.Store, KitError] {
+  let blob = BinSt.loadBinaryFile(meta.binPath)?
+  var store = Stores.empty()
+
+  for w in meta.weights {
+    let dt = Option.unwrapOr(Dtypes.fromInterchange(w.dtype), Dtypes.Float32)
+    let lanes = BinSt.loadLanesSlice(&blob, w.byteOffset, w.byteLength)?
+    let t = Tensors.wrap(lanes, w.shape, dt)
+
+    store = Stores.insert(&store, w.name, t)?
+    store = Stores.freeze(&store, w.name)?
+  }
+
+  Ok(store)
+}
+
+/// Synthesizes a 224x224 RGB image belonging to one of 4 distinct visual classes (`classId` in `0..3`).
+fn makeClassImageRgb(classId: Int, variant: Int) -> Array[Float64] {
+  let h = 224
+  let w = 224
+  var rgb: Array[Float64] = []
+  let shift = F.fromInt(variant) * 8.0
+
+  for y in 0..h {
+    for x in 0..w {
+      let fx = F.fromInt(x) / 224.0
+      let fy = F.fromInt(y) / 224.0
+      var r = 20.0
+      var g = 20.0
+      var b = 20.0
+
+      if classId == 0 {
+        r = 210.0 - shift + 30.0 * fx
+        g = 30.0 + 15.0 * fy
+        b = 30.0
+      } else if classId == 1 {
+        r = 25.0
+        g = 205.0 - shift + 30.0 * fy
+        b = 35.0 + 15.0 * fx
+      } else if classId == 2 {
+        r = 30.0 + 15.0 * fx
+        g = 35.0
+        b = 215.0 - shift + 25.0 * fy
+      } else {
+        let diag = if (x / 28 + y / 28) % 2 == 0 { 225.0 - shift } else { 40.0 + shift }
+
+        r = diag
+        g = diag
+        b = diag
+      }
+
+      rgb = rgb.push(r).push(g).push(b)
+    }
+  }
+
+  rgb
+}
+
+fn maxAbsDiff(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var worst = 0.0
+
+  for i in 0..av.length() {
+    let d = F.abs(av[i] - bv[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn runProjectC() -> Result[Array[Str], KitError] {
+  let tTotal = Time.monotonicNanos()
+  let metaPath = ".research/fixtures/mobilenet_v2_meta.json"
+  let Ok(rawMeta) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }
+  let Ok(metaVal) = Json.decode(rawMeta) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
+  let Ok(meta) = MobileNetMeta.decode(&metaVal) else { return Error.fail(Error.CorruptArtifact, "invalid MobileNetMeta") }
+  let tLoad = Time.monotonicNanos()
+  let frozenBackbone = loadFrozenMobileNet(&meta)?
+  let loadMs = elapsedMs(tLoad)
+
+  // Extract 1280-dim pooled features for 4 training images (1 per class) and 4 validation images (shifted variants)
+  let mean = [0.5, 0.5, 0.5]
+  let std = [0.5, 0.5, 0.5]
+  let tFeat = Time.monotonicNanos()
+  var trainFeatVals: Array[Float64] = []
+  var valFeatVals: Array[Float64] = []
+  let labels = [0, 1, 2, 3]
+
+  for cls in labels {
+    let trRgb = makeClassImageRgb(cls, 0)
+    let trImg = ImgPrep.preprocessRgb(&trRgb, 224, 224, 1.0 / 255.0, &mean, &std)?
+    let trOut = MobileNet.forward(&frozenBackbone, &trImg, 0.001)?
+
+    trainFeatVals = trainFeatVals.concat(Tensors.values(&trOut.pooled))
+
+    let vaRgb = makeClassImageRgb(cls, 1)
+    let vaImg = ImgPrep.preprocessRgb(&vaRgb, 224, 224, 1.0 / 255.0, &mean, &std)?
+    let vaOut = MobileNet.forward(&frozenBackbone, &vaImg, 0.001)?
+
+    valFeatVals = valFeatVals.concat(Tensors.values(&vaOut.pooled))
+  }
+
+  let featMs = elapsedMs(tFeat)
+  let trainX = Tensors.fromValues(&trainFeatVals, &[4, 1280], Dtypes.Float64)?
+  let valX = Tensors.fromValues(&valFeatVals, &[4, 1280], Dtypes.Float64)?
+
+  // Replace 1001-class ImageNet head with a new 4-class head
+  let initHead = Transfer.initHead(1280, 4, 19)?
+  let (baseLoss, baseAcc) = Transfer.evaluateAccuracy(&valX, &labels, &initHead)?
+
+  // Run 1: Frozen-backbone head-only transfer learning
+  let tHead = Time.monotonicNanos()
+  let (trainedHead, headHist) = Transfer.fitHead(&trainX, &labels, &initHead, 25, 0.08, 0.001, 2.0)?
+  let headMs = elapsedMs(tHead)
+  let (frozenValLoss, frozenValAcc) = Transfer.evaluateAccuracy(&valX, &labels, &trainedHead)?
+
+  // Run 2: Adapted head (frozen head + rank-2 LoRA residual via generic AdapterProvider)
+  let (_, aInit) = Schemes.draw(
+    Schemes.FanInUniform,
+    Schemes.Draw{stream: Streams.seeded(23), shape: [1280, 2], fanIn: 1280, fanOut: 2, dtype: Dtypes.Float64}
+  )?
+  let bInit = Create.zeros(&[2, 4], Dtypes.Float64)?
+  var headAdapter = LoraAdapter{name: "classifier.weight", rank: 2, alpha: 4.0, a: aInit, b: bInit}
+  var adamSt = LoraTrainer.initialAdamState(&headAdapter)?
+  let baseTrainLogits = Transfer.predictLogits(&trainX, &trainedHead)?
+
+  for _ in 0..10 {
+    let g = LoraTrainer.loraCrossEntropyGrad(&trainX, &baseTrainLogits, &labels, &headAdapter)?
+    let (nextAd, nextSt) = LoraTrainer.loraAdamWStep(&headAdapter, &g, &adamSt, 0.02, 0.9, 0.999, 1e-8, 0.001, 1.0)?
+
+    headAdapter = nextAd
+    adamSt = nextSt
+  }
+
+  let mergeParity = AdapterProvider.verifyMergeParity(&headAdapter, &valX, &trainedHead.weight, 1e-12)?
+  let mergedWeight = AdapterProvider.merge(&headAdapter, &trainedHead.weight)?
+  let adaptedHead = Transfer.ClassifierHead{weight: mergedWeight, bias: trainedHead.bias}
+  let (adaptedValLoss, adaptedValAcc) = Transfer.evaluateAccuracy(&valX, &labels, &adaptedHead)?
+
+  // Experiment tracking & run comparison
+  var runBase = Experiment.startRun("mobilenet-head-init", "mobilenet_v2_1.0_224", "rgb4-transfer-v1")?
+
+  runBase = Experiment.logMetric(&runBase, "val_loss", 0, baseLoss)?
+
+  var runFrozen = Experiment.startRun("mobilenet-frozen-transfer", "mobilenet_v2_1.0_224", "rgb4-transfer-v1")?
+
+  runFrozen = Experiment.logMetric(&runFrozen, "val_loss", 25, frozenValLoss)?
+
+  var runAdapted = Experiment.startRun("mobilenet-adapted-transfer", "mobilenet_v2_1.0_224", "rgb4-transfer-v1")?
+
+  runAdapted = Experiment.logMetric(&runAdapted, "val_loss", 35, adaptedValLoss)?
+
+  let cmpTransfer = Experiment.compareRuns(&runBase, &runFrozen, "val_loss", true)?
+  let cmpAdapted = Experiment.compareRuns(&runFrozen, &runAdapted, "val_loss", true)?
+
+  // Persist fine-tuned head in Safetensors Archive and verify bit-exact reload parity
+  let arch = Archive.writeArchive(
+      &[NamedTensor{name: "head.weight", tensor: adaptedHead.weight}, NamedTensor{name: "head.bias", tensor: adaptedHead.bias}],
+      &[]
+  )?
+  let reloaded = Archive.readArchive(&arch)?
+  let reloadedHead = Transfer.ClassifierHead{weight: reloaded[0].tensor, bias: reloaded[1].tensor}
+  let liveLogits = Transfer.predictLogits(&valX, &adaptedHead)?
+  let reloadLogits = Transfer.predictLogits(&valX, &reloadedHead)?
+  let reloadParity = maxAbsDiff(&liveLogits, &reloadLogits)
+  let passed = cmpTransfer.improved && frozenValAcc == 1.0 && adaptedValAcc == 1.0 && mergeParity <= 1e-12 && reloadParity == 0.0
+  let verdict = if passed { "[PASS]" } else { "[FAIL]" }
+  let totalMs = elapsedMs(tTotal)
+
+  Ok([
+      verdict + " Project C: MobileNetV2 Transfer Learning | total=" + totalMs.toText() + "ms load=" + loadMs.toText() + "ms feat8img=" + featMs.toText() + "ms trainHead=" + headMs.toText() + "ms",
+      "  baseline: valLoss=" + baseLoss.toText() + " valAcc=" + baseAcc.toText(),
+      "  frozen_backbone_head: trainLoss0=" + headHist[0].loss.toText() + " -> valLoss=" + frozenValLoss.toText() + " valAcc=" + frozenValAcc.toText() + " winner=" + cmpTransfer.winnerRunId,
+      "  adapted_head_lora: valLoss=" + adaptedValLoss.toText() + " valAcc=" + adaptedValAcc.toText() + " mergeParity=" + mergeParity.toText() + " winner=" + cmpAdapted.winnerRunId,
+      "  persistence: safetensorsBytes=" + arch.dataBytes.toText() + " reloadMaxAbsDiff=" + reloadParity.toText()
+    ])
+}
+
+fn main() -> Int {
+  match runProjectC() {
+    case Ok(lines) => {
+      for line in lines { let _w = Io.writeLine(line) }
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      1
+    }
+  }
+}
