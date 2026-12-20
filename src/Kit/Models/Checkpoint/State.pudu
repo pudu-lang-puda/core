@@ -2,6 +2,7 @@
 @since("0.1.0")
 module Kit.Models.Checkpoint.State
 
+import Std.Io as Io
 import Std.Json {Decode, Encode}
 import Std.Json as Json
 import Std.Order {Ord}
@@ -121,4 +122,40 @@ export fn fromJson(text: Str) -> Result[Checkpoint, KitError] {
   let _ = ConfigSchemas.enforceConfig(ckpt.config)?
 
   Ok(ckpt)
+}
+
+/**
+ * Persists `checkpoint` to disk at `path` as validated JSON.
+ *
+ * @param path destination file path
+ * @param checkpoint validated checkpoint
+ * @returns byte length written or `KitError`
+ */
+
+@since("0.1.0")
+export fn saveFile(path: Str, checkpoint: &Checkpoint) -> Result[Int, KitError] {
+  if path.isEmpty() { return Error.fail(Error.InvalidArgument, "saveFile requires a non-empty path") }
+
+  let payload = toJson(checkpoint)
+  let Ok(_) = Io.write(path, payload) else {
+    return Error.fail(Error.CorruptArtifact, "failed to write checkpoint file `" + path + "`")
+  }
+
+  Ok(payload.length())
+}
+
+/**
+ * Loads and validates a `Checkpoint` from disk at `path`.
+ *
+ * @param path source file path
+ * @returns validated `Checkpoint` or `KitError`
+ */
+
+@since("0.1.0")
+export fn loadFile(path: Str) -> Result[Checkpoint, KitError] {
+  let Ok(payload) = Io.read(path) else {
+    return Error.fail(Error.CorruptArtifact, "failed to read checkpoint file `" + path + "`")
+  }
+
+  fromJson(payload)
 }

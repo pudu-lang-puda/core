@@ -2,6 +2,7 @@
 @since("0.1.0")
 module Kit.Safetensors.Codec.Archive
 
+import Std.Io as Io
 import Std.Json {Decode, Encode}
 import Std.Json as Json
 import Std.Map as Map
@@ -193,6 +194,50 @@ export fn decodeWireHeader(bytes: &Array[Int]) -> Result[(Int, Str), KitError] {
   }
 
   Ok((headerLen, json))
+}
+
+/**
+ * Persists a validated Safetensors `Archive` to disk at `path`.
+ *
+ * @param path destination file path
+ * @param archive validated safetensors archive
+ * @returns byte count written or `KitError`
+ */
+
+@since("0.1.0")
+export fn saveFile(path: Str, archive: &Archive) -> Result[Int, KitError] {
+  if path.isEmpty() { return Error.fail(Error.InvalidArgument, "saveFile requires a non-empty path") }
+
+  let encoded = archive.encode()
+  let payload = Json.encode(&encoded)
+  let Ok(_) = Io.write(path, payload) else {
+    return Error.fail(Error.CorruptArtifact, "failed to write safetensors file `" + path + "`")
+  }
+
+  Ok(payload.length())
+}
+
+/**
+ * Loads and validates a Safetensors `Archive` from disk at `path`.
+ *
+ * @param path source file path
+ * @returns validated `Archive` or `KitError`
+ */
+
+@since("0.1.0")
+export fn loadFile(path: Str) -> Result[Archive, KitError] {
+  let Ok(payload) = Io.read(path) else {
+    return Error.fail(Error.CorruptArtifact, "failed to read safetensors file `" + path + "`")
+  }
+  let Ok(parsed) = Json.decode(payload) else {
+    return Error.fail(Error.CorruptArtifact, "failed to parse safetensors file JSON")
+  }
+  let Ok(arch) = Archive.decode(&parsed) else {
+    return Error.fail(Error.CorruptArtifact, "file payload does not match Archive schema")
+  }
+  let _ = readArchive(&arch)?
+
+  Ok(arch)
 }
 
 fn writeU64Le(val: Int) -> Array[Int] {

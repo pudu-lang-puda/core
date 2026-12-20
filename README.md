@@ -1,23 +1,20 @@
 # @pudu-lang-puda/core
 
-Native AI and machine learning for Pudu: tensors, compute backends, differentiation, neural networks, data, models, training, and inference. The package is written in Pudu, with one module root, `Kit`.
+Native AI and machine learning ecosystem for Pudu: strided SIMD tensors, CPU/Metal backends, arbitrary-order autograd, neural networks, vectorized & Newton-Schulz optimizers, subword tokenizers, data engineering, bounded Safetensors, quantization (Int8/Affine4/NF4/GPTQ/FP8/MXFP4), training infrastructure, frontier architectures (Transformers, MLA, MoE, Mamba-2 SSD, Gated DeltaNet, Vision, Audio, Diffusion/Flow Matching, RL), research ML (Bayes, GCN/GAT/EGNN, SSL, MAML, EWC, Causal SCM, FNO), continuous-batching inference, PEFT, distributed collectives, and native agent orchestration.
 
-The repository's design vault lives in [`wiki/`](wiki/00-INDEX.md). Read it before changing code.
+All public APIs live under one module root: **`Kit`**. The design vault lives in [`wiki/`](wiki/00-INDEX.md).
 
 ## Install
-
-Add the package to `pudu.toml` and install it:
 
 ```bash
 pudu add @pudu-lang-puda/core
 ```
 
-The package requires Pudu `>=0.1.5 <0.2.0`.
+Requires Pudu `>=0.1.5 <0.2.0`.
 
-## Usage
+## Quickstart
 
 ```pudu
-/** @Examples.Quickstart — the package entry, tensor creation, and a matrix product through the CPU kernels */
 module Quickstart
 
 import Std.Io as Io
@@ -27,7 +24,6 @@ import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor as Tensors
 
-/// Builds an identity and a 2x2 matrix, multiplies them, and prints the release and the result description.
 fn main() -> Int {
   let Ok(left) = Create.eye(2, Dtypes.Float32) else { return 1 }
   let Ok(right) = Create.arange(1.0, 5.0, 1.0, Dtypes.Float32) else { return 1 }
@@ -40,41 +36,50 @@ fn main() -> Int {
 }
 ```
 
-The same program lives in `examples/Quickstart.pudu`; CI runs every example.
+## Runnable Examples & Benchmarks
 
-## Units
+```bash
+pudu run examples/Quickstart.pudu               # Tensors, CPU backend, capabilities
+pudu run examples/MiniLlmTrainAndGenerate.pudu  # BPE -> Transformer LM -> Checkpoint -> KV-cache decode
+pudu run examples/Project1ScratchLlm.pudu       # Data lineage -> BPE -> Muon LM -> JSON checkpoint -> Serving
+pudu run examples/Project2MultimodalApp.pudu    # ViT + Audio stem + CLIP + Flow Matching + VectorStore
+pudu run examples/Project3ProductionAgent.pudu  # AgentMemory + HITL workflow + Canary rollout + Drift PSI
+pudu run examples/LoadAndGenerateFromDisk.pudu  # Disk Checkpoint & Safetensors save/load -> KV-cache decode
+pudu run tools/Bench.pudu                       # Native kernel, MLA, Muon, quant, BPE, and Llama benchmarks
+```
 
-The package is divided into units declared in [`units.toml`](units.toml). Layers run from 0 to 15, and a unit depends only on lower layers.
+## Architecture & Units (`24` Active Units, Layers `0..15`)
+
+Every unit is declared in [`units.toml`](units.toml) with strict downward layer dependencies and intra-unit folder tiers verified by `pudu run tools/Dag.pudu check`. Each folder under `src/Kit/` includes its own minimalist scientific `README.md`.
 
 | Layer | Unit | Module | Status | Summary |
 | --- | --- | --- | --- | --- |
-| 0 | core | `Kit.Core` | active | Errors, dtypes, shapes, devices, precision, versions, generic validation |
-| 0 | random | `Kit.Random` | active | Seeded, reproducible random streams |
-| 0 | metrics | `Kit.Metrics` | active | Counters, memory accounting by category, trace events |
-| 1 | tensor | `Kit.Tensor` | active | Strided tensors, views, broadcasting, linalg decompositions, stats, FFT/signal, CSR sparse |
-| 2 | compute | `Kit.Compute` | active | Backend contract, capability negotiation, execution graph fusion, caching memory pool |
-| 3 | compute-cpu | `Kit.Cpu` | active | Native CPU backend over packed binary64 lanes |
-| 3 | compute-metal | `Kit.Metal` | active | Apple Silicon Metal GPU backend with unified memory and MSL kernels |
-| 4 | autograd | `Kit.Autograd` | active | Reverse-mode tape AD, forward-mode JVP, hooks, no-grad, checkpointing, gradcheck |
-| 5 | nn | `Kit.Nn` | active | Modules, layers, parameters, state dictionaries, losses, attention, recurrence |
-| 5 | optim | `Kit.Optim` | active | Vectorized optimizers, parameter groups, schedulers, gradient clipping |
-| 6 | tokenizers | `Kit.Tokenizers` | active | Byte-level BPE, WordPiece, Unigram tokenizers, normalizers, batching |
-| 6 | data | `Kit.Data` | active | Datasets, index views, loaders, columnar tables, CSV/JSONL/Parquet, preprocessing |
-| 7 | safetensors | `Kit.Safetensors` | active | Safetensors reading and writing with 100 MB bounded headers and exact tiling |
-| 7 | quantization | `Kit.Quantization` | active | Int8 symmetric, Affine 4-bit, NF4 normal-quantile, double quantization, quantized matmul |
-| 7 | models | `Kit.Models` | active | Model config schemas, artifact catalog, key remapping, tied weights, checkpoints |
-| 8 | training | `Kit.Training` | active | Trainer loops, gradient accumulation, dynamic GradScaler, early stopping, eval metrics |
-| 9 | arch | `Kit.Arch` | active | Transformer families (GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5), Vision, Audio, CLIP, Diffusion, RL |
-| 10 | inference | `Kit.Inference` | active | Autoregressive prefill/decode, KV prefix cache, constrained sampling, beam search, speculative decoding |
-| 11 | peft | `Kit.Peft` | active | LoRA and QLoRA adapters, base freezing, merge/unmerge parity, adapter persistence |
-| 12 | distributed | `Kit.Distributed` | active | Collectives (AllReduce/Broadcast/AllGather), DP averaging, Column/Row TP, 1F1B schedules |
-| 13 | interop | `Kit.Interop` | active | GGUF v2/v3 header & Q4_0 codec, portable graph IR validation, safe bundle verification |
-| 14 | apps | `Kit.Apps` | active | Dense vector retrieval, text-generation & RAG pipelines, tool-using agent loops |
-| 15 | entry | `Kit` | active | Version, default runtime, capability report |
+| 0 | core | `Kit.Core` | active | Errors, dtypes, shapes, devices, precision, versions, generic `HasValidator` |
+| 0 | random | `Kit.Random` | active | Seeded, stateless SplitMix64 streams and Box–Muller Gaussians |
+| 0 | metrics | `Kit.Metrics` | active | Counters, categorized memory ledgers, peak watermarks, trace events |
+| 1 | tensor | `Kit.Tensor` | active | Strided tensors, views, broadcasting, Cholesky/LU/QR/eigh/svd, stats, FFT/log-mel, CSR sparse |
+| 2 | compute | `Kit.Compute` | active | Backend contract, capability negotiation, graph fusion, caching memory pool |
+| 3 | compute-cpu | `Kit.Cpu` | active | Native CPU backend over packed `binary64` SIMD lanes |
+| 3 | compute-metal | `Kit.Metal` | active | Apple Silicon Metal GPU backend with unified memory and MSL shader library |
+| 4 | autograd | `Kit.Autograd` | active | Arbitrary-order reverse AD (`concat`/`sliceAxis`), forward JVP, hooks, `noGrad`, remat, gradcheck |
+| 5 | nn | `Kit.Nn` | active | Functional `Module`/`Store` (`emaUpdate`/`selectPrefix`), layers, attention, LSTM/GRU, losses |
+| 5 | optim | `Kit.Optim` | active | 10 vectorized optimizers, Muon Newton-Schulz orthogonalization, clipping, LR schedules |
+| 6 | tokenizers | `Kit.Tokenizers` | active | Byte-level BPE + trainer + 256-byte codec, WordPiece, Unigram Viterbi, batching |
+| 6 | data | `Kit.Data` | active | `Dataset`, `StreamingDataset`, columnar tables, CSV/JSONL/Parquet, dedup, lineage, `FeatureStore` |
+| 7 | safetensors | `Kit.Safetensors` | active | Bounded 100 MB headers, exact tiling, 8-byte LE binary wire headers, disk persistence |
+| 7 | quantization | `Kit.Quantization` | active | Int8, Affine4, NF4, double quant, GPTQ Hessian, blockwise FP8, OCP MXFP4 + Hadamard |
+| 7 | models | `Kit.Models` | active | Config schemas, catalog, key remapping, tied weights, JSON & disk checkpoints |
+| 8 | training | `Kit.Training` | active | `Trainer` loops, grad accumulation, `GradScaler`, early stopping, Experiment/UCB HPO/Eval harness |
+| 9 | arch | `Kit.Arch` | active | GPT/Llama/Mistral/Qwen2/Gemma/BERT/T5, `Trainable` LM, MLA, MoE, SSD/DeltaNet, Vision, Audio, Diffusion/Flow, RL |
+| 9 | research | `Kit.Research` | active | Bayes/ELBO, GCN/GAT/E(n)-EGNN, InfoNCE/MAE/DQN/SAC/MAML/EWC/Causal SCM, FNO1d |
+| 10 | inference | `Kit.Inference` | active | KV-cache decode, paged prefix cache, chunked-prefill scheduler, pruning, distillation, drift, canary rollout |
+| 11 | peft | `Kit.Peft` | active | LoRA and QLoRA adapters, base freezing, exact merge/unmerge parity, adapter persistence |
+| 12 | distributed | `Kit.Distributed` | active | `AllReduce`, `ringAllReduce`, `Broadcast`, `AllGather`, DP averaging, Column/Row TP, 1F1B |
+| 13 | interop | `Kit.Interop` | active | GGUF v2/v3 header & `Q4_0` codec, portable graph IR validation, safe artifact bundle checks |
+| 14 | apps | `Kit.Apps` | active | Dense `VectorStore`, RAG pipelines, `AgentMemory`, durable HITL multi-agent `WorkflowState` |
+| 15 | entry | `Kit` | active | Package entry: `version`, `runtime`, `capabilities` |
 
-## Development
-
-Run the gates before opening a pull request. They match the continuous integration workflow.
+## Development Gates
 
 ```bash
 pudu check $(find src test tools examples -name '*.pudu')
@@ -83,10 +88,9 @@ pudu lint src test tools examples
 pudu run tools/Dag.pudu check
 pudu test tools/DagTest.pudu
 pudu test test
-pudu run examples/Quickstart.pudu
 ```
 
-Contributions go through `feature/<issue>-<slug>` branches into `dev`. See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports follow [SECURITY.md](SECURITY.md). Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributions target `dev`. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## License
 

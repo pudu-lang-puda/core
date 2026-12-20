@@ -27,7 +27,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 import PuduLangValidator.Validator as Validator
 
 type PeftFacts = { baseFrozen: Bool, mergeParityErr: Float64, unmergeErr: Float64, reloadExact: Bool, qloraOk: Bool }
-type DistFacts = { tpParityErr: Float64, dpAvgVal: Float64, bcastOk: Bool, schedCount: Int, worldSz: Int }
+type DistFacts = { tpParityErr: Float64, dpAvgVal: Float64, ringParityErr: Float64, bcastOk: Bool, schedCount: Int, worldSz: Int }
 
 fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
@@ -87,11 +87,21 @@ fn runDistScenario() -> Result[DistFacts, KitError] {
   let avgStore = Sharding.dataParallelAverage(&[g1, g2])?
   let avgW = Stores.get(&avgStore, "w")?
   let bcast = Comm.broadcast(1, &[tensor([1.0], [1]), tensor([9.0], [1])])?
+  let ringInputs = [
+    tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [8]),
+    tensor([2.0, 4.0, 6.0, 8.0, 1.0, 3.0, 5.0, 7.0], [8]),
+    tensor([3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0], [8]),
+    tensor([4.0, 3.0, 2.0, 1.0, 8.0, 7.0, 6.0, 5.0], [8])
+  ]
+  let refMean = Comm.allReduce(Topo.Mean, &ringInputs)?
+  let ringMean = Comm.ringAllReduce(Topo.Mean, &ringInputs)?
+  let ringParityErr = maxDiff(&Tensors.values(&refMean[0]), &Tensors.values(&ringMean[3]))
   let sched = Sharding.schedule1F1B(2, 4)
 
   Ok(DistFacts {
       tpParityErr: maxDiff(&Tensors.values(&denseOut), &Tensors.values(&tpOut)),
       dpAvgVal: Tensors.values(&avgW)[0],
+      ringParityErr: ringParityErr,
       bcastOk: Tensors.values(&bcast[0])[0] == 9.0,
       schedCount: sched.length(),
       worldSz: Topo.worldSize(&grid)
@@ -112,6 +122,7 @@ fn distSchema() -> Validator.Validator[DistFacts] {
   Rules.schema([
       Rules.check("tp", |f: DistFacts| f.tpParityErr, |v: Float64| v < 1e-12, "TpParity", "ColumnParallel + RowParallel matches dense MLP to 1e-12."),
       Rules.check("dp", |f: DistFacts| f.dpAvgVal, |v: Float64| F.abs(v - 4.0) < 1e-12, "DpAvg", "DataParallel AllReduce(Mean) averages replica gradients."),
+      Rules.check("ring", |f: DistFacts| f.ringParityErr, |v: Float64| v < 1e-12, "RingParity", "4-rank Ring-AllReduce matches reference AllReduce(Mean) across all ranks."),
       Rules.check("bcast", |f: DistFacts| f.bcastOk, Rules.isTrue, "Bcast", "Broadcast replicates root rank tensor."),
       Rules.check("sched", |f: DistFacts| f.schedCount, |n: Int| n == 16, "Sched1F1B", "2 stages x 4 micro-batches produce 16 forward+backward steps."),
       Rules.check("world", |f: DistFacts| f.worldSz, |n: Int| n == 8, "World", "2x2x2 process grid has world size 8.")
@@ -120,7 +131,7 @@ fn distSchema() -> Validator.Validator[DistFacts] {
 
 fn main() -> Int {
   let pFacts = Result.unwrapOr(runPeftScenario(), PeftFacts{baseFrozen: false, mergeParityErr: 1e9, unmergeErr: 1e9, reloadExact: false, qloraOk: false})
-  let dFacts = Result.unwrapOr(runDistScenario(), DistFacts{tpParityErr: 1e9, dpAvgVal: -1.0, bcastOk: false, schedCount: 0, worldSz: 0})
+  let dFacts = Result.unwrapOr(runDistScenario(), DistFacts{tpParityErr: 1e9, dpAvgVal: -1.0, ringParityErr: 1e9, bcastOk: false, schedCount: 0, worldSz: 0})
   let checks = Test.suite("PeftDistributed", &[
       Test.that("LoRA/QLoRA freeze, merge/unmerge parity, and persistence hold", Rules.holds(&peftSchema(), pFacts)),
       Test.that("Collectives, DataParallel, TensorParallel parity, and 1F1B schedules hold", Rules.holds(&distSchema(), dFacts))

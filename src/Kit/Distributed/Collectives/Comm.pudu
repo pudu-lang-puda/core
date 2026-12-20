@@ -11,6 +11,7 @@ import Kit.Distributed.Config.Topology as Topo
 import Kit.Tensor.Compose.Join as Join
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
 
 /// Const factory table dispatching each `ReduceOp` to its collective tensor reducer.
 const REDUCERS: Map[ReduceOp, Mapper[Array[Tensor], Result[Tensor, KitError]]] = mapOf([
@@ -77,6 +78,86 @@ export fn allGather(rankTensors: &Array[Tensor], axis: Int) -> Result[Tensor, Ki
   if rankTensors.isEmpty() { return Error.fail(Error.InvalidArgument, "allGather requires at least one shard") }
 
   Join.concat(rankTensors, axis)
+}
+
+/**
+ * Executes a bandwidth-optimal 2-phase Ring-AllReduce (`ScatterReduce` followed by `AllGather`)
+ * across `P` ranks, transferring `2 * (P - 1) / P` of the tensor volume per rank with exact parity
+ * against `allReduce(Sum | Mean)`.
+ *
+ * @param op reduction operator (`Sum` or `Mean`)
+ * @param rankTensors per-rank equal-shape tensors `[P]`
+ * @returns synchronized per-rank reduced tensors `[P]`
+ */
+
+@since("0.1.0")
+export fn ringAllReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+  let p = rankTensors.length()
+
+  if p == 0 { return Error.fail(Error.InvalidArgument, "ringAllReduce requires at least one rank tensor") }
+  if p == 1 { return Ok(*rankTensors) }
+
+  let shape = rankTensors[0].shape
+  let dtype = rankTensors[0].dtype
+  let n = Tensors.count(&rankTensors[0])
+  var buffers: Array[Array[Float64]] = []
+
+  for t in *rankTensors {
+    if t.shape != shape { return Error.fail(Error.ShapeMismatch, "ringAllReduce requires identical shapes across ranks") }
+
+    buffers = buffers.push(Tensors.values(&t))
+  }
+
+  let chunkSize = (n + p - 1) / p
+
+  // Phase 1: Scatter-Reduce around the ring (P - 1 steps)
+  for step in 0..p - 1 {
+    var nextBuffers = buffers
+
+    for rank in 0..p {
+      let prevRank = (rank + p - 1) % p
+      let chunkIdx = (rank + p - 1 - step + p) % p
+      let start = chunkIdx * chunkSize
+      let end = if start + chunkSize < n { start + chunkSize } else { n }
+
+      for i in start..end {
+        nextBuffers[rank][i] = buffers[rank][i] + buffers[prevRank][i]
+      }
+    }
+
+    buffers = nextBuffers
+  }
+
+  // Phase 2: All-Gather reduced chunks around the ring (P - 1 steps)
+  for step in 0..p - 1 {
+    var nextBuffers = buffers
+
+    for rank in 0..p {
+      let prevRank = (rank + p - 1) % p
+      let chunkIdx = (rank + p - step) % p
+      let start = chunkIdx * chunkSize
+      let end = if start + chunkSize < n { start + chunkSize } else { n }
+
+      for i in start..end { nextBuffers[rank][i] = buffers[prevRank][i] }
+    }
+
+    buffers = nextBuffers
+  }
+
+  let scale = if op == Topo.Mean { 1.0 / F.fromInt(p) } else { 1.0 }
+  var out: Array[Tensor] = []
+
+  for r in 0..p {
+    var vals = buffers[r]
+
+    if op == Topo.Mean {
+      for i in 0..n { vals[i] = vals[i] * scale }
+    }
+
+    out = out.push(Tensors.fromValues(&vals, &shape, dtype)?)
+  }
+
+  Ok(out)
 }
 
 fn reduceSum(tensors: Array[Tensor]) -> Result[Tensor, KitError] {
