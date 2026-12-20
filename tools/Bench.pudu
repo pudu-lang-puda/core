@@ -37,14 +37,19 @@ fn runBenchmarks() -> Result[Array[Str], KitError] {
   var lines: Array[Str] = []
   var ledger = MemAcct.empty()
 
-  // 1. 32x32 dense matmul (20 iterations = 1.31M FLOPs)
+  // 1. 32x32 dense matmul (3 warm-up + 20 measured iterations = 1.31M FLOPs)
   var aVals: Array[Float64] = []
 
   for i in 0..1024 { aVals = aVals.push(F.sin(0.05 * F.fromInt(i))) }
 
   let mat = tensor(aVals, [32, 32])
+  let matF32 = Tensors.cast(&mat, Dtypes.Float32)
 
-  ledger = MemAcct.allocate(&ledger, MemAcct.Weights, Tensors.byteSize(&mat))
+  ledger = MemAcct.allocate(&ledger, MemAcct.Weights, Tensors.physicalByteSize(&mat))
+
+  for _ in 0..3 {
+    let _warm = Linalg.matmul(&mat, &mat)?
+  }
 
   var mmSum = 0.0
 
@@ -54,7 +59,7 @@ fn runBenchmarks() -> Result[Array[Str], KitError] {
     mmSum = mmSum + Tensors.values(&prod)[0]
   }
 
-  lines = lines.push("bench.matmul_32x32x20: ok flops=1310720 checksum=" + mmSum.toText())
+  lines = lines.push("bench.matmul_32x32_w3_m20: ok flops=1310720 logicalF32B=" + Tensors.byteSize(&matF32).toText() + " physicalB=" + Tensors.physicalByteSize(&matF32).toText() + " overhead=" + Tensors.storageOverheadRatio(&matF32).toText() + "x checksum=" + mmSum.toText())
 
   // 2. SIMD online-softmax GQA over 64-token context (4 heads, 2 kv heads, headDim 8)
   var qVals: Array[Float64] = []

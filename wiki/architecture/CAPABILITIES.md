@@ -11,8 +11,8 @@ tags: [architecture, capabilities, backends, roadmap]
 
 | Backend | Unit | Target Platform | Storage Representation | Vectorization / Shaders | Status |
 |---|---|---|---|---|---|
-| Native CPU | `Kit.Cpu` | macOS (ARM64/x86_64), Linux (x86_64/ARM64) | Packed `binary64` lanes (`Std.Lanes`) | SIMD lane kernels across elementwise, reductions, matmul, and all 10 optimizers | Active |
-| Apple Metal | `Kit.Metal` | macOS (Apple Silicon unified memory) | Unified-memory page-aligned buffers | Embedded MSL kernel library (`elementwise`, `matmul`, `softmax`, `rms_norm`, `rope`) + CPU parity validation | Active |
+| Native CPU | `Kit.Cpu` | macOS (ARM64/x86_64), Linux (x86_64/ARM64) | Packed `binary64` lanes (`Std.Lanes`, 8 bytes/element physical) | SIMD lane kernels with batch-hoisted slices and paired-row matmul | Active |
+| Apple Metal | `Kit.Metal` | macOS (Apple Silicon unified memory) | Unified-memory page-aligned metadata + `binary64` lanes | MSL shader catalog; currently executes in `ReferenceSimulation` mode on CPU (`available: false` until native GPU dispatch) | ReferenceSimulation |
 
 ## 2. Dtype Support Matrix
 
