@@ -239,6 +239,15 @@ requires = ["core", "random", "tensor", "autograd", "nn", "models"]
 tiers = ["Blocks", "Language", "Modalities"]
 
 [[unit]]
+name = "research"
+module = "Kit.Research"
+layer = 9
+status = "active"
+summary = "Probabilistic/Bayesian ML, Graph & Equivariant Neural Networks, SSL/RL/MAML/EWC/Causal ML, and Fourier Neural Operators"
+requires = ["core", "random", "tensor", "nn"]
+tiers = ["Probabilistic", "Graph", "Learning", "Operators"]
+
+[[unit]]
 name = "inference"
 module = "Kit.Inference"
 layer = 10

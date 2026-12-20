@@ -1,0 +1,72 @@
+/** @Kit.Research.Operators.Fno — 1D Fourier Neural Operator (FNO) spectral convolution layer */
+@since("0.1.0")
+module Kit.Research.Operators.Fno
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Applies a 1D Fourier Neural Operator (`FNO1d`) spectral convolution layer over signal `x` (`[gridLen]`):
+ * 1. Transforms `x` into frequency space via `Signal.rfft`
+ * 2. Multiplies the lowest `modes` complex Fourier coefficients by learned complex weights `(wReal, wImag)`
+ *    and zeros higher frequencies
+ * 3. Transforms back via `Signal.ifft` and adds a pointwise linear residual skip `skipWeight * x`
+ *
+ * @param x input discretized function `[gridLen]`
+ * @param wReal real spectral weights `[modes]`
+ * @param wImag imaginary spectral weights `[modes]`
+ * @param skipWeight pointwise linear residual coefficient
+ * @returns output function `[gridLen]` on the same grid
+ */
+
+@since("0.1.0")
+export fn fno1dLayer(
+  x: &Tensor,
+  wReal: &Tensor,
+  wImag: &Tensor,
+  skipWeight: Float64
+) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 1 || Tensors.rank(wReal) != 1 || wReal.shape != wImag.shape {
+    return Error.fail(Error.ShapeMismatch, "fno1dLayer requires rank-1 x and matching rank-1 wReal/wImag")
+  }
+
+  let n = x.shape[0]
+  let modes = wReal.shape[0]
+
+  if modes < 1 || modes > n {
+    return Error.fail(Error.InvalidArgument, "fno1dLayer requires 1 <= modes <= gridLen")
+  }
+
+  let spec = Signal.rfft(x)?
+  let sr = Tensors.values(&spec.real)
+  let si = Tensors.values(&spec.imag)
+  let wr = Tensors.values(wReal)
+  let wi = Tensors.values(wImag)
+  var filtR: Array[Float64] = []
+  var filtI: Array[Float64] = []
+
+  for k in 0..n {
+    if k < modes {
+      filtR = filtR.push(sr[k] * wr[k] - si[k] * wi[k])
+      filtI = filtI.push(sr[k] * wi[k] + si[k] * wr[k])
+    } else {
+      filtR = filtR.push(0.0)
+      filtI = filtI.push(0.0)
+    }
+  }
+
+  let frT = Tensors.fromValues(&filtR, &[n], Dtypes.Float64)?
+  let fiT = Tensors.fromValues(&filtI, &[n], Dtypes.Float64)?
+  let spatial = Signal.ifft(&frT, &fiT)?
+  let spVals = Tensors.values(&spatial.real)
+  let xVals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for i in 0..n { out = out.push(spVals[i] + skipWeight * xVals[i]) }
+
+  Tensors.fromValues(&out, &[n], Dtypes.Float64)
+}

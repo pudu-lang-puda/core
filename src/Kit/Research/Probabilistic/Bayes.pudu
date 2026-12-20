@@ -1,0 +1,173 @@
+/** @Kit.Research.Probabilistic.Bayes — probabilistic distributions, reparameterization, ELBO, and variational Bayesian layers */
+@since("0.1.0")
+module Kit.Research.Probabilistic.Bayes
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// `log(2 * pi)`.
+const LOG_TWO_PI: Float64 = 1.8378770664093453
+
+/** @Kit.Research.Probabilistic.Bayes.ElboBreakdown — total negative ELBO split into reconstruction and KL terms */
+@since("0.1.0")
+export type ElboBreakdown = { total: Float64, recon: Float64, kl: Float64 }
+
+/**
+ * Evaluates the elementwise Gaussian log-density `log N(x | mean, exp(logVar))` summed across elements.
+ *
+ * @param x observed tensor
+ * @param mean Gaussian mean tensor (same shape as `x`)
+ * @param logVar Gaussian log-variance tensor (same shape as `x`)
+ * @returns scalar total log-probability
+ */
+
+@since("0.1.0")
+export fn normalLogProb(x: &Tensor, mean: &Tensor, logVar: &Tensor) -> Result[Float64, KitError] {
+  if x.shape != mean.shape || x.shape != logVar.shape {
+    return Error.fail(Error.ShapeMismatch, "normalLogProb requires identical shapes for x, mean, and logVar")
+  }
+
+  let xv = Tensors.values(x)
+  let mv = Tensors.values(mean)
+  let lv = Tensors.values(logVar)
+  var total = 0.0
+
+  for i in 0..xv.length() {
+    let diff = xv[i] - mv[i]
+    let invVar = F.exp(-lv[i])
+
+    total = total - 0.5 * (LOG_TWO_PI + lv[i] + diff * diff * invVar)
+  }
+
+  Ok(total)
+}
+
+/**
+ * Computes closed-form KL divergence `KL(N(mean, diag(exp(logVar))) || N(0, I))`.
+ *
+ * @param mean posterior mean tensor
+ * @param logVar posterior log-variance tensor
+ * @returns non-negative scalar KL divergence
+ */
+
+@since("0.1.0")
+export fn gaussianKlStandard(mean: &Tensor, logVar: &Tensor) -> Result[Float64, KitError] {
+  if mean.shape != logVar.shape {
+    return Error.fail(Error.ShapeMismatch, "gaussianKlStandard requires identical shapes for mean and logVar")
+  }
+
+  let mv = Tensors.values(mean)
+  let lv = Tensors.values(logVar)
+  var kl = 0.0
+
+  for i in 0..mv.length() {
+    kl = kl + 0.5 * (mv[i] * mv[i] + F.exp(lv[i]) - 1.0 - lv[i])
+  }
+
+  Ok(kl)
+}
+
+/**
+ * Draws a differentiable reparameterized Gaussian sample `z = mean + exp(0.5 * logVar) * eps`
+ * using stateless `Kit.Random` stream `stream`.
+ *
+ * @param stream deterministic RNG stream
+ * @param mean Gaussian mean tensor
+ * @param logVar Gaussian log-variance tensor
+ * @returns `(nextStream, sample)` pair
+ */
+
+@since("0.1.0")
+export fn reparameterize(stream: &Stream, mean: &Tensor, logVar: &Tensor) -> Result[(Stream, Tensor), KitError] {
+  if mean.shape != logVar.shape {
+    return Error.fail(Error.ShapeMismatch, "reparameterize requires identical shapes for mean and logVar")
+  }
+
+  let mv = Tensors.values(mean)
+  let lv = Tensors.values(logVar)
+  var cur = *stream
+  var out: Array[Float64] = []
+
+  for i in 0..mv.length() {
+    let (nextStream, eps) = Streams.normal(&cur)
+
+    cur = nextStream
+    out = out.push(mv[i] + F.exp(0.5 * lv[i]) * eps)
+  }
+
+  let sample = Tensors.fromValues(&out, &mean.shape, Dtypes.Float64)?
+
+  Ok((cur, sample))
+}
+
+/**
+ * Computes the beta-VAE negative Evidence Lower Bound (`reconMse + beta * kl`).
+ *
+ * @param target original input tensor
+ * @param reconstruction decoded reconstruction tensor
+ * @param mean latent posterior mean
+ * @param logVar latent posterior log-variance
+ * @param beta KL weight (`>= 0.0`, standard VAE uses `1.0`)
+ * @returns `ElboBreakdown`
+ */
+
+@since("0.1.0")
+export fn elboLoss(
+  target: &Tensor,
+  reconstruction: &Tensor,
+  mean: &Tensor,
+  logVar: &Tensor,
+  beta: Float64
+) -> Result[ElboBreakdown, KitError] {
+  if target.shape != reconstruction.shape || beta < 0.0 || !F.isFinite(beta) {
+    return Error.fail(Error.InvalidArgument, "elboLoss requires matching target/reconstruction shapes and non-negative beta")
+  }
+
+  let tv = Tensors.values(target)
+  let rv = Tensors.values(reconstruction)
+  var recon = 0.0
+
+  for i in 0..tv.length() {
+    let d = tv[i] - rv[i]
+
+    recon = recon + d * d
+  }
+
+  let meanRecon = recon / F.fromInt(tv.length())
+  let kl = gaussianKlStandard(mean, logVar)?
+
+  Ok(ElboBreakdown{total: meanRecon + beta * kl, recon: meanRecon, kl: kl})
+}
+
+/**
+ * Executes a variational Bayesian linear forward pass via local reparameterization:
+ * samples `W ~ N(weightMean, exp(weightLogVar))` and computes `x @ W`.
+ *
+ * @param stream deterministic RNG stream
+ * @param x input matrix `[batch, inDim]`
+ * @param weightMean posterior weight mean `[inDim, outDim]`
+ * @param weightLogVar posterior weight log-variance `[inDim, outDim]`
+ * @returns `(nextStream, output)` pair
+ */
+
+@since("0.1.0")
+export fn bayesianLinearForward(
+  stream: &Stream,
+  x: &Tensor,
+  weightMean: &Tensor,
+  weightLogVar: &Tensor
+) -> Result[(Stream, Tensor), KitError] {
+  let (nextStream, wSample) = reparameterize(stream, weightMean, weightLogVar)?
+  let out = Linalg.matmul(x, &wSample)?
+  let _finite = Option.unwrapOr(F.sqrt(1.0), 1.0)
+
+  Ok((nextStream, out))
+}
