@@ -187,7 +187,7 @@ status = "active"
 summary = "Datasets, index-view transforms, data loaders, columnar tables, CSV/JSONL/Parquet parsing, and preprocessing"
 requires = ["core", "random", "tensor"]
 external = ["PuduLangValidator"]
-tiers = ["Formats", "Table", "Schemas", "Loader"]
+tiers = ["Formats", "Table", "Schemas", "Loader", "Pipeline"]
 
 [[unit]]
 name = "safetensors"
@@ -255,7 +255,7 @@ status = "active"
 summary = "Autoregressive prefill/decode, KV prefix caching, top-k/top-p/beam/speculative decoding, and streaming generation"
 requires = ["core", "random", "tensor", "nn", "models", "arch"]
 external = ["PuduLangValidator"]
-tiers = ["Config", "Schemas", "Sampling", "Cache", "Batching", "Engine"]
+tiers = ["Config", "Schemas", "Sampling", "Cache", "Batching", "Engine", "Serving"]
 
 [[unit]]
 name = "peft"
