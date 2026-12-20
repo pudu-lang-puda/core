@@ -25,6 +25,69 @@ export type Dataset = { samples: Array[Sample], indices: Array[Int] }
 @since("0.1.0")
 export type Batch = { features: Tensor, labels: Tensor, size: Int }
 
+/** @Kit.Data.Loader.Dataset.StreamingDataset — bounded-buffer streaming iterator with reservoir shuffle */
+@since("0.1.0")
+export type StreamingDataset = {
+  samples: Array[Sample],
+  bufferSize: Int,
+  cursor: Int,
+  buffer: Array[Int],
+  stream: Streams.Stream
+}
+
+/**
+ * Creates a `StreamingDataset` that pulls examples lazily into a bounded shuffle buffer of size `bufferSize`.
+ *
+ * @param samples backing sample stream
+ * @param bufferSize positive shuffle reservoir capacity
+ * @param seed deterministic RNG seed
+ * @returns initialized `StreamingDataset` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn streamFrom(samples: Array[Sample], bufferSize: Int, seed: Int) -> Result[StreamingDataset, KitError] {
+  if bufferSize < 1 { return Error.fail(Error.InvalidArgument, "StreamingDataset bufferSize must be positive") }
+
+  let initial = if bufferSize < samples.length() { bufferSize } else { samples.length() }
+  var buf: Array[Int] = []
+
+  for i in 0..initial { buf = buf.push(i) }
+
+  Ok(StreamingDataset{samples: samples, bufferSize: bufferSize, cursor: initial, buffer: buf, stream: Streams.seeded(seed)})
+}
+
+/**
+ * Yields the next randomly drawn sample from the streaming shuffle buffer and refills from `samples`.
+ *
+ * @param ds current streaming dataset state
+ * @returns `(nextState, Some(sample))` or `(ds, None)` when exhausted
+ */
+
+@since("0.1.0")
+export fn streamNext(ds: &StreamingDataset) -> (StreamingDataset, Option[Sample]) {
+  if ds.buffer.isEmpty() { return (*ds, None) }
+
+  let (nextStream, u) = Streams.uniform(&ds.stream)
+  let pick = clampInt(F.floor(u * F.fromInt(ds.buffer.length())), ds.buffer.length() - 1)
+  let chosenIdx = ds.buffer[pick]
+  var nextBuf = ds.buffer
+  var nextCursor = ds.cursor
+
+  if nextCursor < ds.samples.length() {
+    nextBuf[pick] = nextCursor
+    nextCursor = nextCursor + 1
+  } else {
+    let last = nextBuf.length() - 1
+
+    nextBuf[pick] = nextBuf[last]
+    nextBuf = nextBuf.slice(0, last)
+  }
+
+  let updated = StreamingDataset{..*ds, cursor: nextCursor, buffer: nextBuf, stream: nextStream}
+
+  (updated, Some(ds.samples[chosenIdx]))
+}
+
 /**
  * Creates a `Dataset` viewing every element of `samples` in order.
  *

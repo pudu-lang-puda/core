@@ -1,0 +1,158 @@
+/** @Kit.Tensor.Ops.Eigen — symmetric eigendecomposition (`eigh`) via cyclic Jacobi rotations */
+@since("0.1.0")
+module Kit.Tensor.Ops.Eigen
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.Eigen.EigenFactor — eigenvalues `[n]` (ascending) and orthonormal eigenvectors `[n, n]` (columns) */
+@since("0.1.0")
+export type EigenFactor = { values: Tensor, vectors: Tensor }
+
+/// Maximum number of cyclic Jacobi sweeps before stopping.
+const MAX_SWEEPS: Int = 64
+
+/// Off-diagonal convergence tolerance for Jacobi rotations.
+const JACOBI_TOL: Float64 = 1e-13
+
+/// Symmetry tolerance when validating input matrices.
+const SYMMETRY_TOL: Float64 = 1e-9
+
+/**
+ * Computes the symmetric eigendecomposition `A = V * diag(values) * V^T` via cyclic Jacobi rotations.
+ *
+ * Eigenvalues are returned in ascending order (`values[0] <= values[1] <= ...`), and column `j`
+ * of `vectors` is the unit-norm eigenvector corresponding to `values[j]`.
+ *
+ * @param matrix symmetric square rank-2 tensor `[n, n]`
+ * @returns `EigenFactor` holding `values` `[n]` and `vectors` `[n, n]`
+ */
+
+@since("0.1.0")
+export fn eigh(matrix: &Tensor) -> Result[EigenFactor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
+    return Error.fail(Error.ShapeMismatch, "eigh requires a non-empty square matrix, got " + Shape.render(&matrix.shape))
+  }
+
+  let n = matrix.shape[0]
+  var a = Tensors.values(matrix)
+
+  for i in 0..n {
+    for j in i + 1..n {
+      if F.abs(a[i * n + j] - a[j * n + i]) > SYMMETRY_TOL {
+        return Error.fail(Error.InvalidArgument, "eigh requires a symmetric matrix")
+      }
+
+      let avg = 0.5 * (a[i * n + j] + a[j * n + i])
+
+      a[i * n + j] = avg
+      a[j * n + i] = avg
+    }
+  }
+
+  var v = identityFlat(n)
+
+  for _ in 0..MAX_SWEEPS {
+    var maxOff = 0.0
+
+    for p in 0..n {
+      for q in p + 1..n {
+        let apq = F.abs(a[p * n + q])
+
+        if apq > maxOff { maxOff = apq }
+      }
+    }
+
+    if maxOff < JACOBI_TOL { break }
+
+    for p in 0..n {
+      for q in p + 1..n {
+        let apq = a[p * n + q]
+
+        if F.abs(apq) >= JACOBI_TOL {
+          let app = a[p * n + p]
+          let aqq = a[q * n + q]
+          let tau = (aqq - app) / (2.0 * apq)
+          let root = Option.unwrapOr(F.sqrt(1.0 + tau * tau), 1.0)
+          let t = if tau >= 0.0 { 1.0 / (tau + root) } else { -1.0 / (-tau + root) }
+          let c = 1.0 / Option.unwrapOr(F.sqrt(1.0 + t * t), 1.0)
+          let s = t * c
+
+          a[p * n + p] = app - t * apq
+          a[q * n + q] = aqq + t * apq
+          a[p * n + q] = 0.0
+          a[q * n + p] = 0.0
+
+          for k in 0..n {
+            if k != p && k != q {
+              let akp = a[k * n + p]
+              let akq = a[k * n + q]
+              let newP = c * akp - s * akq
+              let newQ = s * akp + c * akq
+
+              a[k * n + p] = newP
+              a[p * n + k] = newP
+              a[k * n + q] = newQ
+              a[q * n + k] = newQ
+            }
+          }
+
+          for k in 0..n {
+            let vkp = v[k * n + p]
+            let vkq = v[k * n + q]
+
+            v[k * n + p] = c * vkp - s * vkq
+            v[k * n + q] = s * vkp + c * vkq
+          }
+        }
+      }
+    }
+  }
+
+  var evals: Array[Float64] = []
+
+  for i in 0..n { evals = evals.push(a[i * n + i]) }
+
+  // Selection sort eigenvalues ascending and permute eigenvector columns identically.
+  for i in 0..n {
+    var minIdx = i
+
+    for j in i + 1..n {
+      if evals[j] < evals[minIdx] { minIdx = j }
+    }
+
+    if minIdx != i {
+      let tmpVal = evals[i]
+
+      evals[i] = evals[minIdx]
+      evals[minIdx] = tmpVal
+
+      for r in 0..n {
+        let tmpVec = v[r * n + i]
+
+        v[r * n + i] = v[r * n + minIdx]
+        v[r * n + minIdx] = tmpVec
+      }
+    }
+  }
+
+  let valTensor = Tensors.fromValues(&evals, &[n], matrix.dtype)?
+  let vecTensor = Tensors.fromValues(&v, &[n, n], matrix.dtype)?
+
+  Ok(EigenFactor{values: valTensor, vectors: vecTensor})
+}
+
+fn identityFlat(n: Int) -> Array[Float64] {
+  var out: Array[Float64] = []
+
+  for i in 0..n {
+    for j in 0..n { out = out.push(if i == j { 1.0 } else { 0.0 }) }
+  }
+
+  out
+}

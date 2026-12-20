@@ -1,0 +1,174 @@
+/** @Kit.Tokenizers.Models.Trainer — deterministic Byte-Pair Encoding (BPE) vocabulary and merge trainer */
+@since("0.1.0")
+module Kit.Tokenizers.Models.Trainer
+
+import Std.Map as Map
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tokenizers.Models.Subword {MergePair, VocabSpec}
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+
+/// Reserved special tokens placed at the start of every trained BPE vocabulary.
+const SPECIAL_TOKENS: Array[Str] = ["<pad>", "<unk>", "<bos>", "<eos>"]
+
+/**
+ * Trains a deterministic byte-level BPE `VocabSpec` from `corpus` up to `targetVocabSize`.
+ *
+ * Pre-tokenizes each document with `ByteLevel`, seeds the vocabulary with reserved special tokens
+ * and every distinct initial character in sorted order, then repeatedly merges the most frequent
+ * adjacent symbol pair (breaking ties lexicographically) until `targetVocabSize` is reached or no
+ * repeated pair remains.
+ *
+ * @param corpus array of training documents
+ * @param targetVocabSize desired maximum vocabulary size (must be `>= 5`)
+ * @returns trained `VocabSpec` ready for `Kit.Tokenizers.Pipeline.Tokenizer`
+ */
+
+@since("0.1.0")
+export fn trainBpe(corpus: &Array[Str], targetVocabSize: Int) -> Result[VocabSpec, KitError] {
+  if targetVocabSize < SPECIAL_TOKENS.length() + 1 {
+    return Error.fail(Error.InvalidArgument, "targetVocabSize must exceed reserved special token count")
+  }
+  if corpus.isEmpty() { return Error.fail(Error.InvalidArgument, "trainBpe requires a non-empty corpus") }
+
+  var wordFreqs: Map[Str, Int] = Map.empty()
+
+  for doc in *corpus {
+    for piece in Preprocess.pretokenize(Preprocess.ByteLevel, doc) {
+      let prev = Option.unwrapOr(Map.get(&wordFreqs, piece), 0)
+
+      wordFreqs = Map.insert(&wordFreqs, piece, prev + 1)
+    }
+  }
+
+  let wordKeys = sortedKeys(&wordFreqs)
+
+  if wordKeys.isEmpty() { return Error.fail(Error.InvalidArgument, "corpus produced no pre-tokenized pieces") }
+
+  var words: Array[Array[Str]] = []
+  var counts: Array[Int] = []
+  var charSet: Map[Str, Bool] = Map.empty()
+
+  for key in wordKeys {
+    let syms = key.chars().map(|c: Char| c.toText())
+
+    for s in syms { charSet = Map.insert(&charSet, s, true) }
+
+    words = words.push(syms)
+    counts = counts.push(Option.unwrapOr(Map.get(&wordFreqs, key), 1))
+  }
+
+  var tokens = SPECIAL_TOKENS
+
+  for ch in sortedBoolKeys(&charSet) {
+    if !tokens.contains(ch) { tokens = tokens.push(ch) }
+  }
+
+  var merges: Array[MergePair] = []
+
+  while tokens.length() < targetVocabSize {
+    let best = selectBestPair(&words, &counts)
+    let Some(pair) = best else { break }
+    let merged = pair.left + pair.right
+
+    merges = merges.push(pair)
+    if !tokens.contains(merged) { tokens = tokens.push(merged) }
+    words = applyMerge(&words, &pair, merged)
+  }
+
+  Ok(VocabSpec {
+      kind: Subword.Bpe,
+      tokens: tokens,
+      merges: merges,
+      scores: [],
+      unkToken: "<unk>",
+      padToken: "<pad>",
+      bosToken: "<bos>",
+      eosToken: "<eos>",
+      continuationPrefix: ""
+    })
+}
+
+fn selectBestPair(words: &Array[Array[Str]], counts: &Array[Int]) -> Option[MergePair] {
+  var pairCounts: Map[Str, Int] = Map.empty()
+  var pairLookup: Map[Str, MergePair] = Map.empty()
+
+  for wi in 0..words.length() {
+    let syms = words[wi]
+    let freq = counts[wi]
+
+    if syms.length() >= 2 {
+      for i in 0..syms.length() - 1 {
+        let key = syms[i] + "\t" + syms[i + 1]
+        let prev = Option.unwrapOr(Map.get(&pairCounts, key), 0)
+
+        pairCounts = Map.insert(&pairCounts, key, prev + freq)
+        pairLookup = Map.insert(&pairLookup, key, MergePair{left: syms[i], right: syms[i + 1]})
+      }
+    }
+  }
+
+  let keys = sortedKeys(&pairCounts)
+  var bestKey = ""
+  var bestCount = 0
+
+  for k in keys {
+    let c = Option.unwrapOr(Map.get(&pairCounts, k), 0)
+
+    if c > bestCount {
+      bestCount = c
+      bestKey = k
+    }
+  }
+
+  if bestCount < 1 { return None }
+
+  Map.get(&pairLookup, bestKey)
+}
+
+fn applyMerge(words: &Array[Array[Str]], pair: &MergePair, merged: Str) -> Array[Array[Str]] {
+  var nextWords: Array[Array[Str]] = []
+
+  for syms in *words {
+    var out: Array[Str] = []
+    var i = 0
+
+    while i < syms.length() {
+      if i + 1 < syms.length() && syms[i] == pair.left && syms[i + 1] == pair.right {
+        out = out.push(merged)
+        i = i + 2
+      } else {
+        out = out.push(syms[i])
+        i = i + 1
+      }
+    }
+
+    nextWords = nextWords.push(out)
+  }
+
+  nextWords
+}
+
+fn sortedKeys(m: &Map[Str, Int]) -> Array[Str] { sortStrings(Map.keys(m)) }
+
+fn sortedBoolKeys(m: &Map[Str, Bool]) -> Array[Str] { sortStrings(Map.keys(m)) }
+
+fn sortStrings(items: Array[Str]) -> Array[Str] {
+  var arr = items
+
+  for i in 1..arr.length() {
+    let key = arr[i]
+    var j = i - 1
+
+    while j >= 0 && arr[j] > key {
+      arr[j + 1] = arr[j]
+      j = j - 1
+    }
+
+    arr[j + 1] = key
+  }
+
+  arr
+}

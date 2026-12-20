@@ -18,13 +18,14 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 import Kit.Tokenizers.Models.Subword {MergePair, VocabSpec}
 import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Models.Trainer as Trainer
 import Kit.Tokenizers.Pipeline.Tokenizer {BatchOptions}
 import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
 import Kit.Tokenizers.Text.Preprocess as Preprocess
 import PuduLangValidator.Validator as Validator
 
-type TokenizerFacts = { bpeIds: Array[Int], bpeDecoded: Str, wpIds: Array[Int], wpDecoded: Str, uniIds: Array[Int], batchUniform: Bool, badSpecRefused: Bool }
-type DataFacts = { csvRows: Int, jsonlCount: Int, parquetOk: Bool, checksumStable: Bool, nullCountOk: Int, stringVal: Str, batchCount: Int, splitSum: Int, flipFirst: Float64 }
+type TokenizerFacts = { bpeIds: Array[Int], bpeDecoded: Str, wpIds: Array[Int], wpDecoded: Str, uniIds: Array[Int], batchUniform: Bool, badSpecRefused: Bool, trainedBpeOk: Bool, byteCodecExact: Bool }
+type DataFacts = { csvRows: Int, jsonlCount: Int, parquetOk: Bool, checksumStable: Bool, nullCountOk: Int, stringVal: Str, batchCount: Int, splitSum: Int, flipFirst: Float64, streamCount: Int }
 
 fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
@@ -87,8 +88,20 @@ fn runTokenizerScenario() -> Result[TokenizerFacts, KitError] {
   let uniEnc = Tokenizers.encode(&uniTok, "hello", BatchOptions{maxLength: 0, padToMax: false, truncate: false, addSpecialTokens: false})
   let badSpec = VocabSpec{..uniSpec, scores: [-1.0]}
   let badSpecRefused = Result.isErr(&Tokenizers.create(badSpec, [], Preprocess.Whitespace))
+  let trainedSpec = Trainer.trainBpe(&["low lower lowest", "low lower", "low"], 20)?
+  let trainedTok = Tokenizers.create(trainedSpec, [], Preprocess.ByteLevel)?
+  let trainedEnc = Tokenizers.encode(&trainedTok, "low lower", BatchOptions{maxLength: 0, padToMax: false, truncate: false, addSpecialTokens: false})
+  let trainedDec = Tokenizers.decode(&trainedTok, &trainedEnc.ids, true)
+  let trainedBpeOk = trainedSpec.merges.length() >= 3 && trainedDec == "low lower"
+  var allBytes: Array[Int] = []
 
-  Ok(TokenizerFacts{bpeIds: bpeEnc.ids, bpeDecoded: bpeDecoded, wpIds: wpEnc.ids, wpDecoded: wpDecoded, uniIds: uniEnc.ids, batchUniform: batchUniform, badSpecRefused: badSpecRefused})
+  for b in 0..256 { allBytes = allBytes.push(b) }
+
+  let encodedBytes = Preprocess.bytesToUnicode(&allBytes)?
+  let decodedBytes = Preprocess.unicodeToBytes(encodedBytes)?
+  let byteCodecExact = decodedBytes == allBytes
+
+  Ok(TokenizerFacts{bpeIds: bpeEnc.ids, bpeDecoded: bpeDecoded, wpIds: wpEnc.ids, wpDecoded: wpDecoded, uniIds: uniEnc.ids, batchUniform: batchUniform, badSpecRefused: badSpecRefused, trainedBpeOk: trainedBpeOk, byteCodecExact: byteCodecExact})
 }
 
 fn runDataScenario() -> Result[DataFacts, KitError] {
@@ -115,6 +128,18 @@ fn runDataScenario() -> Result[DataFacts, KitError] {
   let img = tensor([1.0, 2.0, 3.0, 4.0], [1, 2, 2])
   let flipped = Datasets.horizontalFlip(&img)?
   let flipVals = Tensors.values(&flipped)
+  var streamDs = Datasets.streamFrom(samples, 3, 19)?
+  var streamCount = 0
+
+  for _ in 0..10 {
+    let (nextDs, item) = Datasets.streamNext(&streamDs)
+
+    streamDs = nextDs
+
+    let Some(_) = item else { break }
+
+    streamCount = streamCount + 1
+  }
 
   Ok(DataFacts {
       csvRows: csv.rows.length(),
@@ -125,7 +150,8 @@ fn runDataScenario() -> Result[DataFacts, KitError] {
       stringVal: thirdStr,
       batchCount: loaded.length(),
       splitSum: Datasets.length(&trainDs) + Datasets.length(&valDs),
-      flipFirst: flipVals[0]
+      flipFirst: flipVals[0],
+      streamCount: streamCount
     })
 }
 
@@ -137,7 +163,9 @@ fn tokenizerSchema() -> Validator.Validator[TokenizerFacts] {
       Rules.check("wpDecoded", |f: TokenizerFacts| f.wpDecoded, |v: Str| v == "playing ball", "WpDec", "WordPiece decode rejoins ## continuations."),
       Rules.check("uniIds", |f: TokenizerFacts| f.uniIds, |v: Array[Int]| v == [7], "UniIds", "Unigram Viterbi picks highest log-prob single token hello."),
       Rules.check("batch", |f: TokenizerFacts| f.batchUniform, Rules.isTrue, "Batch", "encodeBatch pads all rows to equal length."),
-      Rules.check("badSpec", |f: TokenizerFacts| f.badSpecRefused, Rules.isTrue, "BadSpec", "Mismatched Unigram scores length is refused.")
+      Rules.check("badSpec", |f: TokenizerFacts| f.badSpecRefused, Rules.isTrue, "BadSpec", "Mismatched Unigram scores length is refused."),
+      Rules.check("trainedBpe", |f: TokenizerFacts| f.trainedBpeOk, Rules.isTrue, "TrainedBpe", "Trained BPE learns merges and round-trips corpus text."),
+      Rules.check("byteCodec", |f: TokenizerFacts| f.byteCodecExact, Rules.isTrue, "ByteCodec", "All 256 bytes round-trip losslessly through bytesToUnicode/unicodeToBytes.")
     ])
 }
 
@@ -151,13 +179,14 @@ fn dataSchema() -> Validator.Validator[DataFacts] {
       Rules.check("string", |f: DataFacts| f.stringVal, |v: Str| v == "gamma", "String", "Offset-indexed string column reads row 2."),
       Rules.check("batches", |f: DataFacts| f.batchCount, |v: Int| v == 3, "Batches", "5 samples with batchSize 2 yield 3 batches."),
       Rules.check("split", |f: DataFacts| f.splitSum, |v: Int| v == 5, "Split", "Train and val splits partition all 5 samples."),
-      Rules.check("flip", |f: DataFacts| f.flipFirst, |v: Float64| F.abs(v - 2.0) < 1e-12, "Flip", "Horizontal flip reverses columns.")
+      Rules.check("flip", |f: DataFacts| f.flipFirst, |v: Float64| F.abs(v - 2.0) < 1e-12, "Flip", "Horizontal flip reverses columns."),
+      Rules.check("stream", |f: DataFacts| f.streamCount, |v: Int| v == 5, "Stream", "StreamingDataset yields every sample exactly once.")
     ])
 }
 
 fn main() -> Int {
-  let tokFacts = Result.unwrapOr(runTokenizerScenario(), TokenizerFacts{bpeIds: [], bpeDecoded: "", wpIds: [], wpDecoded: "", uniIds: [], batchUniform: false, badSpecRefused: false})
-  let dataFacts = Result.unwrapOr(runDataScenario(), DataFacts{csvRows: 0, jsonlCount: 0, parquetOk: false, checksumStable: false, nullCountOk: -1, stringVal: "", batchCount: 0, splitSum: 0, flipFirst: -1.0})
+  let tokFacts = Result.unwrapOr(runTokenizerScenario(), TokenizerFacts{bpeIds: [], bpeDecoded: "", wpIds: [], wpDecoded: "", uniIds: [], batchUniform: false, badSpecRefused: false, trainedBpeOk: false, byteCodecExact: false})
+  let dataFacts = Result.unwrapOr(runDataScenario(), DataFacts{csvRows: 0, jsonlCount: 0, parquetOk: false, checksumStable: false, nullCountOk: -1, stringVal: "", batchCount: 0, splitSum: 0, flipFirst: -1.0, streamCount: 0})
   let checks = Test.suite("DataTokenizers", &[
       Test.that("BPE, WordPiece, Unigram, and batch encoding hold", Rules.holds(&tokenizerSchema(), tokFacts)),
       Test.that("CSV, JSONL, Parquet, columnar tables, and dataset batching hold", Rules.holds(&dataSchema(), dataFacts))

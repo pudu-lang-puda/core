@@ -4,6 +4,8 @@ module Kit.Safetensors.Codec.Archive
 
 import Std.Json {Decode, Encode}
 import Std.Json as Json
+import Std.Map as Map
+import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
@@ -105,6 +107,118 @@ export fn readArchive(archive: &Archive) -> Result[Array[NamedTensor], KitError]
   }
 
   Ok(out)
+}
+
+/// Printable ASCII byte range `32..126` for Safetensors JSON header wire encoding.
+const ASCII_PRINTABLE: Array[Str] = [
+  " ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
+  "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+  "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\", "]", "^", "_",
+  "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+  "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "\{", "|", "\}", "~"
+]
+
+/**
+ * Encodes an 8-byte little-endian `u64` length prefix followed by the 8-byte space-padded
+ * ASCII JSON header bytes according to the Safetensors binary wire specification.
+ *
+ * @param archive validated safetensors archive
+ * @returns byte array `[u64_le_header_len (8 bytes), padded_json_bytes...]`
+ */
+
+@since("0.1.0")
+export fn encodeWireHeader(archive: &Archive) -> Result[Array[Int], KitError] {
+  let padded = padToEight(archive.headerJson)
+  let headerLen = padded.length()
+
+  if headerLen < 2 || headerLen > Headers.MAX_HEADER_BYTES {
+    return Error.fail(Error.CorruptArtifact, "wire header length out of allowed bounds")
+  }
+
+  var asciiMap: Map[Str, Int] = Map.empty()
+
+  for i in 0..ASCII_PRINTABLE.length() { asciiMap = Map.insert(&asciiMap, ASCII_PRINTABLE[i], 32 + i) }
+
+  var out = writeU64Le(headerLen)
+
+  for ch in padded.chars() {
+    let key = ch.toText()
+    let Some(b) = Map.get(&asciiMap, key) else {
+      return Error.fail(Error.CorruptArtifact, "non-ASCII character in safetensors wire header")
+    }
+
+    out = out.push(b)
+  }
+
+  Ok(out)
+}
+
+/**
+ * Decodes and validates a binary Safetensors wire header `[u64_le_len (8 bytes), json_bytes...]`.
+ *
+ * Enforces the 8-byte minimum frame, 100 MB header size limit, 8-byte alignment, and JSON object prefix.
+ *
+ * @param bytes raw unsigned byte array (`0..255`)
+ * @returns `(headerByteLen, headerJson)` or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn decodeWireHeader(bytes: &Array[Int]) -> Result[(Int, Str), KitError] {
+  if bytes.length() < 10 { return Error.fail(Error.CorruptArtifact, "wire header shorter than 10 bytes") }
+
+  let headerLen = readU64Le(bytes, 0)
+
+  if headerLen < 2 || headerLen > Headers.MAX_HEADER_BYTES || headerLen % 8 != 0 {
+    return Error.fail(Error.CorruptArtifact, "invalid safetensors wire header length " + headerLen.toText())
+  }
+  if bytes.length() < 8 + headerLen {
+    return Error.fail(Error.CorruptArtifact, "wire buffer truncated before end of JSON header")
+  }
+
+  var json = ""
+
+  for i in 0..headerLen {
+    let b = bytes[8 + i]
+
+    if b < 32 || b > 126 {
+      return Error.fail(Error.CorruptArtifact, "invalid ASCII byte " + b.toText() + " in wire header")
+    }
+
+    json = json + ASCII_PRINTABLE[b - 32]
+  }
+
+  if !json.startsWith("\{") {
+    return Error.fail(Error.CorruptArtifact, "decoded wire header does not start with JSON object")
+  }
+
+  Ok((headerLen, json))
+}
+
+fn writeU64Le(val: Int) -> Array[Int] {
+  var v = val
+  var out: Array[Int] = []
+
+  for _ in 0..8 {
+    out = out.push(v % 256)
+    v = v / 256
+  }
+
+  out
+}
+
+fn readU64Le(bytes: &Array[Int], offset: Int) -> Int {
+  if bytes[offset + 7] >= 128 { return -1 }
+
+  var acc = 0
+  var mult = 1
+
+  for i in 0..8 {
+    acc = acc + bytes[offset + i] * mult
+    if i < 7 { mult = mult * 256 }
+  }
+
+  acc
 }
 
 /// Pads `text` with trailing ASCII spaces so its length is a multiple of 8 bytes.

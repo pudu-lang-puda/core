@@ -18,6 +18,7 @@ import Kit.Models.Schemas.Config as ModelSchemas
 import Kit.Nn.State.Store as Stores
 import Kit.Optim.Engine.Optimizers as Optimizers
 import Kit.Quantization.Engine.Codec as QuantCodec
+import Kit.Quantization.Engine.Gptq as Gptq
 import Kit.Quantization.Schemes.Types as QTypes
 import Kit.Quantization.Schemes.Types {QuantConfig}
 import Kit.Safetensors.Codec.Archive as Archives
@@ -28,8 +29,8 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 import PuduLangValidator.Validator as Validator
 
-type SafetensorsFacts = { aligned8: Bool, roundTripExact: Bool, gapRefused: Bool, oversizeRefused: Bool }
-type QuantFacts = { int8Err: Float64, affine4Err: Float64, nf4Err: Float64, doubleNf4Err: Float64, ratioGt4: Bool, badGroupRefused: Bool }
+type SafetensorsFacts = { aligned8: Bool, roundTripExact: Bool, gapRefused: Bool, oversizeRefused: Bool, wireRoundTripExact: Bool }
+type QuantFacts = { int8Err: Float64, affine4Err: Float64, nf4Err: Float64, doubleNf4Err: Float64, ratioGt4: Bool, badGroupRefused: Bool, gptqOk: Bool }
 type ModelInfraFacts = { catalogFound: Bool, tiedRestored: Bool, ckptExact: Bool, badGqaRefused: Bool }
 
 fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
@@ -60,8 +61,11 @@ fn runSafetensorsScenario() -> Result[SafetensorsFacts, KitError] {
   let gapRefused = Result.isErr(&Headers.validateTiling(&[gapEntry], 24))
   let badArch = Archives.Archive{..arch, headerBytes: Headers.MAX_HEADER_BYTES + 1}
   let oversizeRefused = Result.isErr(&Archives.readArchive(&badArch))
+  let wireBytes = Archives.encodeWireHeader(&arch)?
+  let (wireLen, wireJson) = Archives.decodeWireHeader(&wireBytes)?
+  let wireRoundTripExact = wireLen == arch.headerBytes && wireJson == arch.headerJson
 
-  Ok(SafetensorsFacts{aligned8: arch.headerBytes % 8 == 0, roundTripExact: roundTripExact, gapRefused: gapRefused, oversizeRefused: oversizeRefused})
+  Ok(SafetensorsFacts{aligned8: arch.headerBytes % 8 == 0, roundTripExact: roundTripExact, gapRefused: gapRefused, oversizeRefused: oversizeRefused, wireRoundTripExact: wireRoundTripExact})
 }
 
 fn runQuantScenario() -> Result[QuantFacts, KitError] {
@@ -79,6 +83,15 @@ fn runQuantScenario() -> Result[QuantFacts, KitError] {
   let qnd = QuantCodec.quantize(&w, QuantConfig{kind: QTypes.Nf4, groupSize: 32, doubleQuant: true})?
   let dnd = QuantCodec.dequantize(&qnd)?
   let badGroupRefused = Result.isErr(&QuantCodec.quantize(&w, QuantConfig{kind: QTypes.Nf4, groupSize: 13, doubleQuant: false}))
+  var calibVals: Array[Float64] = []
+
+  for s in 0..16 {
+    for c in 0..8 { calibVals = calibVals.push(F.cos(0.3 * F.fromInt(s * 8 + c))) }
+  }
+
+  let calib = tensor(calibVals, [16, 8])
+  let gptqRes = Gptq.quantizeGptq(&w, &calib, 4, 0.01)?
+  let gptqOk = gptqRes.quantized.shape == [8, 8] && F.isFinite(gptqRes.quantError) && maxDiff(&Tensors.values(&gptqRes.quantized), &vals) < 0.25
 
   Ok(QuantFacts {
       int8Err: maxDiff(&Tensors.values(&d8), &vals),
@@ -86,7 +99,8 @@ fn runQuantScenario() -> Result[QuantFacts, KitError] {
       nf4Err: maxDiff(&Tensors.values(&dn), &vals),
       doubleNf4Err: maxDiff(&Tensors.values(&dnd), &vals),
       ratioGt4: QuantCodec.compressionRatio(&qn) > 4.0,
-      badGroupRefused: badGroupRefused
+      badGroupRefused: badGroupRefused,
+      gptqOk: gptqOk
     })
 }
 
@@ -119,7 +133,8 @@ fn safetensorsSchema() -> Validator.Validator[SafetensorsFacts] {
       Rules.check("aligned", |f: SafetensorsFacts| f.aligned8, Rules.isTrue, "Align8", "Safetensors header is 8-byte aligned."),
       Rules.check("roundTrip", |f: SafetensorsFacts| f.roundTripExact, Rules.isTrue, "RoundTrip", "Safetensors write/read round-trips tensors exactly."),
       Rules.check("gap", |f: SafetensorsFacts| f.gapRefused, Rules.isTrue, "Gap", "Offset gaps are rejected."),
-      Rules.check("oversize", |f: SafetensorsFacts| f.oversizeRefused, Rules.isTrue, "Oversize", "Headers above 100 MB cap are rejected.")
+      Rules.check("oversize", |f: SafetensorsFacts| f.oversizeRefused, Rules.isTrue, "Oversize", "Headers above 100 MB cap are rejected."),
+      Rules.check("wire", |f: SafetensorsFacts| f.wireRoundTripExact, Rules.isTrue, "Wire", "8-byte LE binary wire header round-trips exactly.")
     ])
 }
 
@@ -130,7 +145,8 @@ fn quantSchema() -> Validator.Validator[QuantFacts] {
       Rules.check("nf4", |f: QuantFacts| f.nf4Err, |v: Float64| v < 0.15, "Nf4", "NF4 quantization stays within 0.15."),
       Rules.check("doubleNf4", |f: QuantFacts| f.doubleNf4Err, |v: Float64| v < 0.16, "DoubleNf4", "Double-quantized NF4 stays within 0.16."),
       Rules.check("ratio", |f: QuantFacts| f.ratioGt4, Rules.isTrue, "Ratio", "4-bit quantization exceeds 4x compression over FP32."),
-      Rules.check("badGroup", |f: QuantFacts| f.badGroupRefused, Rules.isTrue, "BadGroup", "Non-power-of-two groupSize is refused.")
+      Rules.check("badGroup", |f: QuantFacts| f.badGroupRefused, Rules.isTrue, "BadGroup", "Non-power-of-two groupSize is refused."),
+      Rules.check("gptq", |f: QuantFacts| f.gptqOk, Rules.isTrue, "Gptq", "GPTQ column-wise Hessian quantization stays accurate.")
     ])
 }
 
@@ -144,8 +160,8 @@ fn modelInfraSchema() -> Validator.Validator[ModelInfraFacts] {
 }
 
 fn main() -> Int {
-  let stFacts = Result.unwrapOr(runSafetensorsScenario(), SafetensorsFacts{aligned8: false, roundTripExact: false, gapRefused: false, oversizeRefused: false})
-  let qFacts = Result.unwrapOr(runQuantScenario(), QuantFacts{int8Err: 1e9, affine4Err: 1e9, nf4Err: 1e9, doubleNf4Err: 1e9, ratioGt4: false, badGroupRefused: false})
+  let stFacts = Result.unwrapOr(runSafetensorsScenario(), SafetensorsFacts{aligned8: false, roundTripExact: false, gapRefused: false, oversizeRefused: false, wireRoundTripExact: false})
+  let qFacts = Result.unwrapOr(runQuantScenario(), QuantFacts{int8Err: 1e9, affine4Err: 1e9, nf4Err: 1e9, doubleNf4Err: 1e9, ratioGt4: false, badGroupRefused: false, gptqOk: false})
   let mFacts = Result.unwrapOr(runModelInfraScenario(), ModelInfraFacts{catalogFound: false, tiedRestored: false, ckptExact: false, badGqaRefused: false})
   let checks = Test.suite("ModelInfra", &[
       Test.that("Safetensors bounded headers, tiling, and archive round-trip hold", Rules.holds(&safetensorsSchema(), stFacts)),
