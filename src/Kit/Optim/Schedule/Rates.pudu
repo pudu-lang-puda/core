@@ -7,12 +7,15 @@
 @since("0.1.0")
 module Kit.Optim.Schedule.Rates
 
+import Std.Json {Decode, Encode}
 import Std.Math.Float as F
 import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {Mapper}
-import Kit.Core.Validation.Provider {HasValidator, validate}
+import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
 import PuduLangValidator.Result as Validation
 import PuduLangValidator.Validator as Validator
@@ -25,14 +28,15 @@ export type Kind =
   | Exponential
   | Cosine
   | WarmupCosine
+derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Schedule.Rates.Plan — a complete learning-rate plan; unused fields keep neutral values */
 @since("0.1.0")
-export type Plan = { kind: Kind, base: Float64, minimum: Float64, stepSize: Int, decay: Float64, warmup: Int, total: Int }
+export type Plan = { kind: Kind, base: Float64, minimum: Float64, stepSize: Int, decay: Float64, warmup: Int, total: Int } derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Schedule.Rates.Point — a plan evaluated at a step index */
 @since("0.1.0")
-export type Point = { plan: Plan, step: Int }
+export type Point = { plan: Plan, step: Int } derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Schedule.Rates.Curve — evaluates one plan at one step */
 @since("0.1.0")
@@ -103,12 +107,16 @@ export fn validatePlan(plan: &Plan) -> Validation.ValidationResult {
   validate(plan)
 }
 
-/// `plan` when every rule holds, else an invalid-argument error naming each broken rule.
+/**
+ * Enforces every rule on `plan`, returning `Ok(plan)` or an invalid-argument `KitError`.
+ *
+ * @param plan learning-rate schedule plan
+ * @returns validated plan or a `KitError`
+ */
+
 @since("0.1.0")
 export fn checked(plan: Plan) -> Result[Plan, KitError] {
-  let validator = planValidator()
-
-  Rules.enforce(&validator, plan)
+  enforce(&plan)
 }
 
 /// The learning rate of `plan` at `step`, with negative steps clamped to zero.

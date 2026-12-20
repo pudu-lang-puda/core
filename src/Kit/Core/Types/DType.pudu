@@ -2,6 +2,10 @@
 @since("0.1.0")
 module Kit.Core.Types.DType
 
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
 /** @Kit.Core.Types.DType.DType — the closed set of tensor element types */
 @since("0.1.0")
 export type DType =
@@ -20,6 +24,7 @@ export type DType =
   | Float64
   | Complex64
   | Complex128
+derives Show, Ord, Encode, Decode
 
 /** @Kit.Core.Types.DType.Family — how a dtype's bits are read */
 @since("0.1.0")
@@ -29,6 +34,7 @@ export type Family =
   | Unsigned
   | Floating
   | Complex
+derives Show, Ord, Encode, Decode
 
 /** @Kit.Core.Types.DType.Info — the facts every consumer of a dtype needs
  *
@@ -39,7 +45,7 @@ export type Family =
  */
 
 @since("0.1.0")
-export type Info = { name: Str, bytes: Int, family: Family, interchange: Str }
+export type Info = { name: Str, bytes: Int, family: Family, interchange: Str } derives Show, Ord, Encode, Decode
 
 /// Every dtype's facts.
 const INFOS: Map[DType, Info] = mapOf([

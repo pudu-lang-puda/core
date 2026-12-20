@@ -9,6 +9,9 @@
 @since("0.1.0")
 module Kit.Cpu.Backend.Cpu
 
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
 import Kit.Compute.Contracts.Backend {Backend, Capability}
 import Kit.Compute.Contracts.Backend as Backends
 import Kit.Core.Errors.Error {KitError}
@@ -26,7 +29,7 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 
 /** @Kit.Cpu.Backend.Cpu.Cpu — the host backend; `workers` bounds parallel kernel fan-out */
 @since("0.1.0")
-export type Cpu = { workers: Int }
+export type Cpu = { workers: Int } derives Show, Ord, Encode, Decode
 
 /// The real dtypes this backend executes.
 const DTYPES: Array[Dtypes.DType] = [

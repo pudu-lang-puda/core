@@ -2,6 +2,10 @@
 @since("0.1.0")
 module Kit.Core.Platform.Device
 
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
 /** @Kit.Core.Platform.Device.DeviceKind — the closed set of execution device families */
 @since("0.1.0")
 export type DeviceKind =
@@ -10,10 +14,11 @@ export type DeviceKind =
   | Cuda
   | OpenCl
   | Vulkan
+derives Show, Ord, Encode, Decode
 
 /** @Kit.Core.Platform.Device.Device — one device: its family and ordinal within the family */
 @since("0.1.0")
-export type Device = { kind: DeviceKind, ordinal: Int }
+export type Device = { kind: DeviceKind, ordinal: Int } derives Show, Ord, Encode, Decode
 
 /** @Kit.Core.Platform.Device.KindInfo — the name and memory model of a device family
  *
@@ -22,7 +27,7 @@ export type Device = { kind: DeviceKind, ordinal: Int }
  */
 
 @since("0.1.0")
-export type KindInfo = { name: Str, unified: Bool }
+export type KindInfo = { name: Str, unified: Bool } derives Show, Ord, Encode, Decode
 
 /// Facts of every device family.
 const KINDS: Map[DeviceKind, KindInfo] = mapOf([

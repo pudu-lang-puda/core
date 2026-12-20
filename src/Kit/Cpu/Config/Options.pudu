@@ -2,9 +2,12 @@
 @since("0.1.0")
 module Kit.Cpu.Config.Options
 
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Validation.Predicates as Predicates
-import Kit.Core.Validation.Provider {HasValidator, validate}
+import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Cpu.Constants.Limits as Limits
 import PuduLangValidator.Result as Validation
@@ -12,7 +15,7 @@ import PuduLangValidator.Validator as Validator
 
 /** @Kit.Cpu.Config.Options.Options — how a CPU backend runs; `workers` bounds parallel kernel fan-out */
 @since("0.1.0")
-export type Options = { workers: Int }
+export type Options = { workers: Int } derives Show, Ord, Encode, Decode
 
 /// Options for a single worker, which every host can honour.
 @since("0.1.0")
@@ -41,10 +44,14 @@ export fn validateOptions(options: &Options) -> Validation.ValidationResult {
   validate(options)
 }
 
-/// `options` when every rule holds, else an invalid-argument error naming each broken rule.
+/**
+ * Enforces every rule on `options`, returning `Ok(options)` or an invalid-argument `KitError`.
+ *
+ * @param options CPU backend options to validate
+ * @returns validated options or a `KitError`
+ */
+
 @since("0.1.0")
 export fn checked(options: Options) -> Result[Options, KitError] {
-  let validator = optionsValidator()
-
-  Rules.enforce(&validator, options)
+  enforce(&options)
 }

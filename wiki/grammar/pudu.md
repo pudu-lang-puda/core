@@ -41,7 +41,8 @@ The laws below are observed in this repository. A change that breaks one fails `
 
 - Every exported function, type, and constant carries `@since("0.1.0")`. Surface that is not yet stable is marked `@unstable`, and surface being retired is marked `@deprecated`.
 - Every file opens with a header of the form `/** @Kit.<Unit>.<Folder>.<Entity> — intent */`. The entity segment names the file's principal type or the file's role.
-- Every function and constant carries a `///` doc comment. Comments describe the design or the invariant. They never narrate history and never carry issue numbers.
+- Public API functions and types carry JSDoc comments (`/** ... */` with `@param`, `@returns`, `@field`) or `///` doc comments for internal helpers. Comments describe the design or the invariant. They never narrate history and never carry issue numbers.
+- Pure data records and closed enums use `derives Show, Ord, Encode, Decode` (from `Std.Show`, `Std.Order`, `Std.Json`) wherever all fields are derivable.
 
 ## Constants and kinds
 

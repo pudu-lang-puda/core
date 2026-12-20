@@ -8,6 +8,9 @@
 @since("0.1.0")
 module Kit.Compute.Contracts.Backend
 
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Platform.Device {Device}
 import Kit.Core.Types.DType {DType}
@@ -24,6 +27,7 @@ export type Operation =
   | MatrixProduct
   | Normalization
   | Transfer
+derives Show, Ord, Encode, Decode
 
 /** @Kit.Compute.Contracts.Backend.Capability — what one backend reports about itself
  *
@@ -36,7 +40,7 @@ export type Operation =
  */
 
 @since("0.1.0")
-export type Capability = { name: Str, device: Device, available: Bool, dtypes: Array[DType], operations: Array[Operation], vector: Int }
+export type Capability = { name: Str, device: Device, available: Bool, dtypes: Array[DType], operations: Array[Operation], vector: Int } derives Show, Ord, Encode, Decode
 
 /** @Kit.Compute.Contracts.Backend.Backend — the execution contract */
 @since("0.1.0")

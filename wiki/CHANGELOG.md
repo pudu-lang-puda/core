@@ -10,6 +10,7 @@ Dated ledger of logic deltas. Newest first. Each entry names the units it touche
 
 ## 2026-12-20
 
+- **Generic validation enforcement, `derives`, and public JSDoc.** Extended `Kit.Core.Validation.Provider` with `isValid`, `failures`, `enforce`, `validateAll`, and `enforceAll` over `HasValidator` so domain modules never duplicate runner boilerplate; adopted `derives Show, Ord, Encode, Decode` across pure data records and closed enums in core, metrics, compute, cpu, and optim; documented public APIs with JSDoc tags.
 - **Public namespace migration to `Kit`.** Migrated the package root from `Ai` to `Kit` (`pudu.toml`, `units.toml`, `src/Kit.pudu`, `src/Kit/*`, `test/Kit/*`, `tools/Dag/*`, `examples/Quickstart.pudu`, and mirrored `wiki/src/Kit/*`), renamed `AiError` to `KitError`, and renamed `Kit.Nn.Modules.Kit` to `Kit.Nn.Modules.Module`.
 - **Autograd, Neural Networks, and Optimizers units.** Activated `autograd` (`Kit.Autograd`), `nn` (`Kit.Nn`), and `optim` (`Kit.Optim`) units with tape-recorded reverse-mode differentiation, gradient checking, layers, losses, attention, recurrent cells, schedules, clipping, parameter groups, and ten optimizer algorithms.
 

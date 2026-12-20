@@ -9,13 +9,16 @@
 @since("0.1.0")
 module Kit.Optim.Engine.Optimizers
 
+import Std.Json {Decode, Encode}
 import Std.Math.Float as F
 import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Types.Shape as Shape
-import Kit.Core.Validation.Provider {HasValidator, validate}
+import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
@@ -40,10 +43,11 @@ export type Algorithm =
   | RAdam
   | Lion
   | Lamb
+derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Engine.Optimizers.Info — an algorithm's display name and whether weight decay is decoupled */
 @since("0.1.0")
-export type Info = { name: Str, decoupled: Bool }
+export type Info = { name: Str, decoupled: Bool } derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Engine.Optimizers.Slot — one parameter's first and second moment slots */
 @since("0.1.0")
@@ -55,7 +59,7 @@ export type State = { step: Int, slots: Map[Str, Slot] }
 
 /** @Kit.Optim.Engine.Optimizers.Config — the algorithm, base hyperparameters, and ordered parameter groups */
 @since("0.1.0")
-export type Config = { algorithm: Algorithm, hyper: Hyper, groups: Array[Group] }
+export type Config = { algorithm: Algorithm, hyper: Hyper, groups: Array[Group] } derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Engine.Optimizers.Request — every tensor and scalar one parameter update reads */
 @since("0.1.0")
@@ -142,20 +146,35 @@ export fn validateConfig(config: &Config) -> Validation.ValidationResult {
   validate(config)
 }
 
-/// A validated optimizer configuration.
+/**
+ * Builds and validates an optimizer configuration.
+ *
+ * @param algorithm optimizer update rule
+ * @param hyper base hyperparameters
+ * @param groups ordered parameter group overrides
+ * @returns validated optimizer config or a `KitError`
+ */
+
 @since("0.1.0")
 export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> Result[Config, KitError] {
   let config = Config{algorithm: algorithm, hyper: hyper, groups: *groups}
-  let validator = configValidator()
 
-  Rules.enforce(&validator, config)
+  enforce(&config)
 }
 
-/// Runs one optimizer step over the trainable parameters of `params` against `grads`.
+/**
+ * Runs one optimizer step over the trainable parameters of `params` against `grads`.
+ *
+ * @param config validated optimizer configuration
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer moment state
+ * @returns updated parameter store and advanced optimizer state
+ */
+
 @since("0.1.0")
 export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -> Result[(Store, State), KitError] {
-  let validator = configValidator()
-  let accepted = Rules.enforce(&validator, *config)?
+  let accepted = enforce(config)?
   let Some(rule) = RULES.get(accepted.algorithm) else {
     return Error.fail(Error.UnsupportedOperation, "optimizer algorithm has no update rule")
   }

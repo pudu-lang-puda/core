@@ -8,24 +8,27 @@
 @since("0.1.0")
 module Kit.Optim.Groups.Parameters
 
+import Std.Json {Decode, Encode}
 import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Validation.Provider {HasValidator, run, validate}
+import Kit.Core.Validation.Provider {HasValidator, enforce, isValid, run, validate}
 import Kit.Core.Validation.Rules as Rules
 import PuduLangValidator.Result as Validation
 import PuduLangValidator.Validator as Validator
 
 /** @Kit.Optim.Groups.Parameters.Hyper — the hyperparameters every optimizer step reads */
 @since("0.1.0")
-export type Hyper = { learningRate: Float64, weightDecay: Float64, momentum: Float64, beta1: Float64, beta2: Float64, epsilon: Float64 }
+export type Hyper = { learningRate: Float64, weightDecay: Float64, momentum: Float64, beta1: Float64, beta2: Float64, epsilon: Float64 } derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Groups.Parameters.Group — a named ordered set of name prefixes with hyperparameter overrides */
 @since("0.1.0")
-export type Group = { name: Str, prefixes: Array[Str], hyper: Hyper }
+export type Group = { name: Str, prefixes: Array[Str], hyper: Hyper } derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Groups.Parameters.Assignment — the hyperparameters assigned to one parameter name */
 @since("0.1.0")
-export type Assignment = { name: Str, hyper: Hyper }
+export type Assignment = { name: Str, hyper: Hyper } derives Show, Ord, Encode, Decode
 
 /// The default hyperparameters used when no group overrides a parameter.
 @since("0.1.0")
@@ -70,7 +73,7 @@ export fn validateGroups(groups: &Array[Group]) -> Validation.ValidationResult {
 /// Assigns hyperparameters to every name: first matching group wins, else `base`.
 @since("0.1.0")
 export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Result[Array[Assignment], KitError] {
-  let _ = Rules.enforce(&hyperValidator(), base)?
+  let _ = enforce(&base)?
   let _ = Rules.enforce(&groupsValidator(), *groups)?
   let groupList = *groups
   var assignments: Array[Assignment] = []
@@ -117,7 +120,7 @@ fn uniqueNames(groups: &Array[Group]) -> Bool {
 /// Whether every group's hyperparameters satisfy the hyper schema.
 fn allHyperValid(groups: &Array[Group]) -> Bool {
   for group in groups {
-    if !validate(&group.hyper).isValid { return false }
+    if !isValid(&group.hyper) { return false }
   }
 
   true

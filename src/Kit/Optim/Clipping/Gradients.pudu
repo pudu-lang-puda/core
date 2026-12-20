@@ -8,12 +8,15 @@
 @since("0.1.0")
 module Kit.Optim.Clipping.Gradients
 
+import Std.Json {Decode, Encode}
 import Std.Math.Float as F
 import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {Mapper}
-import Kit.Core.Validation.Provider {HasValidator, validate}
+import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
@@ -29,10 +32,11 @@ export type Mode =
   | GlobalNorm
   | PerTensorNorm
   | Value
+derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Clipping.Gradients.Clip — a clipping mode and its positive threshold */
 @since("0.1.0")
-export type Clip = { mode: Mode, threshold: Float64 }
+export type Clip = { mode: Mode, threshold: Float64 } derives Show, Ord, Encode, Decode
 
 /** @Kit.Optim.Clipping.Gradients.Invocation — a gradient store and the clip to apply */
 @since("0.1.0")
@@ -88,12 +92,16 @@ export fn validateClip(setting: &Clip) -> Validation.ValidationResult {
   validate(setting)
 }
 
-/// `setting` when every rule holds, else an invalid-argument error naming each broken rule.
+/**
+ * Enforces every rule on `setting`, returning `Ok(setting)` or an invalid-argument `KitError`.
+ *
+ * @param setting gradient clipping configuration
+ * @returns validated clip configuration or a `KitError`
+ */
+
 @since("0.1.0")
 export fn checkedClip(setting: Clip) -> Result[Clip, KitError] {
-  let validator = clipValidator()
-
-  Rules.enforce(&validator, setting)
+  enforce(&setting)
 }
 
 /// `grads` clipped by `limit`, with the measured norm or magnitude before clipping.

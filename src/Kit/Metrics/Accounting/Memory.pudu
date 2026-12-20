@@ -2,6 +2,10 @@
 @since("0.1.0")
 module Kit.Metrics.Accounting.Memory
 
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
 /** @Kit.Metrics.Accounting.Memory.Category — the closed set of things memory is spent on */
 @since("0.1.0")
 export type Category =
@@ -11,6 +15,7 @@ export type Category =
   | OptimizerState
   | Temporaries
   | InferenceCache
+derives Show, Ord, Encode, Decode
 
 /// Every category, in report order.
 @since("0.1.0")
@@ -32,7 +37,7 @@ export type Account = { held: Map[Category, Int], peak: Map[Category, Int], allo
 
 /** @Kit.Metrics.Accounting.Memory.Line — one category's row of a report */
 @since("0.1.0")
-export type Line = { name: Str, held: Int, peak: Int, allocations: Int }
+export type Line = { name: Str, held: Int, peak: Int, allocations: Int } derives Show, Ord, Encode, Decode
 
 /// An account with nothing held.
 @since("0.1.0")

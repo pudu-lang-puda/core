@@ -2,6 +2,10 @@
 @since("0.1.0")
 module Kit.Core.Errors.Error
 
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
 /** @Kit.Core.Errors.Error.ErrorKind — the closed set of failure categories
  *
  * Each kind owns one stable diagnostic code in `KINDS`; callers match on the kind, people read the code.
@@ -20,10 +24,11 @@ export type ErrorKind =
   | IntegrityFailure
   | IoFailure
   | DependencyViolation
+derives Show, Ord, Encode, Decode
 
 /** @Kit.Core.Errors.Error.KindInfo — the stable code and title a kind renders with */
 @since("0.1.0")
-export type KindInfo = { code: Str, title: Str }
+export type KindInfo = { code: Str, title: Str } derives Show, Ord, Encode, Decode
 
 /** @Kit.Core.Errors.Error.KitError — a categorized failure with a human-readable message
  *
@@ -32,7 +37,7 @@ export type KindInfo = { code: Str, title: Str }
  */
 
 @since("0.1.0")
-export type KitError = { kind: ErrorKind, message: Str }
+export type KitError = { kind: ErrorKind, message: Str } derives Show, Ord, Encode, Decode
 
 /// Stable code and title of every error kind.
 const KINDS: Map[ErrorKind, KindInfo] = mapOf([
