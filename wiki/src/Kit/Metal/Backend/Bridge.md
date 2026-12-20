@@ -28,7 +28,9 @@ export type GpuHardwareInfo = {
 } derives Show, Ord, Encode, Decode
 
 export fn hardwareInfo() -> GpuHardwareInfo
+export fn isAccelerateAvailable() -> Bool
 export fn isGpuAvailable() -> Bool
+export fn amxMatmulF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError]
 export fn matmulGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError]
 export fn binaryGpu(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Result[Lanes.Lanes, KitError]
 export fn unaryGpu(opCode: Int, input: &Lanes.Lanes) -> Result[Lanes.Lanes, KitError]

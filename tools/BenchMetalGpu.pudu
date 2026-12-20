@@ -27,23 +27,40 @@ fn maxDiff(a: &Tensor, b: &Tensor) -> Float64 {
   worst
 }
 
-fn benchMatmul(gpu: &Metal.Metal, cpu: &CpuBackend.Cpu, dim: Int, iters: Int) -> Result[Str, KitError] {
+fn benchRect(
+  label: Str,
+  gpu: &Metal.Metal,
+  amx: &Metal.Metal,
+  cpu: &CpuBackend.Cpu,
+  m: Int,
+  k: Int,
+  n: Int,
+  iters: Int
+) -> Result[Str, KitError] {
   var aVals: Array[Float64] = []
   var bVals: Array[Float64] = []
 
-  for i in 0..dim * dim {
-    aVals = aVals.push(F.sin(0.01 * F.fromInt(i)))
-    bVals = bVals.push(F.cos(0.013 * F.fromInt(i)))
+  for i in 0..m * k { aVals = aVals.push(F.sin(0.01 * F.fromInt(i))) }
+  for i in 0..k * n { bVals = bVals.push(F.cos(0.013 * F.fromInt(i))) }
+
+  let a = Tensors.fromValues(&aVals, &[m, k], Dtypes.Float32)?
+  let b = Tensors.fromValues(&bVals, &[k, n], Dtypes.Float32)?
+  let cpuOut = cpu.matmul(&a, &b)?
+  let amxOut = amx.matmul(&a, &b)?
+  let gpuOut = gpu.matmul(&a, &b)?
+  let amxDiff = maxDiff(&cpuOut, &amxOut)
+  let gpuDiff = maxDiff(&cpuOut, &gpuOut)
+
+  for _ in 0..2 {
+    let _w1 = amx.matmul(&a, &b)?
+    let _w2 = gpu.matmul(&a, &b)?
   }
 
-  let a = Tensors.fromValues(&aVals, &[dim, dim], Dtypes.Float32)?
-  let b = Tensors.fromValues(&bVals, &[dim, dim], Dtypes.Float32)?
-  let cpuOut = cpu.matmul(&a, &b)?
-  let gpuOut = gpu.matmul(&a, &b)?
-  let diff = maxDiff(&cpuOut, &gpuOut)
+  let tAmx = Time.monotonicNanos()
 
-  for _ in 0..3 { let _w = gpu.matmul(&a, &b)? }
+  for _ in 0..iters { let _r = amx.matmul(&a, &b)? }
 
+  let amxUs = F.fromInt(Time.monotonicNanos() - tAmx) / (F.fromInt(iters) * 1000.0)
   let tGpu = Time.monotonicNanos()
 
   for _ in 0..iters { let _r = gpu.matmul(&a, &b)? }
@@ -54,27 +71,32 @@ fn benchMatmul(gpu: &Metal.Metal, cpu: &CpuBackend.Cpu, dim: Int, iters: Int) ->
   for _ in 0..iters { let _r = cpu.matmul(&a, &b)? }
 
   let cpuUs = F.fromInt(Time.monotonicNanos() - tCpu) / (F.fromInt(iters) * 1000.0)
-  let flops = 2.0 * F.fromInt(dim) * F.fromInt(dim) * F.fromInt(dim)
-  let gflops = if gpuUs > 0.0 { flops / (gpuUs * 1000.0) } else { 0.0 }
-  let speedup = if gpuUs > 0.0 { cpuUs / gpuUs } else { 0.0 }
+  let flops = 2.0 * F.fromInt(m) * F.fromInt(k) * F.fromInt(n)
+  let amxGflops = if amxUs > 0.0 { flops / (amxUs * 1000.0) } else { 0.0 }
+  let gpuGflops = if gpuUs > 0.0 { flops / (gpuUs * 1000.0) } else { 0.0 }
+  let bestUs = if amxUs < gpuUs { amxUs } else { gpuUs }
+  let speedup = if bestUs > 0.0 { cpuUs / bestUs } else { 0.0 }
 
-  Ok("metal.matmul_" + dim.toText() + "x" + dim.toText() + ": gpuUs=" + gpuUs.toText() + " cpuUs=" + cpuUs.toText() + " speedup=" + speedup.toText() + "x gpuGflops=" + gflops.toText() + " maxAbsDiff=" + diff.toText())
+  Ok(label + ": amxUs=" + amxUs.toText() + " (" + amxGflops.toText() + " GF/s, diff=" + amxDiff.toText() + ") | gpuUs=" + gpuUs.toText() + " (" + gpuGflops.toText() + " GF/s, diff=" + gpuDiff.toText() + ") | cpuUs=" + cpuUs.toText() + " | bestSpeedup=" + speedup.toText() + "x")
 }
 
 fn runBench() -> Result[Array[Str], KitError] {
   let gpu = Metal.defaultDevice()
+  let amx = Metal.withMode(Metal.AccelerateAmx)
   let cpu = CpuBackend.host()
   let hw = Metal.hardwareInfo()
-  let modeStr = if Metal.executionMode(&gpu) == Metal.NativeGpu { "NativeGpu" } else { "ReferenceSimulation" }
+  let modeStr = if Metal.executionMode(&gpu) == Metal.NativeGpu { "NativeGpu" } else if Metal.executionMode(&gpu) == Metal.AccelerateAmx { "AccelerateAmx" } else { "ReferenceSimulation" }
   var lines = [
-    "=== Apple Silicon Metal GPU Qualification ===",
+    "=== Apple Silicon Metal GPU + Accelerate AMX Qualification ===",
     "mode=" + modeStr + " available=" + hw.available.toText() + " unifiedMemory=" + hw.unifiedMemory.toText() + " workingSetMB=" + (hw.workingSetBytes / (1024 * 1024)).toText() + " maxThreadsPerGroup=" + hw.maxThreadsPerGroup.toText()
   ]
 
-  lines = lines.push(benchMatmul(&gpu, &cpu, 64, 20)?)
-  lines = lines.push(benchMatmul(&gpu, &cpu, 128, 10)?)
-  lines = lines.push(benchMatmul(&gpu, &cpu, 256, 5)?)
-  lines = lines.push(benchMatmul(&gpu, &cpu, 512, 3)?)
+  lines = lines.push(benchRect("matmul_64x64", &gpu, &amx, &cpu, 64, 64, 64, 20)?)
+  lines = lines.push(benchRect("matmul_128x128", &gpu, &amx, &cpu, 128, 128, 128, 10)?)
+  lines = lines.push(benchRect("matmul_256x256", &gpu, &amx, &cpu, 256, 256, 256, 5)?)
+  lines = lines.push(benchRect("matmul_512x512", &gpu, &amx, &cpu, 512, 512, 512, 3)?)
+  lines = lines.push(benchRect("smollm2_ffn_4x576x1536", &gpu, &amx, &cpu, 4, 576, 1536, 5)?)
+  lines = lines.push(benchRect("smollm2_head_4x576x49152", &gpu, &amx, &cpu, 4, 576, 49152, 2)?)
 
   // Parity checks for MSL binary, unary, softmax, and fused RMSNorm
   var xVals: Array[Float64] = []

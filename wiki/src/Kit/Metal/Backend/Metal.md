@@ -22,11 +22,26 @@ Provides the Apple Silicon Metal backend isolated in Layer 3. Implements the `Ba
 ### Signatures
 
 ```pudu
-export type Metal = { options: MetalOptions, device: Device } derives Show, Ord, Encode, Decode
+export type ExecutionMode =
+  | ReferenceSimulation
+  | AccelerateAmx
+  | NativeGpu
+derives Show, Ord, Encode, Decode
+
+export type Metal = { options: MetalOptions, device: Device, mode: ExecutionMode } derives Show, Ord, Encode, Decode
 
 export fn create(options: MetalOptions) -> Result[Metal, KitError]
 export fn defaultDevice() -> Metal
+export fn withMode(mode: ExecutionMode) -> Metal
+export fn executionMode(backend: &Metal) -> ExecutionMode
+export fn hardwareInfo() -> Bridge.GpuHardwareInfo
+export fn rmsNorm(backend: &Metal, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError]
 ```
+
+### Dispatch Architecture
+
+- Every `ExecutionMode` dispatches through a single `const EXECUTION_FACTORY: Map[ExecutionMode, ModeDispatch]` table (`REF_DISPATCH`, `AMX_DISPATCH`, `GPU_DISPATCH`) with zero `if self.mode == ...` branches in `impl Backend for Metal`.
+- `NativeGpu` uses hybrid Apple Silicon routing (`m * k * n < 262144` -> Apple Accelerate AMX `cblas_dgemm` exact FP64; `>= 262144` -> Metal `MPSMatrixMultiplication` GPU).
 
 ### Linkage
 

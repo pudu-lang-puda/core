@@ -9,6 +9,7 @@
  *   - Compiled MSL compute shaders for elementwise binary/unary ops, softmax, and RMSNorm
  */
 
+#define ACCELERATE_NEW_LAPACK
 #import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -211,17 +212,43 @@ static int ensure_f64_buf(double **buf, size_t *cap, size_t count) {
 }
 
 uint64_t kit_metal_stage_a(int32_t count) {
-  kit_metal_init();
-  if (!g_ctx.ready || count < 1) return 0;
+  if (count < 1) return 0;
   if (!ensure_f64_buf(&g_ctx.inAF64, &g_ctx.capInAF64, (size_t)count)) return 0;
   return (uint64_t)(uintptr_t)g_ctx.inAF64;
 }
 
 uint64_t kit_metal_stage_b(int32_t count) {
-  kit_metal_init();
-  if (!g_ctx.ready || count < 1) return 0;
+  if (count < 1) return 0;
   if (!ensure_f64_buf(&g_ctx.inBF64, &g_ctx.capInBF64, (size_t)count)) return 0;
   return (uint64_t)(uintptr_t)g_ctx.inBF64;
+}
+
+int32_t kit_metal_cblas_dgemm_f64(int32_t batches, int32_t m, int32_t k, int32_t n) {
+  if (batches < 1 || m < 1 || k < 1 || n < 1 || !g_ctx.inAF64 || !g_ctx.inBF64) return -1;
+  size_t strideA = (size_t)m * (size_t)k;
+  size_t strideB = (size_t)k * (size_t)n;
+  size_t strideC = (size_t)m * (size_t)n;
+  size_t countC = (size_t)batches * strideC;
+  if (!ensure_f64_buf(&g_ctx.outF64, &g_ctx.capOutF64, countC)) return -2;
+
+  for (int32_t b = 0; b < batches; ++b) {
+    cblas_dgemm(
+        CblasRowMajor,
+        CblasNoTrans,
+        CblasNoTrans,
+        m,
+        n,
+        k,
+        1.0,
+        g_ctx.inAF64 + (size_t)b * strideA,
+        k,
+        g_ctx.inBF64 + (size_t)b * strideB,
+        n,
+        0.0,
+        g_ctx.outF64 + (size_t)b * strideC,
+        n);
+  }
+  return 0;
 }
 
 int32_t kit_metal_available(void) {
