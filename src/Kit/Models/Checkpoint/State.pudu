@@ -3,6 +3,7 @@
 module Kit.Models.Checkpoint.State
 
 import Std.Json {Decode, Encode}
+import Std.Json as Json
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
@@ -86,4 +87,38 @@ export fn restoreStore(checkpoint: &Checkpoint) -> Result[Store, KitError] {
   }
 
   Ok(store)
+}
+
+/**
+ * Serializes `checkpoint` to a portable JSON string for disk persistence or network transfer.
+ *
+ * @param checkpoint validated checkpoint
+ * @returns JSON string representation
+ */
+
+@since("0.1.0")
+export fn toJson(checkpoint: &Checkpoint) -> Str {
+  let encoded = checkpoint.encode()
+
+  Json.encode(&encoded)
+}
+
+/**
+ * Parses and validates a `Checkpoint` from a JSON string produced by `toJson`.
+ *
+ * @param text JSON string
+ * @returns validated `Checkpoint` or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn fromJson(text: Str) -> Result[Checkpoint, KitError] {
+  let Ok(parsed) = Json.decode(text) else {
+    return Error.fail(Error.CorruptArtifact, "failed to parse Checkpoint JSON")
+  }
+  let Ok(ckpt) = Checkpoint.decode(&parsed) else {
+    return Error.fail(Error.CorruptArtifact, "JSON payload does not match Checkpoint schema")
+  }
+  let _ = ConfigSchemas.enforceConfig(ckpt.config)?
+
+  Ok(ckpt)
 }

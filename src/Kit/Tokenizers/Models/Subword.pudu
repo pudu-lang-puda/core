@@ -103,6 +103,14 @@ export fn idToToken(spec: &VocabSpec, id: Int) -> Option[Str] {
 export fn encodePiece(spec: &VocabSpec, piece: Str) -> Array[Int] {
   if piece.isEmpty() { return [] }
 
+  // Preserve special tokens atomically without splitting into subwords (stripping leading byte-space if attached).
+  let bare = if piece.startsWith("Ġ") { piece.slice("Ġ".length(), piece.length()) } else { piece }
+  let isSpecial = bare == spec.unkToken || bare == spec.padToken || bare == spec.bosToken || bare == spec.eosToken
+
+  if isSpecial && !bare.isEmpty() {
+    if let Some(id) = tokenToId(spec, bare) { return [id] }
+  }
+
   let encoder = Option.unwrapOr(ENCODERS.get(spec.kind), encodeBpe)
 
   encoder(EncodeCall{spec: *spec, piece: piece})

@@ -21,8 +21,10 @@ import Kit.Nn.Layers.Norm as Norm
 import Kit.Nn.Modules.Compose as Compose
 import Kit.Nn.Modules.Module {Call, Module, Pass}
 import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
 import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -157,6 +159,59 @@ export fn create(stream: &Stream, name: Str, config: ModelConfig) -> Result[(Str
   let model = Compose.sequential(name, &stages)?
 
   Ok((sEnd, model))
+}
+
+/**
+ * Exports a trained `Trainable` parameter `Store` (created with root `name`) into the canonical
+ * weight-key layout expected by `Kit.Arch.Language.Transformer.forward` and `Kit.Inference.Engine.Generator`.
+ *
+ * Bridges training and KV-cached inference directly so trained weights can be served immediately
+ * without re-initialization.
+ *
+ * @param name root module name passed to `Trainable.create`
+ * @param config model configuration (`numKvHeads` must equal `numHeads` for MHA trainable weights)
+ * @param trainedStore trained parameter `Store`
+ * @returns inference-ready parameter `Store`
+ */
+
+@since("0.1.0")
+export fn exportToInferenceStore(name: Str, config: &ModelConfig, trainedStore: &Store) -> Result[Store, KitError] {
+  let cfg = ModelSchemas.enforceConfig(*config)?
+
+  if cfg.numKvHeads != cfg.numHeads {
+    return Error.fail(Error.InvalidArgument, "exportToInferenceStore requires numKvHeads == numHeads matching Trainable MHA")
+  }
+
+  let root = name + "."
+  var out = Stores.empty()
+
+  out = Stores.insert(&out, "embed.weight", Stores.get(trainedStore, root + "embed.weight")?)?
+
+  for layer in 0..cfg.numLayers {
+    let srcL = root + "layer_" + layer.toText() + "."
+    let dstL = "layers." + layer.toText() + "."
+
+    out = Stores.insert(&out, dstL + "norm1.weight", Stores.get(trainedStore, srcL + "attn_res.attn_path.norm1.weight")?)?
+    out = Stores.insert(&out, dstL + "norm2.weight", Stores.get(trainedStore, srcL + "mlp_res.mlp_path.norm2.weight")?)?
+    out = Stores.insert(&out, dstL + "attn.wq", Stores.get(trainedStore, srcL + "attn_res.attn_path.attn.q_proj.weight")?)?
+    out = Stores.insert(&out, dstL + "attn.wk", Stores.get(trainedStore, srcL + "attn_res.attn_path.attn.k_proj.weight")?)?
+    out = Stores.insert(&out, dstL + "attn.wv", Stores.get(trainedStore, srcL + "attn_res.attn_path.attn.v_proj.weight")?)?
+    out = Stores.insert(&out, dstL + "attn.wo", Stores.get(trainedStore, srcL + "attn_res.attn_path.attn.o_proj.weight")?)?
+    out = Stores.insert(&out, dstL + "mlp.gate", Stores.get(trainedStore, srcL + "mlp_res.mlp_path.mlp.gate_proj.weight")?)?
+    out = Stores.insert(&out, dstL + "mlp.up", Stores.get(trainedStore, srcL + "mlp_res.mlp_path.mlp.up_proj.weight")?)?
+    out = Stores.insert(&out, dstL + "mlp.down", Stores.get(trainedStore, srcL + "mlp_res.mlp_path.mlp.down_proj.weight")?)?
+  }
+
+  out = Stores.insert(&out, "norm.weight", Stores.get(trainedStore, root + "final_norm.weight")?)?
+
+  if !cfg.tieWordEmbeddings {
+    let headLin = Stores.get(trainedStore, root + "lm_head.weight")?
+    let headT = View.t(&headLin)?
+
+    out = Stores.insert(&out, "lm_head.weight", headT)?
+  }
+
+  Ok(out)
 }
 
 fn causalAttnForward(

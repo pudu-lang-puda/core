@@ -6,7 +6,6 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Kit.Arch.Language.Trainable as Trainable
-import Kit.Arch.Language.Transformer as Transformer
 import Kit.Autograd.Engine.Backward as Backward
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Structure as Structure
@@ -59,7 +58,7 @@ fn runProject1() -> Result[Str, KitError] {
   let vocabSize = vocab.tokens.length()
 
   // 3. Train 2-layer causal Transformer LM from scratch using Muon + Experiment tracking.
-  let cfg = ModelConfig{family: Spec.Llama, vocabSize: vocabSize, hiddenSize: 16, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 32, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
+  let cfg = ModelConfig{family: Spec.Llama, vocabSize: vocabSize, hiddenSize: 16, numLayers: 2, numHeads: 4, numKvHeads: 4, intermediateSize: 32, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
   let (_, model) = Trainable.create(&Streams.seeded(7), "scratch_lm", cfg)?
   var store = Modules.assemble(&model)
   var muonState = Muon.emptyState()
@@ -94,9 +93,12 @@ fn runProject1() -> Result[Str, KitError] {
 
   let bestLoss = Exp.bestMetric(&run, "train_loss", true)?
   let ckpt = Checkpoints.save(5, 1, bestLoss, cfg, &store, &Optimizers.emptyState())?
-  let _restored = Checkpoints.restoreStore(&ckpt)?
+  let ckptJson = Checkpoints.toJson(&ckpt)
+  let reloadedCkpt = Checkpoints.fromJson(ckptJson)?
+  let restored = Checkpoints.restoreStore(&reloadedCkpt)?
+  let inferW = Trainable.exportToInferenceStore("scratch_lm", &cfg, &restored)?
 
-  // 4. Serve with continuous batching + KV-cached generation.
+  // 4. Serve the ACTUAL trained weights with continuous batching + KV-cached generation.
   var sched = Sched.create(SchedulerConfig{maxBatchSize: 2, maxBatchTokens: 16})?
 
   sched = Sched.enqueue(&sched, "req-1", enc.ids.length(), 4, 10)?
@@ -107,10 +109,9 @@ fn runProject1() -> Result[Str, KitError] {
     sched = nextSched
   }
 
-  let inferW = Transformer.initWeights(cfg, 7)?
   let gen = Generator.generate(&cfg, &inferW, &enc.ids, GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 4}, &[], |_t: Int| true)?
 
-  Ok("project1: clean=" + cleanDocs.length().toText() + "/" + quality.totalRows.toText() + " bestLoss=" + bestLoss.toText() + " genLen=" + gen.tokens.length().toText() + " served=" + Sched.completedCount(&sched).toText())
+  Ok("project1: clean=" + cleanDocs.length().toText() + "/" + quality.totalRows.toText() + " bestLoss=" + bestLoss.toText() + " ckptBytes=" + ckptJson.length().toText() + " genLen=" + gen.tokens.length().toText() + " served=" + Sched.completedCount(&sched).toText())
 }
 
 fn main() -> Int {

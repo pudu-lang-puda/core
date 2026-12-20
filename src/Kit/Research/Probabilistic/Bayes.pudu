@@ -133,6 +133,8 @@ export fn elboLoss(
 
   let tv = Tensors.values(target)
   let rv = Tensors.values(reconstruction)
+
+  if tv.isEmpty() { return Error.fail(Error.InvalidArgument, "elboLoss requires non-empty tensors") }
   var recon = 0.0
 
   for i in 0..tv.length() {

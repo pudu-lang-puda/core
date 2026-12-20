@@ -99,9 +99,11 @@ fn applyRepetitionPenalty(raw: &Array[Float64], history: &Array[Int], penalty: F
   if penalty <= 1.0 || history.isEmpty() { return *raw }
 
   var out = *raw
+  var seen: Array[Int] = []
 
   for tok in *history {
-    if tok >= 0 && tok < out.length() {
+    if tok >= 0 && tok < out.length() && !seen.contains(tok) {
+      seen = seen.push(tok)
       out[tok] = if out[tok] > 0.0 { out[tok] / penalty } else { out[tok] * penalty }
     }
   }

@@ -381,6 +381,8 @@ export fn flowMatchingLoss(predVel: &Tensor, targetVel: &Tensor) -> Result[Float
 
   let pv = Tensors.values(predVel)
   let tv = Tensors.values(targetVel)
+
+  if pv.isEmpty() { return Error.fail(Error.InvalidArgument, "flowMatchingLoss requires non-empty tensors") }
   var acc = 0.0
 
   for i in 0..pv.length() {

@@ -7,14 +7,20 @@ import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
 import Kit.Arch.Blocks.Attention as Attn
+import Kit.Arch.Modalities.DiffusionRl as DiffRl
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Inference.Batching.Scheduler as Sched
 import Kit.Inference.Batching.Scheduler {Scheduler, SchedulerConfig}
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Sampling.Sampler as Sampler
 import Kit.Nn.State.Store as Stores
 import Kit.Optim.Clipping.Gradients as Clipping
 import Kit.Quantization.Engine.Gptq as Gptq
+import Kit.Random.Sources.Stream as Streams
+import Kit.Research.Probabilistic.Bayes as Bayes
 import Kit.Safetensors.Codec.Archive as Archives
 import Kit.Safetensors.Format.Header {HeaderMeta, TensorEntry}
 import Kit.Safetensors.Format.Header as Headers
@@ -32,7 +38,7 @@ import PuduLangValidator.Validator as Validator
 
 type AttentionEdgeFacts = { extremeLogitsFinite: Bool, extremePicksWinner: Bool, allMaskedZeroNoNan: Bool, slidingWindowIsolated: Bool }
 type SecurityQuantEdgeFacts = { u64MaxRefused: Bool, dupKeyRefused: Bool, overlapRefused: Bool, truncWireRefused: Bool, unalignedWireRefused: Bool, deadHessianFinite: Bool, outlierFinite: Bool }
-type TokenizerSchedNumFacts = { emptyEncEmpty: Bool, wsEncEmpty: Bool, unicodeBpeRoundTrip: Bool, forcedPreemptCount: Int, allPreemptedFinished: Bool, scalerRecovered: Bool, repeatedEigOrthoErr: Float64, clipNormFinite: Bool }
+type TokenizerSchedNumFacts = { emptyEncEmpty: Bool, wsEncEmpty: Bool, unicodeBpeRoundTrip: Bool, specialAtomic: Bool, repPenaltyDedupOk: Bool, emptyLossRefused: Bool, forcedPreemptCount: Int, allPreemptedFinished: Bool, scalerRecovered: Bool, repeatedEigOrthoErr: Float64, clipNormFinite: Bool }
 
 fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
@@ -142,6 +148,18 @@ fn runTokenizerSchedNumEdges() -> Result[TokenizerSchedNumFacts, KitError] {
   let wsEnc = Tokenizers.encode(&tok, "   \t\n  ", opts)
   let uniEnc = Tokenizers.encode(&tok, "café 🚀 日本語", opts)
   let uniDec = Tokenizers.decode(&tok, &uniEnc.ids, true)
+  let spEnc = Tokenizers.encode(&tok, "<bos> hello <eos>", opts)
+  let specialAtomic = spEnc.ids.length() >= 3 && spEnc.ids[0] == 2 && spEnc.ids[spEnc.ids.length() - 1] == 3
+
+  // 1b. Repetition penalty applies once per unique seen token (not penalty^count)
+  let repCfg = GenerationConfig{..GenCfg.GREEDY_DEFAULT, repetitionPenalty: 2.0}
+  let (_, pickOnce) = Sampler.sampleNext(&[3.0, 2.0], &[0, 0, 0, 0], &[], &repCfg, &Streams.seeded(1))?
+  let (_, pickOnce2) = Sampler.sampleNext(&[5.0, 2.0], &[0, 0, 0, 0], &[], &repCfg, &Streams.seeded(1))?
+  let repPenaltyDedupOk = pickOnce == 1 && pickOnce2 == 0
+
+  // 1c. Empty tensors refused by flowMatchingLoss and elboLoss (never NaN)
+  let emptyT = tensor([], [0])
+  let emptyLossRefused = Result.isErr(&DiffRl.flowMatchingLoss(&emptyT, &emptyT)) && Result.isErr(&Bayes.elboLoss(&emptyT, &emptyT, &emptyT, &emptyT, 1.0))
 
   // 2. Forced preemption under tightened budget + starvation-free recovery
   var sched = Sched.create(SchedulerConfig{maxBatchSize: 4, maxBatchTokens: 32})?
@@ -200,6 +218,9 @@ fn runTokenizerSchedNumEdges() -> Result[TokenizerSchedNumFacts, KitError] {
       emptyEncEmpty: emptyEnc.ids.isEmpty(),
       wsEncEmpty: wsEnc.ids.isEmpty(),
       unicodeBpeRoundTrip: uniDec == "café 🚀 日本語",
+      specialAtomic: specialAtomic,
+      repPenaltyDedupOk: repPenaltyDedupOk,
+      emptyLossRefused: emptyLossRefused,
       forcedPreemptCount: preemptStep.preemptedIds.length(),
       allPreemptedFinished: Sched.completedCount(&cur) == 4,
       scalerRecovered: scalerRecovered,
@@ -234,6 +255,9 @@ fn tokSchedNumSchema() -> Validator.Validator[TokenizerSchedNumFacts] {
       Rules.check("empty", |f: TokenizerSchedNumFacts| f.emptyEncEmpty, Rules.isTrue, "Empty", "Empty string encodes to empty token list."),
       Rules.check("ws", |f: TokenizerSchedNumFacts| f.wsEncEmpty, Rules.isTrue, "Ws", "Whitespace-only string encodes cleanly to empty token list."),
       Rules.check("unicode", |f: TokenizerSchedNumFacts| f.unicodeBpeRoundTrip, Rules.isTrue, "Unicode", "Multi-byte UTF-8 and emoji round-trip losslessly through BPE."),
+      Rules.check("special", |f: TokenizerSchedNumFacts| f.specialAtomic, Rules.isTrue, "Special", "Special tokens <bos>/<eos> stay atomic and are never split into subwords."),
+      Rules.check("repPen", |f: TokenizerSchedNumFacts| f.repPenaltyDedupOk, Rules.isTrue, "RepPen", "Repetition penalty applies once per unique seen token, not exponentially."),
+      Rules.check("emptyLoss", |f: TokenizerSchedNumFacts| f.emptyLossRefused, Rules.isTrue, "EmptyLoss", "Empty tensors are refused by flowMatchingLoss and elboLoss."),
       Rules.check("preempt", |f: TokenizerSchedNumFacts| f.forcedPreemptCount, |n: Int| n == 2, "Preempt", "Tightened batch budget forces preemption of 2 lowest-priority requests."),
       Rules.check("finish", |f: TokenizerSchedNumFacts| f.allPreemptedFinished, Rules.isTrue, "Finish", "Preempted requests are re-admitted and all 4 complete without starvation."),
       Rules.check("scaler", |f: TokenizerSchedNumFacts| f.scalerRecovered, Rules.isTrue, "Scaler", "GradScaler halves on NaN/Inf overflow and recovers after clean steps."),
@@ -245,7 +269,7 @@ fn tokSchedNumSchema() -> Validator.Validator[TokenizerSchedNumFacts] {
 fn main() -> Int {
   let aFacts = Result.unwrapOr(runAttentionEdges(), AttentionEdgeFacts{extremeLogitsFinite: false, extremePicksWinner: false, allMaskedZeroNoNan: false, slidingWindowIsolated: false})
   let sFacts = Result.unwrapOr(runSecurityAndQuantEdges(), SecurityQuantEdgeFacts{u64MaxRefused: false, dupKeyRefused: false, overlapRefused: false, truncWireRefused: false, unalignedWireRefused: false, deadHessianFinite: false, outlierFinite: false})
-  let tFacts = Result.unwrapOr(runTokenizerSchedNumEdges(), TokenizerSchedNumFacts{emptyEncEmpty: false, wsEncEmpty: false, unicodeBpeRoundTrip: false, forcedPreemptCount: -1, allPreemptedFinished: false, scalerRecovered: false, repeatedEigOrthoErr: 1e9, clipNormFinite: false})
+  let tFacts = Result.unwrapOr(runTokenizerSchedNumEdges(), TokenizerSchedNumFacts{emptyEncEmpty: false, wsEncEmpty: false, unicodeBpeRoundTrip: false, specialAtomic: false, repPenaltyDedupOk: false, emptyLossRefused: false, forcedPreemptCount: -1, allPreemptedFinished: false, scalerRecovered: false, repeatedEigOrthoErr: 1e9, clipNormFinite: false})
   let checks = Test.suite("EdgeCasesStress", &[
       Test.that("Online softmax extreme logits, all-masked rows, and sliding-window isolation hold", Rules.holds(&attentionEdgeSchema(), aFacts)),
       Test.that("Safetensors adversarial wire/header vectors and GPTQ dead-Hessian/outlier edges hold", Rules.holds(&securityQuantSchema(), sFacts)),
