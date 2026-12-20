@@ -33,7 +33,7 @@ import PuduLangValidator.Validator as Validator
 
 type LangFacts = { llamaShape: Array[Int], cacheParityErr: Float64, gemmaOk: Bool, bertOk: Bool, qwen2Ok: Bool, t5BucketOk: Bool, yarnOk: Bool }
 type TrainableFacts = { logitsShape: Array[Int], paramCount: Int, initialLoss: Float64, finalLoss: Float64, lossDecreased: Bool }
-type ModalityFacts = { vitShape: Array[Int], resnetOk: Bool, audioShape: Array[Int], clipDiagDominant: Bool, vaeRoundTripErr: Float64, ddimFinite: Bool, unetOk: Bool, ppoLossFinite: Bool }
+type ModalityFacts = { vitShape: Array[Int], resnetOk: Bool, audioShape: Array[Int], clipDiagDominant: Bool, vaeRoundTripErr: Float64, ddimFinite: Bool, unetOk: Bool, ppoLossFinite: Bool, dpoGrpoOk: Bool }
 
 fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
@@ -119,6 +119,10 @@ fn runModalityScenario() -> Result[ModalityFacts, KitError] {
   let unetOk = unetOut.shape == [2, 2] && Tensors.values(&unetOut).filter(|v: Float64| !F.isFinite(v)).isEmpty()
   let adv = DiffRl.gaeAdvantages(&[1.0, 1.0], &[0.5, 0.6, 0.0], 0.99, 0.95)?
   let ppo = DiffRl.ppoClipLoss(&[-0.5, -0.4], &[-0.5, -0.5], &adv, 0.2)?
+  let dpo = DiffRl.dpoLoss(&[-1.0, -0.8], &[-2.0, -1.5], &[-1.2, -1.0], &[-1.8, -1.4], 0.1)?
+  let grpo = DiffRl.grpoAdvantages(&[1.0, 3.0, 5.0, 7.0], 1e-8)?
+  let grpoSum = grpo[0] + grpo[1] + grpo[2] + grpo[3]
+  let dpoGrpoOk = F.isFinite(dpo) && dpo > 0.0 && F.abs(grpoSum) < 1e-9
 
   Ok(ModalityFacts {
       vitShape: vitOut.shape,
@@ -128,7 +132,8 @@ fn runModalityScenario() -> Result[ModalityFacts, KitError] {
       vaeRoundTripErr: maxDiff(&Tensors.values(&unscaled), &[1.0, -2.0]),
       ddimFinite: Tensors.values(&step.prevSample).filter(|v: Float64| !F.isFinite(v)).isEmpty(),
       unetOk: unetOk,
-      ppoLossFinite: F.isFinite(ppo)
+      ppoLossFinite: F.isFinite(ppo),
+      dpoGrpoOk: dpoGrpoOk
     })
 }
 
@@ -153,7 +158,8 @@ fn modalitySchema() -> Validator.Validator[ModalityFacts] {
       Rules.check("vae", |f: ModalityFacts| f.vaeRoundTripErr, |v: Float64| v < 1e-12, "Vae", "VAE 0.18215 scale/unscale round-trips exactly."),
       Rules.check("ddim", |f: ModalityFacts| f.ddimFinite, Rules.isTrue, "Ddim", "DDIM denoising step produces finite latents."),
       Rules.check("unet", |f: ModalityFacts| f.unetOk, Rules.isTrue, "Unet", "Timestep-conditioned UNet2D skip block preserves shape and finiteness."),
-      Rules.check("ppo", |f: ModalityFacts| f.ppoLossFinite, Rules.isTrue, "Ppo", "GAE + PPO clipped surrogate loss is finite.")
+      Rules.check("ppo", |f: ModalityFacts| f.ppoLossFinite, Rules.isTrue, "Ppo", "GAE + PPO clipped surrogate loss is finite."),
+      Rules.check("dpoGrpo", |f: ModalityFacts| f.dpoGrpoOk, Rules.isTrue, "DpoGrpo", "DPO preference loss is positive/finite and GRPO advantages have zero mean.")
     ])
 }
 
@@ -216,7 +222,7 @@ fn trainableSchema() -> Validator.Validator[TrainableFacts] {
 fn main() -> Int {
   let lFacts = Result.unwrapOr(runLangScenario(), LangFacts{llamaShape: [], cacheParityErr: 1e9, gemmaOk: false, bertOk: false, qwen2Ok: false, t5BucketOk: false, yarnOk: false})
   let tFacts = Result.unwrapOr(runTrainableScenario(), TrainableFacts{logitsShape: [], paramCount: 0, initialLoss: 0.0, finalLoss: 0.0, lossDecreased: false})
-  let mFacts = Result.unwrapOr(runModalityScenario(), ModalityFacts{vitShape: [], resnetOk: false, audioShape: [], clipDiagDominant: false, vaeRoundTripErr: 1e9, ddimFinite: false, unetOk: false, ppoLossFinite: false})
+  let mFacts = Result.unwrapOr(runModalityScenario(), ModalityFacts{vitShape: [], resnetOk: false, audioShape: [], clipDiagDominant: false, vaeRoundTripErr: 1e9, ddimFinite: false, unetOk: false, ppoLossFinite: false, dpoGrpoOk: false})
   let checks = Test.suite("Arch", &[
       Test.that("Llama/Gemma/BERT transformers and KV-cache parity hold", Rules.holds(&langSchema(), lFacts)),
       Test.that("Differentiable causal Transformer LM trains end-to-end with AdamW", Rules.holds(&trainableSchema(), tFacts)),

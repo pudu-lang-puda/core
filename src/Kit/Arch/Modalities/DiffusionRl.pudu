@@ -256,3 +256,87 @@ export fn ppoClipLoss(
 
   Ok(total / F.fromInt(n))
 }
+
+/**
+ * Computes Direct Preference Optimization (DPO) loss over chosen/rejected log-probability pairs:
+ * `-mean(log(sigmoid(beta * ((pi_w - ref_w) - (pi_l - ref_l)))))`.
+ *
+ * @param policyChosen policy log-probs on preferred completions `[N]`
+ * @param policyRejected policy log-probs on rejected completions `[N]`
+ * @param refChosen reference policy log-probs on preferred completions `[N]`
+ * @param refRejected reference policy log-probs on rejected completions `[N]`
+ * @param beta inverse temperature controlling KL divergence penalty (e.g. `0.1`)
+ * @returns scalar DPO loss
+ */
+
+@since("0.1.0")
+export fn dpoLoss(
+  policyChosen: &Array[Float64],
+  policyRejected: &Array[Float64],
+  refChosen: &Array[Float64],
+  refRejected: &Array[Float64],
+  beta: Float64
+) -> Result[Float64, KitError] {
+  let n = policyChosen.length()
+
+  if n == 0 || policyRejected.length() != n || refChosen.length() != n || refRejected.length() != n {
+    return Error.fail(Error.ShapeMismatch, "dpoLoss requires non-empty equal-length log-prob arrays")
+  }
+  if beta <= 0.0 || !F.isFinite(beta) {
+    return Error.fail(Error.InvalidArgument, "dpoLoss beta must be finite and positive")
+  }
+
+  var total = 0.0
+
+  for i in 0..n {
+    let margin = beta * ((policyChosen[i] - refChosen[i]) - (policyRejected[i] - refRejected[i]))
+    let softplus = if margin > 0.0 {
+      Option.unwrapOr(F.ln(1.0 + F.exp(-margin)), 0.0)
+    } else {
+      -margin + Option.unwrapOr(F.ln(1.0 + F.exp(margin)), 0.0)
+    }
+
+    total = total + softplus
+  }
+
+  Ok(total / F.fromInt(n))
+}
+
+/**
+ * Computes Group Relative Policy Optimization (GRPO) group-normalized advantages:
+ * `A_i = (r_i - mean(r)) / (std(r) + eps)`.
+ *
+ * @param groupRewards scalar outcome rewards for a group of sampled completions `[G]`
+ * @param eps numerical stability epsilon (e.g. `1e-8`)
+ * @returns normalized advantages `[G]` with zero mean
+ */
+
+@since("0.1.0")
+export fn grpoAdvantages(groupRewards: &Array[Float64], eps: Float64) -> Result[Array[Float64], KitError] {
+  let n = groupRewards.length()
+
+  if n == 0 || eps <= 0.0 || !F.isFinite(eps) {
+    return Error.fail(Error.InvalidArgument, "grpoAdvantages requires non-empty rewards and positive eps")
+  }
+
+  var sum = 0.0
+
+  for r in *groupRewards { sum = sum + r }
+
+  let mean = sum / F.fromInt(n)
+  var sq = 0.0
+
+  for r in *groupRewards {
+    let d = r - mean
+
+    sq = sq + d * d
+  }
+
+  let std = Option.unwrapOr(F.sqrt(sq / F.fromInt(n)), 0.0)
+  let denom = std + eps
+  var out: Array[Float64] = []
+
+  for r in *groupRewards { out = out.push((r - mean) / denom) }
+
+  Ok(out)
+}

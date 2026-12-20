@@ -14,6 +14,10 @@ import Kit.Tensor.Storage.Tensor as Tensors
 @since("0.1.0")
 export type EigenFactor = { values: Tensor, vectors: Tensor }
 
+/** @Kit.Tensor.Ops.Eigen.SvdFactor — thin singular value decomposition `A = u * diag(s) * vt` */
+@since("0.1.0")
+export type SvdFactor = { u: Tensor, s: Tensor, vt: Tensor }
+
 /// Maximum number of cyclic Jacobi sweeps before stopping.
 const MAX_SWEEPS: Int = 64
 
@@ -145,6 +149,72 @@ export fn eigh(matrix: &Tensor) -> Result[EigenFactor, KitError] {
   let vecTensor = Tensors.fromValues(&v, &[n, n], matrix.dtype)?
 
   Ok(EigenFactor{values: valTensor, vectors: vecTensor})
+}
+
+/**
+ * Computes the thin Singular Value Decomposition `A = U * diag(s) * V^T` for a rank-2 matrix `[m, n]`
+ * with `m >= n > 0`, returning singular values in descending order.
+ *
+ * @param matrix rank-2 tensor `[m, n]` (`m >= n`)
+ * @returns `SvdFactor` holding `u` `[m, n]`, `s` `[n]`, and `vt` `[n, n]`
+ */
+
+@since("0.1.0")
+export fn svd(matrix: &Tensor) -> Result[SvdFactor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] < matrix.shape[1] || matrix.shape[1] < 1 {
+    return Error.fail(Error.ShapeMismatch, "svd requires rank-2 [m, n] with m >= n > 0, got " + Shape.render(&matrix.shape))
+  }
+
+  let m = matrix.shape[0]
+  let n = matrix.shape[1]
+  let a = Tensors.values(matrix)
+  var gram: Array[Float64] = []
+
+  for i in 0..n {
+    for j in 0..n {
+      var dot = 0.0
+
+      for r in 0..m { dot = dot + a[r * n + i] * a[r * n + j] }
+
+      gram = gram.push(dot)
+    }
+  }
+
+  let gramT = Tensors.fromValues(&gram, &[n, n], matrix.dtype)?
+  let eig = eigh(&gramT)?
+  let evAsc = Tensors.values(&eig.values)
+  let vvAsc = Tensors.values(&eig.vectors)
+  var sDesc: Array[Float64] = []
+  var vt: Array[Float64] = []
+  var u: Array[Float64] = []
+
+  for _ in 0..m * n { u = u.push(0.0) }
+
+  for k in 0..n {
+    let srcCol = n - 1 - k
+    let lam = if evAsc[srcCol] > 0.0 { evAsc[srcCol] } else { 0.0 }
+    let sigma = Option.unwrapOr(F.sqrt(lam), 0.0)
+
+    sDesc = sDesc.push(sigma)
+
+    for j in 0..n { vt = vt.push(vvAsc[j * n + srcCol]) }
+
+    if sigma > 1e-12 {
+      for r in 0..m {
+        var acc = 0.0
+
+        for j in 0..n { acc = acc + a[r * n + j] * vvAsc[j * n + srcCol] }
+
+        u[r * n + k] = acc / sigma
+      }
+    }
+  }
+
+  let uT = Tensors.fromValues(&u, &[m, n], matrix.dtype)?
+  let sT = Tensors.fromValues(&sDesc, &[n], matrix.dtype)?
+  let vtT = Tensors.fromValues(&vt, &[n, n], matrix.dtype)?
+
+  Ok(SvdFactor{u: uT, s: sT, vt: vtT})
 }
 
 fn identityFlat(n: Int) -> Array[Float64] {

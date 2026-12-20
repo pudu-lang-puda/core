@@ -1,0 +1,122 @@
+/** @Tools.Bench — deterministic native benchmark harness for core Kit ML/AI workloads */
+module Bench
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Kit.Arch.Blocks.Attention as Attn
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Quantization.Engine.Codec as QuantCodec
+import Kit.Quantization.Engine.Gptq as Gptq
+import Kit.Quantization.Schemes.Types as QTypes
+import Kit.Quantization.Schemes.Types {QuantConfig}
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Models.Trainer as BpeTrainer
+import Kit.Tokenizers.Pipeline.Tokenizer {BatchOptions}
+import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn runBenchmarks() -> Result[Array[Str], KitError] {
+  var lines: Array[Str] = []
+
+  // 1. 32x32 dense matmul (20 iterations)
+  var aVals: Array[Float64] = []
+
+  for i in 0..1024 { aVals = aVals.push(F.sin(0.05 * F.fromInt(i))) }
+
+  let mat = tensor(aVals, [32, 32])
+  var mmSum = 0.0
+
+  for _ in 0..20 {
+    let prod = Linalg.matmul(&mat, &mat)?
+
+    mmSum = mmSum + Tensors.values(&prod)[0]
+  }
+
+  lines = lines.push("bench.matmul_32x32x20: ok checksum=" + mmSum.toText())
+
+  // 2. Online-softmax GQA over 64-token context (4 heads, 2 kv heads, headDim 8)
+  var qVals: Array[Float64] = []
+  var kvVals: Array[Float64] = []
+
+  for i in 0..64 * 4 * 8 { qVals = qVals.push(F.cos(0.03 * F.fromInt(i))) }
+  for i in 0..64 * 2 * 8 { kvVals = kvVals.push(F.sin(0.03 * F.fromInt(i))) }
+
+  let gqaOut = Attn.groupedAttention(&tensor(qVals, [64, 4, 8]), &tensor(kvVals, [64, 2, 8]), &tensor(kvVals, [64, 2, 8]), true, 0, 0)?
+
+  lines = lines.push("bench.online_gqa_64tok: ok out0=" + Tensors.values(&gqaOut)[0].toText())
+
+  // 3. Log-mel spectrogram over 256-sample waveform
+  var wave: Array[Float64] = []
+
+  for i in 0..256 { wave = wave.push(F.sin(0.15 * F.fromInt(i))) }
+
+  let mel = Signal.logMelSpectrogram(&tensor(wave, [256]), 16000, 32, 16, 16)?
+
+  lines = lines.push("bench.log_mel_256: ok frames=" + mel.shape[1].toText())
+
+  // 4. NF4 double-quant + GPTQ Hessian quantization on 8x8 matrix
+  let w8 = tensor(aVals.slice(0, 64), [8, 8])
+  let nf4 = QuantCodec.quantize(&w8, QuantConfig{kind: QTypes.Nf4, groupSize: 32, doubleQuant: true})?
+  let gptq = Gptq.quantizeGptq(&w8, &tensor(aVals.slice(0, 128), [16, 8]), 4, 0.01)?
+
+  lines = lines.push("bench.quant_nf4_gptq: ok ratio=" + QuantCodec.compressionRatio(&nf4).toText() + " gptqErr=" + gptq.quantError.toText())
+
+  // 5. BPE trainer + 50-doc encoding
+  let vocab = BpeTrainer.trainBpe(&["benchmark native bpe tokenization throughput", "native bpe tokenization scales"], 40)?
+  let tok = Tokenizers.create(vocab, [], Preprocess.ByteLevel)?
+  var tokCount = 0
+
+  for _ in 0..50 {
+    let enc = Tokenizers.encode(&tok, "benchmark native bpe tokenization", BatchOptions{maxLength: 0, padToMax: false, truncate: false, addSpecialTokens: false})
+
+    tokCount = tokCount + enc.ids.length()
+  }
+
+  lines = lines.push("bench.bpe_50x: ok tokens=" + tokCount.toText())
+
+  // 6. 2-layer Llama prefill + 8-step KV-cached decode
+  let cfg = ModelConfig{family: Spec.Llama, vocabSize: 32, hiddenSize: 16, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 32, maxSeqLen: 64, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+  let weights = Transformer.initWeights(cfg, 7)?
+  let prefill = Transformer.forward(&cfg, &weights, &[1, 2, 3, 4, 5, 6, 7, 8], &[])?
+  var caches = prefill.caches
+
+  for s in 0..8 {
+    let stepOut = Transformer.forward(&cfg, &weights, &[(s + 9) % 32], &caches)?
+
+    caches = stepOut.caches
+  }
+
+  lines = lines.push("bench.llama_prefill8_decode8: ok cachedLen=" + caches[0].seqLen.toText())
+
+  Ok(lines)
+}
+
+fn main() -> Int {
+  match runBenchmarks() {
+    case Ok(lines) => {
+      for line in lines {
+        let _w = Io.writeLine(line)
+      }
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine(err.message)
+
+      1
+    }
+  }
+}

@@ -19,7 +19,7 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 import PuduLangValidator.Validator as Validator
 
-type DecompFacts = { traceVal: Float64, l1Val: Float64, l2Val: Float64, infVal: Float64, detVal: Float64, outerVals: Array[Float64], cholErr: Float64, solveErr: Float64, qrErr: Float64, invErr: Float64, eighErr: Float64, nonSpdRefused: Bool }
+type DecompFacts = { traceVal: Float64, l1Val: Float64, l2Val: Float64, infVal: Float64, detVal: Float64, outerVals: Array[Float64], cholErr: Float64, solveErr: Float64, qrErr: Float64, invErr: Float64, eighErr: Float64, svdErr: Float64, nonSpdRefused: Bool }
 type StatsFacts = { meanVal: Float64, varVal: Float64, stdVal: Float64, medianVal: Float64, q75Val: Float64, covVal: Float64, corrVal: Float64, argmaxVal: Array[Float64], argminVal: Array[Float64] }
 type SignalFacts = { hannEnds: Float64, hammingMid: Float64, fftErr: Float64, dftErr: Float64, powerPeak: Float64, melShape: Array[Int], melFinite: Bool }
 type SparseFacts = { nnzCount: Int, densityVal: Float64, spmvVal: Array[Float64], spmmVal: Array[Float64], roundTripExact: Bool }
@@ -77,6 +77,17 @@ fn eighReconErr(spd: &Tensor) -> Result[Float64, KitError] {
   Ok(maxDiff(&Tensors.values(&rec), &Tensors.values(spd)))
 }
 
+fn svdReconErr() -> Result[Float64, KitError] {
+  let rect = tensor([3.0, 1.0, 1.0, 3.0, 2.0, -1.0], [3, 2])
+  let fac = Eigen.svd(&rect)?
+  let sv = Tensors.values(&fac.s)
+  let diag = tensor([sv[0], 0.0, 0.0, sv[1]], [2, 2])
+  let us = Linalg.matmul(&fac.u, &diag)?
+  let rec = Linalg.matmul(&us, &fac.vt)?
+
+  Ok(maxDiff(&Tensors.values(&rec), &Tensors.values(&rect)))
+}
+
 fn invReconErr(spd: &Tensor) -> Result[Float64, KitError] {
   let inverse = Decomp.inv(spd)?
   let prod = Linalg.matmul(spd, &inverse)?
@@ -106,6 +117,7 @@ fn decompFacts() -> DecompFacts {
     qrErr: Result.unwrapOr(qrReconErr(&spd), 1e9),
     invErr: Result.unwrapOr(invReconErr(&spd), 1e9),
     eighErr: Result.unwrapOr(eighReconErr(&spd), 1e9),
+    svdErr: Result.unwrapOr(svdReconErr(), 1e9),
     nonSpdRefused: Result.isErr(&Decomp.cholesky(&nonSpd))
   }
 }
@@ -123,6 +135,7 @@ fn decompSchema() -> Validator.Validator[DecompFacts] {
       Rules.check("qr", |f: DecompFacts| f.qrErr, |v: Float64| v < 1e-12, "Qr", "Q * R reconstructs A."),
       Rules.check("inv", |f: DecompFacts| f.invErr, |v: Float64| v < 1e-12, "Inv", "A * A^-1 equals identity."),
       Rules.check("eigh", |f: DecompFacts| f.eighErr, |v: Float64| v < 1e-11, "Eigh", "V * diag(w) * V^T reconstructs symmetric A."),
+      Rules.check("svd", |f: DecompFacts| f.svdErr, |v: Float64| v < 1e-11, "Svd", "U * diag(s) * V^T reconstructs rectangular A."),
       Rules.check("nonSpd", |f: DecompFacts| f.nonSpdRefused, Rules.isTrue, "NonSpd", "Non-SPD matrix is refused by Cholesky.")
     ])
 }
