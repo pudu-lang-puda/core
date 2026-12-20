@@ -25,7 +25,10 @@ Provides high-throughput native binary I/O for pretrained model checkpoints usin
 export type BinarySafetensors = { headerBytes: Int, headerJson: Str, payload: Bytes, totalBytes: Int }
 
 export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError]
+export fn parseHeaderEntries(headerJson: Str) -> Result[Array[TensorEntry], KitError]
+export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) -> Result[Tensor, KitError]
 export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
+export fn decodeF16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
 export fn decodeF32Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
 export fn loadLanesSlice(blob: &Bytes, byteOffset: Int, byteLength: Int) -> Result[Lanes.Lanes, KitError]
 export fn loadBinaryFile(path: Str) -> Result[Bytes, KitError]

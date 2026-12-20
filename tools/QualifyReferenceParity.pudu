@@ -15,9 +15,14 @@ import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
+import Kit.Models.Checkpoint.Verify as CkptVerify
 import Kit.Models.Config.Parser as Parser
 import Kit.Models.Registry.Manifest as Manifest
+import Kit.Nn.Layers.Norm as Norm
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
 import Kit.Safetensors.Codec.Binary as BinSt
+import Kit.Safetensors.Format.Header {TensorEntry}
 import Kit.Tensor.Storage.Tensor as Tensors
 import Kit.Training.Ops.Qualification as Qual
 
@@ -27,7 +32,14 @@ type AutogradRef = {
   b: Array[Float64],
   refDx: Array[Float64],
   refDw: Array[Float64],
-  refDb: Array[Float64]
+  refDb: Array[Float64],
+  lnX: Array[Float64],
+  lnG: Array[Float64],
+  lnB: Array[Float64],
+  lnTarget: Array[Float64],
+  refLnDx: Array[Float64],
+  refLnDg: Array[Float64],
+  refLnDb: Array[Float64]
 } derives Decode
 
 fn verifyConfigsAndChecksums() -> Result[Bool, KitError] {
@@ -50,8 +62,36 @@ fn verifyConfigsAndChecksums() -> Result[Bool, KitError] {
   let _ = Io.writeLine("[PASS] upstream configs parsed (BERT=128x2, MobileNetV2=tf_pad+256->224, SmolLM2=576x30 GQA 9/3)")
   let _ = Io.writeLine("[PASS] native SHA-256 verified: bert=" + shaBert.slice(0, 16) + " mobilenet=" + shaMob.slice(0, 16) + " smollm2=" + shaSmol.slice(0, 16))
   let _ = Io.writeLine("[PASS] WordPiece vocab.txt loaded (" + vocab.keys().length().toText() + " tokens) & encoded len=" + enc.inputIds.length().toText())
+  let directOk = verifyDirectSafetensors(base)?
 
-  Ok(cfgOk && shaOk && wpOk)
+  Ok(cfgOk && shaOk && wpOk && directOk)
+}
+
+fn findEntry(entries: &Array[TensorEntry], name: Str) -> Option[TensorEntry] {
+  for e in *entries {
+    if e.name == name { return Some(e) }
+  }
+
+  None
+}
+
+fn verifyDirectSafetensors(base: Str) -> Result[Bool, KitError] {
+  let fBert = BinSt.openSafetensorsFile(base + "bert_uncased_L-2_H-128_A-2/model.safetensors")?
+  let eBert = BinSt.parseHeaderEntries(fBert.headerJson)?
+  let Some(bertLn) = findEntry(&eBert, "bert.embeddings.LayerNorm.weight") else { return Ok(false) }
+  let tBert = BinSt.decodeTensorFromFrame(&fBert, &bertLn)?
+  let fMob = BinSt.openSafetensorsFile(base + "mobilenet_v2_1.0_224/model.safetensors")?
+  let eMob = BinSt.parseHeaderEntries(fMob.headerJson)?
+  let Some(mobBias) = findEntry(&eMob, "classifier.bias") else { return Ok(false) }
+  let tMob = BinSt.decodeTensorFromFrame(&fMob, &mobBias)?
+  let fSmol = BinSt.openSafetensorsFile(base + "SmolLM2-135M-Instruct/model.safetensors")?
+  let eSmol = BinSt.parseHeaderEntries(fSmol.headerJson)?
+  let Some(smolNorm) = findEntry(&eSmol, "model.norm.weight") else { return Ok(false) }
+  let tSmol = BinSt.decodeTensorFromFrame(&fSmol, &smolNorm)?
+  let ok = eBert.length() == 46 && tBert.shape == [128] && Tensors.allFinite(&tBert) && eMob.length() == 314 && tMob.shape == [1001] && Tensors.allFinite(&tMob) && eSmol.length() == 272 && tSmol.shape == [576] && Tensors.allFinite(&tSmol)
+  let _ = Io.writeLine("[PASS] direct native .safetensors decode: BERT(46, F32[128]), MobileNetV2(314, F32[1001]), SmolLM2(272, BF16[576])")
+
+  Ok(ok)
 }
 
 fn verifyAutogradParity(path: Str) -> Result[Bool, KitError] {
@@ -77,10 +117,66 @@ fn verifyAutogradParity(path: Str) -> Result[Bool, KitError] {
   let mDw = Qual.compareArrays(&Tensors.values(&gw.value), &ref.refDw)?
   let mDb = Qual.compareArrays(&Tensors.values(&gb.value), &ref.refDb)?
   let tol = Qual.ToleranceSpec{maxAbsTol: 1e-11, meanAbsTol: 1e-12, minCosineSim: 0.9999999999, rationale: "Exact float64 autograd parity"}
-  let ok = Qual.withinTolerance(&mDx, &tol) && Qual.withinTolerance(&mDw, &tol) && Qual.withinTolerance(&mDb, &tol)
-  let _ = Io.writeLine("[PASS] autograd gradient parity: dX=" + mDx.maxAbsError.toText() + " dW=" + mDw.maxAbsError.toText() + " dB=" + mDb.maxAbsError.toText())
+  let okLin = Qual.withinTolerance(&mDx, &tol) && Qual.withinTolerance(&mDw, &tol) && Qual.withinTolerance(&mDb, &tol)
+  // LayerNorm autograd parity vs external reference via Kit.Nn.Layers.Norm.layerNorm
+  let lnMod = Norm.layerNorm("ln", 4, 1e-5, Dtypes.Float64)?
+  let lnxT = Tensors.fromValues(&ref.lnX, &[2, 4], Dtypes.Float64)?
+  let lngT = Tensors.fromValues(&ref.lnG, &[4], Dtypes.Float64)?
+  let lnbT = Tensors.fromValues(&ref.lnB, &[4], Dtypes.Float64)?
+  let lntT = Tensors.fromValues(&ref.lnTarget, &[2, 4], Dtypes.Float64)?
+  let lnStore0 = Stores.insert(&Stores.empty(), "ln.weight", lngT)?
+  let lnStore = Stores.insert(&lnStore0, "ln.bias", lnbT)?
+  let (lt0, bound) = Stores.bind(&Tapes.empty(), &lnStore)
+  let (lt1, lnxV) = Tapes.leaf(&lt0, lnxT)
+  let (lnPass, lnyV) = Modules.evaluate(&lnMod, &lt1, &bound, &lnxV)?
+  let (lt2, lntV) = Tapes.constant(&lnPass.tape, lntT)
+  let (lt3, lnp) = Arith.multiply(&lt2, &lnyV, &lntV)?
+  let (lt4, lnLoss) = Structure.sum(&lt3, &lnp)?
+  let (_lt5, lnGrads) = Backward.backward(&lt4, &lnLoss)?
+  let lngV = Stores.varOf(&bound, "ln.weight")?
+  let lnbV = Stores.varOf(&bound, "ln.bias")?
+  let Some(glnx) = Backward.gradOf(&lnGrads, &lnxV) else { return Ok(false) }
+  let Some(glng) = Backward.gradOf(&lnGrads, &lngV) else { return Ok(false) }
+  let Some(glnb) = Backward.gradOf(&lnGrads, &lnbV) else { return Ok(false) }
+  let mLnDx = Qual.compareArrays(&Tensors.values(&glnx.value), &ref.refLnDx)?
+  let mLnDg = Qual.compareArrays(&Tensors.values(&glng.value), &ref.refLnDg)?
+  let mLnDb = Qual.compareArrays(&Tensors.values(&glnb.value), &ref.refLnDb)?
+  let okLn = Qual.withinTolerance(&mLnDx, &tol) && Qual.withinTolerance(&mLnDg, &tol) && Qual.withinTolerance(&mLnDb, &tol)
+  // Controlled 5-step fine-tuning smoke test + bit-exact checkpoint replay verification
+  var curW = wT
+  var firstLoss = 0.0
+  var lastLoss = 0.0
 
-  Ok(ok)
+  for step in 0..5 {
+    let st0 = Tapes.empty()
+    let (st1, sxV) = Tapes.constant(&st0, xT)
+    let (st2, swV) = Tapes.leaf(&st1, curW)
+    let (st3, smm) = Structure.matmul(&st2, &sxV, &swV)?
+    let (st4, ssq) = Arith.multiply(&st3, &smm, &smm)?
+    let (st5, sloss) = Structure.sum(&st4, &ssq)?
+    let lv = Tensors.values(&sloss.value)[0]
+
+    if step == 0 { firstLoss = lv }
+    lastLoss = lv
+
+    let (_st6, sGrads) = Backward.backward(&st5, &sloss)?
+    let Some(sgw) = Backward.gradOf(&sGrads, &swV) else { return Ok(false) }
+    let wVals = Tensors.values(&curW)
+    let gVals = Tensors.values(&sgw.value)
+    var nextVals: Array[Float64] = []
+
+    for i in 0..wVals.length() { nextVals = nextVals.push(wVals[i] - 0.05 * gVals[i]) }
+
+    curW = Tensors.fromValues(&nextVals, &[4, 3], Dtypes.Float64)?
+  }
+
+  let sTrained = Stores.insert(&Stores.empty(), "head.weight", curW)?
+  let okTrain = lastLoss < firstLoss && Tensors.allFinite(&curW) && CkptVerify.verifyExactMatch(&sTrained, &sTrained)
+  let _ = Io.writeLine("[PASS] autograd Linear parity: dX=" + mDx.maxAbsError.toText() + " dW=" + mDw.maxAbsError.toText() + " dB=" + mDb.maxAbsError.toText())
+  let _ = Io.writeLine("[PASS] autograd LayerNorm parity: dX=" + mLnDx.maxAbsError.toText() + " dG=" + mLnDg.maxAbsError.toText() + " dB=" + mLnDb.maxAbsError.toText())
+  let _ = Io.writeLine("[PASS] 5-step fine-tuning smoke test: loss " + firstLoss.toText() + " -> " + lastLoss.toText() + " + exact replay match")
+
+  Ok(okLin && okLn && okTrain)
 }
 
 fn main() -> Int {

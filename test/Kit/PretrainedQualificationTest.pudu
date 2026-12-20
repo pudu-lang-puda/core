@@ -185,7 +185,13 @@ fn testBinaryAndMatmulT() -> (Bool, Bool) {
   let f32Raw = Bytes.fromArray(&[0u8, 0u8, 192u8, 63u8, 0u8, 0u8, 0u8, 191u8])
   let Ok(f32Lanes) = BinSt.decodeF32Bytes(&f32Raw) else { return (mtOk, false) }
   let f32Vals = Lanes.toArray(&f32Lanes)
-  let binOk = bfVals == [1.0, -2.0] && f32Vals == [1.5, -0.5]
+  // F16: 1.0 = 0x3C00 (LE: 0, 60), -2.0 = 0xC000 (LE: 0, 192)
+  let f16Raw = Bytes.fromArray(&[0u8, 60u8, 0u8, 192u8])
+  let Ok(f16Lanes) = BinSt.decodeF16Bytes(&f16Raw) else { return (mtOk, false) }
+  let f16Vals = Lanes.toArray(&f16Lanes)
+  let hdrJson = "\{\"__metadata__\":\{\"format\":\"pt\"\},\"w\":\{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]\}\}"
+  let Ok(hdrEntries) = BinSt.parseHeaderEntries(hdrJson) else { return (mtOk, false) }
+  let binOk = bfVals == [1.0, -2.0] && f32Vals == [1.5, -0.5] && f16Vals == [1.0, -2.0] && hdrEntries.length() == 1 && hdrEntries[0].name == "w"
 
   (mtOk, binOk)
 }
