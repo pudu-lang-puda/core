@@ -1,0 +1,102 @@
+/** @Kit.Apps.Agents.Loop — tool registry and deterministic multi-step agent execution loop */
+@since("0.1.0")
+module Kit.Apps.Agents.Loop
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+
+/** @Kit.Apps.Agents.Loop.ToolSpec — name and description of a registered agent tool */
+@since("0.1.0")
+export type ToolSpec = { name: Str, description: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Agents.Loop.ToolCall — one structured tool invocation */
+@since("0.1.0")
+export type ToolCall = { toolName: Str, argument: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Agents.Loop.AgentStep — recorded execution trace of one tool step */
+@since("0.1.0")
+export type AgentStep = { stepIndex: Int, toolName: Str, input: Str, output: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Agents.Loop.AgentState — agent goal, step history, and terminal answer */
+@since("0.1.0")
+export type AgentState = { goal: Str, steps: Array[AgentStep], finished: Bool, finalAnswer: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Apps.Agents.Loop.ToolHandler — fallible tool execution function */
+@since("0.1.0")
+export type ToolHandler = Mapper[Str, Result[Str, KitError]]
+
+/** @Kit.Apps.Agents.Loop.AgentRegistry — registered tools and their handlers */
+@since("0.1.0")
+export type AgentRegistry = { specs: Array[ToolSpec], handlers: Map[Str, ToolHandler] }
+
+/**
+ * Returns an empty `AgentRegistry`.
+ *
+ * @returns empty registry
+ */
+
+@since("0.1.0")
+export fn emptyRegistry() -> AgentRegistry { AgentRegistry{specs: [], handlers: mapOf([])} }
+
+/**
+ * Registers a named tool and its handler into `registry`.
+ *
+ * @param registry existing registry
+ * @param spec tool metadata
+ * @param handler execution callback
+ * @returns updated registry
+ */
+
+@since("0.1.0")
+export fn registerTool(registry: &AgentRegistry, spec: ToolSpec, handler: ToolHandler) -> Result[AgentRegistry, KitError] {
+  if spec.name.trim().isEmpty() { return Error.fail(Error.InvalidArgument, "tool name must be non-empty") }
+
+  Ok(AgentRegistry{specs: registry.specs.push(spec), handlers: registry.handlers.insert(spec.name, handler)})
+}
+
+/**
+ * Starts a new `AgentState` for `goal`.
+ *
+ * @param goal agent task goal
+ * @returns initial `AgentState`
+ */
+
+@since("0.1.0")
+export fn start(goal: Str) -> AgentState { AgentState{goal: goal, steps: [], finished: false, finalAnswer: ""} }
+
+/**
+ * Executes one `ToolCall` against `registry` and appends an `AgentStep` to `state`.
+ *
+ * @param registry registered tools
+ * @param state current agent state
+ * @param call tool invocation to execute
+ * @returns updated `AgentState` or `UnsupportedOperation` for unknown tools
+ */
+
+@since("0.1.0")
+export fn runStep(registry: &AgentRegistry, state: &AgentState, call: ToolCall) -> Result[AgentState, KitError] {
+  let Some(handler) = registry.handlers.get(call.toolName) else {
+    return Error.fail(Error.UnsupportedOperation, "unknown agent tool `" + call.toolName + "`")
+  }
+  let output = handler(call.argument)?
+  let step = AgentStep{stepIndex: state.steps.length(), toolName: call.toolName, input: call.argument, output: output}
+
+  Ok(AgentState{..*state, steps: state.steps.push(step)})
+}
+
+/**
+ * Marks `state` finished with `answer`.
+ *
+ * @param state current agent state
+ * @param answer terminal answer string
+ * @returns completed `AgentState`
+ */
+
+@since("0.1.0")
+export fn finish(state: &AgentState, answer: Str) -> AgentState {
+  AgentState{..*state, finished: true, finalAnswer: answer}
+}

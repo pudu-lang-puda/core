@@ -1,0 +1,65 @@
+/** @Kit.Interop.Onnx.Graph — portable computation graph IR representation and topological validation */
+@since("0.1.0")
+module Kit.Interop.Onnx.Graph
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Interop.Onnx.Graph.OpType — closed set of portable graph operator kinds */
+@since("0.1.0")
+export type OpType =
+  | MatMul
+  | Add
+  | Relu
+  | Softmax
+  | LayerNormalization
+  | Gemm
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Interop.Onnx.Graph.GraphNode — one operator node in a portable computation graph */
+@since("0.1.0")
+export type GraphNode = { name: Str, op: OpType, inputs: Array[Str], outputs: Array[Str] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Interop.Onnx.Graph.GraphSpec — versioned portable model graph descriptor */
+@since("0.1.0")
+export type GraphSpec = { name: Str, irVersion: Int, opsetVersion: Int, inputs: Array[Str], outputs: Array[Str], nodes: Array[GraphNode] } derives Show, Ord, Encode, Decode
+
+/**
+ * Validates that `graph` has positive IR/opset versions, every node consumes only previously
+ * available tensors, and every declared graph output is produced.
+ *
+ * @param graph portable graph specification
+ * @returns `Ok(())` when valid, else `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn validateGraph(graph: &GraphSpec) -> Result[(), KitError] {
+  if graph.irVersion < 1 || graph.opsetVersion < 1 {
+    return Error.fail(Error.CorruptArtifact, "graph IR and opset versions must be positive")
+  }
+
+  var available: Set[Str] = #{}
+
+  for inp in graph.inputs { available = available.insert(inp) }
+
+  for node in graph.nodes {
+    for src in node.inputs {
+      if !available.contains(src) {
+        return Error.fail(Error.CorruptArtifact, "node `" + node.name + "` references undefined input `" + src + "`")
+      }
+    }
+
+    for dst in node.outputs { available = available.insert(dst) }
+  }
+
+  for outName in graph.outputs {
+    if !available.contains(outName) {
+      return Error.fail(Error.CorruptArtifact, "declared graph output `" + outName + "` is never produced")
+    }
+  }
+
+  Ok(())
+}

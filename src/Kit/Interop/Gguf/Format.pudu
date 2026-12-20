@@ -1,0 +1,97 @@
+/** @Kit.Interop.Gguf.Format — GGUF v2/v3 binary header inspection and 32-weight Q4_0 block dequantization */
+@since("0.1.0")
+module Kit.Interop.Gguf.Format
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/// GGUF v3 format version constant.
+@since("0.1.0")
+export const GGUF_V3: Int = 3
+
+/// Default tensor data alignment in bytes.
+@since("0.1.0")
+export const DEFAULT_ALIGNMENT: Int = 32
+
+/** @Kit.Interop.Gguf.Format.GgufTensorType — closed set of GGUF tensor storage encodings */
+@since("0.1.0")
+export type GgufTensorType =
+  | F32
+  | F16
+  | Q4_0
+  | Q8_0
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Interop.Gguf.Format.GgufHeader — validated binary GGUF header metadata */
+@since("0.1.0")
+export type GgufHeader = { version: Int, tensorCount: Int, metadataKvCount: Int, alignment: Int } derives Show, Ord, Encode, Decode
+
+/**
+ * Inspects a binary GGUF header buffer (minimum 24 bytes: 4-byte magic `GGUF`, 4-byte LE version,
+ * 8-byte LE tensor count, 8-byte LE metadata KV count).
+ *
+ * @param bytes raw unsigned byte array (`0..255`)
+ * @returns validated `GgufHeader` or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn inspectHeader(bytes: &Array[Int]) -> Result[GgufHeader, KitError] {
+  if bytes.length() < 24 { return Error.fail(Error.CorruptArtifact, "GGUF header shorter than 24 bytes") }
+
+  let magicOk = bytes[0] == 71 && bytes[1] == 71 && bytes[2] == 85 && bytes[3] == 70
+
+  if !magicOk { return Error.fail(Error.CorruptArtifact, "invalid GGUF magic bytes") }
+
+  let version = readU32Le(bytes, 4)
+
+  if version != 2 && version != 3 {
+    return Error.fail(Error.CorruptArtifact, "unsupported GGUF version " + version.toText())
+  }
+
+  let tensorCount = readU32Le(bytes, 8)
+  let kvCount = readU32Le(bytes, 16)
+
+  if tensorCount < 0 || kvCount < 0 {
+    return Error.fail(Error.CorruptArtifact, "negative GGUF tensor or metadata count")
+  }
+
+  Ok(GgufHeader{version: version, tensorCount: tensorCount, metadataKvCount: kvCount, alignment: DEFAULT_ALIGNMENT})
+}
+
+/**
+ * Dequantizes one 32-weight Q4_0 block (`16` packed nibble bytes + scalar `scale`):
+ * each nibble `q` in `0..15` decodes as `scale * (q - 8)`.
+ *
+ * @param scale block scale factor
+ * @param packedBytes 16 packed bytes (32 4-bit nibbles, low nibble first)
+ * @returns 32 dequantized `Float64` weights
+ */
+
+@since("0.1.0")
+export fn dequantizeQ4_0(scale: Float64, packedBytes: &Array[Int]) -> Result[Array[Float64], KitError] {
+  if packedBytes.length() != 16 {
+    return Error.fail(Error.InvalidArgument, "Q4_0 block requires exactly 16 packed bytes, got " + packedBytes.length().toText())
+  }
+
+  var loHalf: Array[Float64] = []
+  var hiHalf: Array[Float64] = []
+
+  for byte in *packedBytes {
+    let clamped = byte % 256
+    let q0 = clamped % 16
+    let q1 = clamped / 16
+
+    loHalf = loHalf.push(scale * F.fromInt(q0 - 8))
+    hiHalf = hiHalf.push(scale * F.fromInt(q1 - 8))
+  }
+
+  Ok(loHalf.concat(hiHalf))
+}
+
+fn readU32Le(bytes: &Array[Int], offset: Int) -> Int {
+  bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536 + bytes[offset + 3] * 16777216
+}

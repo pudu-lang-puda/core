@@ -1,0 +1,27 @@
+/** @Kit.Interop.Bundle.Loader — verified model bundle loader enforcing schema and checksum integrity */
+@since("0.1.0")
+module Kit.Interop.Bundle.Loader
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Interop.Schemas.Bundle {BundleManifest}
+import Kit.Interop.Schemas.Bundle as BundleSchemas
+
+/**
+ * Validates `manifest` security bounds and checks `manifest.checksum == expectedChecksum`.
+ *
+ * @param manifest untrusted bundle manifest
+ * @param expectedChecksum pinned expected integrity digest
+ * @returns validated `BundleManifest` or `IntegrityFailure`/`InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn verifyBundle(manifest: BundleManifest, expectedChecksum: Str) -> Result[BundleManifest, KitError] {
+  let accepted = BundleSchemas.enforceBundle(manifest)?
+
+  if accepted.checksum != expectedChecksum {
+    return Error.fail(Error.IntegrityFailure, "bundle checksum mismatch: expected `" + expectedChecksum + "`, got `" + accepted.checksum + "`")
+  }
+
+  Ok(accepted)
+}

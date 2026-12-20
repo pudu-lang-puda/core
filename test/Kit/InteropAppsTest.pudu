@@ -1,0 +1,136 @@
+/** @Test.Kit.InteropAppsTest — fact-record tests for GGUF, Graph IR, Bundle security, VectorStore, RAG, and Agents */
+module InteropAppsTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Apps.Agents.Loop as Agents
+import Kit.Apps.Agents.Loop {ToolCall, ToolSpec}
+import Kit.Apps.Pipelines.Runner as Pipelines
+import Kit.Apps.Retrieval.VectorStore {Document}
+import Kit.Apps.Retrieval.VectorStore as VectorStore
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Interop.Bundle.Loader as Bundles
+import Kit.Interop.Gguf.Format as Gguf
+import Kit.Interop.Onnx.Graph as GraphIr
+import Kit.Interop.Onnx.Graph {GraphNode, GraphSpec}
+import Kit.Interop.Schemas.Bundle {BundleManifest}
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Models.Subword {VocabSpec}
+import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+import PuduLangValidator.Validator as Validator
+
+type InteropFacts = { ggufV3Ok: Bool, q4Len: Int, q4First: Float64, graphValid: Bool, badGraphRefused: Bool, traversalRefused: Bool, checksumMismatchRefused: Bool }
+type AppsFacts = { topHitId: Str, ragTokens: Int, ragHits: Int, agentSteps: Int, agentAnswer: Str, unknownToolRefused: Bool }
+
+fn runInteropScenario() -> Result[InteropFacts, KitError] {
+  let hdrBytes = [71, 71, 85, 70, 3, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+  let hdr = Gguf.inspectHeader(&hdrBytes)?
+  var packed: Array[Int] = []
+
+  for _ in 0..16 { packed = packed.push(138) }
+
+  let q4 = Gguf.dequantizeQ4_0(0.5, &packed)?
+  let goodGraph = GraphSpec {
+    name: "mlp",
+    irVersion: 9,
+    opsetVersion: 18,
+    inputs: ["x", "w"],
+    outputs: ["y"],
+    nodes: [
+      GraphNode{name: "mm", op: GraphIr.MatMul, inputs: ["x", "w"], outputs: ["h"]},
+      GraphNode{name: "act", op: GraphIr.Relu, inputs: ["h"], outputs: ["y"]}
+    ]
+  }
+  let graphValid = Result.isOk(&GraphIr.validateGraph(&goodGraph))
+  let badGraph = GraphSpec{..goodGraph, outputs: ["missing"]}
+  let badGraphRefused = Result.isErr(&GraphIr.validateGraph(&badGraph))
+  let traversal = BundleManifest{modelId: "m", revision: "r1", weightFiles: ["../etc/passwd"], checksum: "abc"}
+  let traversalRefused = Result.isErr(&Bundles.verifyBundle(traversal, "abc"))
+  let validManifest = BundleManifest{modelId: "m", revision: "r1", weightFiles: ["model.safetensors"], checksum: "abc"}
+  let checksumMismatchRefused = Result.isErr(&Bundles.verifyBundle(validManifest, "xyz"))
+
+  Ok(InteropFacts {
+      ggufV3Ok: hdr.version == 3 && hdr.tensorCount == 2 && hdr.metadataKvCount == 4,
+      q4Len: q4.length(),
+      q4First: q4[0],
+      graphValid: graphValid,
+      badGraphRefused: badGraphRefused,
+      traversalRefused: traversalRefused,
+      checksumMismatchRefused: checksumMismatchRefused
+    })
+}
+
+fn runAppsScenario() -> Result[AppsFacts, KitError] {
+  let idx0 = VectorStore.empty(2)?
+  let idx1 = VectorStore.add(&idx0, Document{id: "d1", text: "cat", embedding: [1.0, 0.0]})?
+  let idx2 = VectorStore.add(&idx1, Document{id: "d2", text: "dog", embedding: [0.0, 1.0]})?
+  let hits = VectorStore.search(&idx2, &[0.9, 0.1], 1, VectorStore.Cosine)?
+  let vocab = VocabSpec{kind: Subword.Bpe, tokens: ["<unk>", "cat", "dog", "run"], merges: [], scores: [], unkToken: "<unk>", padToken: "<unk>", bosToken: "", eosToken: "", continuationPrefix: ""}
+  let tok = Tokenizers.create(vocab, [Preprocess.Lowercase], Preprocess.Whitespace)?
+  let cfg = ModelConfig{family: Spec.Llama, vocabSize: 4, hiddenSize: 8, numLayers: 1, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 16, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+  let weights = Transformer.initWeights(cfg, 12)?
+  let rag = Pipelines.ragAnswer(&idx2, &tok, &cfg, &weights, "run", &[1.0, 0.0], 1, GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 2})?
+  let reg0 = Agents.emptyRegistry()
+  let reg1 = Agents.registerTool(&reg0, ToolSpec{name: "echo", description: "echoes input"}, |arg: Str| Ok("echo:" + arg))?
+  let st0 = Agents.start("test-goal")
+  let st1 = Agents.runStep(&reg1, &st0, ToolCall{toolName: "echo", argument: "ok"})?
+  let st2 = Agents.finish(&st1, st1.steps[0].output)
+  let unknownToolRefused = Result.isErr(&Agents.runStep(&reg1, &st0, ToolCall{toolName: "missing", argument: ""}))
+
+  Ok(AppsFacts {
+      topHitId: hits[0].id,
+      ragTokens: rag.tokenIds.length(),
+      ragHits: rag.contextHits.length(),
+      agentSteps: st2.steps.length(),
+      agentAnswer: st2.finalAnswer,
+      unknownToolRefused: unknownToolRefused
+    })
+}
+
+fn interopSchema() -> Validator.Validator[InteropFacts] {
+  Rules.schema([
+      Rules.check("gguf", |f: InteropFacts| f.ggufV3Ok, Rules.isTrue, "Gguf", "GGUF v3 header parses magic, version, and counts."),
+      Rules.check("q4Len", |f: InteropFacts| f.q4Len, |n: Int| n == 32, "Q4Len", "Q4_0 block decodes 32 weights."),
+      Rules.check("q4First", |f: InteropFacts| f.q4First, |v: Float64| F.abs(v - 1.0) < 1e-12, "Q4First", "Low nibble 10 minus 8 times 0.5 equals 1.0."),
+      Rules.check("graphOk", |f: InteropFacts| f.graphValid, Rules.isTrue, "GraphOk", "Connected acyclic graph validates."),
+      Rules.check("graphBad", |f: InteropFacts| f.badGraphRefused, Rules.isTrue, "GraphBad", "Dangling output graph is refused."),
+      Rules.check("traversal", |f: InteropFacts| f.traversalRefused, Rules.isTrue, "Traversal", "Path traversal in weightFiles is refused."),
+      Rules.check("checksum", |f: InteropFacts| f.checksumMismatchRefused, Rules.isTrue, "Checksum", "Mismatched checksum fails with IntegrityFailure.")
+    ])
+}
+
+fn appsSchema() -> Validator.Validator[AppsFacts] {
+  Rules.schema([
+      Rules.check("hit", |f: AppsFacts| f.topHitId, |s: Str| s == "d1", "Hit", "Cosine search returns closest document d1."),
+      Rules.check("ragToks", |f: AppsFacts| f.ragTokens, |n: Int| n == 2, "RagToks", "RAG pipeline generates 2 tokens."),
+      Rules.check("ragHits", |f: AppsFacts| f.ragHits, |n: Int| n == 1, "RagHits", "RAG attaches 1 retrieved context hit."),
+      Rules.check("steps", |f: AppsFacts| f.agentSteps, |n: Int| n == 1, "Steps", "Agent records 1 executed tool step."),
+      Rules.check("answer", |f: AppsFacts| f.agentAnswer, |s: Str| s == "echo:ok", "Answer", "Agent finishes with tool output."),
+      Rules.check("unknown", |f: AppsFacts| f.unknownToolRefused, Rules.isTrue, "Unknown", "Unknown tool call returns UnsupportedOperation.")
+    ])
+}
+
+fn main() -> Int {
+  let iFacts = Result.unwrapOr(runInteropScenario(), InteropFacts{ggufV3Ok: false, q4Len: 0, q4First: 0.0, graphValid: false, badGraphRefused: false, traversalRefused: false, checksumMismatchRefused: false})
+  let aFacts = Result.unwrapOr(runAppsScenario(), AppsFacts{topHitId: "", ragTokens: 0, ragHits: 0, agentSteps: 0, agentAnswer: "", unknownToolRefused: false})
+  let checks = Test.suite("InteropApps", &[
+      Test.that("GGUF v3, Q4_0, portable graph IR, and safe bundle verification hold", Rules.holds(&interopSchema(), iFacts)),
+      Test.that("VectorStore retrieval, RAG pipeline, and Agent tool loop hold", Rules.holds(&appsSchema(), aFacts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

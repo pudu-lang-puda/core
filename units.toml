@@ -269,6 +269,25 @@ external = ["PuduLangValidator"]
 tiers = ["Config", "Schemas", "Collectives", "Parallel"]
 
 [[unit]]
+name = "interop"
+module = "Kit.Interop"
+layer = 13
+status = "active"
+summary = "GGUF header/Q4_0 codec, portable computation graph IR validation, and safe artifact bundle verification"
+requires = ["core"]
+external = ["PuduLangValidator"]
+tiers = ["Gguf", "Onnx", "Schemas", "Bundle"]
+
+[[unit]]
+name = "apps"
+module = "Kit.Apps"
+layer = 14
+status = "active"
+summary = "Vector retrieval, embeddings similarity, text-generation and RAG pipelines, and tool-using agent loops"
+requires = ["core", "nn", "tokenizers", "models", "inference"]
+tiers = ["Retrieval", "Pipelines", "Agents"]
+
+[[unit]]
 name = "entry"
 module = "Kit"
 layer = 15

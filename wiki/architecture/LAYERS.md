@@ -27,8 +27,8 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 | 10 | Inference | inference (`Kit.Inference`) | active | Config, Schemas, Sampling, Cache, Engine |
 | 11 | Fine-tuning | peft (`Kit.Peft`) | active | Config, Schemas, Adapters |
 | 12 | Distributed computing | distributed (`Kit.Distributed`) | active | Config, Schemas, Collectives, Parallel |
-| 13 | Interoperability | none declared | not started | none |
-| 14 | Applications | none declared | not started | none |
+| 13 | Interoperability | interop (`Kit.Interop`) | active | Gguf, Onnx, Schemas, Bundle |
+| 14 | Applications | apps (`Kit.Apps`) | active | Retrieval, Pipelines, Agents |
 | 15 | Entry | entry (`Kit`) | active | facade only |
 
 Layer names are the subsystem names in [[subsystems/_MOC]]. The "Foundation" subsystem is layer 0; "Numerical primitives" is layer 1; "Execution abstractions" is layer 2; "Hardware backends" is layer 3; "Entry" is layer 15.
