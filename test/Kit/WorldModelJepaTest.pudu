@@ -1,0 +1,426 @@
+/** @Test.Kit.WorldModelJepaTest — 4-slot Isomorphic Intent-to-Action JEPA world model: Direct vs Guarded vs Pure CEM on unseen goals */
+module WorldModelJepaTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Graph.Tape {Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Layers.Activation as Activation
+import Kit.Nn.Layers.Linear as Linear
+import Kit.Nn.Losses.Regression as Regression
+import Kit.Nn.Modules.Compose as Compose
+import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type WorldModelFacts = {
+  lossRatio: Float64,
+  latentStdHealthy: Bool,
+  directMeanErr: Float64,
+  guardedMeanErr: Float64,
+  cemMeanErr: Float64,
+  directSuccessRate: Float64,
+  guardedBeatsOrMatchesCem: Bool
+}
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+/// 4D damped kinematic physics: s = [x, y, vx, vy], a = [ax, ay].
+fn envStep(s: &Array[Float64], a: &Array[Float64]) -> Array[Float64] {
+  let nvx = 0.8 * s[2] + a[0]
+  let nvy = 0.8 * s[3] + a[1]
+
+  [s[0] + nvx, s[1] + nvy, nvx, nvy]
+}
+
+fn dist2d(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  let dx = a[0] - b[0]
+  let dy = a[1] - b[1]
+
+  Option.unwrapOr(F.sqrt(dx * dx + dy * dy), 1e9)
+}
+
+/// Encodes a single 4D state into latent `z` using `enc` + `store` in evaluation mode.
+fn encodeState(enc: &Module, store: &Store, state: &Array[Float64]) -> Result[Tensor, KitError] {
+  let (t0, bound) = Stores.bind(&Tapes.empty(), store)
+  let (t1, xVar) = Tapes.constant(&t0, tensor(*state, [1, 4]))
+  let p0 = Modules.begin(&t1, &bound, Modules.EVALUATION, Streams.seeded(1))
+  let (_, zVar) = Modules.run(enc, &p0, &xVar)?
+
+  Ok(zVar.value)
+}
+
+/// Predicts next latent `z_{t+1}` via Forward JEPA Dynamics Predictor `pred([z_t, a_t])`.
+fn predictNextLatent(pred: &Module, store: &Store, zT: &Tensor, act: &Array[Float64]) -> Result[Tensor, KitError] {
+  let (t0, bound) = Stores.bind(&Tapes.empty(), store)
+  let (t1, zVar) = Tapes.constant(&t0, *zT)
+  let (t2, aVar) = Tapes.constant(&t1, tensor(*act, [1, 2]))
+  let (t3, za) = Structure.concat(&t2, &[zVar, aVar], 1)?
+  let p0 = Modules.begin(&t3, &bound, Modules.EVALUATION, Streams.seeded(1))
+  let (_, zNext) = Modules.run(pred, &p0, &za)?
+
+  Ok(zNext.value)
+}
+
+/// Search-free Direct Mode: 1 forward pass through the 4-slot Isomorphic Intent-to-Action Operator.
+fn directPlan(intentOp: &Module, store: &Store, zT: &Tensor, zGoal: &Tensor, prevAct: &Array[Float64]) -> Result[Array[Float64], KitError] {
+  let (t0, bound) = Stores.bind(&Tapes.empty(), store)
+  let (t1, zVar) = Tapes.constant(&t0, *zT)
+  let (t2, gVar) = Tapes.constant(&t1, *zGoal)
+  let (t3, prevVar) = Tapes.constant(&t2, tensor(*prevAct, [1, 2]))
+  let (t4, diff) = Arith.subtract(&t3, &gVar, &zVar)?
+  let (t5, inter) = Arith.multiply(&t4, &zVar, &diff)?
+  let (t6, slots) = Structure.concat(&t5, &[zVar, diff, inter, prevVar], 1)?
+  let p0 = Modules.begin(&t6, &bound, Modules.EVALUATION, Streams.seeded(1))
+  let (_, aVar) = Modules.run(intentOp, &p0, &slots)?
+
+  Ok(Tensors.values(&aVar.value))
+}
+
+fn latentDistSq(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var sq = 0.0
+
+  for i in 0..av.length() {
+    let d = av[i] - bv[i]
+
+    sq = sq + d * d
+  }
+
+  sq
+}
+
+/// Pure CEM Planning baseline: 3 refinement rounds x 24 candidates = 72 forward JEPA evaluations per step.
+fn cemPlan(pred: &Module, store: &Store, zT: &Tensor, zGoal: &Tensor, rng: &Stream) -> Result[(Stream, Array[Float64]), KitError] {
+  var curRng = *rng
+  var muX = 0.0
+  var muY = 0.0
+  var stdX = 0.8
+  var stdY = 0.8
+
+  for _ in 0..3 {
+    var bestXs: Array[Float64] = []
+    var bestYs: Array[Float64] = []
+    var bestCosts: Array[Float64] = []
+
+    for _ in 0..24 {
+      let (r1, ex) = Streams.normal(&curRng)
+      let (r2, ey) = Streams.normal(&r1)
+
+      curRng = r2
+
+      let ax = muX + stdX * ex
+      let ay = muY + stdY * ey
+      let zPred = predictNextLatent(pred, store, zT, &[ax, ay])?
+      let cost = latentDistSq(&zPred, zGoal)
+
+      bestXs = bestXs.push(ax)
+      bestYs = bestYs.push(ay)
+      bestCosts = bestCosts.push(cost)
+    }
+
+    // Pick top-4 elite candidates
+    var used: Array[Int] = []
+    var sumX = 0.0
+    var sumY = 0.0
+
+    for _ in 0..4 {
+      var bestIdx = 0
+      var bestVal = 1e30
+
+      for i in 0..bestCosts.length() {
+        if !used.contains(i) && bestCosts[i] < bestVal {
+          bestVal = bestCosts[i]
+          bestIdx = i
+        }
+      }
+
+      used = used.push(bestIdx)
+      sumX = sumX + bestXs[bestIdx]
+      sumY = sumY + bestYs[bestIdx]
+    }
+
+    muX = sumX / 4.0
+    muY = sumY / 4.0
+    stdX = stdX * 0.5
+    stdY = stdY * 0.5
+  }
+
+  Ok((curRng, [muX, muY]))
+}
+
+/// Guarded Local Verification: 1 Direct proposal + 8 local Gaussian candidates scored by Forward JEPA.
+fn guardedPlan(
+  pred: &Module,
+  intentOp: &Module,
+  store: &Store,
+  zT: &Tensor,
+  zGoal: &Tensor,
+  prevAct: &Array[Float64],
+  rng: &Stream
+) -> Result[(Stream, Array[Float64]), KitError] {
+  let baseAct = directPlan(intentOp, store, zT, zGoal, prevAct)?
+  let basePred = predictNextLatent(pred, store, zT, &baseAct)?
+  var bestAct = baseAct
+  var bestCost = latentDistSq(&basePred, zGoal)
+  var curRng = *rng
+
+  for _ in 0..8 {
+    let (r1, ex) = Streams.normal(&curRng)
+    let (r2, ey) = Streams.normal(&r1)
+
+    curRng = r2
+
+    let cand = [baseAct[0] + 0.08 * ex, baseAct[1] + 0.08 * ey]
+    let zPred = predictNextLatent(pred, store, zT, &cand)?
+    let cost = latentDistSq(&zPred, zGoal)
+
+    if cost < bestCost {
+      bestCost = cost
+      bestAct = cand
+    }
+  }
+
+  Ok((curRng, bestAct))
+}
+
+fn runWorldModelScenario() -> Result[WorldModelFacts, KitError] {
+  let obsDim = 4
+  let latDim = 6
+  let actDim = 2
+  var rng = Streams.seeded(101)
+
+  // Context Encoder E_theta: 4 -> 10 -> 6
+  let (r1, e1) = Linear.create(&rng, "e1", obsDim, 10, true, Dtypes.Float64)?
+  let (r2, e2) = Linear.create(&r1, "e2", 10, latDim, true, Dtypes.Float64)?
+  let enc = Compose.sequential("enc", &[e1, Activation.tanh("eact"), e2])?
+
+  // Forward JEPA Predictor P_phi([z_t, a_t]): (6 + 2 = 8) -> 12 -> 6
+  let (r3, p1) = Linear.create(&r2, "p1", latDim + actDim, 12, true, Dtypes.Float64)?
+  let (r4, p2) = Linear.create(&r3, "p2", 12, latDim, true, Dtypes.Float64)?
+  let pred = Compose.sequential("pred", &[p1, Activation.tanh("pact"), p2])?
+
+  // Shared 4-slot Isomorphic Intent-to-Action Operator I_psi([z_t, dz, z_t * dz, a_{t-1}]): (3*6 + 2 = 20) -> 12 -> 2
+  let (r5, i1) = Linear.create(&r4, "i1", 3 * latDim + actDim, 12, true, Dtypes.Float64)?
+  let (r6, i2) = Linear.create(&r5, "i2", 12, actDim, true, Dtypes.Float64)?
+  let intentOp = Compose.sequential("intent", &[i1, Activation.tanh("iact"), i2])?
+
+  rng = r6
+
+  var store = Stores.merge(&Modules.assemble(&enc), &Modules.assemble(&pred))?
+
+  store = Stores.merge(&store, &Modules.assemble(&intentOp))?
+
+  var emaEnc = Stores.selectPrefix(&store, "enc.")
+
+  // Generate 48 diverse training transitions from the 4D damped kinematic environment
+  var sTArr: Array[Float64] = []
+  var prevAArr: Array[Float64] = []
+  var aTArr: Array[Float64] = []
+  var sNextArr: Array[Float64] = []
+  var sGoalArr: Array[Float64] = []
+  var dataRng = Streams.seeded(314)
+
+  for _ in 0..48 {
+    let (d1, x0) = Streams.between(&dataRng, -0.8, 0.8)
+    let (d2, y0) = Streams.between(&d1, -0.8, 0.8)
+    let (d3, vx0) = Streams.between(&d2, -0.3, 0.3)
+    let (d4, vy0) = Streams.between(&d3, -0.3, 0.3)
+    let (d5, pax) = Streams.between(&d4, -0.3, 0.3)
+    let (d6, pay) = Streams.between(&d5, -0.3, 0.3)
+    let (d7, ax) = Streams.between(&d6, -0.5, 0.5)
+    let (d8, ay) = Streams.between(&d7, -0.5, 0.5)
+
+    dataRng = d8
+
+    let s0 = [x0, y0, vx0, vy0]
+    let prevA = [pax, pay]
+    let act = [ax, ay]
+    let s1 = envStep(&s0, &act)
+    let s2 = envStep(&s1, &act)
+
+    sTArr = sTArr.concat(s0)
+    prevAArr = prevAArr.concat(prevA)
+    aTArr = aTArr.concat(act)
+    sNextArr = sNextArr.concat(s1)
+    sGoalArr = sGoalArr.concat(s2)
+  }
+
+  let sTT = tensor(sTArr, [48, 4])
+  let prevAT = tensor(prevAArr, [48, 2])
+  let aTT = tensor(aTArr, [48, 2])
+  let sNextT = tensor(sNextArr, [48, 4])
+  let sGoalT = tensor(sGoalArr, [48, 4])
+  let optCfg = Optimizers.create(Optimizers.AdamW, Parameters.Hyper{..Parameters.DEFAULT, learningRate: 0.035}, &[])?
+  var optState = Optimizers.emptyState()
+  var firstLoss = 0.0
+  var lastLoss = 0.0
+
+  for step in 0..55 {
+    // Target EMA branch (no gradients)
+    let (et0, eb) = Stores.bind(&Tapes.empty(), &emaEnc)
+    let (et1, nIn) = Tapes.constant(&et0, sNextT)
+    let (et2, gIn) = Tapes.constant(&et1, sGoalT)
+    let ep0 = Modules.begin(&et2, &eb, Modules.EVALUATION, Streams.seeded(1))
+    let (ep1, zNextEma) = Modules.run(&enc, &ep0, &nIn)?
+    let (_, zGoalEma) = Modules.run(&enc, &ep1, &gIn)?
+
+    // Online joint JEPA + Isomorphic 4-slot Intent-to-Action forward pass
+    let (t0, bound) = Stores.bind(&Tapes.empty(), &store)
+    let (t1, sTVar) = Tapes.constant(&t0, sTT)
+    let (t2, sNVar) = Tapes.constant(&t1, sNextT)
+    let (t3, prevVar) = Tapes.constant(&t2, prevAT)
+    let (t4, aTVar) = Tapes.constant(&t3, aTT)
+    let (t5, zNextSg) = Tapes.constant(&t4, zNextEma.value)
+    let (t6, zGoalSg) = Tapes.constant(&t5, zGoalEma.value)
+    let p0 = Modules.begin(&t6, &bound, Modules.TRAINING, Streams.seeded(step + 1))
+    let (p1, zT) = Modules.run(&enc, &p0, &sTVar)?
+    let (p2, zNextOn) = Modules.run(&enc, &p1, &sNVar)?
+
+    // 1. Forward JEPA dynamics loss
+    let (t7, za) = Structure.concat(&p2.tape, &[zT, aTVar], 1)?
+    let (p3, zPred) = Modules.run(&pred, &Modules.withTape(&p2, t7), &za)?
+    let (t8, lJepa) = Regression.mse(&p3.tape, &zPred, &zNextSg)?
+
+    // 2. Local physical intent path: [z_t, z_{t+1}-z_t, z_t*(z_{t+1}-z_t), a_{t-1}]
+    let (t9, dzLoc) = Arith.subtract(&t8, &zNextOn, &zT)?
+    let (t10, intLoc) = Arith.multiply(&t9, &zT, &dzLoc)?
+    let (t11, slotsLoc) = Structure.concat(&t10, &[zT, dzLoc, intLoc, prevVar], 1)?
+    let (p4, aLoc) = Modules.run(&intentOp, &Modules.withTape(&p3, t11), &slotsLoc)?
+    let (t12, lInv) = Regression.mse(&p4.tape, &aLoc, &aTVar)?
+
+    // 3. Goal deployment intent path: [z_t, sg(z_g)-z_t, z_t*(sg(z_g)-z_t), a_{t-1}]
+    let (t13, dzGoal) = Arith.subtract(&t12, &zGoalSg, &zT)?
+    let (t14, intGoal) = Arith.multiply(&t13, &zT, &dzGoal)?
+    let (t15, slotsGoal) = Structure.concat(&t14, &[zT, dzGoal, intGoal, prevVar], 1)?
+    let (p5, aGoal) = Modules.run(&intentOp, &Modules.withTape(&p4, t15), &slotsGoal)?
+    let (t16, lGoal) = Regression.mse(&p5.tape, &aGoal, &aTVar)?
+
+    // 4. Anti-collapse variance regularization
+    let (t17, lVar) = Regression.varianceRegularization(&t16, &zT, 0.5, 1e-4)?
+    let (t18, wVar) = Arith.scale(&t17, &lVar, 0.1)?
+    let (t19, sum1) = Arith.add(&t18, &lJepa, &lInv)?
+    let (t20, sum2) = Arith.add(&t19, &lGoal, &wVar)?
+    let (t21, total) = Arith.add(&t20, &sum1, &sum2)?
+    let lv = Tensors.item(&total.value)?
+
+    if step == 0 { firstLoss = lv }
+
+    lastLoss = lv
+
+    let (_, grads) = Backward.backward(&t21, &total)?
+    let rawGrads = Stores.gradientsOf(&grads, &bound, &store)?
+    let (clipped, _) = Clipping.clip(&rawGrads, &Clipping.Clip{mode: Clipping.GlobalNorm, threshold: 2.0})?
+    let (nextStore, nextOpt) = Optimizers.apply(&optCfg, &store, &clipped, &optState)?
+
+    store = nextStore
+    optState = nextOpt
+    emaEnc = Stores.emaUpdate(&emaEnc, &store, 0.92)?
+  }
+
+  // Evaluate all 3 planners on 8 UNSEEN held-out (start, 1-step goal) pairs
+  var directErrSum = 0.0
+  var guardedErrSum = 0.0
+  var cemErrSum = 0.0
+  var directSuccess = 0
+  var evalRng = Streams.seeded(777)
+
+  for u in 0..8 {
+    let fu = F.fromInt(u) + 0.37
+    let sStart = [0.4 * F.cos(fu * 1.3), 0.4 * F.sin(fu * 0.8), 0.1 * F.sin(fu), 0.1 * F.cos(fu)]
+    let prevA = [0.0, 0.0]
+    let trueAct = [0.35 * F.sin(fu * 1.7), 0.35 * F.cos(fu * 1.2)]
+    let sTarget = envStep(&sStart, &trueAct)
+    let zCur = encodeState(&enc, &store, &sStart)?
+    let zGoal = encodeState(&enc, &emaEnc, &sTarget)?
+
+    // Direct Mode (1 forward pass, 0 search!)
+    let aDir = directPlan(&intentOp, &store, &zCur, &zGoal, &prevA)?
+    let sDir = envStep(&sStart, &aDir)
+    let eDir = dist2d(&sDir, &sTarget)
+
+    directErrSum = directErrSum + eDir
+    if eDir < 0.25 { directSuccess = directSuccess + 1 }
+
+    // Guarded Local Verification (1 Direct + 8 local samples)
+    let (rG, aGuard) = guardedPlan(&pred, &intentOp, &store, &zCur, &zGoal, &prevA, &evalRng)?
+
+    evalRng = rG
+
+    let sGuard = envStep(&sStart, &aGuard)
+
+    guardedErrSum = guardedErrSum + dist2d(&sGuard, &sTarget)
+
+    // Pure CEM Search Baseline (72 forward JEPA rollouts)
+    let (rC, aCem) = cemPlan(&pred, &store, &zCur, &zGoal, &evalRng)?
+
+    evalRng = rC
+
+    let sCem = envStep(&sStart, &aCem)
+
+    cemErrSum = cemErrSum + dist2d(&sCem, &sTarget)
+  }
+
+  let directMean = directErrSum / 8.0
+  let guardedMean = guardedErrSum / 8.0
+  let cemMean = cemErrSum / 8.0
+  let zCheck = encodeState(&enc, &store, &[0.5, -0.5, 0.1, -0.1])?
+  let zVals = Tensors.values(&zCheck)
+  let latentStdHealthy = zVals.filter(|v: Float64| F.abs(v) > 0.05).length() >= 2
+
+  Ok(WorldModelFacts {
+      lossRatio: lastLoss / firstLoss,
+      latentStdHealthy: latentStdHealthy,
+      directMeanErr: directMean,
+      guardedMeanErr: guardedMean,
+      cemMeanErr: cemMean,
+      directSuccessRate: F.fromInt(directSuccess) / 8.0,
+      guardedBeatsOrMatchesCem: guardedMean <= cemMean + 0.05
+    })
+}
+
+fn worldModelSchema() -> Validator.Validator[WorldModelFacts] {
+  Rules.schema([
+      Rules.check("lossDrop", |f: WorldModelFacts| f.lossRatio, |r: Float64| r < 0.2, "LossDrop", "Joint JEPA + 4-slot Intent-to-Action loss drops by >5x."),
+      Rules.check("noCollapse", |f: WorldModelFacts| f.latentStdHealthy, Rules.isTrue, "NoCollapse", "Latent encoder representations remain non-collapsed."),
+      Rules.check("directErr", |f: WorldModelFacts| f.directMeanErr, |e: Float64| e < 0.2, "DirectErr", "Search-free Direct Mode reaches unseen goals within 0.20 error."),
+      Rules.check("directSucc", |f: WorldModelFacts| f.directSuccessRate, |s: Float64| s >= 0.875, "DirectSucc", "Search-free Direct Mode achieves >= 87.5% unseen goal success."),
+      Rules.check("guardedVsCem", |f: WorldModelFacts| f.guardedBeatsOrMatchesCem, Rules.isTrue, "GuardedVsCem", "Guarded Verification matches or beats Pure CEM with 8x fewer rollouts.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runWorldModelScenario(), WorldModelFacts{lossRatio: 1.0, latentStdHealthy: false, directMeanErr: 1e9, guardedMeanErr: 1e9, cemMeanErr: 1e9, directSuccessRate: 0.0, guardedBeatsOrMatchesCem: false})
+  let checks = Test.suite("WorldModelJepa", &[
+      Test.that("4-slot Isomorphic Intent-to-Action JEPA outperforms/matches CEM on unseen goals without search", Rules.holds(&worldModelSchema(), facts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}
