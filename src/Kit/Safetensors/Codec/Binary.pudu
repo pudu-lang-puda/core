@@ -1,0 +1,196 @@
+/** @Kit.Safetensors.Codec.Binary — direct binary Safetensors file reader, IEEE-754 F32/BF16 decoders, and zero-copy lane slice loader */
+@since("0.1.0")
+module Kit.Safetensors.Codec.Binary
+
+import Std.Bytes as Bytes
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Safetensors.Format.Header as Headers
+
+/** @Kit.Safetensors.Codec.Binary.BinarySafetensors — parsed binary Safetensors file frame */
+@since("0.1.0")
+export type BinarySafetensors = { headerBytes: Int, headerJson: Str, payload: Bytes, totalBytes: Int }
+
+/**
+ * Reads a binary file from disk into a raw `Bytes` buffer.
+ *
+ * @param path file path
+ * @returns raw `Bytes` or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn loadBinaryFile(path: Str) -> Result[Bytes, KitError] {
+  if path.isEmpty() { return Error.fail(Error.InvalidArgument, "loadBinaryFile requires a non-empty path") }
+
+  let Ok(buf) = Io.readAllBytes(path) else {
+    return Error.fail(Error.CorruptArtifact, "failed to read binary file `" + path + "`")
+  }
+
+  Ok(buf)
+}
+
+/**
+ * Opens and validates a binary `.safetensors` file directly from disk, parsing the 8-byte
+ * little-endian header length prefix, validating the 100 MB limit, and splitting the JSON header
+ * from the raw binary tensor payload.
+ *
+ * @param path path to `.safetensors` file
+ * @returns `BinarySafetensors` frame or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError] {
+  let buf = loadBinaryFile(path)?
+  let total = Bytes.length(&buf)
+
+  if total < 10 { return Error.fail(Error.CorruptArtifact, "safetensors file shorter than 10 bytes") }
+
+  let Ok((rawLen, _rest)) = Bytes.getU64Le(&buf) else {
+    return Error.fail(Error.CorruptArtifact, "failed to read 8-byte safetensors header length")
+  }
+  let headerLen = Option.unwrapOr(convertInteger[Int](rawLen), -1)
+
+  if headerLen < 2 || headerLen > Headers.MAX_HEADER_BYTES || 8 + headerLen > total {
+    return Error.fail(Error.CorruptArtifact, "safetensors header length " + headerLen.toText() + " invalid for file size " + total.toText())
+  }
+
+  let headerSlice = Bytes.slice(&buf, 8, 8 + headerLen)
+  let Ok(headerJson) = Bytes.toText(&headerSlice) else {
+    return Error.fail(Error.CorruptArtifact, "safetensors header is not valid UTF-8")
+  }
+
+  if !headerJson.startsWith("\{") {
+    return Error.fail(Error.CorruptArtifact, "safetensors header must begin with JSON object")
+  }
+
+  let payload = Bytes.slice(&buf, 8 + headerLen, total)
+
+  Ok(BinarySafetensors{headerBytes: headerLen, headerJson: headerJson, payload: payload, totalBytes: total})
+}
+
+/**
+ * Slices an 8-byte aligned range from a binary64 `Bytes` blob and wraps it zero-copy as `Lanes`.
+ *
+ * @param blob raw binary64 byte buffer
+ * @param byteOffset starting byte offset (multiple of 8)
+ * @param byteLength byte count (multiple of 8)
+ * @returns zero-copy `Lanes` or `OutOfBounds` / `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn loadLanesSlice(blob: &Bytes, byteOffset: Int, byteLength: Int) -> Result[Lanes.Lanes, KitError] {
+  let total = Bytes.length(blob)
+
+  if byteOffset < 0 || byteLength < 0 || byteOffset + byteLength > total {
+    return Error.fail(Error.OutOfBounds, "lane slice [" + byteOffset.toText() + ".." + (byteOffset + byteLength).toText() + "] outside " + total.toText())
+  }
+  if byteLength % 8 != 0 {
+    return Error.fail(Error.CorruptArtifact, "binary64 lane slice length must be a multiple of 8")
+  }
+
+  let window = Bytes.slice(blob, byteOffset, byteOffset + byteLength)
+  let Some(lanes) = Lanes.fromBytes(window) else {
+    return Error.fail(Error.CorruptArtifact, "failed to wrap binary64 bytes into Lanes")
+  }
+
+  Ok(lanes)
+}
+
+/**
+ * Decodes little-endian IEEE-754 `BF16` bytes (2 bytes per element) into exact `Lanes`.
+ *
+ * @param raw raw BF16 byte buffer
+ * @returns decoded `Lanes` or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
+  let nBytes = Bytes.length(raw)
+
+  if nBytes % 2 != 0 { return Error.fail(Error.CorruptArtifact, "BF16 buffer length must be even") }
+
+  let octets = Bytes.toArray(raw)
+  let count = nBytes / 2
+  var out: Array[Float64] = []
+
+  for i in 0..count {
+    let lo = Option.unwrapOr(convertInteger[Int](octets[i * 2]), 0)
+    let hi = Option.unwrapOr(convertInteger[Int](octets[i * 2 + 1]), 0)
+    let u16 = lo + hi * 256
+
+    out = out.push(f32BitsToFloat64(u16 * 65536))
+  }
+
+  Ok(Lanes.fromArray(&out))
+}
+
+/**
+ * Decodes little-endian IEEE-754 `F32` bytes (4 bytes per element) into exact `Lanes`.
+ *
+ * @param raw raw F32 byte buffer
+ * @returns decoded `Lanes` or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn decodeF32Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
+  let nBytes = Bytes.length(raw)
+
+  if nBytes % 4 != 0 { return Error.fail(Error.CorruptArtifact, "F32 buffer length must be a multiple of 4") }
+
+  let octets = Bytes.toArray(raw)
+  let count = nBytes / 4
+  var out: Array[Float64] = []
+
+  for i in 0..count {
+    let b0 = Option.unwrapOr(convertInteger[Int](octets[i * 4]), 0)
+    let b1 = Option.unwrapOr(convertInteger[Int](octets[i * 4 + 1]), 0)
+    let b2 = Option.unwrapOr(convertInteger[Int](octets[i * 4 + 2]), 0)
+    let b3 = Option.unwrapOr(convertInteger[Int](octets[i * 4 + 3]), 0)
+    let u32 = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+    out = out.push(f32BitsToFloat64(u32))
+  }
+
+  Ok(Lanes.fromArray(&out))
+}
+
+/// Bit-exact IEEE-754 binary32 (stored in low 32 bits of `u32`) to binary64 conversion using unsigned 64-bit ops.
+fn f32BitsToFloat64(u32: Int) -> Float64 {
+  let signBit = if u32 >= 2147483648 { 1u64 << 63 } else { 0u64 }
+  let remSign = u32 % 2147483648
+  let exp32 = remSign / 8388608
+  let frac32 = remSign % 8388608
+
+  if exp32 == 0 {
+    if frac32 == 0 {
+      return F.fromBits(signBit)
+    }
+
+    var m = frac32
+    var e = -126
+
+    while m < 8388608 {
+      m = m * 2
+      e = e - 1
+    }
+
+    let fracNorm = Option.unwrapOr(convertInteger[UInt64](m - 8388608), 0u64)
+    let exp64 = Option.unwrapOr(convertInteger[UInt64](e + 1023), 0u64)
+
+    return F.fromBits(signBit | (exp64 << 52) | (fracNorm << 29))
+  }
+
+  let frac64 = Option.unwrapOr(convertInteger[UInt64](frac32), 0u64)
+
+  if exp32 == 255 {
+    return F.fromBits(signBit | (2047u64 << 52) | (frac64 << 29))
+  }
+
+  let exp64 = Option.unwrapOr(convertInteger[UInt64](exp32 - 127 + 1023), 0u64)
+
+  F.fromBits(signBit | (exp64 << 52) | (frac64 << 29))
+}

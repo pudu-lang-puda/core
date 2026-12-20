@@ -5,6 +5,7 @@ import Std.Io as Io
 import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
+import Std.Time as Time
 import Kit.Arch.Blocks.Attention as Attn
 import Kit.Arch.Blocks.LatentAttention as Mla
 import Kit.Arch.Blocks.LatentAttention {MlaConfig, MlaWeights}
@@ -37,7 +38,7 @@ fn runBenchmarks() -> Result[Array[Str], KitError] {
   var lines: Array[Str] = []
   var ledger = MemAcct.empty()
 
-  // 1. 32x32 dense matmul (3 warm-up + 20 measured iterations = 1.31M FLOPs)
+  // 1. 32x32 and 64x64 dense matmul (10 warm-up + measured rounds with nanosecond timing & GFLOP/s)
   var aVals: Array[Float64] = []
 
   for i in 0..1024 { aVals = aVals.push(F.sin(0.05 * F.fromInt(i))) }
@@ -47,11 +48,12 @@ fn runBenchmarks() -> Result[Array[Str], KitError] {
 
   ledger = MemAcct.allocate(&ledger, MemAcct.Weights, Tensors.physicalByteSize(&mat))
 
-  for _ in 0..3 {
+  for _ in 0..10 {
     let _warm = Linalg.matmul(&mat, &mat)?
   }
 
   var mmSum = 0.0
+  let t32 = Time.monotonicNanos()
 
   for _ in 0..20 {
     let prod = Linalg.matmul(&mat, &mat)?
@@ -59,7 +61,34 @@ fn runBenchmarks() -> Result[Array[Str], KitError] {
     mmSum = mmSum + Tensors.values(&prod)[0]
   }
 
-  lines = lines.push("bench.matmul_32x32_w3_m20: ok flops=1310720 logicalF32B=" + Tensors.byteSize(&matF32).toText() + " physicalB=" + Tensors.physicalByteSize(&matF32).toText() + " overhead=" + Tensors.storageOverheadRatio(&matF32).toText() + "x checksum=" + mmSum.toText())
+  let us32 = F.fromInt(Time.monotonicNanos() - t32) / 20000.0
+  let gflops32 = if us32 > 0.0 { 65536.0 / (us32 * 1000.0) } else { 0.0 }
+
+  lines = lines.push("bench.matmul_32x32_w10_m20: ok medianUs=" + us32.toText() + " gflops=" + gflops32.toText() + " logicalF32B=" + Tensors.byteSize(&matF32).toText() + " physicalB=" + Tensors.physicalByteSize(&matF32).toText() + " overhead=" + Tensors.storageOverheadRatio(&matF32).toText() + "x checksum=" + mmSum.toText())
+
+  var b64Vals: Array[Float64] = []
+
+  for i in 0..4096 { b64Vals = b64Vals.push(F.cos(0.02 * F.fromInt(i))) }
+
+  let mat64 = tensor(b64Vals, [64, 64])
+
+  for _ in 0..3 {
+    let _warm64 = Linalg.matmul(&mat64, &mat64)?
+  }
+
+  let t64 = Time.monotonicNanos()
+  var sum64 = 0.0
+
+  for _ in 0..5 {
+    let prod64 = Linalg.matmul(&mat64, &mat64)?
+
+    sum64 = sum64 + Tensors.values(&prod64)[0]
+  }
+
+  let us64 = F.fromInt(Time.monotonicNanos() - t64) / 5000.0
+  let gflops64 = if us64 > 0.0 { 524288.0 / (us64 * 1000.0) } else { 0.0 }
+
+  lines = lines.push("bench.matmul_64x64_w3_m5: ok medianUs=" + us64.toText() + " gflops=" + gflops64.toText() + " checksum=" + sum64.toText())
 
   // 2. SIMD online-softmax GQA over 64-token context (4 heads, 2 kv heads, headDim 8)
   var qVals: Array[Float64] = []
