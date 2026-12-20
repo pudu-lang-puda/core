@@ -7,6 +7,15 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Std.Time as Time
 import Kit.Arch.Language.Transformer as Transformer
+import Kit.Arch.Language.Trainable as Trainable
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Nn.Losses.Classification as Classification
+import Kit.Nn.Modules.Module as Modules
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters as Parameters
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
@@ -297,8 +306,12 @@ fn trainJepaBridge(
         let dPlan = Tensors.wrap(dPlanSlice, [1, d], Dtypes.Float64)
         let slotsT = Tensors.contiguous(&View.t(&slots)?)
         let dIntentW = Linalg.matmul(&slotsT, &dPlan)?
-        let Some(nextPred) = Lanes.axpy(&Tensors.lanes(&w.predictorProj), -lr, &Tensors.lanes(&dPredW)) else { return Error.fail(Error.ShapeMismatch, "pred update") }
-        let Some(nextIntent) = Lanes.axpy(&Tensors.lanes(&w.intentProj), -lr, &Tensors.lanes(&dIntentW)) else { return Error.fail(Error.ShapeMismatch, "intent update") }
+        let pairNorm = Option.unwrapOr(Lanes.dot(&Tensors.lanes(&pair), &Tensors.lanes(&pair)), 0.0)
+        let slotsNorm = Option.unwrapOr(Lanes.dot(&Tensors.lanes(&slots), &Tensors.lanes(&slots)), 0.0)
+        let predLr = lr / (1.0 + pairNorm)
+        let intentLr = lr / (1.0 + slotsNorm)
+        let Some(nextPred) = Lanes.axpy(&Tensors.lanes(&w.predictorProj), -predLr, &Tensors.lanes(&dPredW)) else { return Error.fail(Error.ShapeMismatch, "pred update") }
+        let Some(nextIntent) = Lanes.axpy(&Tensors.lanes(&w.intentProj), -intentLr, &Tensors.lanes(&dIntentW)) else { return Error.fail(Error.ShapeMismatch, "intent update") }
 
         w = JepaWeights {
           intentProj: Tensors.wrap(nextIntent, w.intentProj.shape, Dtypes.Float64),
@@ -407,6 +420,52 @@ fn generateJepaGpt(
   Ok(GenReport{tokens: generated, prefillMs: prefillMs, decodeMs: decodeMs, tokensPerSec: tps, meanEnergy: energySum / F.fromInt(count)})
 }
 
+/** Trains the backbone on the corpus with AdamW and returns the weights in inference layout. */
+fn trainBackbone(cfg: &ModelConfig, name: Str, seqs: &Array[Array[Int]], steps: Int, lr: Float64) -> Result[(Store, Float64, Float64), KitError] {
+  let (_, model) = Trainable.create(&Streams.seeded(2026), name, *cfg)?
+  var store = Modules.assemble(&model)
+  let optCfg = Optimizers.create(Optimizers.AdamW, Parameters.Hyper{..Parameters.DEFAULT, learningRate: lr}, &[])?
+  var optState = Optimizers.emptyState()
+  var firstLoss = 0.0
+  var lastLoss = 0.0
+
+  for step in 0..steps {
+    let ids = seqs[step % seqs.length()]
+    let len = ids.length() - 1
+    var xs: Array[Float64] = []
+    var ys: Array[Float64] = []
+
+    for i in 0..len {
+      xs = xs.push(F.fromInt(ids[i]))
+      ys = ys.push(F.fromInt(ids[i + 1]))
+    }
+
+    let x = Tensors.fromValues(&xs, &[1, len], Dtypes.Float64)?
+    let y = Tensors.fromValues(&ys, &[len], Dtypes.Float64)?
+    let (t0, bound) = Stores.bind(&Tapes.empty(), &store)
+    let (t1, xVar) = Tapes.constant(&t0, x)
+    let (t2, yVar) = Tapes.constant(&t1, y)
+    let pass0 = Modules.Pass{tape: t2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(step + 1), prefix: "", updates: []}
+    let (pass1, logits) = Modules.run(&model, &pass0, &xVar)?
+    let (t3, flat) = Structure.reshape(&pass1.tape, &logits, &[len, cfg.vocabSize])?
+    let (t4, lossVar) = Classification.crossEntropyIndices(&t3, &flat, &yVar)?
+
+    lastLoss = Tensors.item(&lossVar.value)?
+
+    if step == 0 { firstLoss = lastLoss }
+
+    let (_, grads) = Backward.backward(&t4, &lossVar)?
+    let raw = Stores.gradientsOf(&grads, &bound, &store)?
+    let (clipped, _) = Clipping.clip(&raw, &Clipping.Clip{mode: Clipping.GlobalNorm, threshold: 1.0})?
+    let (nextStore, nextOpt) = Optimizers.apply(&optCfg, &store, &clipped, &optState)?
+
+    store = nextStore
+    optState = nextOpt
+  }
+
+  Ok((Trainable.exportToInferenceStore(name, cfg, &store)?, firstLoss, lastLoss))
+}
+
 fn runExample() -> Result[Array[Str], KitError] {
   var lines: Array[Str] = []
   let qaPairs = [
@@ -423,14 +482,21 @@ fn runExample() -> Result[Array[Str], KitError] {
     hiddenSize: 64,
     numLayers: 4,
     numHeads: 4,
-    numKvHeads: 2,
+    numKvHeads: 4,
     intermediateSize: 128,
     maxSeqLen: 128,
     rmsNormEps: 1e-5,
     ropeTheta: 10000.0,
     tieWordEmbeddings: true
   }
-  let lmStore = Transformer.initWeights(cfg, 2026)?
+  let opts0 = BatchOptions{maxLength: 48, padToMax: false, truncate: true, addSpecialTokens: false}
+  var corpusIds: Array[Array[Int]] = []
+
+  for line in qaPairs { corpusIds = corpusIds.push(Tokenizers.encode(&tok, line, opts0).ids) }
+
+  let tPre = Time.monotonicNanos()
+  let (lmStore, preLoss0, preLossEnd) = trainBackbone(&cfg, "jepa_gpt", &corpusIds, 90, 0.02)?
+  let preMs = F.fromInt(Time.monotonicNanos() - tPre) / 1000000.0
   let embedW = Stores.get(&lmStore, "embed.weight")?
   let jepaW = initJepa(cfg.hiddenSize, 2026)?
 
@@ -480,6 +546,7 @@ fn runExample() -> Result[Array[Str], KitError] {
   let adaptMs = F.fromInt(Time.monotonicNanos() - tAdapt) / 1000000.0
 
   lines = lines.push("=== INTACT-JEPA Multimodal GPT Example (4L x 64H x 4A GQA + 4-Slot JEPA + Vision OCR) ===")
+  lines = lines.push("backbone_pretrain_90steps: " + preMs.toText() + "ms | loss " + preLoss0.toText() + " -> " + preLossEnd.toText())
   lines = lines.push("lora_adapt_30steps: " + adaptMs.toText() + "ms | loss " + initLoss.toText() + " -> " + endLoss.toText())
 
   // Vision image-text scanning (clean + 25% noise)
