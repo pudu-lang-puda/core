@@ -1,0 +1,89 @@
+/** @Kit.Models.Checkpoint.Verify — deterministic checkpoint replay verification and parameter-level difference localization */
+@since("0.1.0")
+module Kit.Models.Checkpoint.Verify
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Models.Checkpoint.Verify.ParamDiff — localized discrepancy for one parameter tensor */
+@since("0.1.0")
+export type ParamDiff = { name: Str, firstDiffIndex: Int, diffCount: Int, maxAbsDelta: Float64, reason: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Checkpoint.Verify.StoreDiffReport — complete replay diff mask across two parameter stores */
+@since("0.1.0")
+export type StoreDiffReport = { exactMatch: Bool, checkedParams: Int, diffs: Array[ParamDiff] } derives Show, Ord, Encode, Decode
+
+/**
+ * Compares every parameter in `expected` against `claimed` within `tol`, reporting missing keys,
+ * unexpected extra keys, shape mismatches, and the exact first divergent element index and delta.
+ *
+ * @param expected reference/replayed parameter store
+ * @param claimed submitted/reloaded parameter store
+ * @param tol non-negative absolute tolerance (`0.0` for bit-exact replay verification)
+ * @returns `StoreDiffReport`
+ */
+
+@since("0.1.0")
+export fn diffStores(expected: &Store, claimed: &Store, tol: Float64) -> StoreDiffReport {
+  var diffs: Array[ParamDiff] = []
+
+  for name in expected.order {
+    let Ok(expT) = Stores.get(expected, name) else { continue }
+    let Ok(clmT) = Stores.get(claimed, name) else {
+      diffs = diffs.push(ParamDiff{name: name, firstDiffIndex: 0, diffCount: Tensors.count(&expT), maxAbsDelta: 0.0, reason: "missing in claimed store"})
+      continue
+    }
+
+    if expT.shape != clmT.shape {
+      diffs = diffs.push(ParamDiff{name: name, firstDiffIndex: 0, diffCount: Tensors.count(&expT), maxAbsDelta: 0.0, reason: "shape mismatch"})
+      continue
+    }
+
+    let ev = Tensors.values(&expT)
+    let cv = Tensors.values(&clmT)
+    var firstIdx = -1
+    var count = 0
+    var maxDelta = 0.0
+
+    for i in 0..ev.length() {
+      let a = ev[i]
+      let b = cv[i]
+      let isNanPair = F.isNan(a) || F.isNan(b)
+      let delta = if isNanPair { 1e30 } else { F.abs(a - b) }
+
+      if isNanPair || delta > tol {
+        if firstIdx < 0 { firstIdx = i }
+        count = count + 1
+        if delta > maxDelta { maxDelta = delta }
+      }
+    }
+
+    if count > 0 {
+      diffs = diffs.push(ParamDiff{name: name, firstDiffIndex: firstIdx, diffCount: count, maxAbsDelta: maxDelta, reason: "value mismatch"})
+    }
+  }
+
+  for name in claimed.order {
+    if !expected.order.contains(name) {
+      diffs = diffs.push(ParamDiff{name: name, firstDiffIndex: 0, diffCount: 1, maxAbsDelta: 0.0, reason: "unexpected extra parameter"})
+    }
+  }
+
+  StoreDiffReport{exactMatch: diffs.isEmpty(), checkedParams: expected.order.length(), diffs: diffs}
+}
+
+/**
+ * Returns `true` if and only if `expected` and `claimed` match bit-for-bit across every parameter.
+ *
+ * @param expected reference/replayed parameter store
+ * @param claimed submitted/reloaded parameter store
+ * @returns `true` on exact match
+ */
+
+@since("0.1.0")
+export fn verifyExactMatch(expected: &Store, claimed: &Store) -> Bool { diffStores(expected, claimed, 0.0).exactMatch }

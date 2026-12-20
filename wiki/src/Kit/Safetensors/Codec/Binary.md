@@ -29,6 +29,7 @@ export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
 export fn decodeF32Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
 export fn loadLanesSlice(blob: &Bytes, byteOffset: Int, byteLength: Int) -> Result[Lanes.Lanes, KitError]
 export fn loadBinaryFile(path: Str) -> Result[Bytes, KitError]
+export fn sha256FileHex(path: Str) -> Result[Str, KitError]
 ```
 
 ### Governance

@@ -1,0 +1,354 @@
+/** @Kit.Models.Config.Parser — strict JSON parsers for upstream Llama, BERT, MobileNetV2, and image preprocessor configuration files */
+@since("0.1.0")
+module Kit.Models.Config.Parser
+
+import Std.Io as Io
+import Std.Json {Decode, Encode, Json}
+import Std.Json as JsonMod
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+
+/** @Kit.Models.Config.Parser.BertRawConfig — parsed upstream BERT `config.json` record */
+@since("0.1.0")
+export type BertRawConfig = {
+  modelType: Str,
+  vocabSize: Int,
+  hiddenSize: Int,
+  numLayers: Int,
+  numHeads: Int,
+  intermediateSize: Int,
+  maxPositionEmbeddings: Int,
+  typeVocabSize: Int,
+  layerNormEps: Float64,
+  hiddenAct: Str,
+  padTokenId: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Config.Parser.MobileNetRawConfig — parsed upstream MobileNetV2 `config.json` record */
+@since("0.1.0")
+export type MobileNetRawConfig = {
+  modelType: Str,
+  imageSize: Int,
+  numChannels: Int,
+  depthMultiplier: Float64,
+  expandRatio: Int,
+  layerNormEps: Float64,
+  tfPadding: Bool,
+  hiddenAct: Str
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Config.Parser.ImagePreprocessConfig — parsed upstream `preprocessor_config.json` record */
+@since("0.1.0")
+export type ImagePreprocessConfig = {
+  shortestEdge: Int,
+  cropHeight: Int,
+  cropWidth: Int,
+  doResize: Bool,
+  doCenterCrop: Bool,
+  doRescale: Bool,
+  doNormalize: Bool,
+  rescaleFactor: Float64,
+  imageMean: Array[Float64],
+  imageStd: Array[Float64]
+} derives Show, Ord, Encode, Decode
+
+/**
+ * Parses and validates an upstream Llama-family `config.json` string into a `ModelConfig`.
+ *
+ * @param jsonText raw JSON text
+ * @returns validated `ModelConfig` or `KitError`
+ */
+
+@since("0.1.0")
+export fn parseLlamaConfigJson(jsonText: Str) -> Result[ModelConfig, KitError] {
+  let obj = parseObj(jsonText)?
+  let modelType = reqStr(&obj, "model_type")?
+
+  if modelType != "llama" {
+    return Error.fail(Error.InvalidArgument, "expected model_type `llama`, got `" + modelType + "`")
+  }
+
+  let vocabSize = reqPosInt(&obj, "vocab_size")?
+  let hiddenSize = reqPosInt(&obj, "hidden_size")?
+  let numLayers = reqPosInt(&obj, "num_hidden_layers")?
+  let numHeads = reqPosInt(&obj, "num_attention_heads")?
+  let numKvHeads = optPosInt(&obj, "num_key_value_heads", numHeads)?
+  let intermediateSize = reqPosInt(&obj, "intermediate_size")?
+  let maxSeqLen = reqPosInt(&obj, "max_position_embeddings")?
+  let rmsNormEps = optFloat(&obj, "rms_norm_eps", 1e-5)?
+  let ropeTheta = optFloat(&obj, "rope_theta", 10000.0)?
+  let tie = optBool(&obj, "tie_word_embeddings", false)?
+
+  if hiddenSize % numHeads != 0 || numHeads % numKvHeads != 0 {
+    return Error.fail(Error.InvalidArgument, "invalid head geometry in llama config")
+  }
+
+  Ok(ModelConfig {
+      family: Spec.Llama,
+      vocabSize: vocabSize,
+      hiddenSize: hiddenSize,
+      numLayers: numLayers,
+      numHeads: numHeads,
+      numKvHeads: numKvHeads,
+      intermediateSize: intermediateSize,
+      maxSeqLen: maxSeqLen,
+      rmsNormEps: rmsNormEps,
+      ropeTheta: ropeTheta,
+      tieWordEmbeddings: tie
+    })
+}
+
+/**
+ * Parses and validates an upstream BERT `config.json` string into a `BertRawConfig`.
+ *
+ * @param jsonText raw JSON text
+ * @returns validated `BertRawConfig` or `KitError`
+ */
+
+@since("0.1.0")
+export fn parseBertConfigJson(jsonText: Str) -> Result[BertRawConfig, KitError] {
+  let obj = parseObj(jsonText)?
+  let modelType = reqStr(&obj, "model_type")?
+
+  if modelType != "bert" {
+    return Error.fail(Error.InvalidArgument, "expected model_type `bert`, got `" + modelType + "`")
+  }
+
+  let vocabSize = reqPosInt(&obj, "vocab_size")?
+  let hiddenSize = reqPosInt(&obj, "hidden_size")?
+  let numLayers = reqPosInt(&obj, "num_hidden_layers")?
+  let numHeads = reqPosInt(&obj, "num_attention_heads")?
+  let intermediateSize = reqPosInt(&obj, "intermediate_size")?
+  let maxPos = reqPosInt(&obj, "max_position_embeddings")?
+  let typeVocab = reqPosInt(&obj, "type_vocab_size")?
+  let eps = optFloat(&obj, "layer_norm_eps", 1e-12)?
+  let act = optStr(&obj, "hidden_act", "gelu")?
+  let padId = optInt(&obj, "pad_token_id", 0)?
+
+  if hiddenSize % numHeads != 0 {
+    return Error.fail(Error.InvalidArgument, "BERT hidden_size must be divisible by num_attention_heads")
+  }
+
+  Ok(BertRawConfig {
+      modelType: modelType,
+      vocabSize: vocabSize,
+      hiddenSize: hiddenSize,
+      numLayers: numLayers,
+      numHeads: numHeads,
+      intermediateSize: intermediateSize,
+      maxPositionEmbeddings: maxPos,
+      typeVocabSize: typeVocab,
+      layerNormEps: eps,
+      hiddenAct: act,
+      padTokenId: padId
+    })
+}
+
+/**
+ * Parses and validates an upstream MobileNetV2 `config.json` string into a `MobileNetRawConfig`.
+ *
+ * @param jsonText raw JSON text
+ * @returns validated `MobileNetRawConfig` or `KitError`
+ */
+
+@since("0.1.0")
+export fn parseMobileNetConfigJson(jsonText: Str) -> Result[MobileNetRawConfig, KitError] {
+  let obj = parseObj(jsonText)?
+  let modelType = reqStr(&obj, "model_type")?
+
+  if modelType != "mobilenet_v2" {
+    return Error.fail(Error.InvalidArgument, "expected model_type `mobilenet_v2`, got `" + modelType + "`")
+  }
+
+  let imageSize = reqPosInt(&obj, "image_size")?
+  let numChannels = optPosInt(&obj, "num_channels", 3)?
+  let depthMult = optFloat(&obj, "depth_multiplier", 1.0)?
+  let expandRatio = optPosInt(&obj, "expand_ratio", 6)?
+  let eps = optFloat(&obj, "layer_norm_eps", 1e-3)?
+  let tfPad = optBool(&obj, "tf_padding", true)?
+  let act = optStr(&obj, "hidden_act", "relu6")?
+
+  Ok(MobileNetRawConfig {
+      modelType: modelType,
+      imageSize: imageSize,
+      numChannels: numChannels,
+      depthMultiplier: depthMult,
+      expandRatio: expandRatio,
+      layerNormEps: eps,
+      tfPadding: tfPad,
+      hiddenAct: act
+    })
+}
+
+/**
+ * Parses and validates an upstream `preprocessor_config.json` string into an `ImagePreprocessConfig`.
+ *
+ * @param jsonText raw JSON text
+ * @returns validated `ImagePreprocessConfig` or `KitError`
+ */
+
+@since("0.1.0")
+export fn parseImagePreprocessJson(jsonText: Str) -> Result[ImagePreprocessConfig, KitError] {
+  let obj = parseObj(jsonText)?
+  let sizeObj = reqSubObj(&obj, "size")?
+  let cropObj = reqSubObj(&obj, "crop_size")?
+  let shortestEdge = reqPosInt(&sizeObj, "shortest_edge")?
+  let cropH = reqPosInt(&cropObj, "height")?
+  let cropW = reqPosInt(&cropObj, "width")?
+  let doResize = optBool(&obj, "do_resize", true)?
+  let doCenterCrop = optBool(&obj, "do_center_crop", true)?
+  let doRescale = optBool(&obj, "do_rescale", true)?
+  let doNormalize = optBool(&obj, "do_normalize", true)?
+  let rescaleFactor = optFloat(&obj, "rescale_factor", 1.0 / 255.0)?
+  let mean = reqFloatArray(&obj, "image_mean")?
+  let std = reqFloatArray(&obj, "image_std")?
+
+  if mean.length() != 3 || std.length() != 3 {
+    return Error.fail(Error.InvalidArgument, "image_mean and image_std must each contain 3 channel values")
+  }
+
+  Ok(ImagePreprocessConfig {
+      shortestEdge: shortestEdge,
+      cropHeight: cropH,
+      cropWidth: cropW,
+      doResize: doResize,
+      doCenterCrop: doCenterCrop,
+      doRescale: doRescale,
+      doNormalize: doNormalize,
+      rescaleFactor: rescaleFactor,
+      imageMean: mean,
+      imageStd: std
+    })
+}
+
+/// Loads and parses a Llama `config.json` file from disk.
+@since("0.1.0")
+export fn loadLlamaConfigFile(path: Str) -> Result[ModelConfig, KitError] {
+  let text = readText(path)?
+
+  parseLlamaConfigJson(text)
+}
+
+/// Loads and parses a BERT `config.json` file from disk.
+@since("0.1.0")
+export fn loadBertConfigFile(path: Str) -> Result[BertRawConfig, KitError] {
+  let text = readText(path)?
+
+  parseBertConfigJson(text)
+}
+
+/// Loads and parses a MobileNetV2 `config.json` file from disk.
+@since("0.1.0")
+export fn loadMobileNetConfigFile(path: Str) -> Result[MobileNetRawConfig, KitError] {
+  let text = readText(path)?
+
+  parseMobileNetConfigJson(text)
+}
+
+/// Loads and parses an image `preprocessor_config.json` file from disk.
+@since("0.1.0")
+export fn loadImagePreprocessFile(path: Str) -> Result[ImagePreprocessConfig, KitError] {
+  let text = readText(path)?
+
+  parseImagePreprocessJson(text)
+}
+
+fn readText(path: Str) -> Result[Str, KitError] {
+  let Ok(text) = Io.read(path) else { return Error.fail(Error.CorruptArtifact, "failed to read config file `" + path + "`") }
+
+  Ok(text)
+}
+
+fn parseObj(text: Str) -> Result[Array[(Str, Json)], KitError] {
+  let Ok(val) = JsonMod.decode(text) else { return Error.fail(Error.CorruptArtifact, "invalid JSON document") }
+  let Some(entries) = JsonMod.asObject(&val) else { return Error.fail(Error.InvalidArgument, "expected JSON object") }
+
+  Ok(entries)
+}
+
+fn findField(entries: &Array[(Str, Json)], key: Str) -> Option[Json] {
+  for pair in *entries {
+    if pair[0] == key { return Some(pair[1]) }
+  }
+
+  None
+}
+
+fn reqSubObj(entries: &Array[(Str, Json)], key: Str) -> Result[Array[(Str, Json)], KitError] {
+  let Some(v) = findField(entries, key) else { return Error.fail(Error.InvalidArgument, "missing object field `" + key + "`") }
+  let Some(sub) = JsonMod.asObject(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a JSON object") }
+
+  Ok(sub)
+}
+
+fn reqStr(entries: &Array[(Str, Json)], key: Str) -> Result[Str, KitError] {
+  let Some(v) = findField(entries, key) else { return Error.fail(Error.InvalidArgument, "missing string field `" + key + "`") }
+  let Ok(s) = Str.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a string") }
+
+  Ok(s)
+}
+
+fn optStr(entries: &Array[(Str, Json)], key: Str, fallback: Str) -> Result[Str, KitError] {
+  let Some(v) = findField(entries, key) else { return Ok(fallback) }
+  let Ok(s) = Str.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a string") }
+
+  Ok(s)
+}
+
+fn reqPosInt(entries: &Array[(Str, Json)], key: Str) -> Result[Int, KitError] {
+  let Some(v) = findField(entries, key) else { return Error.fail(Error.InvalidArgument, "missing integer field `" + key + "`") }
+  let Ok(n) = Int.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be an integer") }
+
+  if n <= 0 { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be positive") }
+
+  Ok(n)
+}
+
+fn optPosInt(entries: &Array[(Str, Json)], key: Str, fallback: Int) -> Result[Int, KitError] {
+  let Some(v) = findField(entries, key) else { return Ok(fallback) }
+  let Ok(n) = Int.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be an integer") }
+
+  if n <= 0 { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be positive") }
+
+  Ok(n)
+}
+
+fn optInt(entries: &Array[(Str, Json)], key: Str, fallback: Int) -> Result[Int, KitError] {
+  let Some(v) = findField(entries, key) else { return Ok(fallback) }
+  let Ok(n) = Int.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be an integer") }
+
+  Ok(n)
+}
+
+fn optFloat(entries: &Array[(Str, Json)], key: Str, fallback: Float64) -> Result[Float64, KitError] {
+  let Some(v) = findField(entries, key) else { return Ok(fallback) }
+  let Ok(f) = Float64.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a number") }
+
+  Ok(f)
+}
+
+fn optBool(entries: &Array[(Str, Json)], key: Str, fallback: Bool) -> Result[Bool, KitError] {
+  let Some(v) = findField(entries, key) else { return Ok(fallback) }
+  let Ok(b) = Bool.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a boolean") }
+
+  Ok(b)
+}
+
+fn reqFloatArray(entries: &Array[(Str, Json)], key: Str) -> Result[Array[Float64], KitError] {
+  let Some(v) = findField(entries, key) else { return Error.fail(Error.InvalidArgument, "missing float array `" + key + "`") }
+  let Some(items) = JsonMod.asList(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a JSON array") }
+  var out: Array[Float64] = []
+
+  for item in items {
+    let Ok(f) = Float64.decode(&item) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must contain numbers") }
+
+    out = out.push(f)
+  }
+
+  Ok(out)
+}

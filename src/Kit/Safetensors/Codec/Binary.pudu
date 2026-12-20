@@ -34,6 +34,21 @@ export fn loadBinaryFile(path: Str) -> Result[Bytes, KitError] {
 }
 
 /**
+ * Computes the lowercase 64-character SHA-256 hex digest of a binary file on disk.
+ *
+ * @param path file path
+ * @returns SHA-256 hex string or `KitError`
+ */
+
+@since("0.1.0")
+export fn sha256FileHex(path: Str) -> Result[Str, KitError] {
+  let buf = loadBinaryFile(path)?
+  let digest = sha256Of(buf)
+
+  Ok(Bytes.encodeHex(&digest))
+}
+
+/**
  * Opens and validates a binary `.safetensors` file directly from disk, parsing the 8-byte
  * little-endian header length prefix, validating the 100 MB limit, and splitting the JSON header
  * from the raw binary tensor payload.
