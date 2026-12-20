@@ -156,10 +156,15 @@ export fn lanes(tensor: &Tensor) -> Lanes.Lanes {
     if let Some(window) = Lanes.slice(&tensor.data, tensor.offset, total) { return window }
   }
 
-  match Lanes.gather(&tensor.data, &positions(tensor)) {
-    case Some(gathered) => gathered
-    case None => Lanes.fromArray(&[])
+  let raw = Lanes.toArray(&tensor.data)
+  let idxs = positions(tensor)
+  var out: Array[Float64] = []
+
+  for idx in idxs {
+    if idx >= 0 && idx < raw.length() { out = out.push(raw[idx]) }
   }
+
+  Lanes.fromArray(&out)
 }
 
 /// The elements in row-major order of the view.

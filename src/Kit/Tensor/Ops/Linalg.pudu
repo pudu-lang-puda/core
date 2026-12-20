@@ -24,6 +24,20 @@ import Kit.Tensor.Storage.Tensor as Tensors
 /// The matrix product of the last two axes, broadcasting leading axes; a rank-one operand is read as a row or a column.
 @since("0.1.0")
 export fn matmul(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(left) == 2 && Tensors.rank(right) == 2 {
+    let m = left.shape[0]
+    let k = left.shape[1]
+    let n = right.shape[1]
+
+    if right.shape[0] != k {
+      return Error.fail(Error.ShapeMismatch, "cannot multiply " + Shape.render(&left.shape) + " by " + Shape.render(&right.shape))
+    }
+
+    let aRows = Tensors.lanes(left)
+    let product = if m > 64 && n * 4 < k { byDots(&aRows, right, 1, m, k, n)? } else { byRows(&aRows, right, 1, m, k, n)? }
+
+    return Ok(Tensors.wrapRounded(product, [m, n], Dtypes.promote(left.dtype, right.dtype)))
+  }
   if Tensors.rank(left) == 0 || Tensors.rank(right) == 0 {
     return Error.fail(Error.InvalidArgument, "matmul needs operands of rank one or more")
   }
