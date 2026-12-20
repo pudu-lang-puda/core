@@ -42,13 +42,51 @@ export fn matmul(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
   let aFull = View.expand(&a, &batch.push(m).push(k))?
   let bFull = View.expand(&b, &batch.push(k).push(n))?
   let aRows = Tensors.lanes(&aFull)
-  let product = if n <= k { byDots(&aRows, &bFull, Shape.count(&batch), m, k, n)? } else { byRows(&aRows, &bFull, Shape.count(&batch), m, k, n)? }
+  let product = if m > 64 && n * 4 < k { byDots(&aRows, &bFull, Shape.count(&batch), m, k, n)? } else { byRows(&aRows, &bFull, Shape.count(&batch), m, k, n)? }
   var shape = batch.push(m).push(n)
 
   if Tensors.rank(left) == 1 { shape = shape.remove(shape.length() - 2) }
   if Tensors.rank(right) == 1 { shape = shape.remove(shape.length() - 1) }
 
   Ok(Tensors.wrapRounded(product, shape, Dtypes.promote(left.dtype, right.dtype)))
+}
+
+/// Computes `left @ right^T` for 2D `[m, k]` and `[n, k]` tensors without materializing a transposed copy of `right`.
+/// Each row of `right` is already contiguous in `Std.Lanes`, eliminating `O(n*k)` index-gather transpose overhead.
+@since("0.1.0")
+export fn matmulT(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(left) != 2 || Tensors.rank(right) != 2 {
+    return Error.fail(Error.InvalidArgument, "matmulT requires rank-2 operands")
+  }
+
+  let m = left.shape[0]
+  let k = left.shape[1]
+  let n = right.shape[0]
+
+  if right.shape[1] != k {
+    return Error.fail(Error.ShapeMismatch, "matmulT inner dimension mismatch: " + k.toText() + " vs " + right.shape[1].toText())
+  }
+
+  let aLanes = Tensors.lanes(left)
+  let bLanes = Tensors.lanes(right)
+  var aRows: Array[Lanes.Lanes] = []
+
+  for r in 0..m { aRows = aRows.push(run(&aLanes, r * k, k)?) }
+
+  var out: Array[Float64] = []
+
+  for r in 0..m {
+    let aRow = aRows[r]
+
+    for c in 0..n {
+      let bRow = run(&bLanes, c * k, k)?
+      let Some(cell) = Lanes.dot(&aRow, &bRow) else { return Error.fail(Error.ShapeMismatch, "matmulT dot length mismatch") }
+
+      out = out.push(cell)
+    }
+  }
+
+  Ok(Tensors.wrapRounded(Lanes.fromArray(&out), [m, n], Dtypes.promote(left.dtype, right.dtype)))
 }
 
 /// Every axis but the last two.

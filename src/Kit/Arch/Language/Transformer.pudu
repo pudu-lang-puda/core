@@ -3,6 +3,7 @@
 module Kit.Arch.Language.Transformer
 
 import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Std.Order {Ord}
@@ -195,6 +196,64 @@ export fn forward(
   tokenIds: &Array[Int],
   pastCaches: &Array[LayerCache]
 ) -> Result[ForwardOutput, KitError] {
+  let (finalHidden, nextCaches) = forwardHidden(config, weights, tokenIds, pastCaches)?
+  let headW = if config.tieWordEmbeddings { Stores.get(weights, "embed.weight")? } else { Stores.get(weights, "lm_head.weight")? }
+  let logits = Linalg.matmulT(&finalHidden, &headW)?
+
+  Ok(ForwardOutput{logits: logits, caches: nextCaches})
+}
+
+/**
+ * Runs a full or incremental cached forward pass and projects ONLY the final token's hidden state
+ * `[1, hiddenSize]` through the language-model head to `[1, vocabSize]`, avoiding redundant
+ * vocabulary projections over intermediate prompt tokens during prefill.
+ *
+ * @param config model configuration
+ * @param weights parameter store
+ * @param tokenIds input token IDs of length `seqLen`
+ * @param pastCaches prior per-layer KV caches (empty for fresh prefill)
+ * @returns `ForwardOutput` containing last-token logits `[1, vocabSize]` and updated caches
+ */
+
+@since("0.1.0")
+export fn forwardLastLogits(
+  config: &ModelConfig,
+  weights: &Store,
+  tokenIds: &Array[Int],
+  pastCaches: &Array[LayerCache]
+) -> Result[ForwardOutput, KitError] {
+  let (finalHidden, nextCaches) = forwardHidden(config, weights, tokenIds, pastCaches)?
+  let seqLen = finalHidden.shape[0]
+  let d = finalHidden.shape[1]
+  let hLanes = Tensors.lanes(&finalHidden)
+  let Some(lastRow) = Lanes.slice(&hLanes, (seqLen - 1) * d, d) else {
+    return Error.fail(Error.OutOfBounds, "forwardLastLogits final row slice out of bounds")
+  }
+  let lastHidden = Tensors.wrap(lastRow, [1, d], Dtypes.Float64)
+  let headW = if config.tieWordEmbeddings { Stores.get(weights, "embed.weight")? } else { Stores.get(weights, "lm_head.weight")? }
+  let logits = Linalg.matmulT(&lastHidden, &headW)?
+
+  Ok(ForwardOutput{logits: logits, caches: nextCaches})
+}
+
+/**
+ * Executes all Transformer blocks and final normalization without projecting through `lm_head`,
+ * returning `(finalHidden [seqLen, hiddenSize], nextCaches)`.
+ *
+ * @param config model configuration
+ * @param weights parameter store
+ * @param tokenIds input token IDs of length `seqLen`
+ * @param pastCaches prior per-layer KV caches (empty for fresh prefill)
+ * @returns `(finalHidden, updatedCaches)`
+ */
+
+@since("0.1.0")
+export fn forwardHidden(
+  config: &ModelConfig,
+  weights: &Store,
+  tokenIds: &Array[Int],
+  pastCaches: &Array[LayerCache]
+) -> Result[(Tensor, Array[LayerCache]), KitError] {
   let cfg = ModelSchemas.enforceConfig(*config)?
   let fSpec = familySpec(cfg.family)
   let seqLen = tokenIds.length()
@@ -278,11 +337,8 @@ export fn forward(
 
   let finalNormW = Stores.get(weights, "norm.weight")?
   let finalHidden = applyNorm(&hidden, &finalNormW, cfg.rmsNormEps, fSpec.useRmsNorm, fSpec.gemmaNormShift)?
-  let headW = if cfg.tieWordEmbeddings { embedW } else { Stores.get(weights, "lm_head.weight")? }
-  let headT = View.t(&headW)?
-  let logits = Linalg.matmul(&finalHidden, &headT)?
 
-  Ok(ForwardOutput{logits: logits, caches: nextCaches})
+  Ok((finalHidden, nextCaches))
 }
 
 fn drawWeight(stream: &Streams.Stream, shape: &Array[Int], fanIn: Int, fanOut: Int) -> Result[(Streams.Stream, Tensor), KitError] {
@@ -314,54 +370,47 @@ fn addOptionalBias(x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitE
 fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
   let vocab = table.shape[0]
   let dim = table.shape[1]
-  let raw = Tensors.values(table)
-  var out: Array[Float64] = []
+  let tLanes = Tensors.lanes(table)
+  var pieces: Array[Lanes.Lanes] = []
 
   for id in *ids {
     if id < 0 || id >= vocab { return Error.fail(Error.OutOfBounds, "token id " + id.toText() + " outside vocab " + vocab.toText()) }
 
-    let base = id * dim
+    let Some(row) = Lanes.slice(&tLanes, id * dim, dim) else {
+      return Error.fail(Error.OutOfBounds, "gatherRows slice out of bounds")
+    }
 
-    for j in 0..dim { out = out.push(raw[base + j]) }
+    pieces = pieces.push(row)
   }
 
-  Tensors.fromValues(&out, &[ids.length(), dim], Dtypes.Float64)
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [ids.length(), dim], Dtypes.Float64))
 }
 
 fn applyNorm(x: &Tensor, weight: &Tensor, eps: Float64, useRms: Bool, gemmaShift: Bool) -> Result[Tensor, KitError] {
   let rows = x.shape[0]
   let cols = x.shape[1]
-  let raw = Tensors.values(x)
-  let w = Tensors.values(weight)
-  var out: Array[Float64] = []
+  let xLanes = Tensors.lanes(x)
+  let baseW = Tensors.lanes(weight)
+  let scaleW = if gemmaShift { Lanes.addScalar(&baseW, 1.0) } else { baseW }
+  let fCols = F.fromInt(cols)
+  var pieces: Array[Lanes.Lanes] = []
 
   for r in 0..rows {
-    let base = r * cols
-    var mean = 0.0
-
-    if !useRms {
-      for c in 0..cols { mean = mean + raw[base + c] }
-      mean = mean / F.fromInt(cols)
+    let Some(row) = Lanes.slice(&xLanes, r * cols, cols) else {
+      return Error.fail(Error.OutOfBounds, "applyNorm row slice out of bounds")
+    }
+    let centered = if useRms { row } else { Lanes.addScalar(&row, -(Lanes.sum(&row) / fCols)) }
+    let sq = Option.unwrapOr(Lanes.dot(&centered, &centered), 0.0)
+    let inv = 1.0 / Option.unwrapOr(F.sqrt(sq / fCols + eps), 1.0)
+    let normed = Lanes.scale(&centered, inv)
+    let Some(scaled) = Lanes.multiply(&normed, &scaleW) else {
+      return Error.fail(Error.ShapeMismatch, "applyNorm weight mismatch")
     }
 
-    var sq = 0.0
-
-    for c in 0..cols {
-      let centered = raw[base + c] - mean
-
-      sq = sq + centered * centered
-    }
-
-    let inv = 1.0 / Option.unwrapOr(F.sqrt(sq / F.fromInt(cols) + eps), 1.0)
-
-    for c in 0..cols {
-      let scale = if gemmaShift { 1.0 + w[c] } else { w[c] }
-
-      out = out.push((raw[base + c] - mean) * inv * scale)
-    }
+    pieces = pieces.push(scaled)
   }
 
-  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float64)
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [rows, cols], Dtypes.Float64))
 }
 
 fn runMlp(x: &Tensor, wGate: &Tensor, wUp: &Tensor, wDown: &Tensor, gated: Bool, useGelu: Bool) -> Result[Tensor, KitError] {

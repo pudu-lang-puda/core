@@ -2,6 +2,7 @@
 @since("0.1.0")
 module Kit.Arch.Modalities.MobileNet
 
+import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
@@ -122,10 +123,14 @@ export fn conv2dNchw(input: &Tensor, weight: &Tensor, stride: Int, groups: Int, 
   let wv = Tensors.values(weight)
 
   if groups == cIn && cOut == cIn {
+    if stride == 1 {
+      return depthwiseConvStride1Simd(input, weight, cIn, hIn, wIn, hOut, wOut, kh, kw, padTop, padLeft)
+    }
+
     return depthwiseConv(&xv, &wv, cIn, hIn, wIn, hOut, wOut, kh, kw, stride, padTop, padLeft)
   }
 
-  standardConv(&xv, &wv, cIn, cOut, hIn, wIn, hOut, wOut, kh, kw, stride, padTop, padLeft)
+  standardConvIm2Col(&xv, weight, cIn, cOut, hIn, wIn, hOut, wOut, kh, kw, stride, padTop, padLeft)
 }
 
 /**
@@ -152,27 +157,29 @@ export fn batchNorm2dEval(
 ) -> Result[Tensor, KitError] {
   let c = input.shape[1]
   let hw = input.shape[2] * input.shape[3]
-  let xv = Tensors.values(input)
+  let xLanes = Tensors.lanes(input)
   let wv = Tensors.values(weight)
   let bv = Tensors.values(bias)
   let mv = Tensors.values(runningMean)
   let vv = Tensors.values(runningVar)
-  var out: Array[Float64] = []
+  var pieces: Array[Lanes.Lanes] = []
 
   for ch in 0..c {
     let scale = wv[ch] / Option.unwrapOr(F.sqrt(vv[ch] + eps), 1.0)
-    let mean = mv[ch]
-    let shift = bv[ch]
-    let base = ch * hw
+    let shift = bv[ch] - mv[ch] * scale
+    let Some(chSlice) = Lanes.slice(&xLanes, ch * hw, hw) else {
+      return Error.fail(Error.OutOfBounds, "batchNorm2dEval slice out of bounds")
+    }
+    let scaled = Lanes.scale(&chSlice, scale)
 
-    for i in 0..hw { out = out.push((xv[base + i] - mean) * scale + shift) }
+    pieces = pieces.push(Lanes.addScalar(&scaled, shift))
   }
 
-  Tensors.fromValues(&out, &input.shape, Dtypes.Float64)
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), input.shape, Dtypes.Float64))
 }
 
 /**
- * Applies `ReLU6(x) = min(max(x, 0), 6)` elementwise.
+ * Applies `ReLU6(x) = min(max(x, 0), 6)` elementwise via native whole-lane SIMD clamp.
  *
  * @param input input tensor
  * @returns clamped tensor of identical shape
@@ -180,20 +187,13 @@ export fn batchNorm2dEval(
 
 @since("0.1.0")
 export fn relu6Tensor(input: &Tensor) -> Result[Tensor, KitError] {
-  let vals = Tensors.values(input)
-  var out: Array[Float64] = []
+  let xLanes = Tensors.lanes(input)
 
-  for v in vals {
-    let c = if v < 0.0 { 0.0 } else if v > 6.0 { 6.0 } else { v }
-
-    out = out.push(c)
-  }
-
-  Tensors.fromValues(&out, &input.shape, Dtypes.Float64)
+  Ok(Tensors.wrap(Lanes.clamp(&xLanes, 0.0, 6.0), input.shape, Dtypes.Float64))
 }
 
 /**
- * Global average pooling over spatial dimensions `[1, C, H, W]` -> `[1, C]`.
+ * Global average pooling over spatial dimensions `[1, C, H, W]` -> `[1, C]` via SIMD lane sum.
  *
  * @param input rank-4 `[1, C, H, W]` feature tensor
  * @returns rank-2 `[1, C]` pooled feature tensor
@@ -203,17 +203,16 @@ export fn relu6Tensor(input: &Tensor) -> Result[Tensor, KitError] {
 export fn globalAvgPool2d(input: &Tensor) -> Result[Tensor, KitError] {
   let c = input.shape[1]
   let hw = input.shape[2] * input.shape[3]
-  let xv = Tensors.values(input)
+  let xLanes = Tensors.lanes(input)
   let inv = 1.0 / F.fromInt(hw)
   var out: Array[Float64] = []
 
   for ch in 0..c {
-    let base = ch * hw
-    var sum = 0.0
+    let Some(chSlice) = Lanes.slice(&xLanes, ch * hw, hw) else {
+      return Error.fail(Error.OutOfBounds, "globalAvgPool2d slice out of bounds")
+    }
 
-    for i in 0..hw { sum = sum + xv[base + i] }
-
-    out = out.push(sum * inv)
+    out = out.push(Lanes.sum(&chSlice) * inv)
   }
 
   Tensors.fromValues(&out, &[1, c], Dtypes.Float64)
@@ -259,8 +258,7 @@ export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Result[Mobil
   let pooled = globalAvgPool2d(&h)?
   let clsW = Stores.get(weights, "classifier.weight")?
   let clsB = Stores.get(weights, "classifier.bias")?
-  let clsWT = View.t(&clsW)?
-  let prod = Linalg.matmul(&pooled, &clsWT)?
+  let prod = Linalg.matmulT(&pooled, &clsW)?
   let logits = Elementwise.binary(Elementwise.Add, &prod, &clsB)?
   let top5 = topKIndices(&logits, 5)
   let top1 = if top5.isEmpty() { 0 } else { top5[0] }
@@ -347,9 +345,82 @@ fn depthwiseConv(
   Tensors.fromValues(&out, &[1, c, hOut, wOut], Dtypes.Float64)
 }
 
-fn standardConv(
+/// Vectorized stride-1 depthwise Conv2D using whole-row `Lanes.axpy` accumulation.
+fn depthwiseConvStride1Simd(
+  input: &Tensor,
+  weight: &Tensor,
+  c: Int,
+  hIn: Int,
+  wIn: Int,
+  hOut: Int,
+  wOut: Int,
+  kh: Int,
+  kw: Int,
+  padTop: Int,
+  padLeft: Int
+) -> Result[Tensor, KitError] {
+  let xLanes = Tensors.lanes(input)
+  let wv = Tensors.values(weight)
+  let Some(zeroRow) = Lanes.filled(wOut, 0.0) else { return Error.fail(Error.InvalidArgument, "invalid output width") }
+  var pieces: Array[Lanes.Lanes] = []
+
+  for ch in 0..c {
+    let xChBase = ch * hIn * wIn
+    let wChBase = ch * kh * kw
+
+    for oy in 0..hOut {
+      var acc = zeroRow
+
+      for ky in 0..kh {
+        let iy = oy + ky - padTop
+
+        if iy >= 0 && iy < hIn {
+          let rowBase = xChBase + iy * wIn
+
+          for kx in 0..kw {
+            let factor = wv[wChBase + ky * kw + kx]
+            let shift = kx - padLeft
+            let srcStart = if shift > 0 { shift } else { 0 }
+            let dstStart = if shift < 0 { -shift } else { 0 }
+            let copyLen = wIn - srcStart
+            let availDst = wOut - dstStart
+            let span = if copyLen < availDst { copyLen } else { availDst }
+
+            if span > 0 {
+              if let Some(srcSeg) = Lanes.slice(&xLanes, rowBase + srcStart, span) {
+                let aligned = padRowLanes(&srcSeg, dstStart, wOut - dstStart - span)
+
+                if let Some(next) = Lanes.axpy(&acc, factor, &aligned) { acc = next }
+              }
+            }
+          }
+        }
+      }
+
+      pieces = pieces.push(acc)
+    }
+  }
+
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [1, c, hOut, wOut], Dtypes.Float64))
+}
+
+fn padRowLanes(seg: &Lanes.Lanes, leftPad: Int, rightPad: Int) -> Lanes.Lanes {
+  var res = *seg
+
+  if leftPad > 0 {
+    if let Some(lp) = Lanes.filled(leftPad, 0.0) { res = Lanes.concat(&lp, &res) }
+  }
+  if rightPad > 0 {
+    if let Some(rp) = Lanes.filled(rightPad, 0.0) { res = Lanes.concat(&res, &rp) }
+  }
+
+  res
+}
+
+/// Vectorized standard Conv2D via im2col + SIMD `Linalg.matmul`.
+fn standardConvIm2Col(
   xv: &Array[Float64],
-  wv: &Array[Float64],
+  weight: &Tensor,
   cIn: Int,
   cOut: Int,
   hIn: Int,
@@ -362,43 +433,37 @@ fn standardConv(
   padTop: Int,
   padLeft: Int
 ) -> Result[Tensor, KitError] {
-  var out: Array[Float64] = []
+  let kDim = cIn * kh * kw
+  let hwOut = hOut * wOut
+  var cols: Array[Float64] = []
 
-  for oc in 0..cOut {
-    let wOutBase = oc * cIn * kh * kw
+  for ic in 0..cIn {
+    let xBase = ic * hIn * wIn
 
-    for oy in 0..hOut {
-      let iyBase = oy * stride - padTop
+    for ky in 0..kh {
+      for kx in 0..kw {
+        for oy in 0..hOut {
+          let iy = oy * stride - padTop + ky
 
-      for ox in 0..wOut {
-        let ixBase = ox * stride - padLeft
-        var acc = 0.0
+          for ox in 0..wOut {
+            let ix = ox * stride - padLeft + kx
 
-        for ic in 0..cIn {
-          let xBase = ic * hIn * wIn
-          let wBase = wOutBase + ic * kh * kw
-
-          for ky in 0..kh {
-            let iy = iyBase + ky
-
-            if iy >= 0 && iy < hIn {
-              for kx in 0..kw {
-                let ix = ixBase + kx
-
-                if ix >= 0 && ix < wIn {
-                  acc = acc + xv[xBase + iy * wIn + ix] * wv[wBase + ky * kw + kx]
-                }
-              }
+            if iy >= 0 && iy < hIn && ix >= 0 && ix < wIn {
+              cols = cols.push(xv[xBase + iy * wIn + ix])
+            } else {
+              cols = cols.push(0.0)
             }
           }
         }
-
-        out = out.push(acc)
       }
     }
   }
 
-  Tensors.fromValues(&out, &[1, cOut, hOut, wOut], Dtypes.Float64)
+  let colMat = Tensors.fromValues(&cols, &[kDim, hwOut], Dtypes.Float64)?
+  let wMat = View.reshape(weight, &[cOut, kDim])?
+  let prod = Linalg.matmul(&wMat, &colMat)?
+
+  View.reshape(&prod, &[1, cOut, hOut, wOut])
 }
 
 fn topKIndices(logits: &Tensor, k: Int) -> Array[Int] {

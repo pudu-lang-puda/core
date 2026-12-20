@@ -3,6 +3,7 @@
 module Kit.Arch.Language.Bert
 
 import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Std.Order {Ord}
@@ -12,7 +13,6 @@ import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
-import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -194,8 +194,7 @@ fn computePooler(weights: &Store, hidden: &Tensor) -> Result[Option[Tensor], Kit
   let d = hidden.shape[1]
   let firstRow = Tensors.values(hidden).slice(0, d)
   let cls = Tensors.fromValues(&firstRow, &[1, d], Dtypes.Float64)?
-  let pwT = View.t(&pw)?
-  let proj = Linalg.matmul(&cls, &pwT)?
+  let proj = Linalg.matmulT(&cls, &pw)?
   let biased = addBias2d(&proj, &pb)?
   let pooled = Elementwise.unary(Elementwise.Tanh, &biased)?
 
@@ -208,12 +207,10 @@ fn computeMlmHead(config: &BertConfig, weights: &Store, hidden: &Tensor, wordEmb
   let Ok(lnW) = Stores.get(weights, "cls.predictions.transform.LayerNorm.weight") else { return Ok(None) }
   let Ok(lnB) = Stores.get(weights, "cls.predictions.transform.LayerNorm.bias") else { return Ok(None) }
   let Ok(decB) = Stores.get(weights, "cls.predictions.bias") else { return Ok(None) }
-  let twT = View.t(&tw)?
-  let lin = addBias2d(&Linalg.matmul(hidden, &twT)?, &tb)?
+  let lin = addBias2d(&Linalg.matmulT(hidden, &tw)?, &tb)?
   let act = geluExact(&lin)?
   let normed = layerNorm2d(&act, &lnW, &lnB, config.layerNormEps)?
-  let decT = View.t(wordEmb)?
-  let logits = addBias2d(&Linalg.matmul(&normed, &decT)?, &decB)?
+  let logits = addBias2d(&Linalg.matmulT(&normed, wordEmb)?, &decB)?
 
   Ok(Some(logits))
 }
@@ -221,8 +218,7 @@ fn computeMlmHead(config: &BertConfig, weights: &Store, hidden: &Tensor, wordEmb
 fn linear2d(x: &Tensor, weights: &Store, wKey: Str, bKey: Str) -> Result[Tensor, KitError] {
   let w = Stores.get(weights, wKey)?
   let b = Stores.get(weights, bKey)?
-  let wT = View.t(&w)?
-  let prod = Linalg.matmul(x, &wT)?
+  let prod = Linalg.matmulT(x, &w)?
 
   addBias2d(&prod, &b)
 }
@@ -230,48 +226,53 @@ fn linear2d(x: &Tensor, weights: &Store, wKey: Str, bKey: Str) -> Result[Tensor,
 fn addBias2d(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
   let rows = x.shape[0]
   let cols = x.shape[1]
-  let xv = Tensors.values(x)
-  let bv = Tensors.values(bias)
-  var out: Array[Float64] = []
+  let xLanes = Tensors.lanes(x)
+  let bLanes = Tensors.lanes(bias)
+  var pieces: Array[Lanes.Lanes] = []
 
   for r in 0..rows {
-    let base = r * cols
+    let Some(rowSlice) = Lanes.slice(&xLanes, r * cols, cols) else {
+      return Error.fail(Error.OutOfBounds, "addBias2d row slice out of bounds")
+    }
+    let Some(summed) = Lanes.add(&rowSlice, &bLanes) else {
+      return Error.fail(Error.ShapeMismatch, "addBias2d width mismatch")
+    }
 
-    for c in 0..cols { out = out.push(xv[base + c] + bv[c]) }
+    pieces = pieces.push(summed)
   }
 
-  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float64)
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [rows, cols], Dtypes.Float64))
 }
 
 fn layerNorm2d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
   let rows = x.shape[0]
   let cols = x.shape[1]
-  let xv = Tensors.values(x)
-  let wv = Tensors.values(weight)
-  let bv = Tensors.values(bias)
-  var out: Array[Float64] = []
+  let xLanes = Tensors.lanes(x)
+  let wLanes = Tensors.lanes(weight)
+  let bLanes = Tensors.lanes(bias)
+  let fCols = F.fromInt(cols)
+  var pieces: Array[Lanes.Lanes] = []
 
   for r in 0..rows {
-    let base = r * cols
-    var sum = 0.0
-
-    for c in 0..cols { sum = sum + xv[base + c] }
-
-    let mean = sum / F.fromInt(cols)
-    var sq = 0.0
-
-    for c in 0..cols {
-      let d = xv[base + c] - mean
-
-      sq = sq + d * d
+    let Some(row) = Lanes.slice(&xLanes, r * cols, cols) else {
+      return Error.fail(Error.OutOfBounds, "layerNorm2d row slice out of bounds")
+    }
+    let mean = Lanes.sum(&row) / fCols
+    let centered = Lanes.addScalar(&row, -mean)
+    let sq = Option.unwrapOr(Lanes.dot(&centered, &centered), 0.0)
+    let inv = 1.0 / Option.unwrapOr(F.sqrt(sq / fCols + eps), 1.0)
+    let normed = Lanes.scale(&centered, inv)
+    let Some(scaled) = Lanes.multiply(&normed, &wLanes) else {
+      return Error.fail(Error.ShapeMismatch, "layerNorm2d weight mismatch")
+    }
+    let Some(shifted) = Lanes.add(&scaled, &bLanes) else {
+      return Error.fail(Error.ShapeMismatch, "layerNorm2d bias mismatch")
     }
 
-    let inv = 1.0 / Option.unwrapOr(F.sqrt(sq / F.fromInt(cols) + eps), 1.0)
-
-    for c in 0..cols { out = out.push((xv[base + c] - mean) * inv * wv[c] + bv[c]) }
+    pieces = pieces.push(shifted)
   }
 
-  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float64)
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [rows, cols], Dtypes.Float64))
 }
 
 /// Exact Gaussian error-function GELU `0.5 * x * (1 + erf(x / sqrt(2)))` using Abramowitz & Stegun 7.1.26 (`|err| < 1.5e-7`).
@@ -297,16 +298,18 @@ fn erfApprox(x: Float64) -> Float64 {
 fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
   let vocab = table.shape[0]
   let dim = table.shape[1]
-  let raw = Tensors.values(table)
-  var out: Array[Float64] = []
+  let tLanes = Tensors.lanes(table)
+  var pieces: Array[Lanes.Lanes] = []
 
   for id in *ids {
     if id < 0 || id >= vocab { return Error.fail(Error.OutOfBounds, "token id " + id.toText() + " outside vocab " + vocab.toText()) }
 
-    let base = id * dim
+    let Some(row) = Lanes.slice(&tLanes, id * dim, dim) else {
+      return Error.fail(Error.OutOfBounds, "gatherRows slice out of bounds")
+    }
 
-    for j in 0..dim { out = out.push(raw[base + j]) }
+    pieces = pieces.push(row)
   }
 
-  Tensors.fromValues(&out, &[ids.length(), dim], Dtypes.Float64)
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [ids.length(), dim], Dtypes.Float64))
 }
