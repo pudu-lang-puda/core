@@ -94,6 +94,10 @@ export fn begin(tape: &Tape, bound: &Bound, settings: Settings, stream: Stream) 
   Pass{tape: *tape, bound: *bound, prefix: "", settings: settings, stream: stream, updates: []}
 }
 
+/// Returns `pass` with its active autograd `tape` replaced by `nextTape`.
+@since("0.1.0")
+export fn withTape(pass: &Pass, nextTape: Tape) -> Pass { Pass{..*pass, tape: nextTape} }
+
 /// Runs `target` over `input`, scoping `pass` by the target's name before calling its step.
 /// The returned pass restores the caller's prefix so siblings each scope from the same parent.
 @since("0.1.0")

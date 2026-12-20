@@ -10,6 +10,9 @@
 @since("0.1.0")
 module Kit.Nn.State.Store
 
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
 import Kit.Autograd.Engine.Backward as Engine
 import Kit.Autograd.Engine.Backward {Gradients}
 import Kit.Autograd.Graph.Tape {Tape, Var}
@@ -205,4 +208,71 @@ export fn gradientsOf(grads: &Gradients, bound: &Bound, store: &Store) -> Result
   }
 
   Ok(found)
+}
+
+/**
+ * Returns a sub-`Store` containing only parameters whose names begin with `prefix`, preserving order
+ * and frozen flags.
+ *
+ * @param store source parameter store
+ * @param prefix dotted module prefix (e.g. `"enc."`)
+ * @returns filtered sub-`Store`
+ */
+
+@since("0.1.0")
+export fn selectPrefix(store: &Store, prefix: Str) -> Store {
+  var order: Array[Str] = []
+  var tensors: Map[Str, Tensor] = mapOf([])
+  var frozen: Set[Str] = #{}
+
+  for name in store.order {
+    if name.startsWith(prefix) {
+      if let Some(t) = store.tensors.get(name) {
+        order = order.push(name)
+        tensors = tensors.insert(name, t)
+        if store.frozen.contains(name) { frozen = frozen.insert(name) }
+      }
+    }
+  }
+
+  Store{order: order, tensors: tensors, frozen: frozen}
+}
+
+/**
+ * Updates `target` weights toward `source` via SIMD-vectorized Exponential Moving Average (EMA):
+ * `target[k] = decay * target[k] + (1 - decay) * source[k]` for every key present in `target`.
+ *
+ * @param target EMA target parameter `Store`
+ * @param source online source parameter `Store` (may contain a superset of keys)
+ * @param decay EMA smoothing factor in `[0.0, 1.0]` (e.g. `0.996`)
+ * @returns updated target `Store`
+ */
+
+@since("0.1.0")
+export fn emaUpdate(target: &Store, source: &Store, decay: Float64) -> Result[Store, KitError] {
+  if decay < 0.0 || decay > 1.0 || !F.isFinite(decay) {
+    return Error.fail(Error.InvalidArgument, "emaUpdate decay must lie in [0.0, 1.0]")
+  }
+
+  var next = *target
+
+  for name in target.order {
+    let tTensor = get(target, name)?
+    let sTensor = get(source, name)?
+
+    if tTensor.shape != sTensor.shape {
+      return Error.fail(Error.ShapeMismatch, "emaUpdate shape mismatch for `" + name + "`")
+    }
+
+    let tLanes = Lanes.fromArray(&Tensors.values(&tTensor))
+    let sLanes = Lanes.fromArray(&Tensors.values(&sTensor))
+    let scaledT = Lanes.scale(&tLanes, decay)
+    let blended = Option.unwrapOr(Lanes.axpy(&scaledT, 1.0 - decay, &sLanes), scaledT)
+    let vals = Lanes.toArray(&blended)
+    let updated = Tensors.fromValues(&vals, &tTensor.shape, tTensor.dtype)?
+
+    next = replace(&next, name, updated)?
+  }
+
+  Ok(next)
 }

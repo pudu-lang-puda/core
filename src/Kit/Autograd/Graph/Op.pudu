@@ -26,6 +26,8 @@ export type Op =
   | SumAlong
   | Gather
   | ScatterAdd
+  | Concat
+  | SliceAxis
 
 /** @Kit.Autograd.Graph.Op.OpInfo — an operation's name and how many inputs it takes */
 @since("0.1.0")
@@ -53,7 +55,9 @@ const INFOS: Map[Op, OpInfo] = mapOf([
     (SumTo, OpInfo{name: "sumTo", arity: 1}),
     (SumAlong, OpInfo{name: "sumAlong", arity: 1}),
     (Gather, OpInfo{name: "gather", arity: 1}),
-    (ScatterAdd, OpInfo{name: "scatterAdd", arity: 1})
+    (ScatterAdd, OpInfo{name: "scatterAdd", arity: 1}),
+    (Concat, OpInfo{name: "concat", arity: 0}),
+    (SliceAxis, OpInfo{name: "sliceAxis", arity: 1})
   ])
 
 /// Info of an operation missing from the table; unreachable while the table is complete.

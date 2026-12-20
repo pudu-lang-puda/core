@@ -20,6 +20,7 @@ import Kit.Tensor.Compose.Join as Join
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// The matrix product over the last two axes, batched over the leading ones; both operands need rank two or more.
@@ -151,4 +152,50 @@ export fn scatterAdd(tape: &Tape, input: &Var, indices: &Array[Int], extent: Int
   let value = Join.indexAdd(&input.value, indices, extent)?
 
   Ok(Tapes.record(tape, Ops.ScatterAdd, [*input], value, Params{..Tapes.NO_PARAMS, order: *indices, shape: input.value.shape}))
+}
+
+/**
+ * Differentiably concatenates `inputs` along `axis`.
+ *
+ * @param tape active autograd tape
+ * @param inputs non-empty array of variables with matching shapes outside `axis`
+ * @param axis concatenation axis (supports negative indexing)
+ * @returns `(nextTape, concatenatedVar)` pair
+ */
+
+@since("0.1.0")
+export fn concat(tape: &Tape, inputs: &Array[Var], axis: Int) -> Result[(Tape, Var), KitError] {
+  if inputs.isEmpty() { return Error.fail(Error.InvalidArgument, "concat requires at least one input variable") }
+
+  let resolved = Shape.normalizeAxis(axis, Tensors.rank(&inputs[0].value))?
+  var tensors: Array[Tensor] = []
+  var sizes: Array[Int] = []
+
+  for item in *inputs {
+    tensors = tensors.push(item.value)
+    sizes = sizes.push(item.value.shape[resolved])
+  }
+
+  let value = Join.concat(&tensors, resolved)?
+
+  Ok(Tapes.record(tape, Ops.Concat, *inputs, value, Params{..Tapes.NO_PARAMS, axis: resolved, order: sizes}))
+}
+
+/**
+ * Differentiably slices `input` along `axis` over the half-open interval `[start, stop)`.
+ *
+ * @param tape active autograd tape
+ * @param input source variable
+ * @param axis slice axis (supports negative indexing)
+ * @param start inclusive starting index
+ * @param stop exclusive ending index
+ * @returns `(nextTape, slicedVar)` pair
+ */
+
+@since("0.1.0")
+export fn sliceAxis(tape: &Tape, input: &Var, axis: Int, start: Int, stop: Int) -> Result[(Tape, Var), KitError] {
+  let resolved = Shape.normalizeAxis(axis, Tensors.rank(&input.value))?
+  let value = View.slice(&input.value, resolved, start, stop, 1)?
+
+  Ok(Tapes.record(tape, Ops.SliceAxis, [*input], value, Params{..Tapes.NO_PARAMS, axis: resolved, order: [start, stop], shape: input.value.shape}))
 }

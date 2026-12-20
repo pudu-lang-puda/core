@@ -11,11 +11,13 @@ module Kit.Autograd.Rules.Backward
 import Kit.Autograd.Graph.Op {Op}
 import Kit.Autograd.Graph.Op as Ops
 import Kit.Autograd.Graph.Tape {Node, Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {Mapper}
+import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Reduce as Reduce
 
 /** @Kit.Autograd.Rules.Backward.Request — the tape so far, the node being differentiated, and its output gradient */
@@ -48,7 +50,9 @@ const RULES: Map[Op, Rule] = mapOf([
     (Ops.SumTo, sumToRule),
     (Ops.SumAlong, sumAlongRule),
     (Ops.Gather, gatherRule),
-    (Ops.ScatterAdd, scatterRule)
+    (Ops.ScatterAdd, scatterRule),
+    (Ops.Concat, concatRule),
+    (Ops.SliceAxis, sliceAxisRule)
   ])
 
 /// One gradient per input of `request.node`.
@@ -219,6 +223,65 @@ fn gatherRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 /// Gradient of a row scatter-add: the rows read back from where they landed.
 fn scatterRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
   single(Structure.gather(&request.tape, &request.grad, &request.node.params.order))
+}
+
+/// Gradient of a concatenation: slice the incoming gradient back into each input's extent along `axis`.
+fn concatRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+  let params = request.node.params
+  var tape = request.tape
+  var grads: Array[Var] = []
+  var cursor = 0
+
+  for extent in params.order {
+    let (nextTape, part) = Structure.sliceAxis(&tape, &request.grad, params.axis, cursor, cursor + extent)?
+
+    tape = nextTape
+    grads = grads.push(part)
+    cursor = cursor + extent
+  }
+
+  Ok((tape, grads))
+}
+
+/// Gradient of an axis slice: zero-pad the incoming gradient back to the original input extent along `axis`.
+fn sliceAxisRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+  let params = request.node.params
+  let axis = params.axis
+  let start = params.order[0]
+  let stop = params.order[1]
+  let fullExtent = params.shape[axis]
+  var tape = request.tape
+  var parts: Array[Var] = []
+
+  if start > 0 {
+    var leftShape = params.shape
+
+    leftShape[axis] = start
+
+    let leftZeros = Create.zeros(&leftShape, request.grad.value.dtype)?
+    let (nextTape, leftVar) = Tapes.constant(&tape, leftZeros)
+
+    tape = nextTape
+    parts = parts.push(leftVar)
+  }
+
+  parts = parts.push(request.grad)
+
+  if stop < fullExtent {
+    var rightShape = params.shape
+
+    rightShape[axis] = fullExtent - stop
+
+    let rightZeros = Create.zeros(&rightShape, request.grad.value.dtype)?
+    let (nextTape, rightVar) = Tapes.constant(&tape, rightZeros)
+
+    tape = nextTape
+    parts = parts.push(rightVar)
+  }
+
+  if parts.length() == 1 { return Ok((tape, [request.grad])) }
+
+  single(Structure.concat(&tape, &parts, axis))
 }
 
 /// A one-input rule's answer.

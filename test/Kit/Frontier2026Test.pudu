@@ -12,8 +12,11 @@ import Kit.Arch.Blocks.Moe {ExpertWeights, MoeConfig}
 import Kit.Arch.Blocks.Moe as Moe
 import Kit.Arch.Blocks.StateSpace as StateSpace
 import Kit.Arch.Language.Trainable as Trainable
+import Kit.Autograd.Check.Gradcheck as Gradcheck
 import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
@@ -22,10 +25,16 @@ import Kit.Inference.Batching.Scheduler as Sched
 import Kit.Inference.Batching.Scheduler {SchedulerConfig}
 import Kit.Models.Config.Spec {ModelConfig}
 import Kit.Models.Config.Spec as Spec
+import Kit.Nn.Layers.Activation as Activation
+import Kit.Nn.Layers.Linear as Linear
 import Kit.Nn.Losses.Classification as Classification
+import Kit.Nn.Losses.Regression as Regression
+import Kit.Nn.Modules.Compose as Compose
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store as Stores
 import Kit.Optim.Engine.Muon as Muon
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters as Parameters
 import Kit.Quantization.Engine.Microscale as Micro
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Ops.Eigen as Eigen
@@ -48,6 +57,12 @@ type OptimQuantSchedFacts = {
   hadamardInvolutionErr: Float64,
   hadamardReducesMxfp4Err: Bool,
   chunkedPrefillAllDone: Bool
+}
+
+type JepaAutogradFacts = {
+  concatSliceGradcheckOk: Bool,
+  emaUpdateExact: Bool,
+  jepaLossDropped: Bool
 }
 
 fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
@@ -265,12 +280,120 @@ fn optimQuantSchedSchema() -> Validator.Validator[OptimQuantSchedFacts] {
     ])
 }
 
+fn runJepaAutogradScenario() -> Result[JepaAutogradFacts, KitError] {
+  // 1. Finite-difference gradcheck of Structure.concat + Structure.sliceAxis
+  let a0 = tensor([1.0, -2.0, 3.0, 0.5], [2, 2])
+  let b0 = tensor([0.4, 1.5, -0.7, 2.0], [2, 2])
+  let concatFn = |inp: Gradcheck.Inputs| -> Result[(Tape, Var), KitError] {
+    let (t1, joined) = Structure.concat(&inp.tape, &inp.vars, 1)?
+    let (t2, mid) = Structure.sliceAxis(&t1, &joined, 1, 1, 3)?
+    let (t3, sq) = Arith.multiply(&t2, &mid, &mid)?
+
+    Structure.sum(&t3, &sq)
+  }
+  let report = Gradcheck.check(concatFn, &[a0, b0], 1e-6, 1e-4)?
+
+  // 2. Clean Isomorphic Intent-to-Action JEPA using Structure.concat, Stores.selectPrefix, Stores.emaUpdate, Modules.withTape, Regression.varianceRegularization
+  var rng = Streams.seeded(17)
+  let (r1, e1) = Linear.create(&rng, "e1", 2, 4, true, Dtypes.Float64)?
+  let (r2, e2) = Linear.create(&r1, "e2", 4, 4, true, Dtypes.Float64)?
+  let enc = Compose.sequential("enc", &[e1, Activation.tanh("act"), e2])?
+  let (r3, p1) = Linear.create(&r2, "p1", 6, 4, true, Dtypes.Float64)?
+  let (r4, i1) = Linear.create(&r3, "i1", 16, 2, true, Dtypes.Float64)?
+
+  rng = r4
+
+  var store = Stores.merge(&Modules.assemble(&enc), &Modules.assemble(&p1))?
+
+  store = Stores.merge(&store, &Modules.assemble(&i1))?
+
+  var emaEnc = Stores.selectPrefix(&store, "enc.")
+  let obsT = tensor([0.0, 0.0, 1.0, -1.0, -1.0, 0.5, 0.5, 1.0], [4, 2])
+  let actT = tensor([0.5, 0.2, -0.4, 0.6, 0.3, -0.5, -0.2, -0.4], [4, 2])
+  let obsNext = tensor([0.5, 0.2, 0.6, -0.4, -0.7, 0.0, 0.3, 0.6], [4, 2])
+  let obsGoal = tensor([1.0, 0.4, 0.2, 0.2, -0.4, -0.5, 0.1, 0.2], [4, 2])
+  let optCfg = Optimizers.create(Optimizers.AdamW, Parameters.Hyper{..Parameters.DEFAULT, learningRate: 0.04}, &[])?
+  var optState = Optimizers.emptyState()
+  var loss0 = 0.0
+  var lossEnd = 0.0
+
+  for step in 0..10 {
+    let (et0, eb) = Stores.bind(&Tapes.empty(), &emaEnc)
+    let (et1, nIn) = Tapes.constant(&et0, obsNext)
+    let (et2, gIn) = Tapes.constant(&et1, obsGoal)
+    let ep0 = Modules.begin(&et2, &eb, Modules.EVALUATION, Streams.seeded(1))
+    let (ep1, zNextEma) = Modules.run(&enc, &ep0, &nIn)?
+    let (_, zGoalEma) = Modules.run(&enc, &ep1, &gIn)?
+    let (t0, bound) = Stores.bind(&Tapes.empty(), &store)
+    let (t1, oTVar) = Tapes.constant(&t0, obsT)
+    let (t2, oNextVar) = Tapes.constant(&t1, obsNext)
+    let (t3, aTVar) = Tapes.constant(&t2, actT)
+    let (t4, zNextSg) = Tapes.constant(&t3, zNextEma.value)
+    let (t5, zGoalSg) = Tapes.constant(&t4, zGoalEma.value)
+    let pa0 = Modules.begin(&t5, &bound, Modules.TRAINING, Streams.seeded(step + 1))
+    let (pa1, zT) = Modules.run(&enc, &pa0, &oTVar)?
+    let (pa2, zNextOn) = Modules.run(&enc, &pa1, &oNextVar)?
+    let (t6, za) = Structure.concat(&pa2.tape, &[zT, aTVar], 1)?
+    let (pa3, zPred) = Modules.run(&p1, &Modules.withTape(&pa2, t6), &za)?
+    let (t7, lJepa) = Regression.mse(&pa3.tape, &zPred, &zNextSg)?
+    let (t8, dLoc) = Arith.subtract(&t7, &zNextOn, &zT)?
+    let (t9, pLoc) = Arith.multiply(&t8, &zT, &zNextOn)?
+    let (t10, locSlots) = Structure.concat(&t9, &[zT, zNextOn, dLoc, pLoc], 1)?
+    let (pa4, aLoc) = Modules.run(&i1, &Modules.withTape(&pa3, t10), &locSlots)?
+    let (t11, lInv) = Regression.mse(&pa4.tape, &aLoc, &aTVar)?
+    let (t12, dGoal) = Arith.subtract(&t11, &zGoalSg, &zT)?
+    let (t13, pGoal) = Arith.multiply(&t12, &zT, &zGoalSg)?
+    let (t14, goalSlots) = Structure.concat(&t13, &[zT, zGoalSg, dGoal, pGoal], 1)?
+    let (pa5, aGoal) = Modules.run(&i1, &Modules.withTape(&pa4, t14), &goalSlots)?
+    let (t15, lGoal) = Regression.mse(&pa5.tape, &aGoal, &aTVar)?
+    let (t16, lVar) = Regression.varianceRegularization(&t15, &zT, 1.0, 1e-4)?
+    let (t17, wVar) = Arith.scale(&t16, &lVar, 0.1)?
+    let (t18, s1) = Arith.add(&t17, &lJepa, &lInv)?
+    let (t19, s2) = Arith.add(&t18, &lGoal, &wVar)?
+    let (t20, total) = Arith.add(&t19, &s1, &s2)?
+    let lv = Tensors.item(&total.value)?
+
+    if step == 0 { loss0 = lv }
+
+    lossEnd = lv
+
+    let (_, grads) = Backward.backward(&t20, &total)?
+    let gStore = Stores.gradientsOf(&grads, &bound, &store)?
+    let (nextStore, nextOpt) = Optimizers.apply(&optCfg, &store, &gStore, &optState)?
+
+    store = nextStore
+    optState = nextOpt
+    emaEnc = Stores.emaUpdate(&emaEnc, &store, 0.9)?
+  }
+
+  let emaBefore = Stores.insert(&Stores.empty(), "w", tensor([10.0], [1]))?
+  let emaSrc = Stores.insert(&Stores.empty(), "w", tensor([2.0], [1]))?
+  let emaAfter = Stores.emaUpdate(&emaBefore, &emaSrc, 0.75)?
+  let emaVal = Tensors.item(&Stores.get(&emaAfter, "w")?)?
+
+  Ok(JepaAutogradFacts {
+      concatSliceGradcheckOk: report.passed,
+      emaUpdateExact: F.abs(emaVal - 8.0) < 1e-12,
+      jepaLossDropped: F.isFinite(loss0) && F.isFinite(lossEnd) && lossEnd < loss0
+    })
+}
+
+fn jepaAutogradSchema() -> Validator.Validator[JepaAutogradFacts] {
+  Rules.schema([
+      Rules.check("gradcheck", |f: JepaAutogradFacts| f.concatSliceGradcheckOk, Rules.isTrue, "Gradcheck", "Differentiable concat and sliceAxis pass finite-difference gradcheck."),
+      Rules.check("ema", |f: JepaAutogradFacts| f.emaUpdateExact, Rules.isTrue, "Ema", "Stores.emaUpdate blends target and source weights exactly."),
+      Rules.check("jepa", |f: JepaAutogradFacts| f.jepaLossDropped, Rules.isTrue, "Jepa", "Isomorphic Intent-to-Action JEPA world model converges cleanly.")
+    ])
+}
+
 fn main() -> Int {
   let aFacts = Result.unwrapOr(runArch2026Scenario(), Arch2026Facts{mlaCompressionGt2: false, mlaCacheParityErr: 1e9, moeBalancedSpread: false, ssdFinite: false, deltaNetOverwriteErr: 1e9})
   let oFacts = Result.unwrapOr(runOptimQuantSchedScenario(), OptimQuantSchedFacts{nsEqualized: false, muonLossDecreased: false, fp8Accurate: false, hadamardInvolutionErr: 1e9, hadamardReducesMxfp4Err: false, chunkedPrefillAllDone: false})
+  let jFacts = Result.unwrapOr(runJepaAutogradScenario(), JepaAutogradFacts{concatSliceGradcheckOk: false, emaUpdateExact: false, jepaLossDropped: false})
   let checks = Test.suite("Frontier2026", &[
       Test.that("MLA compressed KV cache, fine-grained MoE aux-loss-free balancing, Mamba-2 SSD, and Gated DeltaNet hold", Rules.holds(&arch2026Schema(), aFacts)),
-      Test.that("Muon Newton-Schulz training, FP8/MXFP4/Hadamard microscaling, and chunked prefill hold", Rules.holds(&optimQuantSchedSchema(), oFacts))
+      Test.that("Muon Newton-Schulz training, FP8/MXFP4/Hadamard microscaling, and chunked prefill hold", Rules.holds(&optimQuantSchedSchema(), oFacts)),
+      Test.that("Differentiable concat/sliceAxis gradcheck, Store EMA, and Isomorphic Intent-to-Action JEPA hold", Rules.holds(&jepaAutogradSchema(), jFacts))
     ])
   let ran = Test.run(&checks)
 
