@@ -1,0 +1,462 @@
+/** @Kit.Tensor.Ops.Signal — FFT/IFFT, window functions, STFT, mel filterbanks, and log-mel spectrograms */
+@since("0.1.0")
+module Kit.Tensor.Ops.Signal
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.Signal.WindowKind — the closed set of spectral tapering windows */
+@since("0.1.0")
+export type WindowKind =
+  | Hann
+  | Hamming
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Tensor.Ops.Signal.ComplexPair — real and imaginary parts of a complex 1D spectrum
+ *
+ * @field real real component tensor
+ * @field imag imaginary component tensor
+ */
+
+@since("0.1.0")
+export type ComplexPair = { real: Tensor, imag: Tensor }
+
+/// Two times pi.
+const TWO_PI: Float64 = 6.283185307179586
+
+/// Natural log of 10 for log10 conversion.
+const LN_10: Float64 = 2.302585092994046
+
+/// Const factory table mapping each window kind to its generator.
+const WINDOWS: Map[WindowKind, Mapper[Int, Array[Float64]]] = mapOf([
+    (Hann, hannValues),
+    (Hamming, hammingValues)
+  ])
+
+/**
+ * Generates a 1D spectral analysis window of `length` samples.
+ *
+ * @param kind window shape (`Hann` or `Hamming`)
+ * @param length positive number of samples
+ * @returns rank-1 `Float64` window tensor `[length]`
+ */
+
+@since("0.1.0")
+export fn window(kind: WindowKind, length: Int) -> Result[Tensor, KitError] {
+  if length <= 0 { return Error.fail(Error.InvalidArgument, "window length must be positive, got " + length.toText()) }
+
+  let Some(gen) = WINDOWS.get(kind) else {
+    return Error.fail(Error.UnsupportedOperation, "window kind has no generator")
+  }
+  let vals = gen(length)
+
+  Tensors.fromValues(&vals, &[length], Dtypes.Float64)
+}
+
+/**
+ * Computes the 1D forward complex Fourier transform (radix-2 Cooley-Tukey for powers of 2, exact DFT otherwise).
+ *
+ * @param real rank-1 real input tensor `[n]`
+ * @param imag rank-1 imaginary input tensor `[n]`
+ * @returns complex spectrum `ComplexPair`
+ */
+
+@since("0.1.0")
+export fn fft(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
+  if Tensors.rank(real) != 1 || Tensors.rank(imag) != 1 || real.shape[0] != imag.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "fft requires matching rank-1 real and imag tensors")
+  }
+
+  let n = real.shape[0]
+
+  if n == 0 { return Error.fail(Error.InvalidArgument, "fft requires non-empty input") }
+
+  let (outRe, outIm) = transform1d(&Tensors.values(real), &Tensors.values(imag), false)
+  let rTensor = Tensors.fromValues(&outRe, &[n], Dtypes.Float64)?
+  let iTensor = Tensors.fromValues(&outIm, &[n], Dtypes.Float64)?
+
+  Ok(ComplexPair{real: rTensor, imag: iTensor})
+}
+
+/**
+ * Computes the 1D Fourier transform of a real-valued signal.
+ *
+ * @param signal rank-1 real signal `[n]`
+ * @returns complex spectrum `ComplexPair`
+ */
+
+@since("0.1.0")
+export fn rfft(signal: &Tensor) -> Result[ComplexPair, KitError] {
+  if Tensors.rank(signal) != 1 { return Error.fail(Error.ShapeMismatch, "rfft requires a rank-1 tensor") }
+
+  let n = signal.shape[0]
+  var zeros: Array[Float64] = []
+
+  for _ in 0..n { zeros = zeros.push(0.0) }
+
+  let imag = Tensors.fromValues(&zeros, &[n], Dtypes.Float64)?
+
+  fft(signal, &imag)
+}
+
+/**
+ * Computes the 1D inverse complex Fourier transform.
+ *
+ * @param real rank-1 real spectrum `[n]`
+ * @param imag rank-1 imaginary spectrum `[n]`
+ * @returns reconstructed complex signal `ComplexPair`
+ */
+
+@since("0.1.0")
+export fn ifft(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
+  if Tensors.rank(real) != 1 || Tensors.rank(imag) != 1 || real.shape[0] != imag.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "ifft requires matching rank-1 real and imag tensors")
+  }
+
+  let n = real.shape[0]
+
+  if n == 0 { return Error.fail(Error.InvalidArgument, "ifft requires non-empty input") }
+
+  let (outRe, outIm) = transform1d(&Tensors.values(real), &Tensors.values(imag), true)
+  let rTensor = Tensors.fromValues(&outRe, &[n], Dtypes.Float64)?
+  let iTensor = Tensors.fromValues(&outIm, &[n], Dtypes.Float64)?
+
+  Ok(ComplexPair{real: rTensor, imag: iTensor})
+}
+
+/**
+ * Computes the one-sided power spectrum `|FFT(signal)|^2` of length `n / 2 + 1`.
+ *
+ * @param signal rank-1 real signal `[n]`
+ * @returns rank-1 power spectrum `[n / 2 + 1]`
+ */
+
+@since("0.1.0")
+export fn powerSpectrum(signal: &Tensor) -> Result[Tensor, KitError] {
+  let spec = rfft(signal)?
+  let re = Tensors.values(&spec.real)
+  let im = Tensors.values(&spec.imag)
+  let bins = re.length() / 2 + 1
+  var power: Array[Float64] = []
+
+  for k in 0..bins { power = power.push(re[k] * re[k] + im[k] * im[k]) }
+
+  Tensors.fromValues(&power, &[bins], Dtypes.Float64)
+}
+
+/**
+ * Computes the Short-Time Fourier Transform one-sided power spectrogram `[frames, nFft / 2 + 1]`.
+ *
+ * @param signal rank-1 real audio waveform
+ * @param nFft frame size in samples
+ * @param hopLength stride between consecutive frames
+ * @param winKind analysis window kind
+ * @returns power spectrogram `[frames, nFft / 2 + 1]`
+ */
+
+@since("0.1.0")
+export fn stft(signal: &Tensor, nFft: Int, hopLength: Int, winKind: WindowKind) -> Result[Tensor, KitError] {
+  if Tensors.rank(signal) != 1 { return Error.fail(Error.ShapeMismatch, "stft requires a rank-1 signal") }
+  if nFft <= 0 || hopLength <= 0 {
+    return Error.fail(Error.InvalidArgument, "stft requires positive nFft and hopLength")
+  }
+
+  let samples = Tensors.values(signal)
+  let n = samples.length()
+
+  if n < nFft {
+    return Error.fail(Error.InvalidArgument, "signal length " + n.toText() + " is shorter than nFft " + nFft.toText())
+  }
+
+  let winTensor = window(winKind, nFft)?
+  let win = Tensors.values(&winTensor)
+  let frames = (n - nFft) / hopLength + 1
+  let bins = nFft / 2 + 1
+  var out: Array[Float64] = []
+  var zeros: Array[Float64] = []
+
+  for _ in 0..nFft { zeros = zeros.push(0.0) }
+
+  for frame in 0..frames {
+    let start = frame * hopLength
+    var windowed: Array[Float64] = []
+
+    for i in 0..nFft { windowed = windowed.push(samples[start + i] * win[i]) }
+
+    let (re, im) = transform1d(&windowed, &zeros, false)
+
+    for k in 0..bins { out = out.push(re[k] * re[k] + im[k] * im[k]) }
+  }
+
+  Tensors.fromValues(&out, &[frames, bins], Dtypes.Float64)
+}
+
+/**
+ * Builds a triangular mel filterbank matrix `[nMels, nFft / 2 + 1]`.
+ *
+ * @param sampleRate audio sample rate in Hz
+ * @param nFft FFT window length
+ * @param nMels number of mel frequency bins
+ * @param fMin minimum frequency in Hz
+ * @param fMax maximum frequency in Hz
+ * @returns filterbank tensor `[nMels, nFft / 2 + 1]`
+ */
+
+@since("0.1.0")
+export fn melFilterbank(sampleRate: Int, nFft: Int, nMels: Int, fMin: Float64, fMax: Float64) -> Result[Tensor, KitError] {
+  if sampleRate <= 0 || nFft <= 0 || nMels <= 0 || fMin < 0.0 || fMax <= fMin {
+    return Error.fail(Error.InvalidArgument, "invalid melFilterbank parameters")
+  }
+
+  let bins = nFft / 2 + 1
+  let melMin = hzToMel(fMin)
+  let melMax = hzToMel(fMax)
+  var melPoints: Array[Float64] = []
+
+  for i in 0..nMels + 2 {
+    let frac = F.fromInt(i) / F.fromInt(nMels + 1)
+
+    melPoints = melPoints.push(melToHz(melMin + frac * (melMax - melMin)))
+  }
+
+  var binFreqs: Array[Float64] = []
+
+  for k in 0..bins { binFreqs = binFreqs.push(F.fromInt(k) * F.fromInt(sampleRate) / F.fromInt(nFft)) }
+
+  var bank: Array[Float64] = []
+
+  for m in 0..nMels {
+    let left = melPoints[m]
+    let center = melPoints[m + 1]
+    let right = melPoints[m + 2]
+
+    for k in 0..bins {
+      let f = binFreqs[k]
+      var weight = 0.0
+
+      if f >= left && f <= center && center > left {
+        weight = (f - left) / (center - left)
+      } else if f > center && f <= right && right > center {
+        weight = (right - f) / (right - center)
+      }
+
+      bank = bank.push(weight)
+    }
+  }
+
+  Tensors.fromValues(&bank, &[nMels, bins], Dtypes.Float64)
+}
+
+/**
+ * Computes a log10-mel spectrogram `[nMels, frames]` ready for audio encoders.
+ *
+ * @param signal rank-1 real audio waveform
+ * @param sampleRate audio sample rate in Hz
+ * @param nFft FFT frame size
+ * @param hopLength stride between frames
+ * @param nMels number of mel channels
+ * @returns log-mel spectrogram `[nMels, frames]`
+ */
+
+@since("0.1.0")
+export fn logMelSpectrogram(signal: &Tensor, sampleRate: Int, nFft: Int, hopLength: Int, nMels: Int) -> Result[Tensor, KitError] {
+  let power = stft(signal, nFft, hopLength, Hann)?
+  let bank = melFilterbank(sampleRate, nFft, nMels, 0.0, F.fromInt(sampleRate) / 2.0)?
+  let frames = power.shape[0]
+  let bins = power.shape[1]
+  let pVals = Tensors.values(&power)
+  var transposed: Array[Float64] = []
+
+  for b in 0..bins {
+    for t in 0..frames { transposed = transposed.push(pVals[t * bins + b]) }
+  }
+
+  let powerT = Tensors.fromValues(&transposed, &[bins, frames], Dtypes.Float64)?
+  let mel = Linalg.matmul(&bank, &powerT)?
+  let melVals = Tensors.values(&mel)
+  var logged: Array[Float64] = []
+
+  for v in melVals {
+    let clamped = if v > 1e-10 { v } else { 1e-10 }
+    let lnVal = Option.unwrapOr(F.ln(clamped), -23.025850929940457)
+
+    logged = logged.push(lnVal / LN_10)
+  }
+
+  Tensors.fromValues(&logged, &[nMels, frames], Dtypes.Float64)
+}
+
+/// Core 1D transform: radix-2 Cooley-Tukey when `n` is a power of two, exact DFT otherwise.
+fn transform1d(inRe: &Array[Float64], inIm: &Array[Float64], inverse: Bool) -> (Array[Float64], Array[Float64]) {
+  let n = inRe.length()
+
+  if isPowerOfTwo(n) { return radix2(inRe, inIm, inverse) }
+
+  dftDirect(inRe, inIm, inverse)
+}
+
+/// Iterative bit-reversal Cooley-Tukey radix-2 FFT.
+fn radix2(inRe: &Array[Float64], inIm: &Array[Float64], inverse: Bool) -> (Array[Float64], Array[Float64]) {
+  let n = inRe.length()
+  var re = *inRe
+  var im = *inIm
+  var j = 0
+
+  for i in 1..n {
+    var bit = n / 2
+
+    while j >= bit {
+      j = j - bit
+      bit = bit / 2
+    }
+
+    j = j + bit
+
+    if i < j {
+      let tr = re[i]
+      let ti = im[i]
+
+      re[i] = re[j]
+      im[i] = im[j]
+      re[j] = tr
+      im[j] = ti
+    }
+  }
+
+  var len = 2
+  let sign = if inverse { 1.0 } else { -1.0 }
+
+  while len <= n {
+    let angle = sign * TWO_PI / F.fromInt(len)
+    let wLenRe = F.cos(angle)
+    let wLenIm = F.sin(angle)
+    let half = len / 2
+    var start = 0
+
+    while start < n {
+      var wRe = 1.0
+      var wIm = 0.0
+
+      for k in 0..half {
+        let uRe = re[start + k]
+        let uIm = im[start + k]
+        let vRe = re[start + k + half] * wRe - im[start + k + half] * wIm
+        let vIm = re[start + k + half] * wIm + im[start + k + half] * wRe
+
+        re[start + k] = uRe + vRe
+        im[start + k] = uIm + vIm
+        re[start + k + half] = uRe - vRe
+        im[start + k + half] = uIm - vIm
+
+        let nextWRe = wRe * wLenRe - wIm * wLenIm
+        let nextWIm = wRe * wLenIm + wIm * wLenRe
+
+        wRe = nextWRe
+        wIm = nextWIm
+      }
+
+      start = start + len
+    }
+
+    len = len * 2
+  }
+
+  if inverse {
+    let invN = 1.0 / F.fromInt(n)
+
+    for i in 0..n {
+      re[i] = re[i] * invN
+      im[i] = im[i] * invN
+    }
+  }
+
+  (re, im)
+}
+
+/// Exact O(N^2) DFT for arbitrary lengths.
+fn dftDirect(inRe: &Array[Float64], inIm: &Array[Float64], inverse: Bool) -> (Array[Float64], Array[Float64]) {
+  let n = inRe.length()
+  let sign = if inverse { 1.0 } else { -1.0 }
+  let scale = if inverse { 1.0 / F.fromInt(n) } else { 1.0 }
+  var outRe: Array[Float64] = []
+  var outIm: Array[Float64] = []
+
+  for k in 0..n {
+    var sumRe = 0.0
+    var sumIm = 0.0
+
+    for t in 0..n {
+      let angle = sign * TWO_PI * F.fromInt(k * t) / F.fromInt(n)
+      let c = F.cos(angle)
+      let s = F.sin(angle)
+
+      sumRe = sumRe + inRe[t] * c - inIm[t] * s
+      sumIm = sumIm + inRe[t] * s + inIm[t] * c
+    }
+
+    outRe = outRe.push(sumRe * scale)
+    outIm = outIm.push(sumIm * scale)
+  }
+
+  (outRe, outIm)
+}
+
+/// Whether `n` is a positive power of two.
+fn isPowerOfTwo(n: Int) -> Bool {
+  if n <= 0 { return false }
+
+  var value = n
+
+  while value > 1 {
+    if value % 2 != 0 { return false }
+    value = value / 2
+  }
+
+  true
+}
+
+/// Periodic Hann window values.
+fn hannValues(length: Int) -> Array[Float64] {
+  var out: Array[Float64] = []
+
+  if length == 1 { return [1.0] }
+
+  for i in 0..length {
+    out = out.push(0.5 * (1.0 - F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length - 1))))
+  }
+
+  out
+}
+
+/// Periodic Hamming window values.
+fn hammingValues(length: Int) -> Array[Float64] {
+  var out: Array[Float64] = []
+
+  if length == 1 { return [1.0] }
+
+  for i in 0..length {
+    out = out.push(0.54 - 0.46 * F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length - 1)))
+  }
+
+  out
+}
+
+/// Converts frequency in Hz to mel scale.
+fn hzToMel(hz: Float64) -> Float64 {
+  2595.0 * Option.unwrapOr(F.ln(1.0 + hz / 700.0), 0.0) / LN_10
+}
+
+/// Converts mel scale back to Hz.
+fn melToHz(mel: Float64) -> Float64 {
+  700.0 * (Option.unwrapOr(F.powf(10.0, mel / 2595.0), 1.0) - 1.0)
+}

@@ -15,7 +15,7 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 | Rank | Layer | Units | Status | Tiers |
 | --- | --- | --- | --- | --- |
 | 0 | Foundation | [[subsystems/Foundation|core]] (`Kit.Core`), random (`Kit.Random`), metrics (`Kit.Metrics`) | active | core: Functions, Constants, Errors, Validation, Types, Platform, Numeric. random: Sources. metrics: Accounting. |
-| 1 | Numerical primitives | tensor (`Kit.Tensor`) | active | Storage, Layout, Construct, Ops, Compose |
+| 1 | Numerical primitives | tensor (`Kit.Tensor`) | active | Storage, Layout, Construct, Ops, Compose, Sparse |
 | 2 | Execution abstractions | compute (`Kit.Compute`) | active | Contracts, Dispatch |
 | 3 | Hardware backends (isolated) | compute-cpu (`Kit.Cpu`), compute-metal (`Kit.Metal`) | cpu active, metal planned | cpu: Constants, Config, Backend. metal: none yet. |
 | 4 | Differentiation | autograd (`Kit.Autograd`) | active | Graph, Ops, Rules, Engine, Composite, Check |

@@ -108,7 +108,7 @@ layer = 1
 status = "active"
 summary = "Strided tensors, views, broadcasting, and the reference kernels"
 requires = ["core", "random"]
-tiers = ["Storage", "Layout", "Construct", "Ops", "Compose"]
+tiers = ["Storage", "Layout", "Construct", "Ops", "Compose", "Sparse"]
 
 [[unit]]
 name = "compute"
