@@ -1,0 +1,172 @@
+/** @Test.Kit.DataTokenizersTest — fact-record tests for BPE/WordPiece/Unigram tokenizers, columnar tables, formats, and data loaders */
+module DataTokenizersTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Formats.Parse as Parse
+import Kit.Data.Loader.Dataset as Datasets
+import Kit.Data.Loader.Dataset {Sample}
+import Kit.Data.Schemas.Loader {LoaderConfig}
+import Kit.Data.Table.Columnar as Columnar
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Models.Subword {MergePair, VocabSpec}
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Pipeline.Tokenizer {BatchOptions}
+import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+import PuduLangValidator.Validator as Validator
+
+type TokenizerFacts = { bpeIds: Array[Int], bpeDecoded: Str, wpIds: Array[Int], wpDecoded: Str, uniIds: Array[Int], batchUniform: Bool, badSpecRefused: Bool }
+type DataFacts = { csvRows: Int, jsonlCount: Int, parquetOk: Bool, checksumStable: Bool, nullCountOk: Int, stringVal: Str, batchCount: Int, splitSum: Int, flipFirst: Float64 }
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn runTokenizerScenario() -> Result[TokenizerFacts, KitError] {
+  let bpeSpec = VocabSpec {
+    kind: Subword.Bpe,
+    tokens: ["<pad>", "<unk>", "<bos>", "<eos>", "l", "o", "w", "e", "r", "lo", "low", "er", "Ġ", "Ġl", "Ġlo", "Ġlow"],
+    merges: [
+      MergePair{left: "l", right: "o"},
+      MergePair{left: "lo", right: "w"},
+      MergePair{left: "e", right: "r"},
+      MergePair{left: "Ġ", right: "l"},
+      MergePair{left: "Ġl", right: "o"},
+      MergePair{left: "Ġlo", right: "w"},
+      MergePair{left: "Ġ", right: "low"}
+    ],
+    scores: [],
+    unkToken: "<unk>",
+    padToken: "<pad>",
+    bosToken: "<bos>",
+    eosToken: "<eos>",
+    continuationPrefix: ""
+  }
+  let bpeTok = Tokenizers.create(bpeSpec, [Preprocess.Lowercase, Preprocess.Trim], Preprocess.ByteLevel)?
+  let opts = BatchOptions{maxLength: 0, padToMax: false, truncate: false, addSpecialTokens: true}
+  let bpeEnc = Tokenizers.encode(&bpeTok, "  LOWER low  ", opts)
+  let bpeDecoded = Tokenizers.decode(&bpeTok, &bpeEnc.ids, true)
+  let batch = Tokenizers.encodeBatch(&bpeTok, &["low", "lower low"], opts)
+  let batchUniform = batch.length() == 2 && batch[0].ids.length() == batch[1].ids.length()
+
+  let wpSpec = VocabSpec {
+    kind: Subword.WordPiece,
+    tokens: ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "play", "##ing", "ball"],
+    merges: [],
+    scores: [],
+    unkToken: "[UNK]",
+    padToken: "[PAD]",
+    bosToken: "[CLS]",
+    eosToken: "[SEP]",
+    continuationPrefix: "##"
+  }
+  let wpTok = Tokenizers.create(wpSpec, [Preprocess.Lowercase], Preprocess.Whitespace)?
+  let wpEnc = Tokenizers.encode(&wpTok, "playing ball", BatchOptions{maxLength: 0, padToMax: false, truncate: false, addSpecialTokens: false})
+  let wpDecoded = Tokenizers.decode(&wpTok, &wpEnc.ids, true)
+
+  let uniSpec = VocabSpec {
+    kind: Subword.Unigram,
+    tokens: ["<unk>", "h", "e", "l", "o", "he", "llo", "hello"],
+    merges: [],
+    scores: [-10.0, -3.0, -3.0, -3.0, -3.0, -1.5, -1.2, -0.5],
+    unkToken: "<unk>",
+    padToken: "<unk>",
+    bosToken: "",
+    eosToken: "",
+    continuationPrefix: ""
+  }
+  let uniTok = Tokenizers.create(uniSpec, [], Preprocess.Whitespace)?
+  let uniEnc = Tokenizers.encode(&uniTok, "hello", BatchOptions{maxLength: 0, padToMax: false, truncate: false, addSpecialTokens: false})
+  let badSpec = VocabSpec{..uniSpec, scores: [-1.0]}
+  let badSpecRefused = Result.isErr(&Tokenizers.create(badSpec, [], Preprocess.Whitespace))
+
+  Ok(TokenizerFacts{bpeIds: bpeEnc.ids, bpeDecoded: bpeDecoded, wpIds: wpEnc.ids, wpDecoded: wpDecoded, uniIds: uniEnc.ids, batchUniform: batchUniform, badSpecRefused: badSpecRefused})
+}
+
+fn runDataScenario() -> Result[DataFacts, KitError] {
+  let csv = Parse.parseCsv("a,b\n1,2\n3,4\n", true)
+  let jsonl = Parse.parseJsonl("\{\"x\":1\}\n\{\"x\":2\}\n")?
+  let parquetBytes = [80, 65, 82, 49, 1, 2, 2, 0, 0, 0, 80, 65, 82, 49]
+  let pq = Parse.inspectParquetBytes(&parquetBytes)?
+  let checksumStable = Parse.checksumFnv64("dataset-v1") == Parse.checksumFnv64("dataset-v1")
+  let fCol = Columnar.floatColumn("score", &[Some(1.0), None, Some(3.0)])
+  let sCol = Columnar.stringColumn("tag", &[Some("alpha"), None, Some("gamma")])
+  let thirdStr = match Columnar.stringAt(&sCol, 2)? {
+    case Some(s) => s
+    case None => ""
+  }
+  var samples: Array[Sample] = []
+
+  for i in 0..5 {
+    samples = samples.push(Sample{features: tensor([F.fromInt(i), F.fromInt(i + 1)], [2]), label: tensor([F.fromInt(i % 2)], [1])})
+  }
+
+  let ds = Datasets.fromSamples(samples)
+  let (trainDs, valDs) = Datasets.split(&ds, 0.6, 42)?
+  let loaded = Datasets.batches(&ds, LoaderConfig{batchSize: 2, shuffle: true, dropLast: false, seed: 7})?
+  let img = tensor([1.0, 2.0, 3.0, 4.0], [1, 2, 2])
+  let flipped = Datasets.horizontalFlip(&img)?
+  let flipVals = Tensors.values(&flipped)
+
+  Ok(DataFacts {
+      csvRows: csv.rows.length(),
+      jsonlCount: jsonl.length(),
+      parquetOk: pq.validMagic && pq.footerLength == 2,
+      checksumStable: checksumStable,
+      nullCountOk: Columnar.nullCount(&fCol.validity, fCol.values.length()),
+      stringVal: thirdStr,
+      batchCount: loaded.length(),
+      splitSum: Datasets.length(&trainDs) + Datasets.length(&valDs),
+      flipFirst: flipVals[0]
+    })
+}
+
+fn tokenizerSchema() -> Validator.Validator[TokenizerFacts] {
+  Rules.schema([
+      Rules.check("bpeIds", |f: TokenizerFacts| f.bpeIds, |v: Array[Int]| v == [2, 10, 11, 15, 3], "BpeIds", "BPE merges produce [<bos>, low, er, Ġlow, <eos>]."),
+      Rules.check("bpeDecoded", |f: TokenizerFacts| f.bpeDecoded, |v: Str| v == "lower low", "BpeDec", "BPE decode strips specials and restores spaces."),
+      Rules.check("wpIds", |f: TokenizerFacts| f.wpIds, |v: Array[Int]| v == [4, 5, 6], "WpIds", "WordPiece splits playing into [play, ##ing]."),
+      Rules.check("wpDecoded", |f: TokenizerFacts| f.wpDecoded, |v: Str| v == "playing ball", "WpDec", "WordPiece decode rejoins ## continuations."),
+      Rules.check("uniIds", |f: TokenizerFacts| f.uniIds, |v: Array[Int]| v == [7], "UniIds", "Unigram Viterbi picks highest log-prob single token hello."),
+      Rules.check("batch", |f: TokenizerFacts| f.batchUniform, Rules.isTrue, "Batch", "encodeBatch pads all rows to equal length."),
+      Rules.check("badSpec", |f: TokenizerFacts| f.badSpecRefused, Rules.isTrue, "BadSpec", "Mismatched Unigram scores length is refused.")
+    ])
+}
+
+fn dataSchema() -> Validator.Validator[DataFacts] {
+  Rules.schema([
+      Rules.check("csv", |f: DataFacts| f.csvRows, |v: Int| v == 2, "Csv", "CSV parser reads 2 data rows."),
+      Rules.check("jsonl", |f: DataFacts| f.jsonlCount, |v: Int| v == 2, "Jsonl", "JSONL parser reads 2 records."),
+      Rules.check("parquet", |f: DataFacts| f.parquetOk, Rules.isTrue, "Parquet", "PAR1 magic and footer length validate."),
+      Rules.check("checksum", |f: DataFacts| f.checksumStable, Rules.isTrue, "Checksum", "FNV-1a checksum is deterministic."),
+      Rules.check("nulls", |f: DataFacts| f.nullCountOk, |v: Int| v == 1, "Nulls", "Validity bitmap tracks 1 null slot."),
+      Rules.check("string", |f: DataFacts| f.stringVal, |v: Str| v == "gamma", "String", "Offset-indexed string column reads row 2."),
+      Rules.check("batches", |f: DataFacts| f.batchCount, |v: Int| v == 3, "Batches", "5 samples with batchSize 2 yield 3 batches."),
+      Rules.check("split", |f: DataFacts| f.splitSum, |v: Int| v == 5, "Split", "Train and val splits partition all 5 samples."),
+      Rules.check("flip", |f: DataFacts| f.flipFirst, |v: Float64| F.abs(v - 2.0) < 1e-12, "Flip", "Horizontal flip reverses columns.")
+    ])
+}
+
+fn main() -> Int {
+  let tokFacts = Result.unwrapOr(runTokenizerScenario(), TokenizerFacts{bpeIds: [], bpeDecoded: "", wpIds: [], wpDecoded: "", uniIds: [], batchUniform: false, badSpecRefused: false})
+  let dataFacts = Result.unwrapOr(runDataScenario(), DataFacts{csvRows: 0, jsonlCount: 0, parquetOk: false, checksumStable: false, nullCountOk: -1, stringVal: "", batchCount: 0, splitSum: 0, flipFirst: -1.0})
+  let checks = Test.suite("DataTokenizers", &[
+      Test.that("BPE, WordPiece, Unigram, and batch encoding hold", Rules.holds(&tokenizerSchema(), tokFacts)),
+      Test.that("CSV, JSONL, Parquet, columnar tables, and dataset batching hold", Rules.holds(&dataSchema(), dataFacts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

@@ -20,7 +20,7 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 | 3 | Hardware backends (isolated) | compute-cpu (`Kit.Cpu`), compute-metal (`Kit.Metal`) | active | cpu: Constants, Config, Backend. metal: Config, Shaders, Backend. |
 | 4 | Differentiation | autograd (`Kit.Autograd`) | active | Graph, Ops, Rules, Engine, Composite, Check |
 | 5 | Neural primitives | nn (`Kit.Nn`), optim (`Kit.Optim`) | active | nn: Init, State, Losses, Modules, Layers, Attention, Recurrent. optim: Schedule, Clipping, Groups, Engine. |
-| 6 | Data | tokenizers (`Kit.Tokenizers`) | planned | none yet |
+| 6 | Data | tokenizers (`Kit.Tokenizers`), data (`Kit.Data`) | active | tokenizers: Text, Models, Schemas, Pipeline. data: Formats, Table, Schemas, Loader. |
 | 7 | Model infrastructure | safetensors (`Kit.Safetensors`) | planned | none yet |
 | 8 | Training | none declared | not started | none |
 | 9 | Architectures | none declared | not started | none |

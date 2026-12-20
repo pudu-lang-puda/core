@@ -1,0 +1,280 @@
+/** @Kit.Data.Loader.Dataset — index-view datasets, seeded shuffling, splitting, batch collation, and preprocessing */
+@since("0.1.0")
+module Kit.Data.Loader.Dataset
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Predicate}
+import Kit.Data.Schemas.Loader {LoaderConfig}
+import Kit.Data.Schemas.Loader as LoaderSchemas
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Data.Loader.Dataset.Sample — one paired `(features, label)` example */
+@since("0.1.0")
+export type Sample = { features: Tensor, label: Tensor }
+
+/** @Kit.Data.Loader.Dataset.Dataset — zero-copy index-view over immutable samples */
+@since("0.1.0")
+export type Dataset = { samples: Array[Sample], indices: Array[Int] }
+
+/** @Kit.Data.Loader.Dataset.Batch — stacked feature and label tensors of `size` examples */
+@since("0.1.0")
+export type Batch = { features: Tensor, labels: Tensor, size: Int }
+
+/**
+ * Creates a `Dataset` viewing every element of `samples` in order.
+ *
+ * @param samples backing sample array
+ * @returns initialized `Dataset`
+ */
+
+@since("0.1.0")
+export fn fromSamples(samples: Array[Sample]) -> Dataset {
+  var indices: Array[Int] = []
+
+  for i in 0..samples.length() { indices = indices.push(i) }
+
+  Dataset{samples: samples, indices: indices}
+}
+
+/**
+ * Returns the number of visible examples in `dataset`.
+ *
+ * @param dataset target dataset view
+ * @returns sample count
+ */
+
+@since("0.1.0")
+export fn length(dataset: &Dataset) -> Int { dataset.indices.length() }
+
+/**
+ * Fetches the `index`-th visible sample from `dataset`.
+ *
+ * @param dataset target dataset
+ * @param index zero-based view index
+ * @returns `Sample` or `OutOfBounds`
+ */
+
+@since("0.1.0")
+export fn get(dataset: &Dataset, index: Int) -> Result[Sample, KitError] {
+  if index < 0 || index >= dataset.indices.length() {
+    return Error.fail(Error.OutOfBounds, "dataset index " + index.toText() + " out of bounds")
+  }
+
+  Ok(dataset.samples[dataset.indices[index]])
+}
+
+/**
+ * Returns a deterministically shuffled index view using Fisher-Yates over `Kit.Random`.
+ *
+ * @param dataset source dataset
+ * @param seed integer RNG seed
+ * @returns shuffled dataset view
+ */
+
+@since("0.1.0")
+export fn shuffle(dataset: &Dataset, seed: Int) -> Dataset {
+  var idx = dataset.indices
+  let n = idx.length()
+
+  if n <= 1 { return *dataset }
+
+  var stream = Streams.seeded(seed)
+  var i = n - 1
+
+  while i > 0 {
+    let (nextStream, u) = Streams.uniform(&stream)
+
+    stream = nextStream
+
+    let j = clampInt(F.floor(u * F.fromInt(i + 1)), i)
+    let tmp = idx[i]
+
+    idx[i] = idx[j]
+    idx[j] = tmp
+    i = i - 1
+  }
+
+  Dataset{..*dataset, indices: idx}
+}
+
+/**
+ * Filters visible examples by `keep`, keeping the underlying sample array untouched.
+ *
+ * @param dataset source dataset
+ * @param keep predicate over `Sample`
+ * @returns filtered dataset view
+ */
+
+@since("0.1.0")
+export fn filter(dataset: &Dataset, keep: Predicate[Sample]) -> Dataset {
+  var kept: Array[Int] = []
+
+  for rawIdx in dataset.indices {
+    if keep(&dataset.samples[rawIdx]) { kept = kept.push(rawIdx) }
+  }
+
+  Dataset{..*dataset, indices: kept}
+}
+
+/**
+ * Splits `dataset` into `(train, validation)` views after optional seeded shuffling.
+ *
+ * @param dataset source dataset
+ * @param trainRatio fraction in `(0, 1)` assigned to the training split
+ * @param seed RNG seed for pre-split shuffle
+ * @returns `(trainDataset, valDataset)` pair
+ */
+
+@since("0.1.0")
+export fn split(dataset: &Dataset, trainRatio: Float64, seed: Int) -> Result[(Dataset, Dataset), KitError] {
+  if !F.isFinite(trainRatio) || trainRatio <= 0.0 || trainRatio >= 1.0 {
+    return Error.fail(Error.InvalidArgument, "split trainRatio must lie strictly in (0, 1)")
+  }
+
+  let shuffled = shuffle(dataset, seed)
+  let n = shuffled.indices.length()
+  let cut = clampInt(F.floor(F.fromInt(n) * trainRatio), n)
+  let train = Dataset{..shuffled, indices: shuffled.indices.slice(0, cut)}
+  let val = Dataset{..shuffled, indices: shuffled.indices.slice(cut, n)}
+
+  Ok((train, val))
+}
+
+/**
+ * Takes at most the first `count` examples of `dataset`.
+ *
+ * @param dataset source dataset
+ * @param count maximum examples to retain
+ * @returns truncated dataset view
+ */
+
+@since("0.1.0")
+export fn take(dataset: &Dataset, count: Int) -> Dataset {
+  let limit = if count < 0 { 0 } else if count > dataset.indices.length() { dataset.indices.length() } else { count }
+
+  Dataset{..*dataset, indices: dataset.indices.slice(0, limit)}
+}
+
+/**
+ * Collates `dataset` into stacked `Batch` values according to `config`.
+ *
+ * @param dataset source dataset
+ * @param config validated loader configuration
+ * @returns ordered array of stacked batches
+ */
+
+@since("0.1.0")
+export fn batches(dataset: &Dataset, config: LoaderConfig) -> Result[Array[Batch], KitError] {
+  let cfg = LoaderSchemas.enforceLoaderConfig(config)?
+  let ordered = if cfg.shuffle { shuffle(dataset, cfg.seed) } else { *dataset }
+  let total = ordered.indices.length()
+  var out: Array[Batch] = []
+  var cursor = 0
+
+  while cursor < total {
+    let remaining = total - cursor
+
+    if remaining < cfg.batchSize && cfg.dropLast { break }
+
+    let takeCount = if remaining < cfg.batchSize { remaining } else { cfg.batchSize }
+    var feats: Array[Tensor] = []
+    var labels: Array[Tensor] = []
+
+    for i in cursor..cursor + takeCount {
+      let sample = ordered.samples[ordered.indices[i]]
+
+      feats = feats.push(sample.features)
+      labels = labels.push(sample.label)
+    }
+
+    let stackedFeats = Join.stack(&feats, 0)?
+    let stackedLabels = Join.stack(&labels, 0)?
+
+    out = out.push(Batch{features: stackedFeats, labels: stackedLabels, size: takeCount})
+    cursor = cursor + takeCount
+  }
+
+  Ok(out)
+}
+
+/**
+ * Normalizes a `[C, H, W]` image tensor channel-wise: `(x - mean[c]) / std[c]`.
+ *
+ * @param image rank-3 tensor `[C, H, W]`
+ * @param mean per-channel means of length `C`
+ * @param std per-channel positive standard deviations of length `C`
+ * @returns normalized image tensor
+ */
+
+@since("0.1.0")
+export fn normalizeImage(image: &Tensor, mean: &Array[Float64], std: &Array[Float64]) -> Result[Tensor, KitError] {
+  if Tensors.rank(image) != 3 { return Error.fail(Error.ShapeMismatch, "normalizeImage requires rank-3 [C, H, W] tensor") }
+
+  let c = image.shape[0]
+  let h = image.shape[1]
+  let w = image.shape[2]
+
+  if mean.length() != c || std.length() != c {
+    return Error.fail(Error.InvalidArgument, "normalizeImage mean and std lengths must match channels " + c.toText())
+  }
+
+  let vals = Tensors.values(image)
+  var out: Array[Float64] = []
+
+  for ch in 0..c {
+    if std[ch] <= 0.0 { return Error.fail(Error.InvalidArgument, "normalizeImage std must be positive") }
+
+    let m = mean[ch]
+    let inv = 1.0 / std[ch]
+    let plane = h * w
+
+    for p in 0..plane { out = out.push((vals[ch * plane + p] - m) * inv) }
+  }
+
+  Tensors.fromValues(&out, &[c, h, w], image.dtype)
+}
+
+/**
+ * Horizontally flips a `[C, H, W]` image tensor along its width axis.
+ *
+ * @param image rank-3 tensor `[C, H, W]`
+ * @returns flipped image tensor
+ */
+
+@since("0.1.0")
+export fn horizontalFlip(image: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(image) != 3 { return Error.fail(Error.ShapeMismatch, "horizontalFlip requires rank-3 [C, H, W] tensor") }
+
+  let c = image.shape[0]
+  let h = image.shape[1]
+  let w = image.shape[2]
+  let vals = Tensors.values(image)
+  var out: Array[Float64] = []
+
+  for ch in 0..c {
+    for row in 0..h {
+      let base = (ch * h + row) * w
+      var col = w - 1
+
+      while col >= 0 {
+        out = out.push(vals[base + col])
+        col = col - 1
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[c, h, w], image.dtype)
+}
+
+fn clampInt(val: Float64, upper: Int) -> Int {
+  var k = 0
+
+  while k < upper && F.fromInt(k + 1) <= val { k = k + 1 }
+
+  k
+}

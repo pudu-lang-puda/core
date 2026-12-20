@@ -1,0 +1,153 @@
+/** @Kit.Tokenizers.Text.Preprocess — text normalizers and pre-tokenizers dispatched through const factory tables */
+@since("0.1.0")
+module Kit.Tokenizers.Text.Preprocess
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Functions.Callback {Mapper, Transform}
+
+/** @Kit.Tokenizers.Text.Preprocess.NormalizerKind — closed set of text normalization stages */
+@since("0.1.0")
+export type NormalizerKind =
+  | Lowercase
+  | Trim
+  | CollapseSpace
+  | ReplaceSpaceWithMeta
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Text.Preprocess.PreTokenizerKind — closed set of pre-tokenization splitters */
+@since("0.1.0")
+export type PreTokenizerKind =
+  | Whitespace
+  | ByteLevel
+  | Metaspace
+  | PunctuationSplit
+derives Show, Ord, Encode, Decode
+
+/// Const factory table mapping each `NormalizerKind` to its string transform.
+const NORMALIZERS: Map[NormalizerKind, Transform[Str]] = mapOf([
+    (Lowercase, lowerText),
+    (Trim, trimText),
+    (CollapseSpace, collapseWhitespace),
+    (ReplaceSpaceWithMeta, replaceSpacesMeta)
+  ])
+
+/// Const factory table mapping each `PreTokenizerKind` to its splitter.
+const PRETOKENIZERS: Map[PreTokenizerKind, Mapper[Str, Array[Str]]] = mapOf([
+    (Whitespace, splitWhitespace),
+    (ByteLevel, splitByteLevel),
+    (Metaspace, splitMetaspace),
+    (PunctuationSplit, splitPunctuation)
+  ])
+
+/// Byte-level leading space marker (U+0120).
+@since("0.1.0")
+export const BYTE_SPACE: Str = "Ġ"
+
+/// Metaspace word boundary marker (U+2581).
+@since("0.1.0")
+export const META_SPACE: Str = "▁"
+
+/**
+ * Applies an ordered sequence of text normalizers to `text`.
+ *
+ * @param kinds normalizer stages in execution order
+ * @param text raw input string
+ * @returns normalized text
+ */
+
+@since("0.1.0")
+export fn normalize(kinds: &Array[NormalizerKind], text: Str) -> Str {
+  var current = text
+
+  for kind in *kinds {
+    let step = Option.unwrapOr(NORMALIZERS.get(kind), identityText)
+
+    current = step(current)
+  }
+
+  current
+}
+
+/**
+ * Splits normalized `text` into pre-tokenized pieces according to `kind`.
+ *
+ * @param kind pre-tokenizer rule
+ * @param text normalized input string
+ * @returns array of pre-tokenized pieces
+ */
+
+@since("0.1.0")
+export fn pretokenize(kind: PreTokenizerKind, text: Str) -> Array[Str] {
+  let splitter = Option.unwrapOr(PRETOKENIZERS.get(kind), splitWhitespace)
+
+  splitter(text)
+}
+
+fn identityText(text: Str) -> Str { text }
+
+fn lowerText(text: Str) -> Str { text.toLower() }
+
+fn trimText(text: Str) -> Str { text.trim() }
+
+fn collapseWhitespace(text: Str) -> Str {
+  let words = splitWhitespace(text)
+
+  words.reduce(|acc: Str, w: Str| if acc.isEmpty() { w } else { acc + " " + w }, "")
+}
+
+fn replaceSpacesMeta(text: Str) -> Str { text.replace(" ", META_SPACE) }
+
+/// Splits `text` on ASCII whitespace runs, discarding empty segments.
+fn splitWhitespace(text: Str) -> Array[Str] {
+  let normalized = text.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+  let raw = normalized.split(" ")
+  var out: Array[Str] = []
+
+  for part in raw {
+    if !part.isEmpty() { out = out.push(part) }
+  }
+
+  out
+}
+
+/// Splits on whitespace and prefixes every non-initial piece with `BYTE_SPACE` (`Ġ`).
+fn splitByteLevel(text: Str) -> Array[Str] {
+  let words = splitWhitespace(text)
+  var out: Array[Str] = []
+
+  for i in 0..words.length() {
+    let piece = if i == 0 { words[i] } else { BYTE_SPACE + words[i] }
+
+    out = out.push(piece)
+  }
+
+  out
+}
+
+/// Splits on whitespace and prefixes every piece with `META_SPACE` (`▁`).
+fn splitMetaspace(text: Str) -> Array[Str] {
+  let words = splitWhitespace(text)
+  var out: Array[Str] = []
+
+  for word in words { out = out.push(META_SPACE + word) }
+
+  out
+}
+
+/// Splits on whitespace while isolating common ASCII punctuation tokens.
+fn splitPunctuation(text: Str) -> Array[Str] {
+  let spaced = text
+    .replace(".", " . ")
+    .replace(",", " , ")
+    .replace("!", " ! ")
+    .replace("?", " ? ")
+    .replace(":", " : ")
+    .replace(";", " ; ")
+    .replace("(", " ( ")
+    .replace(")", " ) ")
+
+  splitWhitespace(spaced)
+}

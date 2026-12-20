@@ -1,0 +1,58 @@
+/** @Kit.Data.Schemas.Loader — `LoaderConfig` and its dedicated validation schema */
+@since("0.1.0")
+module Kit.Data.Schemas.Loader
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Validation.Predicates as Predicates
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/** @Kit.Data.Schemas.Loader.LoaderConfig — batching, shuffling, and determinism settings */
+@since("0.1.0")
+export type LoaderConfig = { batchSize: Int, shuffle: Bool, dropLast: Bool, seed: Int } derives Show, Ord, Encode, Decode
+
+/**
+ * Builds the validation schema for `LoaderConfig`.
+ *
+ * @returns validator over `LoaderConfig`
+ */
+
+@since("0.1.0")
+export fn loaderConfigSchema() -> Validator.Validator[LoaderConfig] {
+  Rules.schema([
+      Rules.check("batchSize", |c: LoaderConfig| c.batchSize, |b: Int| Predicates.isWithin(b, 1, 1048576), "DAT0101", "DataLoader batchSize must lie between 1 and 1048576.")
+    ])
+}
+
+/**
+ * Validates `config` against `loaderConfigSchema`.
+ *
+ * @param config data loader configuration
+ * @returns validation result
+ */
+
+@since("0.1.0")
+export fn validateLoaderConfig(config: &LoaderConfig) -> Validation.ValidationResult {
+  let schema = loaderConfigSchema()
+
+  Provider.run(&schema, *config)
+}
+
+/**
+ * Enforces `loaderConfigSchema` at the data loader boundary.
+ *
+ * @param config data loader configuration
+ * @returns validated config or `KitError`
+ */
+
+@since("0.1.0")
+export fn enforceLoaderConfig(config: LoaderConfig) -> Result[LoaderConfig, KitError] {
+  let schema = loaderConfigSchema()
+
+  Rules.enforce(&schema, config)
+}

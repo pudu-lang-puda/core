@@ -173,9 +173,21 @@ tiers = ["Schedule", "Clipping", "Groups", "Engine"]
 name = "tokenizers"
 module = "Kit.Tokenizers"
 layer = 6
-status = "planned"
-summary = "Byte-level BPE, WordPiece, and Unigram tokenizers"
+status = "active"
+summary = "Byte-level BPE, WordPiece, and Unigram tokenizers with normalizers, pre-tokenizers, and batching"
 requires = ["core"]
+external = ["PuduLangValidator"]
+tiers = ["Text", "Models", "Schemas", "Pipeline"]
+
+[[unit]]
+name = "data"
+module = "Kit.Data"
+layer = 6
+status = "active"
+summary = "Datasets, index-view transforms, data loaders, columnar tables, CSV/JSONL/Parquet parsing, and preprocessing"
+requires = ["core", "random", "tensor"]
+external = ["PuduLangValidator"]
+tiers = ["Formats", "Table", "Schemas", "Loader"]
 
 [[unit]]
 name = "safetensors"

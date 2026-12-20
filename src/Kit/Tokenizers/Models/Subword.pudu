@@ -1,0 +1,313 @@
+/** @Kit.Tokenizers.Models.Subword — BPE, WordPiece, and Unigram Viterbi subword models */
+@since("0.1.0")
+module Kit.Tokenizers.Models.Subword
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Functions.Callback {Mapper}
+
+/** @Kit.Tokenizers.Models.Subword.ModelKind — closed set of subword tokenization algorithms */
+@since("0.1.0")
+export type ModelKind =
+  | Bpe
+  | WordPiece
+  | Unigram
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Models.Subword.VocabSpec — vocabulary, ranked merges, Unigram log-scores, and special tokens
+ *
+ * @field kind               subword algorithm (`Bpe`, `WordPiece`, or `Unigram`)
+ * @field tokens             ordered vocabulary where index is the token ID
+ * @field merges             ordered BPE merge pairs `(left, right)` from highest priority to lowest
+ * @field scores             per-token log-probabilities for Unigram (empty for BPE/WordPiece)
+ * @field unkToken           unknown token text
+ * @field padToken           padding token text
+ * @field bosToken           beginning-of-sequence token text
+ * @field eosToken           end-of-sequence token text
+ * @field continuationPrefix subword continuation prefix (e.g. `##` for WordPiece)
+ */
+
+/** @Kit.Tokenizers.Models.Subword.MergePair — one ranked BPE merge pair */
+@since("0.1.0")
+export type MergePair = { left: Str, right: Str } derives Show, Ord, Encode, Decode
+
+@since("0.1.0")
+export type VocabSpec = {
+  kind: ModelKind,
+  tokens: Array[Str],
+  merges: Array[MergePair],
+  scores: Array[Float64],
+  unkToken: Str,
+  padToken: Str,
+  bosToken: Str,
+  eosToken: Str,
+  continuationPrefix: Str
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Models.Subword.EncodeCall — input payload for subword encoder dispatch */
+type EncodeCall = { spec: VocabSpec, piece: Str }
+
+/// Const factory table dispatching `ModelKind` to its subword encoder.
+const ENCODERS: Map[ModelKind, Mapper[EncodeCall, Array[Int]]] = mapOf([
+    (Bpe, encodeBpe),
+    (WordPiece, encodeWordPiece),
+    (Unigram, encodeUnigram)
+  ])
+
+/// Maximum characters per word before WordPiece falls back to `<unk>`.
+const MAX_WORDPIECE_CHARS: Int = 100
+
+/**
+ * Looks up the integer ID of `token` in `spec.tokens`.
+ *
+ * @param spec vocabulary specification
+ * @param token token string to look up
+ * @returns `Some(id)` when present, `None` otherwise
+ */
+
+@since("0.1.0")
+export fn tokenToId(spec: &VocabSpec, token: Str) -> Option[Int] {
+  for i in 0..spec.tokens.length() {
+    if spec.tokens[i] == token { return Some(i) }
+  }
+
+  None
+}
+
+/**
+ * Looks up the token string for integer `id` in `spec.tokens`.
+ *
+ * @param spec vocabulary specification
+ * @param id token index
+ * @returns `Some(token)` when in bounds, `None` otherwise
+ */
+
+@since("0.1.0")
+export fn idToToken(spec: &VocabSpec, id: Int) -> Option[Str] {
+  if id < 0 || id >= spec.tokens.length() { return None }
+
+  Some(spec.tokens[id])
+}
+
+/**
+ * Encodes one pre-tokenized `piece` into token IDs using `spec.kind`.
+ *
+ * @param spec vocabulary specification
+ * @param piece single pre-tokenized piece
+ * @returns array of token IDs
+ */
+
+@since("0.1.0")
+export fn encodePiece(spec: &VocabSpec, piece: Str) -> Array[Int] {
+  if piece.isEmpty() { return [] }
+
+  let encoder = Option.unwrapOr(ENCODERS.get(spec.kind), encodeBpe)
+
+  encoder(EncodeCall{spec: *spec, piece: piece})
+}
+
+/**
+ * Decodes a sequence of token IDs back into text, reversing continuation and space markers.
+ *
+ * @param spec vocabulary specification
+ * @param ids token IDs to decode
+ * @returns decoded text string
+ */
+
+@since("0.1.0")
+export fn decodeIds(spec: &VocabSpec, ids: &Array[Int]) -> Str {
+  var pieces: Array[Str] = []
+
+  for id in *ids {
+    if let Some(tok) = idToToken(spec, id) { pieces = pieces.push(tok) }
+  }
+
+  if spec.kind == WordPiece { return decodeWordPiece(&pieces, spec.continuationPrefix) }
+
+  let joined = pieces.reduce(|acc: Str, p: Str| acc + p, "")
+
+  joined.replace("Ġ", " ").replace("▁", " ").trim()
+}
+
+/// Joins WordPiece tokens, attaching continuation-prefixed subwords without spaces.
+fn decodeWordPiece(pieces: &Array[Str], prefix: Str) -> Str {
+  var out = ""
+
+  for piece in *pieces {
+    if !prefix.isEmpty() && piece.startsWith(prefix) {
+      out = out + piece.slice(prefix.length(), piece.length())
+    } else if out.isEmpty() {
+      out = piece
+    } else {
+      out = out + " " + piece
+    }
+  }
+
+  out
+}
+
+/// BPE encoding: splits piece into characters, iteratively applies the highest-priority merge pair.
+fn encodeBpe(call: EncodeCall) -> Array[Int] {
+  let spec = call.spec
+  let unkId = Option.unwrapOr(tokenToId(&spec, spec.unkToken), 0)
+  var symbols = splitChars(call.piece)
+
+  if symbols.isEmpty() { return [] }
+
+  var rankMap: Map[Str, Int] = mapOf([])
+
+  for i in 0..spec.merges.length() {
+    let pair = spec.merges[i]
+
+    rankMap = rankMap.insert(pair.left + "\n" + pair.right, i)
+  }
+
+  while symbols.length() > 1 {
+    var bestRank = -1
+    var bestIdx = -1
+
+    for i in 0..symbols.length() - 1 {
+      let key = symbols[i] + "\n" + symbols[i + 1]
+
+      if let Some(r) = rankMap.get(key) {
+        if bestRank == -1 || r < bestRank {
+          bestRank = r
+          bestIdx = i
+        }
+      }
+    }
+
+    if bestIdx == -1 { break }
+
+    let merged = symbols[bestIdx] + symbols[bestIdx + 1]
+    var next: Array[Str] = []
+    var idx = 0
+
+    while idx < symbols.length() {
+      if idx == bestIdx {
+        next = next.push(merged)
+        idx = idx + 2
+      } else {
+        next = next.push(symbols[idx])
+        idx = idx + 1
+      }
+    }
+
+    symbols = next
+  }
+
+  symbols.map(|sym: Str| Option.unwrapOr(tokenToId(&spec, sym), unkId))
+}
+
+/// WordPiece greedy longest-match-first encoding with continuation prefix and whole-word unk fallback.
+fn encodeWordPiece(call: EncodeCall) -> Array[Int] {
+  let spec = call.spec
+  let unkId = Option.unwrapOr(tokenToId(&spec, spec.unkToken), 0)
+  let chars = splitChars(call.piece)
+  let n = chars.length()
+
+  if n > MAX_WORDPIECE_CHARS { return [unkId] }
+
+  var ids: Array[Int] = []
+  var start = 0
+
+  while start < n {
+    var end = n
+    var foundId = -1
+
+    while end > start {
+      let raw = joinSlice(&chars, start, end)
+      let candidate = if start == 0 { raw } else { spec.continuationPrefix + raw }
+
+      if let Some(id) = tokenToId(&spec, candidate) {
+        foundId = id
+        break
+      }
+
+      end = end - 1
+    }
+
+    if foundId == -1 { return [unkId] }
+
+    ids = ids.push(foundId)
+    start = end
+  }
+
+  ids
+}
+
+/// Unigram Viterbi dynamic programming maximizing summed token log-probabilities.
+fn encodeUnigram(call: EncodeCall) -> Array[Int] {
+  let spec = call.spec
+  let unkId = Option.unwrapOr(tokenToId(&spec, spec.unkToken), 0)
+  let chars = splitChars(call.piece)
+  let n = chars.length()
+  var bestScore: Array[Float64] = [0.0]
+  var bestPrev: Array[Int] = [0]
+  var bestTok: Array[Int] = [unkId]
+
+  for _ in 0..n {
+    bestScore = bestScore.push(-1e30)
+    bestPrev = bestPrev.push(-1)
+    bestTok = bestTok.push(unkId)
+  }
+
+  for end in 1..n + 1 {
+    for start in 0..end {
+      let sub = joinSlice(&chars, start, end)
+
+      if let Some(id) = tokenToId(&spec, sub) {
+        let score = if id < spec.scores.length() { spec.scores[id] } else { -10.0 }
+        let candidate = bestScore[start] + score
+
+        if bestPrev[start] != -1 || start == 0 {
+          if candidate > bestScore[end] {
+            bestScore[end] = candidate
+            bestPrev[end] = start
+            bestTok[end] = id
+          }
+        }
+      }
+    }
+
+    if bestPrev[end] == -1 {
+      bestScore[end] = bestScore[end - 1] - 20.0
+      bestPrev[end] = end - 1
+      bestTok[end] = unkId
+    }
+  }
+
+  var rev: Array[Int] = []
+  var cursor = n
+
+  while cursor > 0 {
+    rev = rev.push(bestTok[cursor])
+    cursor = bestPrev[cursor]
+  }
+
+  var out: Array[Int] = []
+  var idx = rev.length() - 1
+
+  while idx >= 0 {
+    out = out.push(rev[idx])
+    idx = idx - 1
+  }
+
+  out
+}
+
+/// Splits a string into Unicode character strings.
+fn splitChars(text: Str) -> Array[Str] {
+  text.chars().map(|ch: Char| ch.toText())
+}
+
+/// Joins `chars[start..end]` into a string.
+fn joinSlice(chars: &Array[Str], start: Int, end: Int) -> Str {
+  var out = ""
+
+  for i in start..end { out = out + chars[i] }
+
+  out
+}
