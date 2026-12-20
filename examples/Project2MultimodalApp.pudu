@@ -1,0 +1,84 @@
+/** @Examples.Project2MultimodalApp — Flagship Project 2: Native Vision + Audio + CLIP + Flow Matching + Multimodal Retrieval */
+module Project2MultimodalApp
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Kit.Apps.Retrieval.VectorStore {Document}
+import Kit.Apps.Retrieval.VectorStore as VectorStore
+import Kit.Arch.Modalities.AudioClip as AudioClip
+import Kit.Arch.Modalities.DiffusionRl as DiffRl
+import Kit.Arch.Modalities.Vision as Vision
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn runProject2() -> Result[Str, KitError] {
+  // 1. Vision branch: ViT patch embedding + ResNet residual + global average pooling.
+  var pixels: Array[Float64] = []
+
+  for i in 0..16 { pixels = pixels.push(F.sin(0.3 * F.fromInt(i))) }
+
+  let img = tensor(pixels, [1, 4, 4])
+  let patchProj = tensor([0.8, 0.2, -0.3, 0.7, 0.4, 0.6, 0.5, -0.4], [4, 2])
+  let patches = Vision.vitPatchEmbed(&img, 2, &patchProj)?
+  let eye2 = tensor([1.0, 0.0, 0.0, 1.0], [2, 2])
+  let visFeat = Vision.globalAvgPool(&Vision.resnetBlock(&patches, &eye2, &eye2)?)?
+
+  // 2. Audio branch: 64-sample waveform -> log-mel spectrogram -> Whisper Conv1d stem.
+  var wave: Array[Float64] = []
+
+  for i in 0..64 { wave = wave.push(F.sin(0.25 * F.fromInt(i))) }
+
+  let mel = Signal.logMelSpectrogram(&tensor(wave, [64]), 16000, 16, 8, 4)?
+  let stemW = tensor([0.5, -0.2, 0.3, 0.4, 0.2, 0.6, -0.1, 0.5], [4, 2])
+  let audioFeat = AudioClip.audioEncoderStem(&mel, &stemW)?
+
+  // 3. Cross-modal CLIP alignment logits.
+  let imgBatch = tensor([Tensors.values(&visFeat)[0], Tensors.values(&visFeat)[1], -1.0, 1.0], [2, 2])
+  let txtBatch = tensor([Tensors.values(&visFeat)[0], Tensors.values(&visFeat)[1], -1.0, 1.0], [2, 2])
+  let clip = AudioClip.clipLogits(&imgBatch, &txtBatch, &eye2, &eye2, 1.0)?
+
+  // 4. Generative Flow Matching ODE denoising (4 Euler steps from noise x0 to target x1).
+  let x0 = tensor([0.0, 0.0], [2])
+  let x1 = tensor([2.0, -4.0], [2])
+  let (_, targetVel) = DiffRl.flowMatchingPair(&x0, &x1, 0.5)?
+  var sample = x0
+
+  for _ in 0..4 { sample = DiffRl.eulerFlowStep(&sample, &targetVel, 0.25)? }
+
+  let fmLoss = DiffRl.flowMatchingLoss(&sample, &x1)?
+
+  // 5. Multimodal vector index search across vision, audio, and generated latent embeddings.
+  var idx = VectorStore.empty(2)?
+
+  idx = VectorStore.add(&idx, Document{id: "vision_frame_0", text: "ViT+ResNet embedding", embedding: Tensors.values(&visFeat)})?
+  idx = VectorStore.add(&idx, Document{id: "audio_clip_0", text: "Log-mel audio stem", embedding: Tensors.values(&audioFeat).slice(0, 2)})?
+  idx = VectorStore.add(&idx, Document{id: "flow_sample_0", text: "Generated latent", embedding: Tensors.values(&sample)})?
+
+  let hits = VectorStore.search(&idx, &Tensors.values(&visFeat), 1, VectorStore.Cosine)?
+
+  Ok("project2: clipShape=" + clip.shape[0].toText() + "x" + clip.shape[1].toText() + " fmErr=" + fmLoss.toText() + " topHit=" + hits[0].id)
+}
+
+fn main() -> Int {
+  match runProject2() {
+    case Ok(msg) => {
+      let _w = Io.writeLine(msg)
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine(err.message)
+
+      1
+    }
+  }
+}

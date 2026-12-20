@@ -245,10 +245,10 @@ fn floorInt(x: Float64) -> Int {
 }
 
 fn percentileIdx(n: Int, q: Float64) -> Int {
-  let raw = floorInt(q * F.fromInt(n - 1))
+  let target = q * F.fromInt(n)
+  var k = 0
 
-  if raw < 0 { return 0 }
-  if raw >= n { return n - 1 }
+  while k < n - 1 && F.fromInt(k + 1) < target { k = k + 1 }
 
-  raw
+  k
 }

@@ -1,0 +1,216 @@
+/** @Test.Kit.PlatformTest — tests for Kit.Research, Flow Matching, Experiment/HPO, Data Engineering, Production Serving, and Agent Orchestrator */
+module PlatformTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Apps.Agents.Orchestrator as Orch
+import Kit.Apps.Agents.Orchestrator {PlanStep}
+import Kit.Arch.Modalities.DiffusionRl as DiffRl
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Pipeline.Engineering as DataEng
+import Kit.Inference.Serving.Production as Prod
+import Kit.Inference.Serving.Production {RolloutConfig}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Research.Graph.Gnn as Gnn
+import Kit.Research.Graph.Gnn {Graph}
+import Kit.Research.Learning.Paradigms as Paradigms
+import Kit.Research.Operators.Fno as Fno
+import Kit.Research.Probabilistic.Bayes as Bayes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Ops.Experiment {EvalCase, Trial}
+import Kit.Training.Ops.Experiment as Exp
+import PuduLangValidator.Validator as Validator
+
+type ResearchFacts = {
+  bayesElboOk: Bool,
+  gcnGatOk: Bool,
+  egnnEquivErr: Float64,
+  egnnInvarErr: Float64,
+  paradigmsOk: Bool,
+  fnoFinite: Bool
+}
+
+type ToolingFacts = {
+  flowMatchErr: Float64,
+  expHpoHarnessOk: Bool,
+  dataEngOk: Bool,
+  servingProdOk: Bool,
+  agentHitlOk: Bool
+}
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
+}
+
+fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  if a.length() != b.length() { return 1e9 }
+
+  var worst = 0.0
+
+  for i in 0..a.length() {
+    let d = F.abs(a[i] - b[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn runResearchScenario() -> Result[ResearchFacts, KitError] {
+  // 1. Probabilistic / Bayesian ML
+  let zero2 = tensor([0.0, 0.0], [2])
+  let lp = Bayes.normalLogProb(&zero2, &zero2, &zero2)?
+  let elbo = Bayes.elboLoss(&tensor([1.0, 2.0], [2]), &tensor([1.0, 2.0], [2]), &zero2, &zero2, 1.0)?
+  let (_, bOut) = Bayes.bayesianLinearForward(&Streams.seeded(5), &tensor([1.0, 2.0], [1, 2]), &tensor([1.0, 0.0, 0.0, 1.0], [2, 2]), &tensor([-6.0, -6.0, -6.0, -6.0], [2, 2]))?
+  let bayesElboOk = F.isFinite(lp) && F.abs(elbo.total) < 1e-12 && bOut.shape == [1, 2]
+
+  // 2. GCN, GAT, and E(n)-equivariant EGNN (90-degree rotation + translation test)
+  let g = Graph{numNodes: 3, edgeSrc: [0, 1, 2], edgeDst: [1, 2, 0]}
+  let feats = tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+  let eye2 = tensor([1.0, 0.0, 0.0, 1.0], [2, 2])
+  let gcnOut = Gnn.gcnLayer(&g, &feats, &eye2)?
+  let gatOut = Gnn.gatLayer(&g, &feats, &eye2, &tensor([0.5, -0.5, 0.5, -0.5], [4]))?
+  let coords = tensor([0.0, 0.0, 1.0, 0.0, 0.0, 2.0], [3, 2])
+  // Transform (x, y) -> (-y + 5, x - 3) (exact 90-degree rotation + translation)
+  let rotCoords = tensor([5.0, -3.0, 5.0, -2.0, 3.0, -3.0], [3, 2])
+  let e1 = Gnn.egnnLayer(&g, &feats, &coords, 0.1)?
+  let e2 = Gnn.egnnLayer(&g, &feats, &rotCoords, 0.1)?
+  let c1 = Tensors.values(&e1.coords)
+  let expectedRot = [-c1[1] + 5.0, c1[0] - 3.0, -c1[3] + 5.0, c1[2] - 3.0, -c1[5] + 5.0, c1[4] - 3.0]
+  let egnnEquivErr = maxDiff(&expectedRot, &Tensors.values(&e2.coords))
+  let egnnInvarErr = maxDiff(&Tensors.values(&e1.features), &Tensors.values(&e2.features))
+
+  // 3. SSL (InfoNCE + MAE), RL (DQN + SAC), MAML, EWC, and Causal SCM do(T)
+  let nce = Paradigms.infoNceLoss(&tensor([1.0, 0.0, 0.0, 1.0], [2, 2]), &tensor([1.0, 0.0, 0.0, 1.0], [2, 2]), 0.5)?
+  let mae = Paradigms.maskedPredictionLoss(&tensor([1.0, 99.0], [2]), &tensor([2.0, 0.0], [2]), &tensor([1.0, 0.0], [2]))?
+  let dqn = Paradigms.dqnBellmanLoss(&[1.0], &[1.0], &[0.0], &[1.0], 0.99)?
+  let sac = Paradigms.sacSoftTarget(&[1.0], &[2.0], &[3.0], &[-0.5], &[0.0], 0.9, 0.2)?
+  let s0 = Stores.insert(&Stores.empty(), "w", tensor([2.0, 4.0], [2]))?
+  let g0 = Stores.insert(&Stores.empty(), "w", tensor([1.0, 2.0], [2]))?
+  let adapted = Paradigms.mamlInnerStep(&s0, &g0, 0.5)?
+  let ewc = Paradigms.ewcPenalty(&adapted, &s0, &g0, 2.0)?
+  let ate = Paradigms.scmDoAte(3.5, 10.0, &[1.0, 2.0, 5.0])?
+  let paradigmsOk = F.isFinite(nce) && F.abs(mae - 1.0) < 1e-12 && F.abs(dqn) < 1e-12 && sac[0] > 2.0 && ewc > 0.0 && F.abs(ate - 3.5) < 1e-12
+
+  // 4. 1D Fourier Neural Operator (FNO)
+  let sig = tensor([1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0], [8])
+  let fnoOut = Fno.fno1dLayer(&sig, &tensor([1.0, 0.5, 0.25], [3]), &tensor([0.0, 0.1, -0.1], [3]), 0.5)?
+  let fnoFinite = fnoOut.shape == [8] && Tensors.values(&fnoOut).filter(|v: Float64| !F.isFinite(v)).isEmpty()
+
+  Ok(ResearchFacts {
+      bayesElboOk: bayesElboOk,
+      gcnGatOk: gcnOut.shape == [3, 2] && gatOut.shape == [3, 2],
+      egnnEquivErr: egnnEquivErr,
+      egnnInvarErr: egnnInvarErr,
+      paradigmsOk: paradigmsOk,
+      fnoFinite: fnoFinite
+    })
+}
+
+fn runToolingScenario() -> Result[ToolingFacts, KitError] {
+  // 1. Flow Matching ODE exact linear transport
+  let x0 = tensor([0.0, 0.0], [2])
+  let x1 = tensor([4.0, -2.0], [2])
+  let (_, vel) = DiffRl.flowMatchingPair(&x0, &x1, 0.5)?
+  var cur = x0
+
+  for _ in 0..4 { cur = DiffRl.eulerFlowStep(&cur, &vel, 0.25)? }
+
+  let flowMatchErr = DiffRl.flowMatchingLoss(&cur, &x1)?
+
+  // 2. Experiment tracker, UCB HPO, and Eval Harness
+  var run = Exp.startRun("exp-1", "v1", "ds-1")?
+
+  run = Exp.logParam(&run, "lr", "0.01")
+  run = Exp.logMetric(&run, "loss", 0, 2.5)?
+  run = Exp.logMetric(&run, "loss", 1, 1.1)?
+
+  let best = Exp.bestMetric(&run, "loss", true)?
+  let nextIdx = Exp.ucbSuggest(&[[0.01], [0.1], [1.0]], &[Trial{point: [0.01], score: 0.4}], 1.0)?
+  let harness = Exp.summarizeHarness("v1", &[EvalCase{taskName: "mmlu", score: 0.8, passed: true}, EvalCase{taskName: "gsm8k", score: 0.9, passed: true}])?
+  let expHpoHarnessOk = F.abs(best - 1.1) < 1e-12 && nextIdx == 2 && F.abs(harness.passRate - 1.0) < 1e-12
+
+  // 3. Data Engineering: quality audit, dedup, lineage, FeatureStore
+  let q = DataEng.auditQuality(&["a", "a", "", "b"])
+  let dedup = DataEng.deduplicateTexts(&["a", "a", "", "b"])
+  let lin = DataEng.recordLineage("ds", "dedup", "", &dedup)?
+  let fs0 = DataEng.emptyFeatureStore()
+  let fs1 = DataEng.putFeatures(&fs0, "user_1", 1, [0.5, 1.5])?
+  let featFound = DataEng.getFeatures(&fs1, "user_1") != None
+  let dataEngOk = q.duplicateRows == 1 && q.emptyRows == 1 && dedup.length() == 2 && !lin.digest.isEmpty() && featFound
+
+  // 4. Production Serving: pruning, distillation, latency, drift, rollout
+  let pr = Prod.magnitudePrune(&tensor([0.1, -5.0, 0.2, 8.0], [4]), 0.5)?
+  let kd = Prod.distillationLoss(&[1.0, 2.0], &[1.0, 2.0], 2.0)?
+  let lat = Prod.latencySummary(&[10.0, 20.0, 30.0, 100.0], 160)?
+  let noDrift = Prod.detectDrift(&[0.5, 0.5], &[0.5, 0.5], 0.2)?
+  let bigDrift = Prod.detectDrift(&[0.9, 0.1], &[0.1, 0.9], 0.2)?
+  let r1 = Prod.routeRequest(&RolloutConfig{primaryVersion: "v1", canaryVersion: "v2", canaryPercent: 50}, "req-abc")?
+  let r2 = Prod.routeRequest(&RolloutConfig{primaryVersion: "v1", canaryVersion: "v2", canaryPercent: 50}, "req-abc")?
+  let servingProdOk = pr.prunedCount == 2 && F.abs(kd) < 1e-12 && lat.p99Ms == 100.0 && !noDrift.drifted && bigDrift.drifted && r1 == r2
+
+  // 5. Agent Orchestrator: short/long-term memory + HITL durable workflow
+  var mem = Orch.createMemory(1, 2)?
+
+  mem = Orch.remember(&mem, "user", "first", [1.0, 0.0])?
+  mem = Orch.remember(&mem, "user", "second", [0.0, 1.0])?
+
+  let hits = Orch.recall(&mem, &[1.0, 0.0], 1)?
+  let steps = [PlanStep{id: "a", ownerAgent: "ops", instruction: "deploy", requiresApproval: true, done: false, result: ""}]
+  let wf0 = Orch.createWorkflow("wf1", steps)?
+  let wfPaused = Orch.stepWorkflow(&wf0, false, |a: Str, i: Str| Ok(a + ":" + i))
+  let wfDone = Orch.stepWorkflow(&wfPaused, true, |a: Str, i: Str| Ok(a + ":" + i))
+  let agentHitlOk = mem.shortTerm.length() == 1 && hits[0].id == "mem_1" && wfPaused.status == Orch.AwaitingApproval && wfDone.status == Orch.Completed
+
+  Ok(ToolingFacts {
+      flowMatchErr: flowMatchErr,
+      expHpoHarnessOk: expHpoHarnessOk,
+      dataEngOk: dataEngOk,
+      servingProdOk: servingProdOk,
+      agentHitlOk: agentHitlOk
+    })
+}
+
+fn researchSchema() -> Validator.Validator[ResearchFacts] {
+  Rules.schema([
+      Rules.check("bayes", |f: ResearchFacts| f.bayesElboOk, Rules.isTrue, "Bayes", "Gaussian log-prob, ELBO, and Bayesian linear layer hold."),
+      Rules.check("gcnGat", |f: ResearchFacts| f.gcnGatOk, Rules.isTrue, "GcnGat", "GCN and GAT message-passing layers preserve graph shape."),
+      Rules.check("egnnEq", |f: ResearchFacts| f.egnnEquivErr, |v: Float64| v < 1e-11, "EgnnEq", "EGNN output coordinates are strictly E(n)-equivariant."),
+      Rules.check("egnnInv", |f: ResearchFacts| f.egnnInvarErr, |v: Float64| v < 1e-11, "EgnnInv", "EGNN output features are strictly E(n)-invariant."),
+      Rules.check("paradigms", |f: ResearchFacts| f.paradigmsOk, Rules.isTrue, "Paradigms", "InfoNCE, MAE, DQN, SAC, MAML, EWC, and Causal SCM do(T) hold."),
+      Rules.check("fno", |f: ResearchFacts| f.fnoFinite, Rules.isTrue, "Fno", "1D Fourier Neural Operator produces finite spectral outputs.")
+    ])
+}
+
+fn toolingSchema() -> Validator.Validator[ToolingFacts] {
+  Rules.schema([
+      Rules.check("flow", |f: ToolingFacts| f.flowMatchErr, |v: Float64| v < 1e-12, "Flow", "Flow Matching Euler ODE transports x0 to x1 exactly."),
+      Rules.check("exp", |f: ToolingFacts| f.expHpoHarnessOk, Rules.isTrue, "Exp", "Experiment tracker, UCB HPO, and Eval Harness hold."),
+      Rules.check("data", |f: ToolingFacts| f.dataEngOk, Rules.isTrue, "Data", "Data quality audit, dedup, lineage, and FeatureStore hold."),
+      Rules.check("prod", |f: ToolingFacts| f.servingProdOk, Rules.isTrue, "Prod", "Pruning, distillation, latency, drift PSI, and canary routing hold."),
+      Rules.check("agent", |f: ToolingFacts| f.agentHitlOk, Rules.isTrue, "Agent", "AgentMemory recall and HITL durable workflow pause/resume hold.")
+    ])
+}
+
+fn main() -> Int {
+  let rFacts = Result.unwrapOr(runResearchScenario(), ResearchFacts{bayesElboOk: false, gcnGatOk: false, egnnEquivErr: 1e9, egnnInvarErr: 1e9, paradigmsOk: false, fnoFinite: false})
+  let tFacts = Result.unwrapOr(runToolingScenario(), ToolingFacts{flowMatchErr: 1e9, expHpoHarnessOk: false, dataEngOk: false, servingProdOk: false, agentHitlOk: false})
+  let checks = Test.suite("Platform", &[
+      Test.that("Kit.Research (Bayes, GCN/GAT/EGNN, SSL/RL/MAML/EWC/Causal, FNO1d) holds", Rules.holds(&researchSchema(), rFacts)),
+      Test.that("Flow Matching, Experiment/HPO, Data Engineering, Production Serving, and Agent Orchestrator hold", Rules.holds(&toolingSchema(), tFacts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}
