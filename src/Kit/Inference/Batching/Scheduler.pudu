@@ -18,11 +18,12 @@ export type RequestState =
   | Completed
 derives Show, Ord, Encode, Decode
 
-/** @Kit.Inference.Batching.Scheduler.Request — queued or active generation request */
+/** @Kit.Inference.Batching.Scheduler.Request — queued or active generation request with chunked-prefill cursor */
 @since("0.1.0")
 export type Request = {
   id: Str,
   promptLen: Int,
+  prefillProgress: Int,
   generated: Int,
   maxNewTokens: Int,
   priority: Int,
@@ -89,7 +90,7 @@ export fn enqueue(sched: &Scheduler, id: Str, promptLen: Int, maxNewTokens: Int,
     if req.id == id { return Error.fail(Error.InvalidArgument, "duplicate request id `" + id + "`") }
   }
 
-  let nextReq = Request{id: id, promptLen: promptLen, generated: 0, maxNewTokens: maxNewTokens, priority: priority, state: Waiting}
+  let nextReq = Request{id: id, promptLen: promptLen, prefillProgress: 0, generated: 0, maxNewTokens: maxNewTokens, priority: priority, state: Waiting}
 
   Ok(Scheduler{..*sched, requests: sched.requests.push(nextReq)})
 }
@@ -128,8 +129,30 @@ export fn scheduleStep(sched: &Scheduler) -> (Scheduler, BatchStep) {
   }
 
   var activeCount = runningIndices.length()
-  var tokensUsed = activeCount
-  var scheduledIndices = runningIndices
+  var tokensUsed = 0
+  var scheduledIndices: Array[Int] = []
+  var chunkTokens: Array[Int] = []
+
+  // First charge running requests (1 decode token if prefill complete, or remaining prefill chunk).
+  for idx in runningIndices {
+    let remPrefill = reqs[idx].promptLen - reqs[idx].prefillProgress
+    let avail = sched.config.maxBatchTokens - tokensUsed
+
+    if remPrefill > 0 {
+      let chunk = if remPrefill < avail { remPrefill } else { avail }
+
+      if chunk > 0 {
+        tokensUsed = tokensUsed + chunk
+        scheduledIndices = scheduledIndices.push(idx)
+        chunkTokens = chunkTokens.push(chunk)
+      }
+    } else if avail >= 1 {
+      tokensUsed = tokensUsed + 1
+      scheduledIndices = scheduledIndices.push(idx)
+      chunkTokens = chunkTokens.push(0)
+    }
+  }
+
   var candidates: Array[Int] = []
 
   for i in 0..reqs.length() {
@@ -138,26 +161,44 @@ export fn scheduleStep(sched: &Scheduler) -> (Scheduler, BatchStep) {
 
   candidates = sortByPriorityDesc(&reqs, candidates)
 
+  // Admit preempted/waiting requests with automatic chunked prefill when promptLen > remaining budget.
   for idx in candidates {
-    let cost = if reqs[idx].generated == 0 { reqs[idx].promptLen } else { 1 }
+    let avail = sched.config.maxBatchTokens - tokensUsed
 
-    if activeCount < sched.config.maxBatchSize && tokensUsed + cost <= sched.config.maxBatchTokens {
-      reqs[idx] = Request{..reqs[idx], state: Running}
-      scheduledIndices = scheduledIndices.push(idx)
-      activeCount = activeCount + 1
-      tokensUsed = tokensUsed + cost
+    if activeCount < sched.config.maxBatchSize && avail > 0 {
+      let remPrefill = reqs[idx].promptLen - reqs[idx].prefillProgress
+
+      if remPrefill > 0 {
+        let chunk = if remPrefill < avail { remPrefill } else { avail }
+
+        reqs[idx] = Request{..reqs[idx], state: Running}
+        scheduledIndices = scheduledIndices.push(idx)
+        chunkTokens = chunkTokens.push(chunk)
+        activeCount = activeCount + 1
+        tokensUsed = tokensUsed + chunk
+      } else {
+        reqs[idx] = Request{..reqs[idx], state: Running}
+        scheduledIndices = scheduledIndices.push(idx)
+        chunkTokens = chunkTokens.push(0)
+        activeCount = activeCount + 1
+        tokensUsed = tokensUsed + 1
+      }
     }
   }
 
   var scheduledIds: Array[Str] = []
   var completedIds: Array[Str] = []
 
-  for idx in scheduledIndices {
+  for pos in 0..scheduledIndices.length() {
+    let idx = scheduledIndices[pos]
     let cur = reqs[idx]
-    let nextGen = cur.generated + 1
+    let chunk = chunkTokens[pos]
+    let nextPrefill = cur.prefillProgress + chunk
+    let finishedPrefillNow = chunk > 0 && nextPrefill >= cur.promptLen
+    let nextGen = if chunk == 0 || finishedPrefillNow { cur.generated + 1 } else { cur.generated }
     let nextState = if nextGen >= cur.maxNewTokens { Completed } else { Running }
 
-    reqs[idx] = Request{..cur, generated: nextGen, state: nextState}
+    reqs[idx] = Request{..cur, prefillProgress: nextPrefill, generated: nextGen, state: nextState}
     scheduledIds = scheduledIds.push(cur.id)
 
     if nextState == Completed { completedIds = completedIds.push(cur.id) }

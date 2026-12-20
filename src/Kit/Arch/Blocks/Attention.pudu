@@ -1,7 +1,8 @@
-/** @Kit.Arch.Blocks.Attention — Grouped-Query Attention (GQA), MHA, causal and sliding-window masking via online softmax */
+/** @Kit.Arch.Blocks.Attention — SIMD-vectorized Grouped-Query Attention (GQA/MHA) via single-pass online softmax */
 @since("0.1.0")
 module Kit.Arch.Blocks.Attention
 
+import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
@@ -11,10 +12,12 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /**
- * Computes scaled dot-product Grouped-Query Attention (GQA / MHA) using single-pass online softmax.
+ * Computes scaled dot-product Grouped-Query Attention (GQA / MHA) using SIMD-vectorized
+ * single-pass online softmax over `Std.Lanes`.
  *
- * Maintains a running maximum and exponential normalizer per query row so memory overhead is
- * `O(1)` relative to `kvLen` without materializing `[qLen, kvLen]` attention weight matrices.
+ * Maintains a running maximum, exponential normalizer, and packed `Lanes` output accumulator per
+ * query row so memory overhead is `O(1)` relative to `kvLen` without materializing `[qLen, kvLen]`
+ * attention weight matrices.
  *
  * @param q query tensor `[qLen, numHeads, headDim]`
  * @param k key tensor `[kvLen, numKvHeads, headDim]`
@@ -53,6 +56,23 @@ export fn groupedAttention(
   let qVals = Tensors.values(q)
   let kVals = Tensors.values(k)
   let vVals = Tensors.values(v)
+  let zeroHead = Option.unwrapOr(Lanes.filled(headDim, 0.0), Lanes.fromArray(&[]))
+
+  // Pre-slice K and V into packed SIMD Lanes per (ki, kvHead) so every query reuses them without re-slicing.
+  var kLanes: Array[Lanes.Lanes] = []
+  var vLanes: Array[Lanes.Lanes] = []
+
+  for ki in 0..kvLen {
+    for kh in 0..numKvHeads {
+      let base = (ki * numKvHeads + kh) * headDim
+      let kSlice = kVals.slice(base, base + headDim)
+      let vSlice = vVals.slice(base, base + headDim)
+
+      kLanes = kLanes.push(Lanes.fromArray(&kSlice))
+      vLanes = vLanes.push(Lanes.fromArray(&vSlice))
+    }
+  }
+
   var out: Array[Float64] = []
 
   for _ in 0..qLen * numHeads * headDim { out = out.push(0.0) }
@@ -63,7 +83,9 @@ export fn groupedAttention(
     for qi in 0..qLen {
       let absPos = queryOffset + qi
       let qBase = (qi * numHeads + h) * headDim
-      let outBase = qBase
+      let qSlice = qVals.slice(qBase, qBase + headDim)
+      let qVec = Lanes.fromArray(&qSlice)
+      var acc = zeroHead
       var maxScore = -1e30
       var expSum = 0.0
 
@@ -72,36 +94,31 @@ export fn groupedAttention(
         let maskedWindow = windowSize > 0 && absPos - ki >= windowSize
 
         if !maskedCausal && !maskedWindow {
-          let kBase = (ki * numKvHeads + kvHead) * headDim
-          let vBase = kBase
-          var dot = 0.0
-
-          for d in 0..headDim { dot = dot + qVals[qBase + d] * kVals[kBase + d] }
-
+          let kvIdx = ki * numKvHeads + kvHead
+          let dot = Option.unwrapOr(Lanes.dot(&qVec, &kLanes[kvIdx]), 0.0)
           let score = dot * invSqrtD
 
           if score > maxScore {
             let rescale = if expSum > 0.0 { F.exp(maxScore - score) } else { 0.0 }
+            let scaledAcc = Lanes.scale(&acc, rescale)
 
             expSum = expSum * rescale + 1.0
-
-            for d in 0..headDim { out[outBase + d] = out[outBase + d] * rescale + vVals[vBase + d] }
-
+            acc = Option.unwrapOr(Lanes.axpy(&scaledAcc, 1.0, &vLanes[kvIdx]), scaledAcc)
             maxScore = score
           } else {
             let weight = F.exp(score - maxScore)
 
             expSum = expSum + weight
-
-            for d in 0..headDim { out[outBase + d] = out[outBase + d] + weight * vVals[vBase + d] }
+            acc = Option.unwrapOr(Lanes.axpy(&acc, weight, &vLanes[kvIdx]), acc)
           }
         }
       }
 
       if expSum > 0.0 {
-        let invSum = 1.0 / expSum
+        let normalized = Lanes.scale(&acc, 1.0 / expSum)
+        let row = Lanes.toArray(&normalized)
 
-        for d in 0..headDim { out[outBase + d] = out[outBase + d] * invSum }
+        for d in 0..headDim { out[qBase + d] = row[d] }
       }
     }
   }

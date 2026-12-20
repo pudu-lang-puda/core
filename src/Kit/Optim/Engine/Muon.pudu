@@ -139,7 +139,7 @@ export fn apply(
         case None => Option.unwrapOr(Lanes.filled(Tensors.count(&param), 0.0), Lanes.fromArray(&[]))
       }
       let scaledPrev = Lanes.scale(&prevBuf, cfg.momentum)
-      let nextBufLanes = Option.unwrapOr(Lanes.axpy(&gLanes, 1.0, &scaledPrev), gLanes)
+      let nextBufLanes = Option.unwrapOr(Lanes.axpy(&scaledPrev, 1.0, &gLanes), gLanes)
       let bufVals = Lanes.toArray(&nextBufLanes)
       let bufTensor = Tensors.fromValues(&bufVals, &param.shape, param.dtype)?
 
@@ -157,7 +157,7 @@ export fn apply(
 
       let uLanes = Lanes.fromArray(&Tensors.values(&updateTensor))
       let decayed = Lanes.scale(&pLanes, 1.0 - cfg.learningRate * cfg.weightDecay)
-      let stepped = Option.unwrapOr(Lanes.axpy(&uLanes, -cfg.learningRate, &decayed), decayed)
+      let stepped = Option.unwrapOr(Lanes.axpy(&decayed, -cfg.learningRate, &uLanes), decayed)
       let steppedVals = Lanes.toArray(&stepped)
       let updatedParam = Tensors.fromValues(&steppedVals, &param.shape, Dtypes.Float64)?
 
