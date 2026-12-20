@@ -1,0 +1,49 @@
+/** @Kit.Training.Callbacks.Hooks — per-epoch telemetry logs and early stopping state machine */
+@since("0.1.0")
+module Kit.Training.Callbacks.Hooks
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Training.Callbacks.Hooks.EpochLog — telemetry emitted after each training epoch */
+@since("0.1.0")
+export type EpochLog = { epoch: Int, trainLoss: Float64, valLoss: Float64, learningRate: Float64, gradNorm: Float64, step: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Callbacks.Hooks.EarlyStopState — tracks best validation loss and plateau count */
+@since("0.1.0")
+export type EarlyStopState = { initialized: Bool, bestLoss: Float64, badEpochs: Int, stopped: Bool } derives Show, Ord, Encode, Decode
+
+/**
+ * Returns an initial `EarlyStopState`.
+ *
+ * @returns uninitialized early-stop tracker
+ */
+
+@since("0.1.0")
+export fn initialEarlyStop() -> EarlyStopState {
+  EarlyStopState{initialized: false, bestLoss: 0.0, badEpochs: 0, stopped: false}
+}
+
+/**
+ * Advances `state` with `valLoss` against `patience` and `minDelta`.
+ *
+ * @param state current early-stop state
+ * @param valLoss validation loss for the completed epoch
+ * @param patience epochs without improvement before stopping (0 disables early stopping)
+ * @param minDelta minimum loss decrease counted as improvement
+ * @returns updated `EarlyStopState`
+ */
+
+@since("0.1.0")
+export fn checkEarlyStop(state: &EarlyStopState, valLoss: Float64, patience: Int, minDelta: Float64) -> EarlyStopState {
+  if patience <= 0 { return EarlyStopState{..*state, initialized: true, bestLoss: valLoss, stopped: false} }
+
+  if !state.initialized || valLoss < state.bestLoss - minDelta {
+    return EarlyStopState{initialized: true, bestLoss: valLoss, badEpochs: 0, stopped: false}
+  }
+
+  let nextBad = state.badEpochs + 1
+
+  EarlyStopState{initialized: true, bestLoss: state.bestLoss, badEpochs: nextBad, stopped: nextBad >= patience}
+}

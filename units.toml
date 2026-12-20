@@ -220,6 +220,16 @@ external = ["PuduLangValidator"]
 tiers = ["Config", "Schemas", "Registry", "Checkpoint"]
 
 [[unit]]
+name = "training"
+module = "Kit.Training"
+layer = 8
+status = "active"
+summary = "Training and evaluation loops, gradient accumulation, dynamic GradScaler, early stopping, and metrics"
+requires = ["core", "tensor", "autograd", "nn", "optim", "data"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Precision", "Metrics", "Callbacks", "Engine"]
+
+[[unit]]
 name = "entry"
 module = "Kit"
 layer = 15

@@ -22,7 +22,7 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 | 5 | Neural primitives | nn (`Kit.Nn`), optim (`Kit.Optim`) | active | nn: Init, State, Losses, Modules, Layers, Attention, Recurrent. optim: Schedule, Clipping, Groups, Engine. |
 | 6 | Data | tokenizers (`Kit.Tokenizers`), data (`Kit.Data`) | active | tokenizers: Text, Models, Schemas, Pipeline. data: Formats, Table, Schemas, Loader. |
 | 7 | Model infrastructure | safetensors (`Kit.Safetensors`), quantization (`Kit.Quantization`), models (`Kit.Models`) | active | safetensors: Format, Schemas, Codec. quantization: Schemes, Schemas, Engine. models: Config, Schemas, Registry, Checkpoint. |
-| 8 | Training | none declared | not started | none |
+| 8 | Training | training (`Kit.Training`) | active | Config, Schemas, Precision, Metrics, Callbacks, Engine |
 | 9 | Architectures | none declared | not started | none |
 | 10 | Inference | none declared | not started | none |
 | 11 | Fine-tuning | none declared | not started | none |

@@ -1,0 +1,112 @@
+/** @Kit.Training.Precision.Scaler — dynamic loss scaling (`GradScaler`) with overflow detection and backoff */
+@since("0.1.0")
+module Kit.Training.Precision.Scaler
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Training.Precision.Scaler.GradScaler — dynamic mixed-precision loss scaler state */
+@since("0.1.0")
+export type GradScaler = {
+  enabled: Bool,
+  scale: Float64,
+  growthFactor: Float64,
+  backoffFactor: Float64,
+  growthInterval: Int,
+  cleanSteps: Int,
+  overflows: Int
+} derives Show, Ord, Encode, Decode
+
+/**
+ * Creates a `GradScaler` with initial scale `65536.0` when `enabled`, or neutral `1.0` when disabled.
+ *
+ * @param enabled whether dynamic loss scaling is active
+ * @returns initialized `GradScaler`
+ */
+
+@since("0.1.0")
+export fn create(enabled: Bool) -> GradScaler {
+  let initScale = if enabled { 65536.0 } else { 1.0 }
+
+  GradScaler{enabled: enabled, scale: initScale, growthFactor: 2.0, backoffFactor: 0.5, growthInterval: 2000, cleanSteps: 0, overflows: 0}
+}
+
+/**
+ * Unscales every trainable gradient tensor in `grads` by `1 / scaler.scale` and checks for NaN/Inf.
+ *
+ * @param scaler current gradient scaler
+ * @param grads accumulated gradient store
+ * @returns `(unscaledGrads, foundOverflow)` pair
+ */
+
+@since("0.1.0")
+export fn unscaleGrads(scaler: &GradScaler, grads: &Store) -> Result[(Store, Bool), KitError] {
+  if !scaler.enabled { return Ok((*grads, hasNonFinite(grads)?)) }
+
+  let invScale = 1.0 / scaler.scale
+  var out = Stores.empty()
+  var overflow = false
+
+  for name in grads.order {
+    let g = Stores.get(grads, name)?
+    let scaled = Elementwise.withScalar(Elementwise.Multiply, &g, invScale)?
+    let vals = Tensors.values(&scaled)
+
+    for v in vals {
+      if !F.isFinite(v) { overflow = true }
+    }
+
+    out = Stores.insert(&out, name, scaled)?
+
+    if Stores.isFrozen(grads, name) { out = Stores.freeze(&out, name)? }
+  }
+
+  Ok((out, overflow))
+}
+
+/**
+ * Updates the dynamic scale factor after a step: backs off on overflow, grows after `growthInterval` clean steps.
+ *
+ * @param scaler current scaler state
+ * @param foundOverflow whether any gradient was NaN or Inf
+ * @returns updated `GradScaler`
+ */
+
+@since("0.1.0")
+export fn update(scaler: &GradScaler, foundOverflow: Bool) -> GradScaler {
+  if !scaler.enabled { return *scaler }
+
+  if foundOverflow {
+    let nextScale = scaler.scale * scaler.backoffFactor
+    let clamped = if nextScale < 1.0 { 1.0 } else { nextScale }
+
+    return GradScaler{..*scaler, scale: clamped, cleanSteps: 0, overflows: scaler.overflows + 1}
+  }
+
+  let nextClean = scaler.cleanSteps + 1
+
+  if nextClean >= scaler.growthInterval {
+    return GradScaler{..*scaler, scale: scaler.scale * scaler.growthFactor, cleanSteps: 0}
+  }
+
+  GradScaler{..*scaler, cleanSteps: nextClean}
+}
+
+fn hasNonFinite(grads: &Store) -> Result[Bool, KitError] {
+  for name in grads.order {
+    let g = Stores.get(grads, name)?
+
+    for v in Tensors.values(&g) {
+      if !F.isFinite(v) { return Ok(true) }
+    }
+  }
+
+  Ok(false)
+}
