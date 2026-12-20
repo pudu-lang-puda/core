@@ -1,0 +1,205 @@
+/** @PretrainedQualificationTest — manifests, parameter mapping, parity metrics, BERT padding invariance, MobileNetV2 4D ops, and differential matmul witnesses */
+@since("0.1.0")
+module PretrainedQualificationTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Arch.Language.Bert as Bert
+import Kit.Arch.Modalities.MobileNet as MobileNet
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Models.Registry.Manifest as Manifest
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Ops.Qualification as Qual
+import PuduLangValidator.Validator as Validator
+
+type QualFacts = {
+  catalogCount: Int,
+  mobileNetNotRedistributable: Bool,
+  mappingPassDetected: Bool,
+  mappingFailDetected: Bool,
+  parityExactCos: Float64,
+  parityNanRejected: Bool,
+  reportJsonNonEmpty: Bool,
+  bertPaddingInvariant: Bool,
+  mobileNet4dShapeOk: Bool,
+  mobileNetRelu6Clamped: Bool,
+  matmulCancellationExact: Bool,
+  matmulOddPairExact: Bool,
+  finiteGuardWorks: Bool
+}
+
+fn qualSchema() -> Validator.Validator[QualFacts] {
+  Rules.schema([
+      Rules.check("catalog", |x: QualFacts| x.catalogCount, |v: Int| v == 3, "Catalog", "Catalog holds 3 pinned models."),
+      Rules.check("license", |x: QualFacts| x.mobileNetNotRedistributable, Rules.isTrue, "License", "MobileNetV2 license=other marked non-redistributable."),
+      Rules.check("mapPass", |x: QualFacts| x.mappingPassDetected, Rules.isTrue, "MapPass", "Clean mapping passes audit."),
+      Rules.check("mapFail", |x: QualFacts| x.mappingFailDetected, Rules.isTrue, "MapFail", "Missing or unexpected weight fails audit."),
+      Rules.check("cos", |x: QualFacts| x.parityExactCos, |v: Float64| F.abs(v - 1.0) < 1e-12, "Cos", "Identical tensors have cosine similarity 1.0."),
+      Rules.check("nan", |x: QualFacts| x.parityNanRejected, Rules.isTrue, "Nan", "NaN fails tolerance check."),
+      Rules.check("json", |x: QualFacts| x.reportJsonNonEmpty, Rules.isTrue, "Json", "Qualification report serializes to JSON."),
+      Rules.check("bertPad", |x: QualFacts| x.bertPaddingInvariant, Rules.isTrue, "BertPad", "BERT padding token does not leak into valid tokens."),
+      Rules.check("mobShape", |x: QualFacts| x.mobileNet4dShapeOk, Rules.isTrue, "MobShape", "MobileNetV2 4D conv+BN+pool preserves expected shapes."),
+      Rules.check("relu6", |x: QualFacts| x.mobileNetRelu6Clamped, Rules.isTrue, "Relu6", "MobileNetV2 ReLU6 clamps to [0, 6]."),
+      Rules.check("cancel", |x: QualFacts| x.matmulCancellationExact, Rules.isTrue, "Cancel", "Matmul preserves left-fold cancellation."),
+      Rules.check("oddPair", |x: QualFacts| x.matmulOddPairExact, Rules.isTrue, "OddPair", "Matmul paired+tail rows match exact reference."),
+      Rules.check("finite", |x: QualFacts| x.finiteGuardWorks, Rules.isTrue, "Finite", "allFinite and allBounded detect NaN and overflow.")
+    ])
+}
+
+fn testBertPaddingInvariance() -> Bool {
+  let cfg = Bert.BertConfig{vocabSize: 6, hiddenSize: 4, numLayers: 1, numHeads: 2, intermediateSize: 8, maxPositionEmbeddings: 8, typeVocabSize: 2, layerNormEps: 1e-12}
+  var store = Stores.empty()
+  let Ok(wEmb) = Tensors.fromValues(&[
+      0.1, 0.2, 0.3, 0.4, -0.2, 0.5, 0.1, -0.1, 0.3, -0.3, 0.2, 0.6,
+      0.7, -0.1, 0.4, -0.5, -0.6, 0.8, -0.2, 0.3, 0.9, -0.9, 0.5, -0.7
+    ], &[6, 4], Dtypes.Float64) else { return false }
+  let Ok(pEmb) = Tensors.fromValues(&[0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1, 0.11, 0.12], &[3, 4], Dtypes.Float64) else { return false }
+  let Ok(tEmb) = Tensors.fromValues(&[0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 0.1, 0.1], &[2, 4], Dtypes.Float64) else { return false }
+  let Ok(ones4) = Tensors.fromValues(&[1.0, 1.0, 1.0, 1.0], &[4], Dtypes.Float64) else { return false }
+  let Ok(zeros4) = Tensors.fromValues(&[0.0, 0.0, 0.0, 0.0], &[4], Dtypes.Float64) else { return false }
+  let Ok(eye4) = Tensors.fromValues(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], &[4, 4], Dtypes.Float64) else { return false }
+  var wInterVals: Array[Float64] = []
+
+  for i in 0..32 { wInterVals = wInterVals.push(0.1 * F.fromInt((i % 5) - 2)) }
+
+  let Ok(wInter) = Tensors.fromValues(&wInterVals, &[8, 4], Dtypes.Float64) else { return false }
+  let Ok(bInter) = Tensors.fromValues(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[8], Dtypes.Float64) else { return false }
+  let Ok(wOut) = Tensors.fromValues(&wInterVals, &[4, 8], Dtypes.Float64) else { return false }
+  let Ok(s0) = Stores.insert(&store, "bert.embeddings.word_embeddings.weight", wEmb) else { return false }
+  let Ok(s1) = Stores.insert(&s0, "bert.embeddings.position_embeddings.weight", pEmb) else { return false }
+  let Ok(s2) = Stores.insert(&s1, "bert.embeddings.token_type_embeddings.weight", tEmb) else { return false }
+  let Ok(s3) = Stores.insert(&s2, "bert.embeddings.LayerNorm.weight", ones4) else { return false }
+  let Ok(s4) = Stores.insert(&s3, "bert.embeddings.LayerNorm.bias", zeros4) else { return false }
+  let p = "bert.encoder.layer.0."
+  let Ok(s5) = Stores.insert(&s4, p + "attention.self.query.weight", eye4) else { return false }
+  let Ok(s6) = Stores.insert(&s5, p + "attention.self.query.bias", zeros4) else { return false }
+  let Ok(s7) = Stores.insert(&s6, p + "attention.self.key.weight", eye4) else { return false }
+  let Ok(s8) = Stores.insert(&s7, p + "attention.self.key.bias", zeros4) else { return false }
+  let Ok(s9) = Stores.insert(&s8, p + "attention.self.value.weight", eye4) else { return false }
+  let Ok(s10) = Stores.insert(&s9, p + "attention.self.value.bias", zeros4) else { return false }
+  let Ok(s11) = Stores.insert(&s10, p + "attention.output.dense.weight", eye4) else { return false }
+  let Ok(s12) = Stores.insert(&s11, p + "attention.output.dense.bias", zeros4) else { return false }
+  let Ok(s13) = Stores.insert(&s12, p + "attention.output.LayerNorm.weight", ones4) else { return false }
+  let Ok(s14) = Stores.insert(&s13, p + "attention.output.LayerNorm.bias", zeros4) else { return false }
+  let Ok(s15) = Stores.insert(&s14, p + "intermediate.dense.weight", wInter) else { return false }
+  let Ok(s16) = Stores.insert(&s15, p + "intermediate.dense.bias", bInter) else { return false }
+  let Ok(s17) = Stores.insert(&s16, p + "output.dense.weight", wOut) else { return false }
+  let Ok(s18) = Stores.insert(&s17, p + "output.dense.bias", zeros4) else { return false }
+  let Ok(s19) = Stores.insert(&s18, p + "output.LayerNorm.weight", ones4) else { return false }
+  let Ok(s20) = Stores.insert(&s19, p + "output.LayerNorm.bias", zeros4) else { return false }
+
+  store = s20
+
+  // Changing the masked padding token from 0 to 5 must NOT change valid token 0 or 1 hidden states
+  let Ok(outA) = Bert.forward(&cfg, &store, &[1, 2, 0], &[0, 0, 0], &[1, 1, 0]) else { return false }
+  let Ok(outB) = Bert.forward(&cfg, &store, &[1, 2, 5], &[0, 0, 0], &[1, 1, 0]) else { return false }
+  let vA = Tensors.values(&outA.finalHidden).slice(0, 8)
+  let vB = Tensors.values(&outB.finalHidden).slice(0, 8)
+  let Ok(metrics) = Qual.compareArrays(&vA, &vB) else { return false }
+
+  metrics.maxAbsError < 1e-12
+}
+
+fn testMobileNetOps() -> (Bool, Bool) {
+  var rgb: Array[Float64] = []
+
+  for i in 0..48 { rgb = rgb.push(F.fromInt((i * 17) % 256)) }
+
+  let Ok(img) = MobileNet.preprocessRgb(&rgb, 4, 4, 1.0 / 255.0, &[0.5, 0.5, 0.5], &[0.5, 0.5, 0.5]) else { return (false, false) }
+  var wStdVals: Array[Float64] = []
+
+  for _ in 0..2 * 3 * 9 { wStdVals = wStdVals.push(0.25) }
+
+  let Ok(wStd) = Tensors.fromValues(&wStdVals, &[2, 3, 3, 3], Dtypes.Float64) else { return (false, false) }
+  let Ok(c1) = MobileNet.conv2dNchw(&img, &wStd, 2, 1, true) else { return (false, false) }
+  let Ok(wDw) = Tensors.fromValues(&[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], &[2, 1, 3, 3], Dtypes.Float64) else { return (false, false) }
+  let Ok(c2) = MobileNet.conv2dNchw(&c1, &wDw, 1, 2, true) else { return (false, false) }
+  let Ok(wPw) = Tensors.fromValues(&[1.0, -1.0, 0.5, 0.5, 2.0, 1.0, -0.5, 1.5], &[4, 2, 1, 1], Dtypes.Float64) else { return (false, false) }
+  let Ok(c3) = MobileNet.conv2dNchw(&c2, &wPw, 1, 1, false) else { return (false, false) }
+  let Ok(bnW) = Tensors.fromValues(&[1.0, 1.0, 1.0, 1.0], &[4], Dtypes.Float64) else { return (false, false) }
+  let Ok(bnB) = Tensors.fromValues(&[0.0, 0.0, 0.0, 0.0], &[4], Dtypes.Float64) else { return (false, false) }
+  let Ok(bnM) = Tensors.fromValues(&[0.0, 0.0, 0.0, 0.0], &[4], Dtypes.Float64) else { return (false, false) }
+  let Ok(bnV) = Tensors.fromValues(&[1.0, 1.0, 1.0, 1.0], &[4], Dtypes.Float64) else { return (false, false) }
+  let Ok(bn) = MobileNet.batchNorm2dEval(&c3, &bnW, &bnB, &bnM, &bnV, 1e-3) else { return (false, false) }
+  let Ok(pooled) = MobileNet.globalAvgPool2d(&bn) else { return (false, false) }
+  let shapeOk = c1.shape == [1, 2, 2, 2] && c2.shape == [1, 2, 2, 2] && c3.shape == [1, 4, 2, 2] && pooled.shape == [1, 4]
+  let Ok(rawClamp) = Tensors.fromValues(&[-3.0, 0.0, 2.5, 9.0], &[4], Dtypes.Float64) else { return (shapeOk, false) }
+  let Ok(clamped) = MobileNet.relu6Tensor(&rawClamp) else { return (shapeOk, false) }
+  let cv = Tensors.values(&clamped)
+  let clampOk = cv == [0.0, 0.0, 2.5, 6.0]
+
+  (shapeOk, clampOk)
+}
+
+fn testDifferentialMatmul() -> (Bool, Bool, Bool) {
+  let big = 18014398509481984.0
+  let Ok(a) = Tensors.fromValues(&[big, -big, 1.0], &[1, 3], Dtypes.Float64) else { return (false, false, false) }
+  let Ok(b) = Tensors.fromValues(&[1.0, 1.0, 1.0], &[3, 1], Dtypes.Float64) else { return (false, false, false) }
+  let Ok(c) = Linalg.matmul(&a, &b) else { return (false, false, false) }
+  let cancelOk = Tensors.values(&c)[0] == 1.0
+  // Odd row count (3x2 @ 2x5) exercises paired row path (rows 0-1) + single tail row (row 2)
+  let Ok(a3) = Tensors.fromValues(&[1.0, 2.0, 3.0, 4.0, -1.0, 0.5], &[3, 2], Dtypes.Float64) else { return (cancelOk, false, false) }
+  let Ok(b3) = Tensors.fromValues(&[1.0, 0.0, 2.0, -1.0, 0.5, 0.0, 1.0, -1.0, 2.0, 1.5], &[2, 5], Dtypes.Float64) else { return (cancelOk, false, false) }
+  let Ok(c3) = Linalg.matmul(&a3, &b3) else { return (cancelOk, false, false) }
+  let expected = [1.0, 2.0, 0.0, 3.0, 3.5, 3.0, 4.0, 2.0, 5.0, 7.5, -1.0, 0.5, -2.5, 2.0, 0.25]
+  let Ok(mOdd) = Qual.compareArrays(&Tensors.values(&c3), &expected) else { return (cancelOk, false, false) }
+  let oddOk = mOdd.maxAbsError < 1e-12
+  let Ok(finiteT) = Tensors.fromValues(&[1.0, -2.0, 3.0], &[3], Dtypes.Float64) else { return (cancelOk, oddOk, false) }
+  let Ok(nanT) = Tensors.fromValues(&[1.0, 0.0 / 0.0, 3.0], &[3], Dtypes.Float64) else { return (cancelOk, oddOk, false) }
+  let guardOk = Tensors.allFinite(&finiteT) && !Tensors.allFinite(&nanT) && Tensors.allBounded(&finiteT, 5.0) && !Tensors.allBounded(&finiteT, 2.0) && !Tensors.allBounded(&nanT, 100.0)
+
+  (cancelOk, oddOk, guardOk)
+}
+
+fn main() -> Int {
+  let catalog = Manifest.qualificationCatalog()
+  let Some(mobMan) = Manifest.findManifest("mobilenet-v2-1.0-224") else {
+    let _ = Io.writeErrorLine("FAIL: missing mobilenet manifest")
+    return 1
+  }
+  let goodMap = Manifest.auditMapping(&["w1", "w2"], &["w1", "w2", "num_batches_tracked"], &["num_batches_tracked"], &["w1"])
+  let badMap = Manifest.auditMapping(&["w1", "w2"], &["w1", "unexpected"], &[], &[])
+  let Ok(exactM) = Qual.compareArrays(&[1.0, -2.0, 3.5], &[1.0, -2.0, 3.5]) else { return 1 }
+  let Ok(nanM) = Qual.compareArrays(&[1.0, 0.0 / 0.0], &[1.0, 2.0]) else { return 1 }
+  let tol = Qual.ToleranceSpec{maxAbsTol: 1e-4, meanAbsTol: 1e-5, minCosineSim: 0.9999, rationale: "unit test tolerance"}
+  let rep = Qual.QualificationReport {
+    modelId: "bert-tiny-uncased",
+    status: Qual.Pass,
+    statusText: Qual.statusLabel(Qual.Pass),
+    stages: [Qual.StageParity{stageName: "unit", metrics: exactM, passed: true}],
+    memory: Qual.MemoryAccounting{logicalParamBytes: 16, physicalParamBytes: 32, storageOverheadRatio: 2.0, checkpointDtype: "F32", runtimeComputeDtype: "F64"},
+    limitations: [],
+    notes: "unit check"
+  }
+  let (mobShape, mobClamp) = testMobileNetOps()
+  let (cancelOk, oddOk, guardOk) = testDifferentialMatmul()
+  let facts = QualFacts {
+    catalogCount: catalog.length(),
+    mobileNetNotRedistributable: !mobMan.licenseRedistributable && mobMan.licenseId == "other",
+    mappingPassDetected: Manifest.mappingPassed(&goodMap) && goodMap.transformedCount == 1 && goodMap.ignoredCount == 1,
+    mappingFailDetected: !Manifest.mappingPassed(&badMap) && badMap.missingCount == 1 && badMap.unsupportedCount == 1,
+    parityExactCos: exactM.cosineSimilarity,
+    parityNanRejected: !Qual.withinTolerance(&nanM, &tol) && nanM.nanCount == 1,
+    reportJsonNonEmpty: !Qual.reportToJson(&rep).isEmpty(),
+    bertPaddingInvariant: testBertPaddingInvariance(),
+    mobileNet4dShapeOk: mobShape,
+    mobileNetRelu6Clamped: mobClamp,
+    matmulCancellationExact: cancelOk,
+    matmulOddPairExact: oddOk,
+    finiteGuardWorks: guardOk
+  }
+  let checks = Test.suite("PretrainedQualification", &[
+      Test.that("Pinned manifests, parameter audit, parity metrics, BERT padding invariance, MobileNetV2 4D ops, and differential matmul hold", Rules.holds(&qualSchema(), facts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

@@ -51,7 +51,7 @@ export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Result[Mobil
 
 ## Negative Logic (Prohibited Paths)
 
-- Do NOT substitute symmetric PyTorch `padding=1` when `tfPadding = true` and `stride = 2` on even spatial sizes (that shifts feature maps by 1 pixel and breaks numerical parity).
+- Do NOT substitute symmetric `padding=1` when `tfPadding = true` and `stride = 2` on even spatial sizes (that shifts feature maps by 1 pixel and breaks numerical parity).
 - Do NOT ignore `running_mean` / `running_var` in `batchNorm2dEval`.
 
 ## Edge Cases
