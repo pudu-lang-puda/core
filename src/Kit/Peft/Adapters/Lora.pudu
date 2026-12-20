@@ -1,4 +1,4 @@
-/** @Kit.Peft.Adapters.Lora — LoRA and QLoRA attachment, forward pass, merge/unmerge, and adapter persistence */
+/** @Kit.Peft.Adapters.Lora — LoRA and QLoRA attachment, forward pass, merge/unmerge, parameter accounting, and adapter persistence */
 @since("0.1.0")
 module Kit.Peft.Adapters.Lora
 
@@ -9,6 +9,7 @@ import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Init.Schemes as Schemes
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
@@ -34,6 +35,16 @@ export type LoraBundle = { config: LoraConfig, adapters: Array[LoraAdapter] }
 /** @Kit.Peft.Adapters.Lora.AdapterRecord — JSON-serializable standalone adapter artifact */
 @since("0.1.0")
 export type AdapterRecord = { name: Str, rank: Int, alpha: Float64, aShape: Array[Int], aVals: Array[Float64], bShape: Array[Int], bVals: Array[Float64] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Peft.Adapters.Lora.ParameterStats — frozen vs trainable parameter breakdown for a PEFT-adapted model */
+@since("0.1.0")
+export type ParameterStats = {
+  totalParams: Int,
+  frozenParams: Int,
+  trainableParams: Int,
+  adapterParams: Int,
+  trainablePercent: Float64
+} derives Show, Ord, Encode, Decode
 
 /**
  * Attaches LoRA `(A, B)` adapters to every rank-2 parameter in `baseStore` matching `config.targetSuffixes`.
@@ -178,6 +189,90 @@ export fn loadAdapter(record: &AdapterRecord) -> Result[LoraAdapter, KitError] {
   let b = Tensors.fromValues(&record.bVals, &record.bShape, Dtypes.Float64)?
 
   Ok(LoraAdapter{name: record.name, rank: record.rank, alpha: record.alpha, a: a, b: b})
+}
+
+/**
+ * Computes total, frozen, trainable, and adapter-only parameter counts for `baseStore` + `bundle`.
+ *
+ * @param baseStore base parameter store (typically frozen)
+ * @param bundle attached LoRA adapter bundle
+ * @returns `ParameterStats` breakdown
+ */
+
+@since("0.1.0")
+export fn parameterStats(baseStore: &Store, bundle: &LoraBundle) -> ParameterStats {
+  var baseFrozen = 0
+  var baseTrainable = 0
+
+  for name in baseStore.order {
+    if let Ok(t) = Stores.get(baseStore, name) {
+      let n = Shape.count(&t.shape)
+
+      if Stores.isFrozen(baseStore, name) { baseFrozen = baseFrozen + n } else { baseTrainable = baseTrainable + n }
+    }
+  }
+
+  var adapterParams = 0
+
+  for ad in bundle.adapters {
+    adapterParams = adapterParams + Shape.count(&ad.a.shape) + Shape.count(&ad.b.shape)
+  }
+
+  let trainable = baseTrainable + adapterParams
+  let total = baseFrozen + trainable
+  let pct = if total > 0 { 100.0 * F.fromInt(trainable) / F.fromInt(total) } else { 0.0 }
+
+  ParameterStats{totalParams: total, frozenParams: baseFrozen, trainableParams: trainable, adapterParams: adapterParams, trainablePercent: pct}
+}
+
+/**
+ * Exports every `(A, B)` pair in `bundle` into a standalone parameter `Store` keyed by
+ * `<adapter.name>.lora_A` and `<adapter.name>.lora_B` for compact Safetensors persistence.
+ *
+ * @param bundle LoRA adapter bundle
+ * @returns standalone adapter-only `Store`
+ */
+
+@since("0.1.0")
+export fn bundleToStore(bundle: &LoraBundle) -> Result[Store, KitError] {
+  var store = Stores.empty()
+
+  for ad in bundle.adapters {
+    store = Stores.insert(&store, ad.name + ".lora_A", ad.a)?
+    store = Stores.insert(&store, ad.name + ".lora_B", ad.b)?
+  }
+
+  Ok(store)
+}
+
+/**
+ * Reconstructs a `LoraBundle` from a standalone adapter `Store` created by `bundleToStore`.
+ *
+ * @param store adapter-only parameter store
+ * @param config LoRA config supplying `rank` and `alpha`
+ * @returns reconstructed `LoraBundle`
+ */
+
+@since("0.1.0")
+export fn storeToBundle(store: &Store, config: LoraConfig) -> Result[LoraBundle, KitError] {
+  let cfg = LoraSchemas.enforceConfig(config)?
+  var adapters: Array[LoraAdapter] = []
+
+  for key in store.order {
+    if key.endsWith(".lora_A") {
+      let baseName = key.slice(0, key.length() - 7)
+      let a = Stores.get(store, key)?
+      let b = Stores.get(store, baseName + ".lora_B")?
+
+      if a.shape.length() != 2 || b.shape.length() != 2 || a.shape[1] != cfg.rank || b.shape[0] != cfg.rank {
+        return Error.fail(Error.ShapeMismatch, "saved LoRA tensors do not match configured rank " + cfg.rank.toText())
+      }
+
+      adapters = adapters.push(LoraAdapter{name: baseName, rank: cfg.rank, alpha: cfg.alpha, a: a, b: b})
+    }
+  }
+
+  Ok(LoraBundle{config: cfg, adapters: adapters})
 }
 
 fn matchesAny(name: Str, suffixes: &Array[Str]) -> Bool {

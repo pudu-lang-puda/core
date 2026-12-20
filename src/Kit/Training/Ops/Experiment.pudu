@@ -39,6 +39,19 @@ export type EvalCase = { taskName: Str, score: Float64, passed: Bool } derives S
 @since("0.1.0")
 export type HarnessReport = { modelId: Str, cases: Array[EvalCase], meanScore: Float64, passRate: Float64 } derives Show, Ord, Encode, Decode
 
+/** @Kit.Training.Ops.Experiment.RunComparison — ablation comparison between a baseline and candidate run */
+@since("0.1.0")
+export type RunComparison = {
+  metricName: Str,
+  baselineRunId: Str,
+  candidateRunId: Str,
+  baselineBest: Float64,
+  candidateBest: Float64,
+  delta: Float64,
+  improved: Bool,
+  winnerRunId: Str
+} derives Show, Ord, Encode, Decode
+
 /**
  * Starts a new tracked `ExperimentRun` with pinned `modelVersion` and `datasetVersion`.
  *
@@ -188,6 +201,41 @@ export fn summarizeHarness(modelId: Str, cases: &Array[EvalCase]) -> Result[Harn
   let n = F.fromInt(cases.length())
 
   Ok(HarnessReport{modelId: modelId, cases: *cases, meanScore: scoreSum / n, passRate: F.fromInt(passedCount) / n})
+}
+
+/**
+ * Compares `baseline` and `candidate` runs on `metricName`, returning the signed delta and winner.
+ *
+ * @param baseline reference experiment run
+ * @param candidate new experiment run
+ * @param metricName target metric key
+ * @param minimize whether lower values are better (e.g. `true` for loss, `false` for accuracy)
+ * @returns `RunComparison` summary
+ */
+
+@since("0.1.0")
+export fn compareRuns(
+  baseline: &ExperimentRun,
+  candidate: &ExperimentRun,
+  metricName: Str,
+  minimize: Bool
+) -> Result[RunComparison, KitError] {
+  let baseBest = bestMetric(baseline, metricName, minimize)?
+  let candBest = bestMetric(candidate, metricName, minimize)?
+  let delta = candBest - baseBest
+  let improved = if minimize { candBest < baseBest } else { candBest > baseBest }
+  let winner = if improved { candidate.runId } else { baseline.runId }
+
+  Ok(RunComparison {
+      metricName: metricName,
+      baselineRunId: baseline.runId,
+      candidateRunId: candidate.runId,
+      baselineBest: baseBest,
+      candidateBest: candBest,
+      delta: delta,
+      improved: improved,
+      winnerRunId: winner
+    })
 }
 
 fn l2Dist(a: &Array[Float64], b: &Array[Float64]) -> Float64 {

@@ -1,0 +1,223 @@
+/** @Kit.Training.Engine.Transfer — multi-class cross-entropy classification head training and transfer learning evaluation */
+@since("0.1.0")
+module Kit.Training.Engine.Transfer
+
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Engine.FastLinear as FastLinear
+
+/** @Kit.Training.Engine.Transfer.ClassifierHead — linear classification head `(weight [inFeatures, numClasses], bias [1, numClasses])` */
+@since("0.1.0")
+export type ClassifierHead = { weight: Tensor, bias: Tensor }
+
+/** @Kit.Training.Engine.Transfer.TransferStepReport — cross-entropy loss, top-1 accuracy, and gradient L2 norm for one step */
+@since("0.1.0")
+export type TransferStepReport = { loss: Float64, accuracy: Float64, gradNorm: Float64 }
+
+/**
+ * Initializes a new classification head `(weight [inFeatures, numClasses], bias [1, numClasses])`.
+ *
+ * @param inFeatures backbone pooled feature width (e.g. `1280` for MobileNetV2)
+ * @param numClasses number of target classes (`>= 2`)
+ * @param seed deterministic RNG seed
+ * @returns initialized `ClassifierHead`
+ */
+
+@since("0.1.0")
+export fn initHead(inFeatures: Int, numClasses: Int, seed: Int) -> Result[ClassifierHead, KitError] {
+  if inFeatures < 1 || numClasses < 2 {
+    return Error.fail(Error.InvalidArgument, "initHead requires inFeatures >= 1 and numClasses >= 2")
+  }
+
+  let (_, w) = Schemes.draw(
+    Schemes.FanInUniform,
+    Schemes.Draw{stream: Streams.seeded(seed), shape: [inFeatures, numClasses], fanIn: inFeatures, fanOut: numClasses, dtype: Dtypes.Float64}
+  )?
+  let b = Create.zeros(&[1, numClasses], Dtypes.Float64)?
+
+  Ok(ClassifierHead{weight: w, bias: b})
+}
+
+/**
+ * Computes raw class logits `features @ head.weight + head.bias` of shape `[N, numClasses]`.
+ *
+ * @param features backbone feature matrix `[N, inFeatures]`
+ * @param head classification head
+ * @returns logits `[N, numClasses]`
+ */
+
+@since("0.1.0")
+export fn predictLogits(features: &Tensor, head: &ClassifierHead) -> Result[Tensor, KitError] {
+  FastLinear.linearForward(features, &head.weight, &head.bias)
+}
+
+/**
+ * Evaluates mean cross-entropy loss and top-1 classification accuracy over `(features, targets)`.
+ *
+ * @param features feature matrix `[N, inFeatures]`
+ * @param targets ground-truth integer class labels of length `N`
+ * @param head classification head
+ * @returns `(meanLoss, top1Accuracy)`
+ */
+
+@since("0.1.0")
+export fn evaluateAccuracy(features: &Tensor, targets: &Array[Int], head: &ClassifierHead) -> Result[(Float64, Float64), KitError] {
+  let logits = predictLogits(features, head)?
+  let (loss, acc, _) = softmaxCrossEntropy(&logits, targets)?
+
+  Ok((loss, acc))
+}
+
+/**
+ * Executes one cross-entropy SGD step with decoupled L2 weight decay and L2 gradient clipping.
+ *
+ * @param features feature matrix `[N, inFeatures]`
+ * @param targets class labels of length `N`
+ * @param head current `ClassifierHead`
+ * @param lr non-negative learning rate
+ * @param weightDecay non-negative L2 weight decay
+ * @param maxGradNorm positive gradient clip norm (`<= 0` disables clipping)
+ * @returns `(updatedHead, TransferStepReport)`
+ */
+
+@since("0.1.0")
+export fn trainStep(
+  features: &Tensor,
+  targets: &Array[Int],
+  head: &ClassifierHead,
+  lr: Float64,
+  weightDecay: Float64,
+  maxGradNorm: Float64
+) -> Result[(ClassifierHead, TransferStepReport), KitError] {
+  if !(lr >= 0.0) || !(weightDecay >= 0.0) {
+    return Error.fail(Error.InvalidArgument, "trainStep requires non-negative lr and weightDecay")
+  }
+
+  let logits = predictLogits(features, head)?
+  let (loss, acc, dLogits) = softmaxCrossEntropy(&logits, targets)?
+  let nSamples = features.shape[0]
+  let fT = Tensors.contiguous(&View.t(features)?)
+  let gradW = Linalg.matmul(&fT, &dLogits)?
+  let Some(onesL) = Lanes.filled(nSamples, 1.0) else { return Error.fail(Error.InvalidArgument, "invalid sample count") }
+  let ones = Tensors.wrap(onesL, [1, nSamples], Dtypes.Float64)
+  let gradB = Linalg.matmul(&ones, &dLogits)?
+  let gwL = Tensors.lanes(&gradW)
+  let gbL = Tensors.lanes(&gradB)
+  let sqNorm = Option.unwrapOr(Lanes.dot(&gwL, &gwL), 0.0) + Option.unwrapOr(Lanes.dot(&gbL, &gbL), 0.0)
+  let gradNorm = Option.unwrapOr(F.sqrt(sqNorm), 0.0)
+  let clip = if maxGradNorm > 0.0 && gradNorm > maxGradNorm { maxGradNorm / gradNorm } else { 1.0 }
+  let wBase = if weightDecay > 0.0 { Lanes.scale(&Tensors.lanes(&head.weight), 1.0 - lr * weightDecay) } else { Tensors.lanes(&head.weight) }
+  let Some(nextW) = Lanes.axpy(&wBase, -lr * clip, &gwL) else { return Error.fail(Error.ShapeMismatch, "head weight update mismatch") }
+  let Some(nextB) = Lanes.axpy(&Tensors.lanes(&head.bias), -lr * clip, &gbL) else { return Error.fail(Error.ShapeMismatch, "head bias update mismatch") }
+  let nextHead = ClassifierHead{weight: Tensors.wrap(nextW, head.weight.shape, Dtypes.Float64), bias: Tensors.wrap(nextB, head.bias.shape, Dtypes.Float64)}
+
+  Ok((nextHead, TransferStepReport{loss: loss, accuracy: acc, gradNorm: gradNorm}))
+}
+
+/**
+ * Trains `initial` classification head for `epochs` steps and returns the final head and per-epoch history.
+ *
+ * @param features feature matrix `[N, inFeatures]`
+ * @param targets class labels of length `N`
+ * @param initial starting `ClassifierHead`
+ * @param epochs number of epochs (`>= 0`)
+ * @param lr learning rate
+ * @param weightDecay L2 weight decay
+ * @param maxGradNorm gradient norm clip threshold
+ * @returns `(trainedHead, history)`
+ */
+
+@since("0.1.0")
+export fn fitHead(
+  features: &Tensor,
+  targets: &Array[Int],
+  initial: &ClassifierHead,
+  epochs: Int,
+  lr: Float64,
+  weightDecay: Float64,
+  maxGradNorm: Float64
+) -> Result[(ClassifierHead, Array[TransferStepReport]), KitError] {
+  if epochs < 0 { return Error.fail(Error.InvalidArgument, "fitHead requires non-negative epochs") }
+
+  var head = *initial
+  var history: Array[TransferStepReport] = []
+
+  for _ in 0..epochs {
+    let (nextHead, rep) = trainStep(features, targets, &head, lr, weightDecay, maxGradNorm)?
+
+    head = nextHead
+    history = history.push(rep)
+  }
+
+  Ok((head, history))
+}
+
+fn softmaxCrossEntropy(logits: &Tensor, targets: &Array[Int]) -> Result[(Float64, Float64, Tensor), KitError] {
+  let n = logits.shape[0]
+  let c = logits.shape[1]
+
+  if targets.length() != n || n < 1 {
+    return Error.fail(Error.ShapeMismatch, "softmaxCrossEntropy target count mismatch")
+  }
+
+  let lLanes = Tensors.lanes(logits)
+  let invN = 1.0 / F.fromInt(n)
+  var lossSum = 0.0
+  var correct = 0
+  var dPieces: Array[Lanes.Lanes] = []
+
+  for r in 0..n {
+    let target = targets[r]
+
+    if target < 0 || target >= c {
+      return Error.fail(Error.OutOfBounds, "class label " + target.toText() + " out of range 0.." + c.toText())
+    }
+
+    let Some(row) = Lanes.slice(&lLanes, r * c, c) else { return Error.fail(Error.OutOfBounds, "logit row slice") }
+    let rowArr = Lanes.toArray(&row)
+    var bestIdx = 0
+    var bestVal = rowArr[0]
+
+    for j in 1..c {
+      if rowArr[j] > bestVal {
+        bestVal = rowArr[j]
+        bestIdx = j
+      }
+    }
+
+    if bestIdx == target { correct = correct + 1 }
+
+    let shifted = Lanes.addScalar(&row, -bestVal)
+    let shiftedArr = Lanes.toArray(&shifted)
+    var expArr: Array[Float64] = []
+
+    for v in shiftedArr { expArr = expArr.push(F.exp(v)) }
+
+    let expL = Lanes.fromArray(&expArr)
+    let sumExp = Lanes.sum(&expL)
+    let logSum = Option.unwrapOr(F.ln(sumExp), 0.0)
+
+    lossSum = lossSum + (logSum - shiftedArr[target])
+
+    let probs = Lanes.scale(&expL, 1.0 / sumExp)
+    let Some(pT) = Lanes.get(&probs, target) else { return Error.fail(Error.OutOfBounds, "target prob") }
+    let Some(subOne) = Lanes.set(&probs, target, pT - 1.0) else { return Error.fail(Error.OutOfBounds, "target set") }
+
+    dPieces = dPieces.push(Lanes.scale(&subOne, invN))
+  }
+
+  let dLogits = Tensors.wrap(Linalg.concatAll(&dPieces), [n, c], Dtypes.Float64)
+
+  Ok((lossSum * invN, F.fromInt(correct) / F.fromInt(n), dLogits))
+}

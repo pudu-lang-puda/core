@@ -1,0 +1,247 @@
+/** @Kit.Peft.Adapters.Trainer — explicit-gradient cross-entropy LoRA training, gradient accumulation, clipping, and decoupled AdamW */
+@since("0.1.0")
+module Kit.Peft.Adapters.Trainer
+
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Peft.Adapters.Lora {LoraAdapter}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Peft.Adapters.Trainer.LoraGrad — scalar loss, analytical `(gradA, gradB)`, and L2 norm for one LoRA adapter */
+@since("0.1.0")
+export type LoraGrad = { loss: Float64, gradA: Tensor, gradB: Tensor, gradNorm: Float64 }
+
+/** @Kit.Peft.Adapters.Trainer.LoraAdamState — first/second moment buffers and step counter for AdamW on one LoRA adapter */
+@since("0.1.0")
+export type LoraAdamState = { mA: Tensor, vA: Tensor, mB: Tensor, vB: Tensor, step: Int }
+
+/**
+ * Computes exact mean cross-entropy loss and analytical gradients `(gradA, gradB)` for a LoRA
+ * adapter applied over frozen `baseLogits [T, V]` and frozen `hidden [T, d]`:
+ * `logits = baseLogits + (alpha / rank) * ((hidden @ A) @ B)`.
+ *
+ * @param hidden frozen input activations `[T, d]`
+ * @param baseLogits frozen base projection outputs `[T, V]`
+ * @param targets target class/token indices of length `T`
+ * @param adapter LoRA adapter with `A [d, r]` and `B [r, V]`
+ * @returns `LoraGrad` containing mean NLL loss, `gradA`, `gradB`, and combined L2 norm
+ */
+
+@since("0.1.0")
+export fn loraCrossEntropyGrad(
+  hidden: &Tensor,
+  baseLogits: &Tensor,
+  targets: &Array[Int],
+  adapter: &LoraAdapter
+) -> Result[LoraGrad, KitError] {
+  if Tensors.rank(hidden) != 2 || Tensors.rank(baseLogits) != 2 {
+    return Error.fail(Error.ShapeMismatch, "loraCrossEntropyGrad requires 2D hidden and baseLogits")
+  }
+
+  let tLen = hidden.shape[0]
+  let vocab = baseLogits.shape[1]
+
+  if baseLogits.shape[0] != tLen || targets.length() != tLen || tLen < 1 {
+    return Error.fail(Error.ShapeMismatch, "loraCrossEntropyGrad sequence length mismatch")
+  }
+
+  let scale = adapter.alpha / F.fromInt(adapter.rank)
+  let z = Linalg.matmul(hidden, &adapter.a)?
+  let deltaLogits = Linalg.matmul(&z, &adapter.b)?
+  let scaledDelta = Elementwise.withScalar(Elementwise.Multiply, &deltaLogits, scale)?
+  let logits = Elementwise.binary(Elementwise.Add, baseLogits, &scaledDelta)?
+  let logitLanes = Tensors.lanes(&logits)
+  let invT = 1.0 / F.fromInt(tLen)
+  var lossSum = 0.0
+  var dLogitPieces: Array[Lanes.Lanes] = []
+
+  for row in 0..tLen {
+    let target = targets[row]
+
+    if target < 0 || target >= vocab {
+      return Error.fail(Error.OutOfBounds, "target index " + target.toText() + " out of range 0.." + vocab.toText())
+    }
+
+    let Some(rowLanes) = Lanes.slice(&logitLanes, row * vocab, vocab) else {
+      return Error.fail(Error.OutOfBounds, "loraCrossEntropyGrad row slice")
+    }
+    let peak = Option.unwrapOr(Lanes.largest(&rowLanes), 0.0)
+    let shifted = Lanes.addScalar(&rowLanes, -peak)
+    let shiftedArr = Lanes.toArray(&shifted)
+    var expArr: Array[Float64] = []
+
+    for v in shiftedArr { expArr = expArr.push(F.exp(v)) }
+
+    let expLanes = Lanes.fromArray(&expArr)
+    let sumExp = Lanes.sum(&expLanes)
+    let targetShift = shiftedArr[target]
+    let logSum = Option.unwrapOr(F.ln(sumExp), 0.0)
+
+    lossSum = lossSum + (logSum - targetShift)
+
+    let probs = Lanes.scale(&expLanes, 1.0 / sumExp)
+    let Some(pTarget) = Lanes.get(&probs, target) else { return Error.fail(Error.OutOfBounds, "target prob index") }
+    let Some(subOne) = Lanes.set(&probs, target, pTarget - 1.0) else { return Error.fail(Error.OutOfBounds, "target prob set") }
+
+    dLogitPieces = dLogitPieces.push(Lanes.scale(&subOne, invT))
+  }
+
+  let dLogits = Tensors.wrap(Linalg.concatAll(&dLogitPieces), [tLen, vocab], Dtypes.Float64)
+  let zT = Tensors.contiguous(&View.t(&z)?)
+  let rawGradB = Linalg.matmul(&zT, &dLogits)?
+  let gradB = Elementwise.withScalar(Elementwise.Multiply, &rawGradB, scale)?
+  let rawDz = Linalg.matmulT(&dLogits, &adapter.b)?
+  let dZ = Elementwise.withScalar(Elementwise.Multiply, &rawDz, scale)?
+  let hT = Tensors.contiguous(&View.t(hidden)?)
+  let gradA = Linalg.matmul(&hT, &dZ)?
+  let gaL = Tensors.lanes(&gradA)
+  let gbL = Tensors.lanes(&gradB)
+  let sqNorm = Option.unwrapOr(Lanes.dot(&gaL, &gaL), 0.0) + Option.unwrapOr(Lanes.dot(&gbL, &gbL), 0.0)
+  let gradNorm = Option.unwrapOr(F.sqrt(sqNorm), 0.0)
+
+  Ok(LoraGrad{loss: lossSum * invT, gradA: gradA, gradB: gradB, gradNorm: gradNorm})
+}
+
+/**
+ * Adds `incoming` into `accum` for multi-microbatch gradient accumulation.
+ *
+ * @param accum accumulated gradient
+ * @param incoming next micro-batch gradient
+ * @returns summed `LoraGrad`
+ */
+
+@since("0.1.0")
+export fn accumulateLoraGrads(accum: &LoraGrad, incoming: &LoraGrad) -> Result[LoraGrad, KitError] {
+  let gradA = Elementwise.binary(Elementwise.Add, &accum.gradA, &incoming.gradA)?
+  let gradB = Elementwise.binary(Elementwise.Add, &accum.gradB, &incoming.gradB)?
+  let gaL = Tensors.lanes(&gradA)
+  let gbL = Tensors.lanes(&gradB)
+  let sqNorm = Option.unwrapOr(Lanes.dot(&gaL, &gaL), 0.0) + Option.unwrapOr(Lanes.dot(&gbL, &gbL), 0.0)
+
+  Ok(LoraGrad{loss: accum.loss + incoming.loss, gradA: gradA, gradB: gradB, gradNorm: Option.unwrapOr(F.sqrt(sqNorm), 0.0)})
+}
+
+/**
+ * Scales a `LoraGrad` by `factor` (e.g. `1.0 / gradAccumSteps`).
+ *
+ * @param grad gradient to scale
+ * @param factor scalar multiplier
+ * @returns scaled `LoraGrad`
+ */
+
+@since("0.1.0")
+export fn scaleLoraGrad(grad: &LoraGrad, factor: Float64) -> Result[LoraGrad, KitError] {
+  let gradA = Elementwise.withScalar(Elementwise.Multiply, &grad.gradA, factor)?
+  let gradB = Elementwise.withScalar(Elementwise.Multiply, &grad.gradB, factor)?
+
+  Ok(LoraGrad{loss: grad.loss * factor, gradA: gradA, gradB: gradB, gradNorm: grad.gradNorm * F.abs(factor)})
+}
+
+/**
+ * Allocates zero-initialized AdamW moment buffers matching `adapter`.
+ *
+ * @param adapter target LoRA adapter
+ * @returns initial `LoraAdamState`
+ */
+
+@since("0.1.0")
+export fn initialAdamState(adapter: &LoraAdapter) -> Result[LoraAdamState, KitError] {
+  Ok(LoraAdamState {
+      mA: Create.zeros(&adapter.a.shape, Dtypes.Float64)?,
+      vA: Create.zeros(&adapter.a.shape, Dtypes.Float64)?,
+      mB: Create.zeros(&adapter.b.shape, Dtypes.Float64)?,
+      vB: Create.zeros(&adapter.b.shape, Dtypes.Float64)?,
+      step: 0
+    })
+}
+
+/**
+ * Applies one decoupled AdamW step with global L2 gradient clipping to `adapter`.
+ *
+ * @param adapter current LoRA adapter
+ * @param grad computed `LoraGrad`
+ * @param state current `LoraAdamState`
+ * @param lr learning rate (`>= 0`)
+ * @param beta1 first-moment decay
+ * @param beta2 second-moment decay
+ * @param eps numerical stability epsilon
+ * @param weightDecay decoupled weight decay coefficient
+ * @param maxGradNorm positive gradient norm clip ceiling (`<= 0` disables clipping)
+ * @returns `(updatedAdapter, updatedState)`
+ */
+
+@since("0.1.0")
+export fn loraAdamWStep(
+  adapter: &LoraAdapter,
+  grad: &LoraGrad,
+  state: &LoraAdamState,
+  lr: Float64,
+  beta1: Float64,
+  beta2: Float64,
+  eps: Float64,
+  weightDecay: Float64,
+  maxGradNorm: Float64
+) -> Result[(LoraAdapter, LoraAdamState), KitError] {
+  let clipScale = if maxGradNorm > 0.0 && grad.gradNorm > maxGradNorm { maxGradNorm / grad.gradNorm } else { 1.0 }
+  let nextStep = state.step + 1
+  let bc1 = 1.0 - powInt(beta1, nextStep)
+  let bc2 = 1.0 - powInt(beta2, nextStep)
+  let (nextA, nextMA, nextVA) = adamWMatrix(&adapter.a, &grad.gradA, &state.mA, &state.vA, clipScale, lr, beta1, beta2, bc1, bc2, eps, weightDecay)?
+  let (nextB, nextMB, nextVB) = adamWMatrix(&adapter.b, &grad.gradB, &state.mB, &state.vB, clipScale, lr, beta1, beta2, bc1, bc2, eps, weightDecay)?
+
+  Ok((
+      LoraAdapter{..*adapter, a: nextA, b: nextB},
+      LoraAdamState{mA: nextMA, vA: nextVA, mB: nextMB, vB: nextVB, step: nextStep}
+    ))
+}
+
+fn adamWMatrix(
+  param: &Tensor,
+  grad: &Tensor,
+  mPrev: &Tensor,
+  vPrev: &Tensor,
+  clipScale: Float64,
+  lr: Float64,
+  beta1: Float64,
+  beta2: Float64,
+  bc1: Float64,
+  bc2: Float64,
+  eps: Float64,
+  weightDecay: Float64
+) -> Result[(Tensor, Tensor, Tensor), KitError] {
+  let gL = if clipScale < 1.0 { Lanes.scale(&Tensors.lanes(grad), clipScale) } else { Tensors.lanes(grad) }
+  let mScaled = Lanes.scale(&Tensors.lanes(mPrev), beta1)
+  let Some(mNext) = Lanes.axpy(&mScaled, 1.0 - beta1, &gL) else { return Error.fail(Error.ShapeMismatch, "adamW mNext") }
+  let Some(gSq) = Lanes.multiply(&gL, &gL) else { return Error.fail(Error.ShapeMismatch, "adamW gSq") }
+  let vScaled = Lanes.scale(&Tensors.lanes(vPrev), beta2)
+  let Some(vNext) = Lanes.axpy(&vScaled, 1.0 - beta2, &gSq) else { return Error.fail(Error.ShapeMismatch, "adamW vNext") }
+  let mHat = Lanes.scale(&mNext, 1.0 / bc1)
+  let vHat = Lanes.scale(&vNext, 1.0 / bc2)
+  let denom = Lanes.addScalar(&Lanes.sqrt(&vHat), eps)
+  let Some(update) = Lanes.divide(&mHat, &denom) else { return Error.fail(Error.ShapeMismatch, "adamW divide") }
+  let decayed = if weightDecay > 0.0 { Lanes.scale(&Tensors.lanes(param), 1.0 - lr * weightDecay) } else { Tensors.lanes(param) }
+  let Some(pNext) = Lanes.axpy(&decayed, -lr, &update) else { return Error.fail(Error.ShapeMismatch, "adamW param update") }
+
+  Ok((
+      Tensors.wrap(pNext, param.shape, Dtypes.Float64),
+      Tensors.wrap(mNext, mPrev.shape, Dtypes.Float64),
+      Tensors.wrap(vNext, vPrev.shape, Dtypes.Float64)
+    ))
+}
+
+fn powInt(base: Float64, exp: Int) -> Float64 {
+  var acc = 1.0
+
+  for _ in 0..exp { acc = acc * base }
+
+  acc
+}

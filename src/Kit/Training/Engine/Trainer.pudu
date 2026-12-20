@@ -76,15 +76,58 @@ export fn fit(
   clipCfg: &Clip,
   config: TrainerConfig
 ) -> Result[TrainResult, KitError] {
+  let emptyOpt = Optimizers.emptyState()
+  let initScaler = Scalers.create(config.mixedPrecision)
+
+  resumeFit(model, initialParams, &emptyOpt, &initScaler, 0, 0, trainBatches, valBatches, lossFn, optConfig, lrPlan, clipCfg, config)
+}
+
+/**
+ * Resumes an interrupted training loop from a saved `(params, optState, scaler, startStep, startEpoch)`
+ * checkpoint, preserving exact learning-rate schedule step indexing and RNG seed offsets.
+ *
+ * @param model differentiable module to train
+ * @param initialParams restored parameter store
+ * @param initialOptState restored optimizer state
+ * @param initialScaler restored gradient scaler
+ * @param startStep restored global optimizer step
+ * @param startEpoch restored epoch index offset
+ * @param trainBatches training mini-batches
+ * @param valBatches validation mini-batches (may be empty)
+ * @param lossFn differentiable scalar loss function
+ * @param optConfig base optimizer configuration
+ * @param lrPlan learning-rate schedule plan
+ * @param clipCfg gradient clipping rule
+ * @param config trainer loop configuration (runs `config.epochs` additional epochs)
+ * @returns `TrainResult` with updated parameters, optimizer state, and telemetry history
+ */
+
+@since("0.1.0")
+export fn resumeFit(
+  model: &Module,
+  initialParams: &Store,
+  initialOptState: &Optimizers.State,
+  initialScaler: &GradScaler,
+  startStep: Int,
+  startEpoch: Int,
+  trainBatches: &Array[Batch],
+  valBatches: &Array[Batch],
+  lossFn: LossFn,
+  optConfig: &Optimizers.Config,
+  lrPlan: &Plan,
+  clipCfg: &Clip,
+  config: TrainerConfig
+) -> Result[TrainResult, KitError] {
   let cfg = TrainerSchemas.enforceConfig(config)?
   var params = *initialParams
-  var optState = Optimizers.emptyState()
-  var scaler = Scalers.create(cfg.mixedPrecision)
+  var optState = *initialOptState
+  var scaler = *initialScaler
   var earlyStop = Hooks.initialEarlyStop()
   var history: Array[EpochLog] = []
-  var globalStep = 0
+  var globalStep = startStep
 
-  for epoch in 0..cfg.epochs {
+  for localEpoch in 0..cfg.epochs {
+    let epoch = startEpoch + localEpoch
     var epochLossSum = 0.0
     var epochBatches = 0
     var accumGrads: Option[Store] = None
