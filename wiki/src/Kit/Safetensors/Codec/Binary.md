@@ -27,6 +27,7 @@ export type BinarySafetensors = { headerBytes: Int, headerJson: Str, payload: By
 export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError]
 export fn parseHeaderEntries(headerJson: Str) -> Result[Array[TensorEntry], KitError]
 export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) -> Result[Tensor, KitError]
+export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Result[Array[(Str, Tensor)], KitError]
 export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
 export fn decodeF16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
 export fn decodeF32Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]

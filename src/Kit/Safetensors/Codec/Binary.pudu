@@ -170,6 +170,37 @@ export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) 
 }
 
 /**
+ * Opens a binary `.safetensors` file directly from disk, parses and validates its header,
+ * decodes every tensor whose dtype is not listed in `skipDtypes` (such as `"I64"` batch counters),
+ * and rejects any tensor containing non-finite values.
+ *
+ * @param path path to `.safetensors` checkpoint
+ * @param skipDtypes dtype interchange strings to skip by policy (e.g. `["I64"]`)
+ * @returns ordered array of `(name, Tensor)` pairs or `KitError`
+ */
+
+@since("0.1.0")
+export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Result[Array[(Str, Tensor)], KitError] {
+  let frame = openSafetensorsFile(path)?
+  let entries = parseHeaderEntries(frame.headerJson)?
+  var out: Array[(Str, Tensor)] = []
+
+  for entry in entries {
+    if skipDtypes.contains(entry.dtype) { continue }
+
+    let tensor = decodeTensorFromFrame(&frame, &entry)?
+
+    if !Tensors.allFinite(&tensor) {
+      return Error.fail(Error.CorruptArtifact, "non-finite value in safetensors tensor `" + entry.name + "`")
+    }
+
+    out = out.push((entry.name, tensor))
+  }
+
+  Ok(out)
+}
+
+/**
  * Decodes little-endian IEEE-754 `F16` (binary16, 2 bytes per element) into exact `Lanes`.
  *
  * @param raw raw F16 byte buffer

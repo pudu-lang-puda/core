@@ -31,6 +31,8 @@ export fn momentumFit(state: &MomentumState, x: &Tensor, y: &Tensor, steps: Int)
 export fn checkedPermutation(n: Int, seed: Int) -> Result[Array[Int], KitError]
 export fn verifyPermutation(perm: &Array[Int], n: Int) -> Bool
 export fn columnSplitMatmul(x: &Tensor, left: &Tensor, right: &Tensor) -> Result[(Tensor, Tensor), KitError]
+export fn mlpForward(x: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor) -> Result[Tensor, KitError]
+export fn mlpStep(x: &Tensor, y: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor, lr: Float64) -> Result[(Tensor, Tensor, Tensor, Tensor), KitError]
 ```
 
 ### Governance

@@ -243,3 +243,81 @@ export fn columnSplitMatmul(x: &Tensor, left: &Tensor, right: &Tensor) -> Result
 
   Ok((a, b))
 }
+
+/**
+ * Evaluates a two-layer ReLU MLP `relu(x @ w1 + b1) @ w2 + b2` without autograd tape allocation.
+ *
+ * @param x input batch `[m, k]`
+ * @param w1 first weight `[k, h]`
+ * @param b1 first bias `[1, h]`
+ * @param w2 second weight `[h, n]`
+ * @param b2 second bias `[1, n]`
+ * @returns output `[m, n]`
+ */
+
+@since("0.1.0")
+export fn mlpForward(x: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor) -> Result[Tensor, KitError] {
+  let pre = linearForward(x, w1, b1)?
+  let hidden = Elementwise.unary(Elementwise.Relu, &pre)?
+
+  linearForward(&hidden, w2, b2)
+}
+
+/**
+ * Executes one explicit-gradient SGD step on SSE loss `sum((mlpForward(x) - y)^2)` for a two-layer
+ * ReLU MLP (`0.0 < pre` gate at zero), updating both layers simultaneously from one forward pass.
+ *
+ * @param x input `[m, k]`
+ * @param y target `[m, n]`
+ * @param w1 first weight `[k, h]`
+ * @param b1 first bias `[1, h]`
+ * @param w2 second weight `[h, n]`
+ * @param b2 second bias `[1, n]`
+ * @param lr non-negative learning rate
+ * @returns `(newW1, newB1, newW2, newB2)`
+ */
+
+@since("0.1.0")
+export fn mlpStep(
+  x: &Tensor,
+  y: &Tensor,
+  w1: &Tensor,
+  b1: &Tensor,
+  w2: &Tensor,
+  b2: &Tensor,
+  lr: Float64
+) -> Result[(Tensor, Tensor, Tensor, Tensor), KitError] {
+  if !(lr >= 0.0) { return Error.fail(Error.InvalidArgument, "mlpStep requires non-negative lr") }
+
+  let m = x.shape[0]
+  let pre = linearForward(x, w1, b1)?
+  let hidden = Elementwise.unary(Elementwise.Relu, &pre)?
+  let pred = linearForward(&hidden, w2, b2)?
+  let err = Elementwise.binary(Elementwise.Subtract, &pred, y)?
+  let w2T = Tensors.contiguous(&View.t(w2)?)
+  let backHidden = Linalg.matmul(&err, &w2T)?
+  let preMask = Lanes.above(&Tensors.lanes(&pre), 0.0)
+  let Some(gatedL) = Lanes.multiply(&Tensors.lanes(&backHidden), &preMask) else {
+    return Error.fail(Error.ShapeMismatch, "mlpStep ReLU gate mismatch")
+  }
+  let gated = Tensors.wrap(gatedL, pre.shape, Dtypes.Float64)
+  let xt = Tensors.contiguous(&View.t(x)?)
+  let hiddenT = Tensors.contiguous(&View.t(&hidden)?)
+  let Some(onesL) = Lanes.filled(m, 1.0) else { return Error.fail(Error.InvalidArgument, "invalid batch size") }
+  let ones = Tensors.wrap(onesL, [1, m], Dtypes.Float64)
+  let dw1 = Lanes.scale(&Tensors.lanes(&Linalg.matmul(&xt, &gated)?), 2.0)
+  let db1 = Lanes.scale(&Tensors.lanes(&Linalg.matmul(&ones, &gated)?), 2.0)
+  let dw2 = Lanes.scale(&Tensors.lanes(&Linalg.matmul(&hiddenT, &err)?), 2.0)
+  let db2 = Lanes.scale(&Tensors.lanes(&Linalg.matmul(&ones, &err)?), 2.0)
+  let Some(nw1) = Lanes.axpy(&Tensors.lanes(w1), -lr, &dw1) else { return Error.fail(Error.ShapeMismatch, "w1 update mismatch") }
+  let Some(nb1) = Lanes.axpy(&Tensors.lanes(b1), -lr, &db1) else { return Error.fail(Error.ShapeMismatch, "b1 update mismatch") }
+  let Some(nw2) = Lanes.axpy(&Tensors.lanes(w2), -lr, &dw2) else { return Error.fail(Error.ShapeMismatch, "w2 update mismatch") }
+  let Some(nb2) = Lanes.axpy(&Tensors.lanes(b2), -lr, &db2) else { return Error.fail(Error.ShapeMismatch, "b2 update mismatch") }
+
+  Ok((
+      Tensors.wrap(nw1, w1.shape, Dtypes.Float64),
+      Tensors.wrap(nb1, b1.shape, Dtypes.Float64),
+      Tensors.wrap(nw2, w2.shape, Dtypes.Float64),
+      Tensors.wrap(nb2, b2.shape, Dtypes.Float64)
+    ))
+}

@@ -62,6 +62,12 @@ jobs:
         run: pudu test test
       - name: Benchmark harness
         run: pudu run tools/Bench.pudu
+      - name: Native C11 build verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          pudu build tools/Bench.pudu --native -o "$RUNNER_TEMP/bench_native"
+          "$RUNNER_TEMP/bench_native"
       - name: Examples
         shell: bash
         run: |

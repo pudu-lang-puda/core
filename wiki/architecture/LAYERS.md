@@ -22,9 +22,9 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 | 5 | Neural primitives | nn (`Kit.Nn`), optim (`Kit.Optim`) | active | nn: Init, State, Losses, Modules, Layers, Attention, Recurrent. optim: Schedule, Clipping, Groups, Engine. |
 | 6 | Data | tokenizers (`Kit.Tokenizers`), data (`Kit.Data`) | active | tokenizers: Text, Models, Schemas, Pipeline. data: Formats, Table, Schemas, Loader. |
 | 7 | Model infrastructure | safetensors (`Kit.Safetensors`), quantization (`Kit.Quantization`), models (`Kit.Models`) | active | safetensors: Format, Schemas, Codec. quantization: Schemes, Schemas, Engine. models: Config, Schemas, Registry, Checkpoint. |
-| 8 | Training | training (`Kit.Training`) | active | Config, Schemas, Precision, Metrics, Callbacks, Engine |
+| 8 | Training | training (`Kit.Training`) | active | Config, Schemas, Precision, Metrics, Callbacks, Engine, Ops |
 | 9 | Architectures | arch (`Kit.Arch`) | active | Blocks, Language, Modalities |
-| 10 | Inference | inference (`Kit.Inference`) | active | Config, Schemas, Sampling, Cache, Engine |
+| 10 | Inference | inference (`Kit.Inference`) | active | Config, Schemas, Sampling, Cache, Batching, Engine, Serving |
 | 11 | Fine-tuning | peft (`Kit.Peft`) | active | Config, Schemas, Adapters |
 | 12 | Distributed computing | distributed (`Kit.Distributed`) | active | Config, Schemas, Collectives, Parallel |
 | 13 | Interoperability | interop (`Kit.Interop`) | active | Gguf, Onnx, Schemas, Bundle |
