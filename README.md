@@ -34,14 +34,17 @@ Measured on an Apple M1 (8 GB unified memory) with `pudu build --native`. The CP
 | matmul 512 × 512, resident FP16 | 0.638 ms | 222.561 ms | 349.0 | 6.9e-6 |
 | SmolLM2 FFN, [4, 576] × [576, 1536] | 0.294 ms | 5.048 ms | 17.1 | 5.9e-8 |
 | SmolLM2 LM head, [4, 576] × [576, 49152], resident FP16 | 1.988 ms | 161.810 ms | 81.4 | 1.7e-6 |
+| 6-op FFN block (batched GPU command buffer vs per-op sync) | 0.396 ms | 1.719 ms | 4.3 | 7.7e-7 |
+| SmolLM2-135M (30 layers, 134.5M params) through `RuntimeForward` | 573 ms prefill / 3.22 tok/s | — | — | cos 0.9999999, exact next token |
 
 Notes on interpretation:
 
 - "Resident" means the weight matrix is uploaded to device memory once and reused, which removes the dominant transfer cost for repeated inference.
-- Only matrix multiplication and a set of fused kernels (softmax, RMSNorm, SwiGLU, RoPE) are accelerated. End-to-end generation throughput has not yet been measured on the GPU path.
-- Small matrices are dispatched to the Accelerate path, and large ones to the GPU, using a threshold determined empirically.
+- Matrix multiplication, transposed matmul, elementwise ops, reductions, softmax, RMSNorm, LayerNorm, SwiGLU, and split-half RoPE execute on Metal GPU; `RuntimeForward` dispatches 362 operators across all 30 SmolLM2-135M layers with zero fallback events.
+- Independent execution contexts (`Kit.Metal.Backend.Context`) isolate command queues, staging buffers, and resident memory budgets, and support asynchronous command batching (`batchBegin` / `batchCommitWait`).
+- Small matrices are dispatched to the Accelerate FP64 path, and large ones to the GPU, using an empirically determined threshold (`withStrictGpu()` disables hybrid dispatch and refuses any fallback).
 
-Reproduce with `pudu build tools/BenchMetalGpu.pudu --native`. GPU access is blocked in macOS sandboxes, so the benchmark must run in a normal user session.
+Reproduce with `pudu build tools/BenchMetalGpu.pudu --native` and `pudu build tools/QualifyMetalBackend.pudu --native`. GPU access is blocked in macOS sandboxes, so hardware benchmarks must run in a normal user session.
 
 ## 3. Scope and limitations
 
