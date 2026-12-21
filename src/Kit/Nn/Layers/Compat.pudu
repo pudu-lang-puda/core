@@ -1,0 +1,405 @@
+/** @Kit.Nn.Layers.Compat — 3D padding, spatial/grid/norm facades, stateless losses, and fractional 2D max pooling */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Compat
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Nn.Layers.FunctionalExt as FunctionalExt
+import Kit.Nn.Layers.GridAndPool as GridAndPool
+import Kit.Nn.Layers.PadOps {CircularMode, ConstantMode, PadMode, ReflectMode, ReplicateMode}
+import Kit.Nn.Layers.PadOps as PadOps
+import Kit.Nn.Layers.Spatial as Spatial
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Maps a 1D coordinate according to `mode`; returns `-1` for out-of-range constant padding.
+fn mapPadIdx(idx: Int, len: Int, mode: PadMode) -> Int {
+  if idx >= 0 && idx < len { return idx }
+  if mode == ReplicateMode { return if idx < 0 { 0 } else { len - 1 } }
+  if mode == CircularMode { return ((idx % len) + len) % len }
+  if mode == ReflectMode {
+    if len <= 1 { return 0 }
+
+    var p = idx
+
+    while p < 0 || p >= len {
+      if p < 0 { p = -p }
+      if p >= len { p = 2 * len - 2 - p }
+    }
+
+    return p
+  }
+
+  -1
+}
+
+/// Shared volumetric 5D `[N, C, D, H, W]` padding kernel.
+fn pad3dCore(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int, mode: PadMode, value: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 5 || left < 0 || right < 0 || top < 0 || bottom < 0 || front < 0 || back < 0 {
+    return Error.fail(Error.InvalidArgument, "pad3d requires 5D NCDHW tensor and non-negative pads")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let d = x.shape[2]
+  let h = x.shape[3]
+  let w = x.shape[4]
+
+  if mode == ReflectMode && (left >= w || right >= w || top >= h || bottom >= h || front >= d || back >= d) {
+    return Error.fail(Error.InvalidArgument, "reflectionPad3d pad must be < spatial extent")
+  }
+
+  let outD = d + front + back
+  let outH = h + top + bottom
+  let outW = w + left + right
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * d * h * w
+
+      for od in 0..outD {
+        let sd = mapPadIdx(od - front, d, mode)
+
+        for oh in 0..outH {
+          let sh = mapPadIdx(oh - top, h, mode)
+
+          for ow in 0..outW {
+            let sw = mapPadIdx(ow - left, w, mode)
+            let v = if sd < 0 || sh < 0 || sw < 0 { value } else { vals[off + (sd * h + sh) * w + sw] }
+
+            out = out.push(v)
+          }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outD, outH, outW], x.dtype)
+}
+
+/** Pads 5D `[N, C, D, H, W]` with a constant `value`. */
+@since("0.1.0")
+export fn constantPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int, value: Float64) -> Result[Tensor, KitError] {
+  pad3dCore(x, left, right, top, bottom, front, back, ConstantMode, value)
+}
+
+/** Pads 5D `[N, C, D, H, W]` with zeros. */
+@since("0.1.0")
+export fn zeroPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Result[Tensor, KitError] {
+  pad3dCore(x, left, right, top, bottom, front, back, ConstantMode, 0.0)
+}
+
+/** Pads 5D `[N, C, D, H, W]` by reflecting interior elements across boundaries. */
+@since("0.1.0")
+export fn reflectionPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Result[Tensor, KitError] {
+  pad3dCore(x, left, right, top, bottom, front, back, ReflectMode, 0.0)
+}
+
+/** Pads 5D `[N, C, D, H, W]` by replicating boundary voxels. */
+@since("0.1.0")
+export fn replicationPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Result[Tensor, KitError] {
+  pad3dCore(x, left, right, top, bottom, front, back, ReplicateMode, 0.0)
+}
+
+/** Pads 5D `[N, C, D, H, W]` with circular wrap-around along depth, height, and width. */
+@since("0.1.0")
+export fn circularPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Result[Tensor, KitError] {
+  pad3dCore(x, left, right, top, bottom, front, back, CircularMode, 0.0)
+}
+
+/** 2D nearest-neighbor upsampling of 4D `[N, C, H, W]` to `[N, C, outH, outW]`. */
+@since("0.1.0")
+export fn upsampleNearest(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  Spatial.interpolateNearest2d(x, outH, outW)
+}
+
+/** 2D bilinear upsampling of 4D `[N, C, H, W]` to `[N, C, outH, outW]`. */
+@since("0.1.0")
+export fn upsampleBilinear(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  Spatial.interpolateBilinear2d(x, outH, outW)
+}
+
+/** 2D spatial interpolation supporting `"nearest"` and `"bilinear"` modes. */
+@since("0.1.0")
+export fn interpolate(x: &Tensor, outH: Int, outW: Int, mode: Str) -> Result[Tensor, KitError] {
+  if mode == "nearest" { return Spatial.interpolateNearest2d(x, outH, outW) }
+  if mode == "bilinear" { return Spatial.interpolateBilinear2d(x, outH, outW) }
+
+  Error.fail(Error.InvalidArgument, "interpolate mode must be \"nearest\" or \"bilinear\"")
+}
+
+/** Extracts sliding local 2D blocks from `[N, C, H, W]` into `[N, C * kH * kW, outH * outW]`. */
+@since("0.1.0")
+export fn unfold(x: &Tensor, kH: Int, kW: Int, sH: Int, sW: Int) -> Result[Tensor, KitError] {
+  FunctionalExt.unfold2d(x, kH, kW, sH, sW)
+}
+
+/** Generates a 2D normalized sampling grid `[N, outH, outW, 2]` from `[N, 2, 3]` affine matrices. */
+@since("0.1.0")
+export fn affineGrid(theta: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  GridAndPool.affineGrid2d(theta, outH, outW)
+}
+
+/** Bilinearly samples `[N, C, H, W]` at normalized coordinates `grid [N, outH, outW, 2]`. */
+@since("0.1.0")
+export fn gridSample(input: &Tensor, grid: &Tensor) -> Result[Tensor, KitError] {
+  GridAndPool.gridSample2d(input, grid)
+}
+
+/** Instance normalization dispatching across 3D `[N, C, L]`, 4D `[N, C, H, W]`, and 5D `[N, C, D, H, W]` tensors. */
+@since("0.1.0")
+export fn instanceNorm(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(x)
+
+  if r == 3 { return PadOps.instanceNorm1d(x, eps) }
+  if r == 4 { return FunctionalExt.instanceNorm2d(x, eps) }
+  if r == 5 { return PadOps.instanceNorm3d(x, eps) }
+
+  Error.fail(Error.ShapeMismatch, "instanceNorm requires a 3D, 4D, or 5D tensor")
+}
+
+/** Mean Kullback-Leibler divergence between `logProbs` and `targets` (probabilities or log-probabilities). */
+@since("0.1.0")
+export fn klDiv(logProbs: &Tensor, targets: &Tensor, logTarget: Bool) -> Result[Float64, KitError] {
+  if logProbs.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "klDiv shapes must match") }
+
+  let iv = Tensors.values(logProbs)
+  let tv = Tensors.values(targets)
+
+  if iv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..iv.length() {
+    let t = tv[i]
+    let term = if logTarget { F.exp(t) * (t - iv[i]) } else if t > 0.0 { t * (Option.unwrapOr(F.ln(t), 0.0) - iv[i]) } else { 0.0 }
+
+    sum = sum + term
+  }
+
+  Ok(sum / F.fromInt(iv.length()))
+}
+
+/** Numerically stable mean binary cross-entropy from raw `logits` and `targets` in `[0, 1]`. */
+@since("0.1.0")
+export fn binaryCrossEntropyWithLogits(logits: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+  if logits.shape != targets.shape {
+    return Error.fail(Error.ShapeMismatch, "binaryCrossEntropyWithLogits shapes must match")
+  }
+
+  let lv = Tensors.values(logits)
+  let tv = Tensors.values(targets)
+
+  if lv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..lv.length() {
+    let x = lv[i]
+    let y = tv[i]
+    let posPart = if x > 0.0 { x } else { 0.0 }
+    let logTerm = Option.unwrapOr(F.ln(1.0 + F.exp(-F.abs(x))), 0.0)
+
+    sum = sum + (posPart - x * y + logTerm)
+  }
+
+  Ok(sum / F.fromInt(lv.length()))
+}
+
+/** Triplet margin loss using Minkowski `p`-norm distance (`p >= 1.0`) with optional positive-negative distance swap. */
+@since("0.1.0")
+export fn tripletMarginWithDistanceLoss(anchor: &Tensor, positive: &Tensor, negative: &Tensor, margin: Float64, swap: Bool, p: Float64) -> Result[Float64, KitError] {
+  if Tensors.rank(anchor) != 2 || anchor.shape != positive.shape || anchor.shape != negative.shape {
+    return Error.fail(Error.ShapeMismatch, "tripletMarginWithDistanceLoss requires matching rank-2 tensors")
+  }
+  if margin < 0.0 || !F.isFinite(margin) || p < 1.0 || !F.isFinite(p) {
+    return Error.fail(Error.InvalidArgument, "tripletMarginWithDistanceLoss requires finite margin >= 0 and p >= 1")
+  }
+
+  let n = anchor.shape[0]
+
+  if n == 0 { return Ok(0.0) }
+
+  let dPos = Tensors.values(&FunctionalExt.pairwiseDistance(anchor, positive, p, 1e-6)?)
+  let dNeg = Tensors.values(&FunctionalExt.pairwiseDistance(anchor, negative, p, 1e-6)?)
+  let dSwap = if swap { Tensors.values(&FunctionalExt.pairwiseDistance(positive, negative, p, 1e-6)?) } else { dNeg }
+  var total = 0.0
+
+  for i in 0..n {
+    let negEff = if swap && dSwap[i] < dNeg[i] { dSwap[i] } else { dNeg[i] }
+    let hinge = dPos[i] - negEff + margin
+
+    if hinge > 0.0 { total = total + hinge }
+  }
+
+  Ok(total / F.fromInt(n))
+}
+
+/// Computes numerically stable log-sum-exp of `vals[start..end]`.
+fn logSumExpSlice(vals: &Array[Float64], start: Int, end: Int) -> Float64 {
+  var mx = vals[start]
+
+  for i in (start + 1)..end {
+    if vals[i] > mx { mx = vals[i] }
+  }
+
+  var acc = 0.0
+
+  for i in start..end { acc = acc + F.exp(vals[i] - mx) }
+
+  mx + Option.unwrapOr(F.ln(acc), 0.0)
+}
+
+/** Adaptive log-softmax negative log-likelihood loss over `[n, c]` logits partitioned by ascending `cutoffs`. */
+@since("0.1.0")
+export fn adaptiveLogSoftmaxWithLoss(logits: &Tensor, targets: &Tensor, cutoffs: &Array[Int]) -> Result[Float64, KitError] {
+  if Tensors.rank(logits) != 2 || Tensors.rank(targets) != 1 || logits.shape[0] != targets.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "adaptiveLogSoftmaxWithLoss requires logits [n, c] and targets [n]")
+  }
+
+  let n = logits.shape[0]
+  let c = logits.shape[1]
+
+  if c < 2 || cutoffs.isEmpty() {
+    return Error.fail(Error.InvalidArgument, "adaptiveLogSoftmaxWithLoss requires c >= 2 and non-empty cutoffs")
+  }
+  if cutoffs[0] <= 0 || cutoffs[cutoffs.length() - 1] >= c {
+    return Error.fail(Error.InvalidArgument, "adaptiveLogSoftmaxWithLoss cutoffs must lie strictly in (0, numClasses)")
+  }
+
+  for i in 1..cutoffs.length() {
+    if cutoffs[i] <= cutoffs[i - 1] {
+      return Error.fail(Error.InvalidArgument, "adaptiveLogSoftmaxWithLoss cutoffs must be strictly increasing")
+    }
+  }
+
+  if n == 0 { return Ok(0.0) }
+
+  let lv = Tensors.values(logits)
+  let tv = Tensors.values(targets)
+  let headSize = cutoffs[0]
+  let numClusters = cutoffs.length()
+  var total = 0.0
+
+  for row in 0..n {
+    let cls = Option.unwrapOr(F.toInt(F.trunc(tv[row])), -1)
+
+    if cls < 0 || cls >= c {
+      return Error.fail(Error.OutOfBounds, "adaptiveLogSoftmaxWithLoss target class out of range")
+    }
+
+    let base = row * c
+    var headLogits: Array[Float64] = []
+
+    for j in 0..headSize { headLogits = headLogits.push(lv[base + j]) }
+
+    var clusterLse: Array[Float64] = []
+
+    for k in 0..numClusters {
+      let lo = cutoffs[k]
+      let hi = if k + 1 < numClusters { cutoffs[k + 1] } else { c }
+      let lse = logSumExpSlice(&lv, base + lo, base + hi)
+
+      clusterLse = clusterLse.push(lse)
+      headLogits = headLogits.push(lse)
+    }
+
+    let headNorm = logSumExpSlice(&headLogits, 0, headLogits.length())
+
+    if cls < headSize {
+      total = total - (headLogits[cls] - headNorm)
+    } else {
+      var clusterIdx = numClusters - 1
+
+      for k in 0..numClusters {
+        let lo = cutoffs[k]
+        let hi = if k + 1 < numClusters { cutoffs[k + 1] } else { c }
+
+        if cls >= lo && cls < hi { clusterIdx = k }
+      }
+
+      let headLogP = headLogits[headSize + clusterIdx] - headNorm
+      let tailLogP = lv[base + cls] - clusterLse[clusterIdx]
+
+      total = total - (headLogP + tailLogP)
+    }
+  }
+
+  Ok(total / F.fromInt(n))
+}
+
+/// Computes `outSize` deterministic fractional pooling window starts in `[0, inSize - k]`.
+fn fractionalStarts(inSize: Int, k: Int, outSize: Int, ratio: Float64) -> Array[Int] {
+  let maxStart = inSize - k
+  var starts: Array[Int] = []
+
+  for i in 0..outSize {
+    let pos = if outSize == 1 {
+      Option.unwrapOr(F.toInt(F.floor(ratio * F.fromInt(maxStart))), 0)
+    } else {
+      Option.unwrapOr(F.toInt(F.floor((F.fromInt(i) + ratio) * F.fromInt(maxStart) / F.fromInt(outSize))), 0)
+    }
+    let clamped = if pos < 0 { 0 } else if pos > maxStart { maxStart } else { pos }
+
+    starts = starts.push(clamped)
+  }
+
+  starts
+}
+
+/** 2D fractional max pooling over `[N, C, H, W]` producing `[N, C, outH, outW]` using fractional ratios in `[0.0, 1.0)`. */
+@since("0.1.0")
+export fn fractionalMaxPool2d(x: &Tensor, kH: Int, kW: Int, outH: Int, outW: Int, ratioH: Float64, ratioW: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 || kH < 1 || kW < 1 || outH < 1 || outW < 1 {
+    return Error.fail(Error.InvalidArgument, "fractionalMaxPool2d requires 4D NCHW tensor and positive kernel/output sizes")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let h = x.shape[2]
+  let w = x.shape[3]
+
+  if outH + kH - 1 > h || outW + kW - 1 > w {
+    return Error.fail(Error.ShapeMismatch, "fractionalMaxPool2d output and kernel exceed input spatial dims")
+  }
+  if ratioH < 0.0 || ratioH >= 1.0 || ratioW < 0.0 || ratioW >= 1.0 {
+    return Error.fail(Error.InvalidArgument, "fractionalMaxPool2d ratios must lie in [0.0, 1.0)")
+  }
+
+  let hStarts = fractionalStarts(h, kH, outH, ratioH)
+  let wStarts = fractionalStarts(w, kW, outW, ratioW)
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * h * w
+
+      for oh in 0..outH {
+        let hs = hStarts[oh]
+
+        for ow in 0..outW {
+          let ws = wStarts[ow]
+          var best = vals[off + hs * w + ws]
+
+          for kh in 0..kH {
+            for kw in 0..kW {
+              let v = vals[off + (hs + kh) * w + (ws + kw)]
+
+              if v > best { best = v }
+            }
+          }
+
+          out = out.push(best)
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outH, outW], x.dtype)
+}

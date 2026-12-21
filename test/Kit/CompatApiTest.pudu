@@ -1,0 +1,127 @@
+/** @Test.CompatApi.Suite — verifies CastsAndMeta, Sparse.Formats, LinalgEx, DualApi, Nn Containers/Compat, and Optim Compat */
+module Kit.CompatApiTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Autograd.Engine.DualApi as DualApi
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Layers.Activation as Act
+import Kit.Nn.Layers.Compat as NnCompat
+import Kit.Nn.Modules.Containers as Containers
+import Kit.Optim.Engine.AdvancedOpt as AdvOpt
+import Kit.Optim.Engine.Compat as OptCompat
+import Kit.Optim.Schedule.Compat as SchedCompat
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.CastsAndMeta as Casts
+import Kit.Tensor.Ops.LinalgEx as LinalgEx
+import Kit.Tensor.Sparse.Formats as SparseFmt
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type CompatFacts = { castsOk: Bool, sparseFmtOk: Bool, linalgExOk: Bool, dualApiOk: Bool, containersOk: Bool, nnCompatOk: Bool, optimCompatOk: Bool }
+
+fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Create.scalar(0.0, Dtypes.Float64))
+}
+
+fn near(a: Float64, b: Float64, tol: Float64) -> Bool { F.abs(a - b) <= tol }
+
+fn valsOf(res: Result[Tensor, Error.KitError]) -> Array[Float64] {
+  match res {
+    case Ok(x) => Tensors.values(&x)
+    case Err(_) => []
+  }
+}
+
+fn compatFacts() -> CompatFacts {
+  let x = t([-2.0, 0.0, 3.0], [3])
+  let h = Casts.half(&x)
+  let sgnV = valsOf(Casts.sgn(&x))
+  let de = Result.unwrapOr(Casts.diagEmbed(&t([1.0, 2.0], [2]), 0), x)
+  let castsOk = h.dtype == Dtypes.Float16 && Casts.itemsize(&h) == 2 && Casts.nelement(&x) == 3 && Casts.isSigned(&x) && Casts.isReal(&x) && sgnV == [-1.0, 0.0, 1.0] && de.shape == [2, 2]
+  let dm = t([1.0, 0.0, 2.0, 3.0], [2, 2])
+  let sparseFmtOk = match SparseFmt.cscFromDense(&dm, 0.0) {
+    case Ok(csc) => match SparseFmt.cscToDense(&csc) {
+      case Ok(rec) => Tensors.values(&rec) == [1.0, 0.0, 2.0, 3.0] && SparseFmt.ccolIndices(&csc).length() == 3
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let spd = t([4.0, 2.0, 2.0, 3.0], [2, 2])
+  let chEx = LinalgEx.choleskyEx(&spd)
+  let invEx = LinalgEx.invEx(&spd)
+  let pinvV = valsOf(LinalgEx.pinverse(&t([2.0, 0.0, 0.0, 4.0], [2, 2]), 1e-12))
+  let trp = Result.unwrapOr(LinalgEx.trapz(&t([0.0, 2.0, 4.0], [3]), 1.0), -1.0)
+  let linalgExOk = chEx.info == 0 && invEx.info == 0 && pinvV.length() == 4 && near(pinvV[0], 0.5, 1e-6) && near(trp, 4.0, 1e-12)
+  let dualApiOk = match DualApi.makeDual(t([2.0, 3.0], [2]), t([1.0, 0.0], [2])) {
+    case Ok(d) => {
+      let unp = DualApi.unpackDual(&d)
+
+      Tensors.values(&unp.primal) == [2.0, 3.0] && Tensors.values(&unp.tangent) == [1.0, 0.0]
+    }
+    case Err(_) => false
+  }
+  let ml = Containers.appendModule(&Containers.moduleList(&[]), Act.relu("r1"))
+  let pl = Containers.appendParam(&Containers.parameterList(&[]), x)
+  let packedOk = match Containers.packSequence(&[t([1.0, 2.0], [2]), t([3.0], [1])], true) {
+    case Ok(ps) => match Containers.unpackSequence(&ps) {
+      case Ok(seqs) => seqs.length() == 2 && Tensors.values(&seqs[0]) == [1.0, 2.0] && Tensors.values(&seqs[1]) == [3.0]
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let containersOk = Containers.moduleCount(&ml) == 1 && Containers.paramCount(&pl) == 1 && packedOk
+  let z3 = Result.unwrapOr(NnCompat.zeroPad3d(&t([1.0], [1, 1, 1, 1, 1]), 1, 1, 0, 0, 0, 0), x)
+  let bce = Result.unwrapOr(NnCompat.binaryCrossEntropyWithLogits(&t([0.0], [1]), &t([1.0], [1])), -1.0)
+  let nnCompatOk = z3.shape == [1, 1, 1, 1, 3] && Tensors.values(&z3) == [0.0, 1.0, 0.0] && near(bce, 0.69314718, 1e-6)
+  let stepLrV = Result.unwrapOr(SchedCompat.stepLr(&SchedCompat.StepLR{base: 1.0, stepSize: 5, gamma: 0.5}, 5), -1.0)
+  let cosLrV = Result.unwrapOr(SchedCompat.cosineAnnealingLr(&SchedCompat.CosineAnnealingLR{base: 1.0, tMax: 10, etaMin: 0.0}, 10), -1.0)
+  let p = t([1.0, 2.0], [2])
+  let g = t([0.5, -0.5], [2])
+  let z = t([0.0, 0.0], [2])
+  let adOk = match OptCompat.adadelta(&p, &g, &AdvOpt.AdadeltaState{sqGrad: z, sqDelta: z}, 1.0, 0.9, 1e-6) {
+    case Ok((np, _)) => Tensors.values(&np)[0] < 1.0
+    case Err(_) => false
+  }
+  let optimCompatOk = near(stepLrV, 0.5, 1e-9) && near(cosLrV, 0.0, 1e-9) && adOk
+
+  CompatFacts {
+    castsOk: castsOk,
+    sparseFmtOk: sparseFmtOk,
+    linalgExOk: linalgExOk,
+    dualApiOk: dualApiOk,
+    containersOk: containersOk,
+    nnCompatOk: nnCompatOk,
+    optimCompatOk: optimCompatOk
+  }
+}
+
+fn compatSchema() -> Validator.Validator[CompatFacts] {
+  Rules.schema([
+      Rules.check("castsOk", |f: CompatFacts| f.castsOk, Rules.isTrue, "CastsAndMeta", "half, itemsize, nelement, sgn, diagEmbed hold."),
+      Rules.check("sparseFmtOk", |f: CompatFacts| f.sparseFmtOk, Rules.isTrue, "SparseFormats", "CSC conversion round-trip holds."),
+      Rules.check("linalgExOk", |f: CompatFacts| f.linalgExOk, Rules.isTrue, "LinalgEx", "choleskyEx, invEx, pinverse, trapz hold."),
+      Rules.check("dualApiOk", |f: CompatFacts| f.dualApiOk, Rules.isTrue, "DualApi", "makeDual and unpackDual hold."),
+      Rules.check("containersOk", |f: CompatFacts| f.containersOk, Rules.isTrue, "Containers", "ModuleList, ParameterList, packSequence/unpackSequence hold."),
+      Rules.check("nnCompatOk", |f: CompatFacts| f.nnCompatOk, Rules.isTrue, "NnCompat", "zeroPad3d and binaryCrossEntropyWithLogits hold."),
+      Rules.check("optimCompatOk", |f: CompatFacts| f.optimCompatOk, Rules.isTrue, "OptimCompat", "stepLr, cosineAnnealingLr, adadelta hold.")
+    ])
+}
+
+fn main() -> Int {
+  let checks = Test.suite("CompatApi", &[
+      Test.that("CastsAndMeta, Sparse.Formats, LinalgEx, DualApi, Containers, Nn.Compat, and Optim.Compat", Rules.holds(&compatSchema(), compatFacts()))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

@@ -1,0 +1,393 @@
+/** @Kit.Nn.Modules.Containers — ordered and keyed module/parameter containers and variable-length packed sequences */
+
+@since("0.1.0")
+module Kit.Nn.Modules.Containers
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Modules.Module {Module}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Nn.Modules.Containers.ModuleList — ordered, immutable list of modules */
+@since("0.1.0")
+export type ModuleList = { items: Array[Module] }
+
+/** @Kit.Nn.Modules.Containers.ModuleDict — insertion-ordered map from string keys to modules */
+@since("0.1.0")
+export type ModuleDict = { order: Array[Str], entries: Map[Str, Module] }
+
+/** @Kit.Nn.Modules.Containers.ParameterList — ordered, immutable list of parameter tensors */
+@since("0.1.0")
+export type ParameterList = { items: Array[Tensor] }
+
+/** @Kit.Nn.Modules.Containers.ParameterDict — insertion-ordered map from string keys to parameter tensors */
+@since("0.1.0")
+export type ParameterDict = { order: Array[Str], entries: Map[Str, Tensor] }
+
+/** @Kit.Nn.Modules.Containers.PackedSequence — compact time-major packing of variable-length sequences */
+@since("0.1.0")
+export type PackedSequence = {
+  data: Tensor,
+  batchSizes: Array[Int],
+  sortedIndices: Array[Int],
+  unsortedIndices: Array[Int]
+}
+
+/** Creates a `ModuleList` from an initial array of modules. */
+@since("0.1.0")
+export fn moduleList(items: &Array[Module]) -> ModuleList { ModuleList{items: *items} }
+
+/** Returns a new `ModuleList` with `item` appended at the end. */
+@since("0.1.0")
+export fn appendModule(list: &ModuleList, item: Module) -> ModuleList { ModuleList{items: list.items.push(item)} }
+
+/** Retrieves the module at zero-based `index`, or returns `OutOfBounds`. */
+@since("0.1.0")
+export fn moduleAt(list: &ModuleList, index: Int) -> Result[Module, KitError] {
+  if index < 0 || index >= list.items.length() {
+    return Error.fail(Error.OutOfBounds, "moduleAt index " + index.toText() + " out of range")
+  }
+
+  Ok(list.items[index])
+}
+
+/** Returns the number of modules in `list`. */
+@since("0.1.0")
+export fn moduleCount(list: &ModuleList) -> Int { list.items.length() }
+
+/** Creates an empty `ModuleDict`. */
+@since("0.1.0")
+export fn moduleDict() -> ModuleDict { ModuleDict{order: [], entries: mapOf([])} }
+
+/** Inserts or replaces `item` under `key`, preserving original insertion order. */
+@since("0.1.0")
+export fn putModule(dict: &ModuleDict, key: Str, item: Module) -> ModuleDict {
+  let nextOrder = if dict.entries.containsKey(key) { dict.order } else { dict.order.push(key) }
+
+  ModuleDict{order: nextOrder, entries: dict.entries.insert(key, item)}
+}
+
+/** Looks up the module stored under `key`, or returns `InvalidArgument` if absent. */
+@since("0.1.0")
+export fn getModule(dict: &ModuleDict, key: Str) -> Result[Module, KitError] {
+  match dict.entries.get(key) {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.InvalidArgument, "no module for key `" + key + "`")
+  }
+}
+
+/** Returns the keys of `dict` in insertion order. */
+@since("0.1.0")
+export fn moduleKeys(dict: &ModuleDict) -> Array[Str] { dict.order }
+
+/** Creates a `ParameterList` from an initial array of parameter tensors. */
+@since("0.1.0")
+export fn parameterList(items: &Array[Tensor]) -> ParameterList { ParameterList{items: *items} }
+
+/** Returns a new `ParameterList` with `param` appended at the end. */
+@since("0.1.0")
+export fn appendParam(list: &ParameterList, param: Tensor) -> ParameterList { ParameterList{items: list.items.push(param)} }
+
+/** Retrieves the parameter tensor at zero-based `index`, or returns `OutOfBounds`. */
+@since("0.1.0")
+export fn paramAt(list: &ParameterList, index: Int) -> Result[Tensor, KitError] {
+  if index < 0 || index >= list.items.length() {
+    return Error.fail(Error.OutOfBounds, "paramAt index " + index.toText() + " out of range")
+  }
+
+  Ok(list.items[index])
+}
+
+/** Returns the number of parameter tensors in `list`. */
+@since("0.1.0")
+export fn paramCount(list: &ParameterList) -> Int { list.items.length() }
+
+/** Creates an empty `ParameterDict`. */
+@since("0.1.0")
+export fn parameterDict() -> ParameterDict { ParameterDict{order: [], entries: mapOf([])} }
+
+/** Inserts or replaces `param` under `key`, preserving original insertion order. */
+@since("0.1.0")
+export fn putParam(dict: &ParameterDict, key: Str, param: Tensor) -> ParameterDict {
+  let nextOrder = if dict.entries.containsKey(key) { dict.order } else { dict.order.push(key) }
+
+  ParameterDict{order: nextOrder, entries: dict.entries.insert(key, param)}
+}
+
+/** Looks up the parameter tensor stored under `key`, or returns `InvalidArgument` if absent. */
+@since("0.1.0")
+export fn getParam(dict: &ParameterDict, key: Str) -> Result[Tensor, KitError] {
+  match dict.entries.get(key) {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.InvalidArgument, "no parameter for key `" + key + "`")
+  }
+}
+
+/** Returns the keys of `dict` in insertion order. */
+@since("0.1.0")
+export fn paramKeys(dict: &ParameterDict) -> Array[Str] { dict.order }
+
+/// Computes descending-length sort permutation and its inverse.
+fn sortLengthIndices(lengths: &Array[Int], enforceSorted: Bool) -> Result[(Array[Int], Array[Int]), KitError] {
+  let batch = lengths.length()
+
+  if enforceSorted {
+    for i in 1..batch {
+      if lengths[i] > lengths[i - 1] {
+        return Error.fail(Error.InvalidArgument, "sequence lengths must be sorted in descending order")
+      }
+    }
+  }
+
+  var sorted: Array[Int] = []
+
+  for i in 0..batch { sorted = sorted.push(i) }
+
+  if !enforceSorted {
+    for i in 1..batch {
+      let keyIdx = sorted[i]
+      let keyLen = lengths[keyIdx]
+      var j = i - 1
+
+      while j >= 0 && lengths[sorted[j]] < keyLen {
+        sorted[j + 1] = sorted[j]
+        j = j - 1
+      }
+
+      sorted[j + 1] = keyIdx
+    }
+  }
+
+  var unsorted: Array[Int] = []
+
+  for _ in 0..batch { unsorted = unsorted.push(0) }
+  for pos in 0..batch { unsorted[sorted[pos]] = pos }
+
+  Ok((sorted, unsorted))
+}
+
+/// Concatenates `leading` and `trailing` dimension arrays.
+fn prependShape(leading: &Array[Int], trailing: &Array[Int]) -> Array[Int] {
+  var shape: Array[Int] = []
+
+  for d in leading { shape = shape.push(d) }
+  for d in trailing { shape = shape.push(d) }
+
+  shape
+}
+
+/** Packs variable-length tensors `[L_i, *featureShape]` into a `PackedSequence`. */
+@since("0.1.0")
+export fn packSequence(sequences: &Array[Tensor], enforceSorted: Bool) -> Result[PackedSequence, KitError] {
+  if sequences.isEmpty() { return Error.fail(Error.InvalidArgument, "packSequence requires at least one sequence") }
+
+  let first = sequences[0]
+
+  if Tensors.rank(&first) < 1 { return Error.fail(Error.ShapeMismatch, "packSequence elements must have rank >= 1") }
+
+  let featShape = first.shape.slice(1, first.shape.length())
+  let featCount = Shape.count(&featShape)
+  let dtype = first.dtype
+  var lengths: Array[Int] = []
+
+  for s in sequences {
+    if Tensors.rank(&s) < 1 || s.shape[0] < 1 {
+      return Error.fail(Error.InvalidArgument, "packSequence requires non-empty sequences with rank >= 1")
+    }
+    if s.shape.slice(1, s.shape.length()) != featShape {
+      return Error.fail(Error.ShapeMismatch, "packSequence trailing feature shapes must match")
+    }
+
+    lengths = lengths.push(s.shape[0])
+  }
+
+  let (sorted, unsorted) = sortLengthIndices(&lengths, enforceSorted)?
+  let maxLen = lengths[sorted[0]]
+  let batch = sequences.length()
+  var seqVals: Array[Array[Float64]] = []
+
+  for s in sequences { seqVals = seqVals.push(Tensors.values(&s)) }
+
+  var batchSizes: Array[Int] = []
+  var packedVals: Array[Float64] = []
+  var totalSteps = 0
+
+  for t in 0..maxLen {
+    var active = 0
+
+    for k in 0..batch {
+      if lengths[sorted[k]] > t { active = active + 1 }
+    }
+
+    batchSizes = batchSizes.push(active)
+    totalSteps = totalSteps + active
+
+    for k in 0..active {
+      let srcVals = seqVals[sorted[k]]
+      let base = t * featCount
+
+      for f in 0..featCount { packedVals = packedVals.push(srcVals[base + f]) }
+    }
+  }
+
+  let dataShape = prependShape(&[totalSteps], &featShape)
+  let data = Tensors.fromValues(&packedVals, &dataShape, dtype)?
+
+  Ok(PackedSequence{data: data, batchSizes: batchSizes, sortedIndices: sorted, unsortedIndices: unsorted})
+}
+
+/** Packs a padded tensor `[B, maxT, *feat]` (`batchFirst == true`) or `[maxT, B, *feat]` using per-sequence `lengths`. */
+@since("0.1.0")
+export fn packPaddedSequence(padded: &Tensor, lengths: &Array[Int], batchFirst: Bool, enforceSorted: Bool) -> Result[PackedSequence, KitError] {
+  if Tensors.rank(padded) < 2 { return Error.fail(Error.ShapeMismatch, "packPaddedSequence requires rank >= 2") }
+
+  let batch = if batchFirst { padded.shape[0] } else { padded.shape[1] }
+  let maxT = if batchFirst { padded.shape[1] } else { padded.shape[0] }
+
+  if batch < 1 || lengths.length() != batch {
+    return Error.fail(Error.InvalidArgument, "packPaddedSequence lengths count must equal batch size")
+  }
+
+  for len in lengths {
+    if len < 1 || len > maxT {
+      return Error.fail(Error.OutOfBounds, "packPaddedSequence length must lie in [1, maxT]")
+    }
+  }
+
+  let (sorted, unsorted) = sortLengthIndices(lengths, enforceSorted)?
+  let featShape = padded.shape.slice(2, padded.shape.length())
+  let featCount = Shape.count(&featShape)
+  let maxLen = lengths[sorted[0]]
+  let vals = Tensors.values(padded)
+  var batchSizes: Array[Int] = []
+  var packedVals: Array[Float64] = []
+  var totalSteps = 0
+
+  for t in 0..maxLen {
+    var active = 0
+
+    for k in 0..batch {
+      if lengths[sorted[k]] > t { active = active + 1 }
+    }
+
+    batchSizes = batchSizes.push(active)
+    totalSteps = totalSteps + active
+
+    for k in 0..active {
+      let orig = sorted[k]
+      let base = if batchFirst { (orig * maxT + t) * featCount } else { (t * batch + orig) * featCount }
+
+      for f in 0..featCount { packedVals = packedVals.push(vals[base + f]) }
+    }
+  }
+
+  let dataShape = prependShape(&[totalSteps], &featShape)
+  let data = Tensors.fromValues(&packedVals, &dataShape, padded.dtype)?
+
+  Ok(PackedSequence{data: data, batchSizes: batchSizes, sortedIndices: sorted, unsortedIndices: unsorted})
+}
+
+/** Unpacks a `PackedSequence` into a padded tensor and original per-sequence length array. */
+@since("0.1.0")
+export fn padPackedSequence(packed: &PackedSequence, batchFirst: Bool, paddingValue: Float64) -> Result[(Tensor, Array[Int]), KitError] {
+  let maxT = packed.batchSizes.length()
+  let batch = packed.sortedIndices.length()
+
+  if maxT < 1 || batch < 1 || packed.unsortedIndices.length() != batch {
+    return Error.fail(Error.InvalidArgument, "padPackedSequence requires a non-empty valid PackedSequence")
+  }
+
+  let featShape = packed.data.shape.slice(1, packed.data.shape.length())
+  let featCount = Shape.count(&featShape)
+  var outVals: Array[Float64] = []
+
+  for _ in 0..(batch * maxT * featCount) { outVals = outVals.push(paddingValue) }
+
+  let srcVals = Tensors.values(&packed.data)
+  var stepOff = 0
+
+  for t in 0..maxT {
+    let active = packed.batchSizes[t]
+
+    for k in 0..active {
+      let orig = packed.sortedIndices[k]
+      let dstBase = if batchFirst { (orig * maxT + t) * featCount } else { (t * batch + orig) * featCount }
+      let srcBase = (stepOff + k) * featCount
+
+      for f in 0..featCount { outVals[dstBase + f] = srcVals[srcBase + f] }
+    }
+
+    stepOff = stepOff + active
+  }
+
+  var sortedLengths: Array[Int] = []
+
+  for k in 0..batch {
+    var len = 0
+
+    for t in 0..maxT {
+      if packed.batchSizes[t] > k { len = len + 1 }
+    }
+
+    sortedLengths = sortedLengths.push(len)
+  }
+
+  var origLengths: Array[Int] = []
+
+  for orig in 0..batch { origLengths = origLengths.push(sortedLengths[packed.unsortedIndices[orig]]) }
+
+  let leadShape = if batchFirst { [batch, maxT] } else { [maxT, batch] }
+  let outShape = prependShape(&leadShape, &featShape)
+  let tensor = Tensors.fromValues(&outVals, &outShape, packed.data.dtype)?
+
+  Ok((tensor, origLengths))
+}
+
+/** Unpacks a `PackedSequence` into an array of unpadded sequence tensors in original batch order. */
+@since("0.1.0")
+export fn unpackSequence(packed: &PackedSequence) -> Result[Array[Tensor], KitError] {
+  let maxT = packed.batchSizes.length()
+  let batch = packed.sortedIndices.length()
+
+  if maxT < 1 || batch < 1 || packed.unsortedIndices.length() != batch {
+    return Error.fail(Error.InvalidArgument, "unpackSequence requires a non-empty valid PackedSequence")
+  }
+
+  let featShape = packed.data.shape.slice(1, packed.data.shape.length())
+  let featCount = Shape.count(&featShape)
+  let srcVals = Tensors.values(&packed.data)
+  var stepOffsets: Array[Int] = []
+  var cursor = 0
+
+  for t in 0..maxT {
+    stepOffsets = stepOffsets.push(cursor)
+    cursor = cursor + packed.batchSizes[t]
+  }
+
+  var result: Array[Tensor] = []
+
+  for orig in 0..batch {
+    let sortedPos = packed.unsortedIndices[orig]
+    var seqVals: Array[Float64] = []
+    var seqLen = 0
+
+    for t in 0..maxT {
+      if packed.batchSizes[t] > sortedPos {
+        let srcBase = (stepOffsets[t] + sortedPos) * featCount
+
+        for f in 0..featCount { seqVals = seqVals.push(srcVals[srcBase + f]) }
+
+        seqLen = seqLen + 1
+      }
+    }
+
+    let shape = prependShape(&[seqLen], &featShape)
+    let tensor = Tensors.fromValues(&seqVals, &shape, packed.data.dtype)?
+
+    result = result.push(tensor)
+  }
+
+  Ok(result)
+}
