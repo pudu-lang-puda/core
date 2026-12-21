@@ -1,0 +1,49 @@
+/** @Kit.Research.Probabilistic.IdentityTransform — bijective identity transform bundle with zero log-abs-det-Jacobian */
+@since("0.1.0")
+module Kit.Research.Probabilistic.IdentityTransform
+
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryProjection}
+import Kit.Research.Probabilistic.Transforms {TransformKind}
+import Kit.Research.Probabilistic.Transforms as Transforms
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Research.Probabilistic.IdentityTransform.TransformOp — fallible tensor-to-tensor bijection operation */
+@since("0.1.0")
+export type TransformOp = TryProjection[Tensor, Tensor, KitError]
+
+/** @Kit.Research.Probabilistic.IdentityTransform.TransformSpec — bijective transform bundle exposing forward, inverse, and log-abs-det-Jacobian operations */
+@since("0.1.0")
+export type TransformSpec = {
+  kind: TransformKind,
+  forward: TransformOp,
+  inverse: TransformOp,
+  logAbsDetJacobian: TransformOp
+}
+
+/// Identity forward map `forward(x) = x`.
+fn identityForward(x: &Tensor) -> Result[Tensor, KitError] { Ok(*x) }
+
+/// Identity inverse map `inverse(y) = y`.
+fn identityInverse(y: &Tensor) -> Result[Tensor, KitError] { Ok(*y) }
+
+/// Log-abs-det-Jacobian of the identity bijection `log |det(I)| = 0` matching `x.shape` and `x.dtype`.
+fn identityLogAbsDetJacobian(x: &Tensor) -> Result[Tensor, KitError] { Create.zeros(&x.shape, x.dtype) }
+
+/**
+ * Returns the bijective identity `TransformSpec` satisfying `forward(x) = x`, `inverse(y) = y`,
+ * and `logAbsDetJacobian(x) = zerosLike(x)`.
+ *
+ * @returns identity `TransformSpec`
+ */
+
+@since("0.1.0")
+export fn identityTransform() -> TransformSpec {
+  TransformSpec {
+    kind: Transforms.IdentityTransform,
+    forward: identityForward,
+    inverse: identityInverse,
+    logAbsDetJacobian: identityLogAbsDetJacobian
+  }
+}
