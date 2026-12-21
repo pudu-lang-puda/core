@@ -3,6 +3,7 @@
 module Kit.Nn.Layers.FunctionalSurface
 
 import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Std.Order {Ord}
@@ -326,19 +327,32 @@ export fn nativeLayerNorm(input: &Tensor, normalizedDims: Int, weight: &Option[T
   let outerShape = if split == 0 { [1] } else { input.shape.slice(0, split) }
   let innerSize = Shape.count(&input.shape.slice(split, rank))
   let outerSize = Tensors.count(input) / innerSize
-  let (xv, wv, bv) = (Tensors.values(input), optVec(weight, innerSize, "layerNorm weight")?, optVec(bias, innerSize, "layerNorm bias")?)
-  var (out, means, rstds): (Array[Float64], Array[Float64], Array[Float64]) = ([], [], [])
+  let (wv, bv) = (optVec(weight, innerSize, "layerNorm weight")?, optVec(bias, innerSize, "layerNorm bias")?)
+  let hasW = !wv.isEmpty()
+  let hasB = !bv.isEmpty()
+  let wLanes = if hasW { Lanes.fromArray(&wv) } else { Lanes.fromArray(&[]) }
+  let bLanes = if hasB { Lanes.fromArray(&bv) } else { Lanes.fromArray(&[]) }
+  let raw = Tensors.lanes(input)
+  let invN = 1.0 / F.fromInt(innerSize)
+  var outRows: Array[Lanes.Lanes] = []
+  var (means, rstds): (Array[Float64], Array[Float64]) = ([], [])
   for o in 0..outerSize {
-    let off = o * innerSize
-    let (mu, rstd) = sliceStats(&xv, off, innerSize, eps)
+    let Some(row) = Lanes.slice(&raw, o * innerSize, innerSize) else {
+      return Error.fail(Error.OutOfBounds, "nativeLayerNorm row slice out of bounds")
+    }
+    let mu = Lanes.sum(&row) * invN
+    let centered = Lanes.addScalar(&row, -mu)
+    let sqSum = Option.unwrapOr(Lanes.dot(&centered, &centered), 0.0)
+    let rstd = 1.0 / Option.unwrapOr(F.sqrt(sqSum * invN + eps), 1.0)
     means = means.push(mu)
     rstds = rstds.push(rstd)
-    for i in 0..innerSize {
-      let (gamma, beta) = (if wv.isEmpty() { 1.0 } else { wv[i] }, if bv.isEmpty() { 0.0 } else { bv[i] })
-      out = out.push((xv[off + i] - mu) * rstd * gamma + beta)
-    }
+    var normRow = Lanes.scale(&centered, rstd)
+    if hasW { normRow = Option.unwrapOr(Lanes.multiply(&normRow, &wLanes), normRow) }
+    if hasB { normRow = Option.unwrapOr(Lanes.add(&normRow, &bLanes), normRow) }
+    outRows = outRows.push(normRow)
   }
-  Ok((Tensors.fromValues(&out, &input.shape, input.dtype)?, Tensors.fromValues(&means, &outerShape, input.dtype)?, Tensors.fromValues(&rstds, &outerShape, input.dtype)?))
+  let outTensor = Tensors.wrapRounded(Linalg.concatAll(&outRows), input.shape, input.dtype)
+  Ok((outTensor, Tensors.fromValues(&means, &outerShape, input.dtype)?, Tensors.fromValues(&rstds, &outerShape, input.dtype)?))
 }
 
 /** Permutes channels of a 4D NCHW tensor by splitting into `groups` and transposing `(groups, C / groups)`. */
