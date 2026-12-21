@@ -1,0 +1,183 @@
+/** @Kit.Tensor.Ops.Methods — tensor method-parity helpers: new* constructors, reshapeAs/typeAs, sumToSize, dtype predicates, and direct aliases */
+@since("0.1.0")
+module Kit.Tensor.Ops.Methods
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Construct.Factories as Factories
+import Kit.Tensor.Layout.Transform as Transform
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Analytics as Analytics
+import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** Creates a zero-filled tensor of `shape` inheriting `self.dtype`. */
+@since("0.1.0")
+export fn newZeros(self: &Tensor, shape: &Array[Int]) -> Result[Tensor, KitError] { Create.zeros(shape, self.dtype) }
+
+/** Creates a one-filled tensor of `shape` inheriting `self.dtype`. */
+@since("0.1.0")
+export fn newOnes(self: &Tensor, shape: &Array[Int]) -> Result[Tensor, KitError] { Create.ones(shape, self.dtype) }
+
+/** Creates a constant-filled tensor of `shape` inheriting `self.dtype`. */
+@since("0.1.0")
+export fn newFull(self: &Tensor, shape: &Array[Int], value: Float64) -> Result[Tensor, KitError] { Create.full(shape, value, self.dtype) }
+
+/** Creates a tensor from `values` and `shape` inheriting `self.dtype`. */
+@since("0.1.0")
+export fn newTensor(self: &Tensor, values: &Array[Float64], shape: &Array[Int]) -> Result[Tensor, KitError] {
+  Tensors.fromValues(values, shape, self.dtype)
+}
+
+/** Reshapes `self` to match `other.shape`. */
+@since("0.1.0")
+export fn reshapeAs(self: &Tensor, other: &Tensor) -> Result[Tensor, KitError] { View.reshape(self, &other.shape) }
+
+/** Alias for `reshapeAs`. */
+@since("0.1.0")
+export fn viewAs(self: &Tensor, other: &Tensor) -> Result[Tensor, KitError] { View.reshape(self, &other.shape) }
+
+/** Casts `self` to `other.dtype`. */
+@since("0.1.0")
+export fn typeAs(self: &Tensor, other: &Tensor) -> Tensor { Tensors.cast(self, other.dtype) }
+
+/** Logical byte size of one element of `self.dtype`. */
+@since("0.1.0")
+export fn elementSize(self: &Tensor) -> Int { Dtypes.bytes(self.dtype) }
+
+/** Logical total byte size of `self`. */
+@since("0.1.0")
+export fn nbytes(self: &Tensor) -> Int { Tensors.byteSize(self) }
+
+/** Number of dimensions (rank) of `self`. */
+@since("0.1.0")
+export fn ndim(self: &Tensor) -> Int { Tensors.rank(self) }
+
+/** Whether `self` holds a floating-point dtype. */
+@since("0.1.0")
+export fn isFloatingPoint(self: &Tensor) -> Bool { Dtypes.isFloating(self.dtype) }
+
+/** Whether `self` and `other` have identical shapes. */
+@since("0.1.0")
+export fn isSameSize(self: &Tensor, other: &Tensor) -> Bool { self.shape == other.shape }
+
+/** Returns `true` for a single-element tensor whose scalar value is non-zero. */
+@since("0.1.0")
+export fn isNonzero(self: &Tensor) -> Result[Bool, KitError] {
+  if Tensors.count(self) != 1 { return Error.fail(Error.ShapeMismatch, "isNonzero requires a single-element tensor") }
+
+  Ok(Tensors.values(self)[0] != 0.0)
+}
+
+/** Promotes two dtypes to their common super-dtype. */
+@since("0.1.0")
+export fn promoteTypes(a: DType, b: DType) -> DType { Dtypes.promote(a, b) }
+
+/** Returns the flat `Array[Float64]` contents of `self`. */
+@since("0.1.0")
+export fn tolist(self: &Tensor) -> Array[Float64] { Tensors.values(self) }
+
+/** Extracts the `offset`-th diagonal of a rank-2 matrix. */
+@since("0.1.0")
+export fn diagonal(matrix: &Tensor, offset: Int) -> Result[Tensor, KitError] { Factories.diag(matrix, offset) }
+
+/** Moves axis `src` to `dst`. */
+@since("0.1.0")
+export fn movedim(tensor: &Tensor, src: Int, dst: Int) -> Result[Tensor, KitError] { Transform.moveaxis(tensor, src, dst) }
+
+/** Swaps axes `d0` and `d1`. */
+@since("0.1.0")
+export fn swapdims(tensor: &Tensor, d0: Int, d1: Int) -> Result[Tensor, KitError] { Transform.swapaxes(tensor, d0, d1) }
+
+/** Sorts a rank-1 or rank-2 tensor ascending along its last axis, returning values only. */
+@since("0.1.0")
+export fn msort(tensor: &Tensor) -> Result[Tensor, KitError] {
+  let res = Analytics.sort(tensor, false)?
+
+  Ok(res.values)
+}
+
+/** Product of all elements in `tensor`. */
+@since("0.1.0")
+export fn prod(tensor: &Tensor) -> Float64 { Analytics.prodAll(tensor) }
+
+/** Whether any element in `tensor` is non-zero. */
+@since("0.1.0")
+export fn any(tensor: &Tensor) -> Bool { Analytics.anyAll(tensor) }
+
+/** Inverse hyperbolic cosine elementwise. */
+@since("0.1.0")
+export fn arccosh(tensor: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Acosh, tensor) }
+
+/** Inverse hyperbolic sine elementwise. */
+@since("0.1.0")
+export fn arcsinh(tensor: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Asinh, tensor) }
+
+/** Inverse hyperbolic tangent elementwise. */
+@since("0.1.0")
+export fn arctanh(tensor: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Atanh, tensor) }
+
+/** Truncates elements toward zero (alias for `Trunc`). */
+@since("0.1.0")
+export fn fix(tensor: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Trunc, tensor) }
+
+/**
+ * Sums broadcast-expanded `tensor` back down to smaller `targetShape` (unbroadcasting reduction).
+ *
+ * @param tensor expanded tensor
+ * @param targetShape broadcast-compatible target shape with `rank <= rank(tensor)`
+ * @returns reduced tensor of shape `targetShape`
+ */
+
+@since("0.1.0")
+export fn sumToSize(tensor: &Tensor, targetShape: &Array[Int]) -> Result[Tensor, KitError] {
+  let _ = Shape.validate(targetShape)?
+  let rSrc = Tensors.rank(tensor)
+  let rDst = targetShape.length()
+
+  if rDst > rSrc { return Error.fail(Error.ShapeMismatch, "sumToSize target rank exceeds source rank") }
+
+  let pad = rSrc - rDst
+
+  for i in 0..rDst {
+    let dstD = targetShape[i]
+    let srcD = tensor.shape[pad + i]
+
+    if dstD != 1 && dstD != srcD { return Error.fail(Error.ShapeMismatch, "sumToSize target shape is not broadcast-reducible from source") }
+  }
+
+  let dstTotal = Shape.validate(targetShape)?
+  let srcStrides = Shape.rowMajor(&tensor.shape)
+  let dstStrides = Shape.rowMajor(targetShape)
+  let srcVals = Tensors.values(tensor)
+  var out: Array[Float64] = []
+
+  for _ in 0..dstTotal { out = out.push(0.0) }
+
+  for flat in 0..srcVals.length() {
+    var rem = flat
+    var dstFlat = 0
+
+    for axis in 0..rSrc {
+      let coord = rem / srcStrides[axis]
+
+      rem = rem % srcStrides[axis]
+
+      if axis >= pad {
+        let dAxis = axis - pad
+        let dstCoord = if targetShape[dAxis] == 1 { 0 } else { coord }
+
+        dstFlat = dstFlat + dstCoord * dstStrides[dAxis]
+      }
+    }
+
+    out[dstFlat] = out[dstFlat] + srcVals[flat]
+  }
+
+  Tensors.fromValues(&out, targetShape, tensor.dtype)
+}

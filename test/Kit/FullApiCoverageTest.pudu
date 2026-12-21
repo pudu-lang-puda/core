@@ -12,21 +12,27 @@ import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.Layers.ConvExt as ConvExt
 import Kit.Nn.Layers.DropoutExt as DropExt
 import Kit.Nn.Layers.GridAndPool as GridPool
+import Kit.Nn.Layers.PadOps as PadOps
 import Kit.Nn.Layers.Volumetric3d as Vol3d
 import Kit.Nn.Recurrent.Cells as Cells
+import Kit.Nn.State.Pruning as Pruning
+import Kit.Nn.State.Utils as NnUtils
 import Kit.Optim.Engine.AdvancedOpt as AdvOpt
 import Kit.Optim.Engine.SecondOrder as SecondOrd
 import Kit.Random.Sources.Stream as Streams
 import Kit.Research.Probabilistic.Transforms as ProbTr
 import Kit.Tensor.Compose.ShapeOps as ShapeOps
 import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Access as Access
 import Kit.Tensor.Ops.Bitwise as Bitwise
 import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Direct as Direct
 import Kit.Tensor.Ops.FinalExt as FinalExt
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.LinalgAdv as LinalgAdv
 import Kit.Tensor.Ops.LinalgComplete as LinalgComp
 import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Ops.Methods as Methods
 import Kit.Tensor.Ops.Signal as Signal
 import Kit.Tensor.Ops.SpecialExt as SpecialExt
 import Kit.Tensor.Ops.Spectral3d as Spec3d
@@ -41,6 +47,7 @@ import PuduLangValidator.Validator as Validator
 type Batch3TensorFacts = { bitOk: Bool, tensorOpsOk: Bool, shapeOpsOk: Bool, linalgAdvOk: Bool, spectralExtOk: Bool, sparseOpsOk: Bool }
 type Batch3NnOptFacts = { convExtOk: Bool, advOptOk: Bool, specialExtOk: Bool, gridPoolOk: Bool, cellsOk: Bool, finalExtOk: Bool, vol3dOk: Bool, probTrOk: Bool }
 type Batch4Facts = { ldlEigOk: Bool, spec3dSobolOk: Bool, higherOrderOk: Bool, secondOrderOk: Bool, dropExtOk: Bool }
+type Batch5Facts = { padOpsOk: Bool, pruningOk: Bool, directOk: Bool, accessOk: Bool, nnUtilsOk: Bool, methodsOk: Bool }
 
 fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Create.scalar(0.0, Dtypes.Float64))
@@ -338,11 +345,62 @@ fn batch4Schema() -> Validator.Validator[Batch4Facts] {
     ])
 }
 
+fn batch5Facts() -> Batch5Facts {
+  let x3 = t([1.0, 2.0, 3.0], [1, 1, 3])
+  let rp1 = valsOf(PadOps.reflectionPad1d(&x3, 1, 1))
+  let rep1 = valsOf(PadOps.replicationPad1d(&x3, 1, 1))
+  let cp1 = valsOf(PadOps.circularPad1d(&x3, 1, 1))
+  let sm2 = valsOf(PadOps.softmax2d(&t([0.0, 0.0], [1, 2, 1, 1])))
+  let in1 = valsOf(PadOps.instanceNorm1d(&t([1.0, 3.0], [1, 1, 2]), 1e-8))
+  let padOpsOk = rp1 == [2.0, 1.0, 2.0, 3.0, 2.0] && rep1 == [1.0, 1.0, 2.0, 3.0, 3.0] && cp1 == [3.0, 1.0, 2.0, 3.0, 1.0] && sm2.length() == 2 && near(sm2[0], 0.5, 1e-9) && in1.length() == 2 && near(in1[0], -1.0, 1e-5)
+  let l1p = match Pruning.l1Unstructured(&t([0.1, -5.0, 0.2, 3.0], [4]), 0.5) {
+    case Ok(pr) => Tensors.values(&pr.pruned) == [0.0, -5.0, 0.0, 3.0]
+    case Err(_) => false
+  }
+  let fuseOk = match Pruning.fuseLinearBnWeights(&t([2.0, 4.0], [1, 2]), &t([1.0], [1]), &t([1.0], [1]), &t([4.0], [1]), &t([2.0], [1]), &t([0.5], [1]), 1e-12) {
+    case Ok(fw) => near(Tensors.values(&fw.weight)[0], 2.0, 1e-6) && near(Tensors.values(&fw.bias)[0], 0.5, 1e-6)
+    case Err(_) => false
+  }
+  let pruningOk = l1p && fuseOk
+  let da = valsOf(Direct.abs(&t([-3.0, 2.0], [2])))
+  let dw = valsOf(Direct.whereSelect(&t([1.0, 0.0], [2]), &t([9.0, 8.0], [2]), &t([1.0, 2.0], [2])))
+  let db = valsOf(Direct.bitwiseAnd(&t([6.0], [1]), &t([3.0], [1])))
+  let directOk = da == [3.0, 2.0] && dw == [9.0, 2.0] && db == [2.0] && Direct.numel(&x3) == 3 && Direct.dim(&x3) == 3
+  let ms = valsOf(Access.maskedScatter(&t([1.0, 2.0, 3.0], [3]), &t([0.0, 1.0, 1.0], [3]), &t([9.0, 8.0], [2])))
+  let ip = valsOf(Access.invertPermutation(&t([2.0, 0.0, 1.0], [3])))
+  let cc = valsOf(Access.corrcoef(&t([1.0, 2.0, 3.0, 2.0, 4.0, 6.0], [2, 3])))
+  let dst = Result.unwrapOr(Access.dist(&t([0.0, 0.0], [2]), &t([3.0, 4.0], [2]), 2.0), -1.0)
+  let accessOk = ms == [1.0, 9.0, 8.0] && ip == [1.0, 2.0, 0.0] && cc.length() == 4 && near(cc[1], 1.0, 1e-9) && near(dst, 5.0, 1e-12)
+  let pv = Result.unwrapOr(NnUtils.parametersToVector(&[t([1.0, 2.0], [2]), t([3.0], [1, 1])]), t([], [0]))
+  let back = Result.unwrapOr(NnUtils.vectorToParameters(&pv, &[t([0.0, 0.0], [2]), t([0.0], [1, 1])]), [])
+  let padS = valsOf(NnUtils.padSequence(&[t([1.0, 2.0], [2]), t([3.0], [1])], 0.0))
+  let wn = valsOf(NnUtils.weightNorm(&t([3.0, 4.0], [1, 2]), &t([10.0], [1])))
+  let (_, gNorm) = Result.unwrapOr(NnUtils.clipGradNorm(&[t([3.0, 4.0], [2])], 2.5), ([], -1.0))
+  let nnUtilsOk = Tensors.values(&pv) == [1.0, 2.0, 3.0] && back.length() == 2 && padS == [1.0, 2.0, 3.0, 0.0] && wn.length() == 2 && near(wn[0], 6.0, 1e-6) && near(gNorm, 5.0, 1e-9)
+  let s2s = valsOf(Methods.sumToSize(&t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]), &[1, 3]))
+  let nz = Result.unwrapOr(Methods.isNonzero(&t([5.0], [1])), false)
+  let methodsOk = s2s == [5.0, 7.0, 9.0] && nz && Methods.elementSize(&x3) == 8 && Methods.isFloatingPoint(&x3) && Methods.ndim(&x3) == 3
+
+  Batch5Facts{padOpsOk: padOpsOk, pruningOk: pruningOk, directOk: directOk, accessOk: accessOk, nnUtilsOk: nnUtilsOk, methodsOk: methodsOk}
+}
+
+fn batch5Schema() -> Validator.Validator[Batch5Facts] {
+  Rules.schema([
+      Rules.check("padOpsOk", |f: Batch5Facts| f.padOpsOk, Rules.isTrue, "PadOps", "reflection/replication/circular pad, softmax2d, instanceNorm1d hold."),
+      Rules.check("pruningOk", |f: Batch5Facts| f.pruningOk, Rules.isTrue, "Pruning", "l1Unstructured and fuseLinearBnWeights hold."),
+      Rules.check("directOk", |f: Batch5Facts| f.directOk, Rules.isTrue, "Direct", "Direct abs, whereSelect, bitwiseAnd, numel, dim hold."),
+      Rules.check("accessOk", |f: Batch5Facts| f.accessOk, Rules.isTrue, "Access", "maskedScatter, invertPermutation, corrcoef, dist hold."),
+      Rules.check("nnUtilsOk", |f: Batch5Facts| f.nnUtilsOk, Rules.isTrue, "NnUtils", "parametersToVector/vectorToParameters, padSequence, weightNorm, clipGradNorm hold."),
+      Rules.check("methodsOk", |f: Batch5Facts| f.methodsOk, Rules.isTrue, "Methods", "sumToSize, isNonzero, elementSize, isFloatingPoint, ndim hold.")
+    ])
+}
+
 fn main() -> Int {
   let checks = Test.suite("FullApiCoverage", &[
       Test.that("Bitwise, TensorOps, ShapeOps, LinalgAdv, SpectralExt, and SparseOps", Rules.holds(&batch3TensorSchema(), batch3TensorFacts())),
       Test.that("ConvExt, AdvancedOpt, SpecialExt, GridAndPool, and Cells", Rules.holds(&batch3NnOptSchema(), batch3NnOptFacts())),
-      Test.that("LinalgComplete, Spectral3d, HigherOrder, SecondOrder, and DropoutExt", Rules.holds(&batch4Schema(), batch4Facts()))
+      Test.that("LinalgComplete, Spectral3d, HigherOrder, SecondOrder, and DropoutExt", Rules.holds(&batch4Schema(), batch4Facts())),
+      Test.that("PadOps, Pruning, Direct, and Access", Rules.holds(&batch5Schema(), batch5Facts()))
     ])
   let ran = Test.run(&checks)
 

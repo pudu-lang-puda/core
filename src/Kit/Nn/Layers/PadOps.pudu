@@ -1,0 +1,287 @@
+/** @Kit.Nn.Layers.PadOps — 1D/2D/3D constant, zero, reflection, replication, and circular padding plus spatial Softmax2d and InstanceNorm1d/3d */
+@since("0.1.0")
+module Kit.Nn.Layers.PadOps
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Nn.Layers.PadOps.PadMode — closed set of boundary padding strategies */
+@since("0.1.0")
+export type PadMode =
+  | ConstantMode
+  | ReflectMode
+  | ReplicateMode
+  | CircularMode
+
+fn mapIdx(idx: Int, len: Int, mode: PadMode) -> Int {
+  if idx >= 0 && idx < len { return idx }
+  if mode == ReplicateMode { return if idx < 0 { 0 } else { len - 1 } }
+  if mode == CircularMode { return ((idx % len) + len) % len }
+  if mode == ReflectMode {
+    if len <= 1 { return 0 }
+
+    var p = idx
+
+    while p < 0 || p >= len {
+      if p < 0 { p = -p }
+      if p >= len { p = 2 * len - 2 - p }
+    }
+
+    return p
+  }
+
+  -1
+}
+
+fn pad1dCore(x: &Tensor, left: Int, right: Int, mode: PadMode, value: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 3 || left < 0 || right < 0 { return Error.fail(Error.InvalidArgument, "pad1d requires 3D NCL tensor and non-negative pads") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let len = x.shape[2]
+
+  if mode == ReflectMode && (left >= len || right >= len) { return Error.fail(Error.InvalidArgument, "reflectionPad1d pad must be < input length") }
+
+  let outL = len + left + right
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * len
+
+      for o in 0..outL {
+        let src = mapIdx(o - left, len, mode)
+
+        out = out.push(if src < 0 { value } else { vals[off + src] })
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outL], x.dtype)
+}
+
+fn pad2dCore(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, mode: PadMode, value: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 || left < 0 || right < 0 || top < 0 || bottom < 0 {
+    return Error.fail(Error.InvalidArgument, "pad2d requires 4D NCHW tensor and non-negative pads")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let h = x.shape[2]
+  let w = x.shape[3]
+
+  if mode == ReflectMode && (left >= w || right >= w || top >= h || bottom >= h) {
+    return Error.fail(Error.InvalidArgument, "reflectionPad2d pad must be < spatial extent")
+  }
+
+  let outH = h + top + bottom
+  let outW = w + left + right
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * h * w
+
+      for oh in 0..outH {
+        let sh = mapIdx(oh - top, h, mode)
+
+        for ow in 0..outW {
+          let sw = mapIdx(ow - left, w, mode)
+
+          out = out.push(if sh < 0 || sw < 0 { value } else { vals[off + sh * w + sw] })
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outH, outW], x.dtype)
+}
+
+/** Pads 3D `[N, C, L]` with a constant `value`. */
+@since("0.1.0")
+export fn constantPad1d(x: &Tensor, left: Int, right: Int, value: Float64) -> Result[Tensor, KitError] {
+  pad1dCore(x, left, right, ConstantMode, value)
+}
+
+/** Pads 3D `[N, C, L]` with zeros. */
+@since("0.1.0")
+export fn zeroPad1d(x: &Tensor, left: Int, right: Int) -> Result[Tensor, KitError] { pad1dCore(x, left, right, ConstantMode, 0.0) }
+
+/** Pads 3D `[N, C, L]` by reflecting interior boundary elements. */
+@since("0.1.0")
+export fn reflectionPad1d(x: &Tensor, left: Int, right: Int) -> Result[Tensor, KitError] { pad1dCore(x, left, right, ReflectMode, 0.0) }
+
+/** Pads 3D `[N, C, L]` by replicating edge elements. */
+@since("0.1.0")
+export fn replicationPad1d(x: &Tensor, left: Int, right: Int) -> Result[Tensor, KitError] { pad1dCore(x, left, right, ReplicateMode, 0.0) }
+
+/** Pads 3D `[N, C, L]` by wrapping circularly. */
+@since("0.1.0")
+export fn circularPad1d(x: &Tensor, left: Int, right: Int) -> Result[Tensor, KitError] { pad1dCore(x, left, right, CircularMode, 0.0) }
+
+/** Pads 4D `[N, C, H, W]` with a constant `value`. */
+@since("0.1.0")
+export fn constantPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, value: Float64) -> Result[Tensor, KitError] {
+  pad2dCore(x, left, right, top, bottom, ConstantMode, value)
+}
+
+/** Pads 4D `[N, C, H, W]` with zeros. */
+@since("0.1.0")
+export fn zeroPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Result[Tensor, KitError] {
+  pad2dCore(x, left, right, top, bottom, ConstantMode, 0.0)
+}
+
+/** Pads 4D `[N, C, H, W]` by reflection. */
+@since("0.1.0")
+export fn reflectionPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Result[Tensor, KitError] {
+  pad2dCore(x, left, right, top, bottom, ReflectMode, 0.0)
+}
+
+/** Pads 4D `[N, C, H, W]` by edge replication. */
+@since("0.1.0")
+export fn replicationPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Result[Tensor, KitError] {
+  pad2dCore(x, left, right, top, bottom, ReplicateMode, 0.0)
+}
+
+/** Pads 4D `[N, C, H, W]` circularly. */
+@since("0.1.0")
+export fn circularPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Result[Tensor, KitError] {
+  pad2dCore(x, left, right, top, bottom, CircularMode, 0.0)
+}
+
+/**
+ * Spatial channel-wise Softmax2d over 4D `[N, C, H, W]` normalizing across `C` at each `(h, w)` pixel.
+ *
+ * @param x rank-4 NCHW tensor
+ * @returns channel-normalized 4D probability tensor
+ */
+
+@since("0.1.0")
+export fn softmax2d(x: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "softmax2d requires a 4D NCHW tensor") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let hw = x.shape[2] * x.shape[3]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for _ in 0..vals.length() { out = out.push(0.0) }
+
+  for bi in 0..n {
+    for p in 0..hw {
+      var mx = vals[(bi * c) * hw + p]
+
+      for ci in 1..c {
+        let v = vals[(bi * c + ci) * hw + p]
+
+        if v > mx { mx = v }
+      }
+
+      var sum = 0.0
+
+      for ci in 0..c {
+        let e = F.exp(vals[(bi * c + ci) * hw + p] - mx)
+
+        out[(bi * c + ci) * hw + p] = e
+        sum = sum + e
+      }
+
+      for ci in 0..c { out[(bi * c + ci) * hw + p] = out[(bi * c + ci) * hw + p] / sum }
+    }
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/**
+ * 1D Instance Normalization over each `(n, c)` channel slice of `[N, C, L]`.
+ *
+ * @param x rank-3 NCL tensor
+ * @param eps positive variance floor
+ * @returns normalized 3D tensor
+ */
+
+@since("0.1.0")
+export fn instanceNorm1d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 3 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "instanceNorm1d requires 3D tensor and eps > 0") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let len = x.shape[2]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * len
+      var sum = 0.0
+
+      for i in 0..len { sum = sum + vals[off + i] }
+
+      let mean = sum / F.fromInt(len)
+      var vSum = 0.0
+
+      for i in 0..len {
+        let d = vals[off + i] - mean
+
+        vSum = vSum + d * d
+      }
+
+      let invStd = 1.0 / Option.unwrapOr(F.sqrt(vSum / F.fromInt(len) + eps), 1.0)
+
+      for i in 0..len { out = out.push((vals[off + i] - mean) * invStd) }
+    }
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/**
+ * 3D Instance Normalization over each `(n, c)` volumetric slice of `[N, C, D, H, W]`.
+ *
+ * @param x rank-5 NCDHW tensor
+ * @param eps positive variance floor
+ * @returns normalized 5D tensor
+ */
+
+@since("0.1.0")
+export fn instanceNorm3d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 5 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "instanceNorm3d requires 5D tensor and eps > 0") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let vol = x.shape[2] * x.shape[3] * x.shape[4]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * vol
+      var sum = 0.0
+
+      for i in 0..vol { sum = sum + vals[off + i] }
+
+      let mean = sum / F.fromInt(vol)
+      var vSum = 0.0
+
+      for i in 0..vol {
+        let d = vals[off + i] - mean
+
+        vSum = vSum + d * d
+      }
+
+      let invStd = 1.0 / Option.unwrapOr(F.sqrt(vSum / F.fromInt(vol) + eps), 1.0)
+
+      for i in 0..vol { out = out.push((vals[off + i] - mean) * invStd) }
+    }
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}

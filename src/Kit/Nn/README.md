@@ -17,9 +17,9 @@ $$
 | Tier | Module | Scope |
 |---|---|---|
 | `Init` | `Schemes` | `Zeros`, `Ones`, `FanInUniform`, `GlorotUniform`, `StandardNormal` |
-| `State` | `Store` | Named parameter `Store`, freezing, `selectPrefix`, SIMD `emaUpdate`, `gradientsOf` |
+| `State` | `Store`, `Pruning`, `Utils` | Named parameter `Store`, freezing, `l1Unstructured`/`lnStructured` pruning, Linear/Conv+BN fusion, `parametersToVector`, `padSequence`, `weightNorm`, `clipGradNorm` |
 | `Losses` | `Regression`, `Classification`, `Sequence`, `Metric`, `Functional`, `Ranking` | MSE, MAE, Huber, SmoothL1, CE, NLL, BCEWithLogits, Poisson/Gaussian NLL, KL, CTC, Contrastive, Triplet, Hinge, CosineEmbedding, MultiMargin, Focal |
 | `Modules` | `Module`, `Compose` | `Module`, `Pass`, `withTape`, `sequential`, `residual`, `parallel` |
-| `Layers` | `Linear`, `Embedding`, `Conv`, `ConvExt`, `Pool`, `Norm`, `Activation`, `Dropout`, `DropoutExt`, `Patches`, `Functional`, `FunctionalExt`, `Spatial`, `GridAndPool`, `Volumetric3d` | Dense, bilinear, `embeddingBag`, Conv1D/2D/3D, ConvTranspose1D/2D/3D, 1D/2D/3D pooling/unpooling, `dropout1d/2d/3d`/`alphaDropout`, `affineGrid2d`/`gridSample2d` |
+| `Layers` | `Linear`, `Embedding`, `Conv`, `ConvExt`, `Pool`, `Norm`, `Activation`, `Dropout`, `DropoutExt`, `PadOps`, `Patches`, `Functional`, `FunctionalExt`, `Spatial`, `GridAndPool`, `Volumetric3d` | Dense, bilinear, `embeddingBag`, Conv1D/2D/3D, ConvTranspose1D/2D/3D, 1D/2D/3D pooling/unpooling, reflection/replication/circular padding, `softmax2d`, `dropout1d/2d/3d` |
 | `Attention` | `Attention` | Differentiable multi-head self-attention and pre-norm transformer block |
 | `Recurrent` | `Recurrent`, `Cells` | Differentiable LSTM/GRU sequence cells and stateless `rnnCell`/`gruCell`/`lstmCell` |
