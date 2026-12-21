@@ -1,0 +1,475 @@
+/** @Kit.Tensor.Ops.LinalgEx — status-code linear algebra decompositions, Householder QR reflectors, eigensolvers, 2D histograms, and 2D numerical gradients */
+@since("0.1.0")
+module Kit.Tensor.Ops.LinalgEx
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Decomp {LuFactor}
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Ops.Eigen {EigenFactor}
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.LinalgComplete {LdlFactor}
+import Kit.Tensor.Ops.LinalgComplete as LinalgComplete
+import Kit.Tensor.Ops.LinalgExt as LinalgExt
+import Kit.Tensor.Ops.NumericExt as NumericExt
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.LinalgEx.ExResult — status-code result pairing optional `value` with `info` (`0` on success, `1` on failure) */
+@since("0.1.0")
+export type ExResult[T] = { value: Option[T], info: Int }
+
+/** @Kit.Tensor.Ops.LinalgEx.GeqrfResult — compact Householder QR representation `(a, tau)` */
+@since("0.1.0")
+export type GeqrfResult = { a: Tensor, tau: Tensor }
+
+/** @Kit.Tensor.Ops.LinalgEx.Histogram2dResult — 2D histogram counts `[xBins, yBins]` and axis bin edges */
+@since("0.1.0")
+export type Histogram2dResult = { hist: Tensor, xEdges: Tensor, yEdges: Tensor }
+
+/** @Kit.Tensor.Ops.LinalgEx.Gradient2dResult — 2D partial derivatives `(dRow, dCol)` along axes 0 and 1 */
+@since("0.1.0")
+export type Gradient2dResult = { dRow: Tensor, dCol: Tensor }
+
+/// Converts a fallible `Result` into a status-code `ExResult`.
+fn toEx[T](res: Result[T, KitError]) -> ExResult[T] {
+  match res {
+    case Ok(v) => ExResult{value: Some(v), info: 0}
+    case Err(_err) => ExResult{value: None, info: 1}
+  }
+}
+
+/** Status-code Cholesky factorization `A = L @ L^T` (`info = 0` on success, `1` on failure). */
+@since("0.1.0")
+export fn choleskyEx(matrix: &Tensor) -> ExResult[Tensor] { toEx(Decomp.cholesky(matrix)) }
+
+/** Status-code matrix inverse `A^-1` (`info = 0` on success, `1` on failure). */
+@since("0.1.0")
+export fn invEx(matrix: &Tensor) -> ExResult[Tensor] { toEx(Decomp.inv(matrix)) }
+
+/** Status-code linear system solver `A X = B` (`info = 0` on success, `1` on failure). */
+@since("0.1.0")
+export fn solveEx(matrix: &Tensor, rhs: &Tensor) -> ExResult[Tensor] { toEx(Decomp.solve(matrix, rhs)) }
+
+/** Status-code partial-pivoting LU factorization `P A = L U` (`info = 0` on success, `1` on failure). */
+@since("0.1.0")
+export fn luFactorEx(matrix: &Tensor) -> ExResult[LuFactor] { toEx(Decomp.lu(matrix)) }
+
+/** Status-code symmetric `L D L^T` factorization (`info = 0` on success, `1` on failure). */
+@since("0.1.0")
+export fn ldlFactorEx(matrix: &Tensor) -> ExResult[LdlFactor] { toEx(LinalgComplete.ldlFactor(matrix)) }
+
+/**
+ * Solves triangular system `A X = B` for upper (`upper = true`) or lower (`upper = false`) triangular `A`.
+ *
+ * @param a triangular square matrix `[n, n]`
+ * @param b right-hand side `[n]` or `[n, k]`
+ * @param upper `true` for upper-triangular `a`, `false` for lower-triangular `a`
+ * @returns solution tensor matching `b.shape`
+ */
+
+@since("0.1.0")
+export fn triangularSolve(a: &Tensor, b: &Tensor, upper: Bool) -> Result[Tensor, KitError] {
+  if Tensors.rank(b) == 1 {
+    let bCol = View.reshape(b, &[b.shape[0], 1])?
+    let sol = LinalgExt.solveTriangular(a, &bCol, upper)?
+
+    return View.reshape(&sol, &[b.shape[0]])
+  }
+
+  LinalgExt.solveTriangular(a, b, upper)
+}
+
+/** Computes the chained matrix product `matrices[0] @ matrices[1] @ ... @ matrices[m - 1]`. */
+@since("0.1.0")
+export fn chainMatmul(matrices: &Array[Tensor]) -> Result[Tensor, KitError] { LinalgExt.multiDot(matrices) }
+
+/** Computes the Moore-Penrose pseudoinverse of rank-2 `matrix` with relative singular-value cutoff `rcond`. */
+@since("0.1.0")
+export fn pinverse(matrix: &Tensor, rcond: Float64) -> Result[Tensor, KitError] { LinalgExt.pinv(matrix, rcond) }
+
+/** Computes the definite trapezoidal integral of rank-1 `y` with uniform spacing `dx`. */
+@since("0.1.0")
+export fn trapz(y: &Tensor, dx: Float64) -> Result[Float64, KitError] { NumericExt.trapezoid(y, dx) }
+
+/**
+ * Computes the compact Householder QR factorization of rank-2 `matrix [m, n]`.
+ *
+ * @param matrix rank-2 matrix `[m, n]` with `m >= 1, n >= 1`
+ * @returns `GeqrfResult { a, tau }` with `a [m, n]` and `tau [min(m, n)]`
+ */
+
+@since("0.1.0")
+export fn geqrf(matrix: &Tensor) -> Result[GeqrfResult, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] < 1 || matrix.shape[1] < 1 {
+    return Error.fail(Error.ShapeMismatch, "geqrf requires a non-empty rank-2 matrix")
+  }
+
+  let m = matrix.shape[0]
+  let n = matrix.shape[1]
+  let k = if m < n { m } else { n }
+  var a = Tensors.values(matrix)
+  var tau: Array[Float64] = []
+
+  for _ in 0..k { tau = tau.push(0.0) }
+
+  for j in 0..k {
+    var sigma = 0.0
+
+    for i in (j + 1)..m {
+      let val = a[i * n + j]
+
+      sigma = sigma + val * val
+    }
+
+    if sigma > 1e-30 {
+      let x0 = a[j * n + j]
+      let normX = Option.unwrapOr(F.sqrt(x0 * x0 + sigma), 0.0)
+      let beta = if x0 <= 0.0 { normX } else { -normX }
+      let v0 = x0 - beta
+
+      a[j * n + j] = beta
+
+      for i in (j + 1)..m { a[i * n + j] = a[i * n + j] / v0 }
+
+      let tj = -v0 / beta
+
+      tau[j] = tj
+
+      for c in (j + 1)..n {
+        var dot = a[j * n + c]
+
+        for i in (j + 1)..m { dot = dot + a[i * n + j] * a[i * n + c] }
+
+        let scale = tj * dot
+
+        a[j * n + c] = a[j * n + c] - scale
+
+        for i in (j + 1)..m { a[i * n + c] = a[i * n + c] - scale * a[i * n + j] }
+      }
+    }
+  }
+
+  let aT = Tensors.fromValues(&a, &[m, n], Dtypes.Float64)?
+  let tauT = Tensors.fromValues(&tau, &[k], Dtypes.Float64)?
+
+  Ok(GeqrfResult{a: aT, tau: tauT})
+}
+
+/**
+ * Forms the explicit `[m, k]` orthonormal matrix `Q` from compact Householder factors `(a, tau)`.
+ *
+ * @param a compact factor matrix `[m, n]` from `geqrf`
+ * @param tau Householder scalar factors `[k]` from `geqrf`
+ * @returns orthonormal matrix `Q [m, k]`
+ */
+
+@since("0.1.0")
+export fn orgqr(a: &Tensor, tau: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(a) != 2 || Tensors.rank(tau) != 1 {
+    return Error.fail(Error.ShapeMismatch, "orgqr requires rank-2 a and rank-1 tau")
+  }
+
+  let m = a.shape[0]
+  let k = tau.shape[0]
+
+  if k < 1 || k > m || k > a.shape[1] { return Error.fail(Error.ShapeMismatch, "orgqr tau length out of bounds") }
+
+  var eye: Array[Float64] = []
+
+  for r in 0..m {
+    for c in 0..k { eye = eye.push(if r == c { 1.0 } else { 0.0 }) }
+  }
+
+  let eyeT = Tensors.fromValues(&eye, &[m, k], Dtypes.Float64)?
+
+  ormqr(a, tau, &eyeT, true, false)
+}
+
+/**
+ * Multiplies matrix `c` by the orthogonal matrix `Q` (or `Q^T`) represented by compact Householder factors `(a, tau)`.
+ *
+ * @param a compact factor matrix `[m, n]` from `geqrf`
+ * @param tau Householder scalar factors `[k]` from `geqrf`
+ * @param c target rank-2 matrix (`[m, nc]` when `left = true`, `[mc, m]` when `left = false`)
+ * @param left apply `Q` from the left when `true`, or from the right when `false`
+ * @param transpose apply `Q^T` instead of `Q` when `true`
+ * @returns transformed matrix matching `c.shape`
+ */
+
+@since("0.1.0")
+export fn ormqr(a: &Tensor, tau: &Tensor, c: &Tensor, left: Bool, transpose: Bool) -> Result[Tensor, KitError] {
+  if Tensors.rank(a) != 2 || Tensors.rank(tau) != 1 || Tensors.rank(c) != 2 {
+    return Error.fail(Error.ShapeMismatch, "ormqr requires rank-2 a, rank-1 tau, and rank-2 c")
+  }
+
+  let m = a.shape[0]
+  let n = a.shape[1]
+  let k = tau.shape[0]
+  let mc = c.shape[0]
+  let nc = c.shape[1]
+
+  if k < 1 || k > m || k > n { return Error.fail(Error.ShapeMismatch, "ormqr tau length out of bounds") }
+  if left && mc != m { return Error.fail(Error.ShapeMismatch, "ormqr left multiplication requires c.shape[0] == a.shape[0]") }
+  if !left && nc != m { return Error.fail(Error.ShapeMismatch, "ormqr right multiplication requires c.shape[1] == a.shape[0]") }
+
+  let av = Tensors.values(a)
+  let tv = Tensors.values(tau)
+  var out = Tensors.values(c)
+  let forward = (left && transpose) || (!left && !transpose)
+
+  for idx in 0..k {
+    let j = if forward { idx } else { k - 1 - idx }
+    let tj = tv[j]
+
+    if tj != 0.0 {
+      if left {
+        for col in 0..nc {
+          var dot = out[j * nc + col]
+
+          for i in (j + 1)..m { dot = dot + av[i * n + j] * out[i * nc + col] }
+
+          let scale = tj * dot
+
+          out[j * nc + col] = out[j * nc + col] - scale
+
+          for i in (j + 1)..m { out[i * nc + col] = out[i * nc + col] - scale * av[i * n + j] }
+        }
+      } else {
+        for row in 0..mc {
+          var dot = out[row * nc + j]
+
+          for i in (j + 1)..m { dot = dot + out[row * nc + i] * av[i * n + j] }
+
+          let scale = tj * dot
+
+          out[row * nc + j] = out[row * nc + j] - scale
+
+          for i in (j + 1)..m { out[row * nc + i] = out[row * nc + i] - scale * av[i * n + j] }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[mc, nc], Dtypes.Float64)
+}
+
+/**
+ * Approximates real eigenvalues and Schur vectors of a square matrix `[n, n]` via QR iteration.
+ *
+ * @param matrix square rank-2 matrix `[n, n]`
+ * @param maxIter positive QR iteration count
+ * @returns `EigenFactor { values, vectors }`
+ */
+
+@since("0.1.0")
+export fn eig(matrix: &Tensor, maxIter: Int) -> Result[EigenFactor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 || maxIter < 1 {
+    return Error.fail(Error.InvalidArgument, "eig requires a non-empty square matrix and maxIter >= 1")
+  }
+
+  let n = matrix.shape[0]
+  var ak = *matrix
+  var vk = Create.eye(n, Dtypes.Float64)?
+
+  for _ in 0..maxIter {
+    let qr = Decomp.qr(&ak)?
+
+    ak = Linalg.matmul(&qr.r, &qr.q)?
+    vk = Linalg.matmul(&vk, &qr.q)?
+  }
+
+  let av = Tensors.values(&ak)
+  var vals: Array[Float64] = []
+
+  for i in 0..n { vals = vals.push(av[i * n + i]) }
+
+  let valT = Tensors.fromValues(&vals, &[n], Dtypes.Float64)?
+
+  Ok(EigenFactor{values: valT, vectors: vk})
+}
+
+/**
+ * Computes `k` dominant eigenpairs of symmetric `[n, n]` matrix via block Rayleigh-Ritz subspace iteration.
+ *
+ * @param matrix symmetric square matrix `[n, n]`
+ * @param k number of eigenpairs (`1 <= k <= n`)
+ * @param maxIter positive iteration count
+ * @param tol non-negative eigenvalue convergence tolerance
+ * @returns `EigenFactor { values, vectors }` with `values [k]` and `vectors [n, k]`
+ */
+
+@since("0.1.0")
+export fn lobpcg(matrix: &Tensor, k: Int, maxIter: Int, tol: Float64) -> Result[EigenFactor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
+    return Error.fail(Error.ShapeMismatch, "lobpcg requires a non-empty square matrix")
+  }
+
+  let n = matrix.shape[0]
+
+  if k < 1 || k > n || maxIter < 1 || tol < 0.0 {
+    return Error.fail(Error.InvalidArgument, "lobpcg requires 1 <= k <= n, maxIter >= 1, and tol >= 0")
+  }
+
+  var seed: Array[Float64] = []
+
+  for r in 0..n {
+    for c in 0..k {
+      let base = 1.0 / F.fromInt(r + c + 1)
+
+      seed = seed.push(if r == c { base + 1.0 } else { base })
+    }
+  }
+
+  var x = Decomp.qr(&Tensors.fromValues(&seed, &[n, k], Dtypes.Float64)?)?.q
+  var prevVals: Array[Float64] = []
+
+  for _ in 0..k { prevVals = prevVals.push(0.0) }
+
+  var lastVals = Tensors.fromValues(&prevVals, &[k], Dtypes.Float64)?
+
+  for _ in 0..maxIter {
+    let q = Decomp.qr(&Linalg.matmul(matrix, &x)?)?.q
+    let proj = Linalg.matmul(&View.t(&q)?, &Linalg.matmul(matrix, &q)?)?
+    let rr = Eigen.eigh(&proj)?
+
+    x = Linalg.matmul(&q, &rr.vectors)?
+    lastVals = rr.values
+
+    let cur = Tensors.values(&lastVals)
+    var maxDiff = 0.0
+
+    for i in 0..k {
+      let d = F.abs(cur[i] - prevVals[i])
+
+      if d > maxDiff { maxDiff = d }
+    }
+
+    prevVals = cur
+
+    if maxDiff <= tol { return Ok(EigenFactor{values: lastVals, vectors: x}) }
+  }
+
+  Ok(EigenFactor{values: lastVals, vectors: x})
+}
+
+/// Computes `(minVal, maxVal)` of a non-empty float array, expanding degenerate spans by `1.0`.
+fn axisBounds(vals: &Array[Float64]) -> (Float64, Float64) {
+  var lo = vals[0]
+  var hi = vals[0]
+
+  for v in *vals {
+    if v < lo { lo = v }
+    if v > hi { hi = v }
+  }
+
+  if lo == hi { (lo, lo + 1.0) } else { (lo, hi) }
+}
+
+/// Clamps a continuous coordinate into a 0-based histogram bin index in `0..bins`.
+fn binIndex(v: Float64, lo: Float64, span: Float64, bins: Int) -> Int {
+  let raw = Option.unwrapOr(F.toInt(F.floor(((v - lo) / span) * F.fromInt(bins))), 0)
+
+  if raw >= bins { bins - 1 } else if raw < 0 { 0 } else { raw }
+}
+
+/**
+ * Computes a 2D histogram over paired rank-1 coordinates `(x, y)` with `xBins` and `yBins`.
+ *
+ * @param x rank-1 x-coordinates `[n]`
+ * @param y rank-1 y-coordinates `[n]`
+ * @param xBins positive x-axis bin count
+ * @param yBins positive y-axis bin count
+ * @returns `Histogram2dResult { hist, xEdges, yEdges }`
+ */
+
+@since("0.1.0")
+export fn histogramdd2d(x: &Tensor, y: &Tensor, xBins: Int, yBins: Int) -> Result[Histogram2dResult, KitError] {
+  if Tensors.rank(x) != 1 || Tensors.rank(y) != 1 || x.shape[0] != y.shape[0] || x.shape[0] < 1 {
+    return Error.fail(Error.ShapeMismatch, "histogramdd2d requires non-empty matching rank-1 x and y")
+  }
+  if xBins < 1 || yBins < 1 { return Error.fail(Error.InvalidArgument, "histogramdd2d requires positive bin counts") }
+
+  let xv = Tensors.values(x)
+  let yv = Tensors.values(y)
+  let (xMin, xMax) = axisBounds(&xv)
+  let (yMin, yMax) = axisBounds(&yv)
+  let xSpan = xMax - xMin
+  let ySpan = yMax - yMin
+  var xEdges: Array[Float64] = []
+  var yEdges: Array[Float64] = []
+  var counts: Array[Float64] = []
+
+  for i in 0..(xBins + 1) { xEdges = xEdges.push(xMin + F.fromInt(i) * (xSpan / F.fromInt(xBins))) }
+  for j in 0..(yBins + 1) { yEdges = yEdges.push(yMin + F.fromInt(j) * (ySpan / F.fromInt(yBins))) }
+  for _ in 0..(xBins * yBins) { counts = counts.push(0.0) }
+
+  for i in 0..xv.length() {
+    let bx = binIndex(xv[i], xMin, xSpan, xBins)
+    let by = binIndex(yv[i], yMin, ySpan, yBins)
+
+    counts[bx * yBins + by] = counts[bx * yBins + by] + 1.0
+  }
+
+  let hT = Tensors.fromValues(&counts, &[xBins, yBins], Dtypes.Float64)?
+  let xeT = Tensors.fromValues(&xEdges, &[xBins + 1], Dtypes.Float64)?
+  let yeT = Tensors.fromValues(&yEdges, &[yBins + 1], Dtypes.Float64)?
+
+  Ok(Histogram2dResult{hist: hT, xEdges: xeT, yEdges: yeT})
+}
+
+/**
+ * Computes 2D numerical gradients `(dRow, dCol)` of rank-2 `matrix [rows, cols]` via central interior differences.
+ *
+ * @param matrix rank-2 tensor `[rows, cols]` with `rows >= 2, cols >= 2`
+ * @param dRow non-zero spacing along axis 0
+ * @param dCol non-zero spacing along axis 1
+ * @returns `Gradient2dResult { dRow, dCol }`
+ */
+
+@since("0.1.0")
+export fn gradient2d(matrix: &Tensor, dRow: Float64, dCol: Float64) -> Result[Gradient2dResult, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] < 2 || matrix.shape[1] < 2 {
+    return Error.fail(Error.ShapeMismatch, "gradient2d requires rank-2 tensor with shape >= [2, 2]")
+  }
+  if dRow == 0.0 || dCol == 0.0 { return Error.fail(Error.InvalidArgument, "gradient2d spacings must be non-zero") }
+
+  let rows = matrix.shape[0]
+  let cols = matrix.shape[1]
+  let vals = Tensors.values(matrix)
+  var gRow: Array[Float64] = []
+  var gCol: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols {
+      let dr = if r == 0 {
+        (vals[cols + c] - vals[c]) / dRow
+      } else if r == rows - 1 {
+        (vals[(rows - 1) * cols + c] - vals[(rows - 2) * cols + c]) / dRow
+      } else {
+        (vals[(r + 1) * cols + c] - vals[(r - 1) * cols + c]) / (2.0 * dRow)
+      }
+      let dc = if c == 0 {
+        (vals[r * cols + 1] - vals[r * cols]) / dCol
+      } else if c == cols - 1 {
+        (vals[r * cols + cols - 1] - vals[r * cols + cols - 2]) / dCol
+      } else {
+        (vals[r * cols + c + 1] - vals[r * cols + c - 1]) / (2.0 * dCol)
+      }
+
+      gRow = gRow.push(dr)
+      gCol = gCol.push(dc)
+    }
+  }
+
+  let rT = Tensors.fromValues(&gRow, &[rows, cols], matrix.dtype)?
+  let cT = Tensors.fromValues(&gCol, &[rows, cols], matrix.dtype)?
+
+  Ok(Gradient2dResult{dRow: rT, dCol: cT})
+}

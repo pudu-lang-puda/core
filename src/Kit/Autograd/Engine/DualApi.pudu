@@ -1,0 +1,145 @@
+/** @Kit.Autograd.Engine.DualApi — dual tensor creation/unpacking, numerical and analytical Jacobians, and first-order gradcheck */
+@since("0.1.0")
+module Kit.Autograd.Engine.DualApi
+
+import Std.Math.Float as F
+import Kit.Autograd.Engine.Forward {Dual}
+import Kit.Autograd.Engine.Forward as Forward
+import Kit.Autograd.Engine.HigherOrder as HigherOrder
+import Kit.Autograd.Engine.HigherOrder {VectorFn}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Autograd.Engine.DualApi.UnpackedDual — unpacked primal and tangent tensors of a dual value
+ *
+ * @field primal  value tensor
+ * @field tangent directional derivative tensor
+ */
+
+@since("0.1.0")
+export type UnpackedDual = { primal: Tensor, tangent: Tensor }
+
+/** @Kit.Autograd.Engine.DualApi.DualFn — fallible differentiable function over dual tensors */
+@since("0.1.0")
+export type DualFn = Mapper[Dual, Result[Dual, KitError]]
+
+/**
+ * Constructs a validated `Forward.Dual` tensor from `primal` and `tangent` tensors of identical shape.
+ *
+ * @param primal value tensor
+ * @param tangent directional tangent tensor
+ * @returns validated `Dual` tensor
+ */
+
+@since("0.1.0")
+export fn makeDual(primal: Tensor, tangent: Tensor) -> Result[Dual, KitError] { Forward.dual(primal, tangent) }
+
+/**
+ * Unpacks a `Forward.Dual` tensor into its `primal` and `tangent` components.
+ *
+ * @param dual input dual tensor
+ * @returns `UnpackedDual { primal, tangent }`
+ */
+
+@since("0.1.0")
+export fn unpackDual(dual: &Dual) -> UnpackedDual { UnpackedDual{primal: dual.primal, tangent: dual.tangent} }
+
+/**
+ * Computes the `[m, n]` finite-difference Jacobian of `f: R^n -> R^m` at rank-1 `x` with step `eps`.
+ *
+ * @param f vector-valued function
+ * @param x rank-1 evaluation point `[n]`
+ * @param eps positive finite-difference step
+ * @returns `[m, n]` numerical Jacobian matrix
+ */
+
+@since("0.1.0")
+export fn getNumericalJacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  HigherOrder.jacobian(f, x, eps)
+}
+
+/**
+ * Computes the exact `[m, n]` analytical Jacobian of dual-differentiable `f` at rank-1 `x` via forward-mode JVP sweeps.
+ *
+ * @param f dual-differentiable function
+ * @param x rank-1 evaluation point `[n]`
+ * @returns `[m, n]` analytical Jacobian matrix
+ */
+
+@since("0.1.0")
+export fn getAnalyticalJacobian(f: DualFn, x: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 1 || x.shape[0] < 1 {
+    return Error.fail(Error.InvalidArgument, "getAnalyticalJacobian requires a non-empty rank-1 tensor")
+  }
+
+  let n = x.shape[0]
+  var m = 0
+  var jac: Array[Float64] = []
+
+  for j in 0..n {
+    var basis: Array[Float64] = []
+
+    for i in 0..n { basis = basis.push(if i == j { 1.0 } else { 0.0 }) }
+
+    let tangent = Tensors.fromValues(&basis, &[n], x.dtype)?
+    let out = Forward.jvp(f, *x, tangent)?
+    let tv = Tensors.values(&out.tangent)
+
+    if j == 0 {
+      m = tv.length()
+
+      for _ in 0..(m * n) { jac = jac.push(0.0) }
+    } else if tv.length() != m {
+      return Error.fail(Error.ShapeMismatch, "getAnalyticalJacobian output size changed across basis sweeps")
+    }
+
+    for i in 0..m { jac[i * n + j] = tv[i] }
+  }
+
+  Tensors.fromValues(&jac, &[m, n], Dtypes.Float64)
+}
+
+/**
+ * Verifies that `analyticalJacobian` matches the central-difference Jacobian of `f` at `x` within `atol + rtol * |num|`.
+ *
+ * @param f vector-valued function
+ * @param x rank-1 evaluation point `[n]`
+ * @param analyticalJacobian candidate `[m, n]` Jacobian matrix
+ * @param eps positive finite-difference step
+ * @param atol non-negative absolute tolerance
+ * @param rtol non-negative relative tolerance
+ * @returns `true` if shapes match and every entry agrees within tolerance
+ */
+
+@since("0.1.0")
+export fn gradcheck(
+  f: VectorFn,
+  x: &Tensor,
+  analyticalJacobian: &Tensor,
+  eps: Float64,
+  atol: Float64,
+  rtol: Float64
+) -> Result[Bool, KitError] {
+  if eps <= 0.0 || atol < 0.0 || rtol < 0.0 {
+    return Error.fail(Error.InvalidArgument, "gradcheck requires eps > 0, atol >= 0, and rtol >= 0")
+  }
+
+  let numJ = getNumericalJacobian(f, x, eps)?
+
+  if numJ.shape != analyticalJacobian.shape { return Ok(false) }
+
+  let nv = Tensors.values(&numJ)
+  let av = Tensors.values(analyticalJacobian)
+
+  for i in 0..nv.length() {
+    let limit = atol + rtol * F.abs(nv[i])
+
+    if F.abs(nv[i] - av[i]) > limit { return Ok(false) }
+  }
+
+  Ok(true)
+}
