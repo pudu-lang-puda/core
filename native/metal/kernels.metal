@@ -334,3 +334,77 @@ kernel void kit_sdpa_causal_f32(
 
   out[qBase + d] = runSum > 0.0f ? (acc / runSum) : 0.0f;
 }
+
+kernel void kit_add_f16(
+    device const half *a [[buffer(0)]],
+    device const half *b [[buffer(1)]],
+    device half *out [[buffer(2)]],
+    constant uint &count [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+  if (tid >= count) return;
+  out[tid] = half(float(a[tid]) + float(b[tid]));
+}
+
+kernel void kit_add_bias_f16(
+    device const half *x [[buffer(0)]],
+    device const half *bias [[buffer(1)]],
+    device half *out [[buffer(2)]],
+    constant uint &rows [[buffer(3)]],
+    constant uint &cols [[buffer(4)]],
+    constant uint &rowStride [[buffer(5)]],
+    uint tid [[thread_position_in_grid]]) {
+  uint total = rows * cols;
+  if (tid >= total) return;
+  uint r = tid / cols;
+  uint c = tid % cols;
+  uint idx = r * rowStride + c;
+  out[idx] = half(float(x[idx]) + float(bias[c]));
+}
+
+kernel void kit_swiglu_f16(
+    device const half *gate [[buffer(0)]],
+    device const half *up [[buffer(1)]],
+    device half *out [[buffer(2)]],
+    constant uint &count [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+  if (tid >= count) return;
+  float g = float(gate[tid]);
+  out[tid] = half((g / (1.0f + exp(-g))) * float(up[tid]));
+}
+
+kernel void kit_rmsnorm_f16(
+    device const half *x [[buffer(0)]],
+    device const half *w [[buffer(1)]],
+    device half *out [[buffer(2)]],
+    constant uint &rows [[buffer(3)]],
+    constant uint &cols [[buffer(4)]],
+    constant uint &rowStride [[buffer(5)]],
+    constant float &eps [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint simdLane [[thread_index_in_simdgroup]],
+    uint simdId [[simdgroup_index_in_threadgroup]]) {
+  if (row >= rows) return;
+  threadgroup float shared[32];
+  uint off = row * rowStride;
+  float localSq = 0.0f;
+  for (uint c = tid; c < cols; c += tgSize) {
+    float v = float(x[off + c]);
+    localSq += v * v;
+  }
+  localSq = simd_sum(localSq);
+  if (simdLane == 0u) shared[simdId] = localSq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint numSimds = (tgSize + 31u) / 32u;
+  if (simdId == 0u) {
+    float v = simdLane < numSimds ? shared[simdLane] : 0.0f;
+    float tot = simd_sum(v);
+    if (simdLane == 0u) shared[0] = rsqrt(tot / float(cols) + eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float scale = shared[0];
+  for (uint c = tid; c < cols; c += tgSize) {
+    out[off + c] = half(float(x[off + c]) * scale * float(w[c]));
+  }
+}

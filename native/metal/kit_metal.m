@@ -86,6 +86,10 @@ typedef struct {
   id<MTLComputePipelineState> psoReduceRows;
   id<MTLComputePipelineState> psoRope;
   id<MTLComputePipelineState> psoSdpa;
+  id<MTLComputePipelineState> psoAddF16;
+  id<MTLComputePipelineState> psoAddBiasF16;
+  id<MTLComputePipelineState> psoSwigluF16;
+  id<MTLComputePipelineState> psoRmsNormF16;
   uint64_t workingSetBytes;
   int32_t unifiedMemory;
   int32_t maxThreadsPerGroup;
@@ -196,9 +200,14 @@ static void kit_metal_init_shared(void) {
       g_shared.psoReduceRows = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"kit_reduce_rows"] error:&err];
       g_shared.psoRope = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"kit_rope_f32"] error:&err];
       g_shared.psoSdpa = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"kit_sdpa_causal_f32"] error:&err];
+      g_shared.psoAddF16 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"kit_add_f16"] error:&err];
+      g_shared.psoAddBiasF16 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"kit_add_bias_f16"] error:&err];
+      g_shared.psoSwigluF16 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"kit_swiglu_f16"] error:&err];
+      g_shared.psoRmsNormF16 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"kit_rmsnorm_f16"] error:&err];
       if (!g_shared.psoBinary || !g_shared.psoUnary || !g_shared.psoSwiglu ||
           !g_shared.psoSoftmax || !g_shared.psoRmsNorm || !g_shared.psoLayerNorm ||
-          !g_shared.psoReduceRows || !g_shared.psoRope || !g_shared.psoSdpa) {
+          !g_shared.psoReduceRows || !g_shared.psoRope || !g_shared.psoSdpa ||
+          !g_shared.psoAddF16 || !g_shared.psoAddBiasF16 || !g_shared.psoSwigluF16 || !g_shared.psoRmsNormF16) {
         g_shared.ready = 0;
         return;
       }
@@ -848,14 +857,40 @@ int32_t kit_metal_dev_binary(int32_t ctxHandle, int32_t op, int32_t hA, int32_t 
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_INVALID_ARG;
   }
-  if (a->isFp16 || b->isFp16 || c->isFp16) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_INVALID_ARG;
-  }
   size_t count = (size_t)a->rows * (size_t)a->cols;
   if ((size_t)b->rows * (size_t)b->cols != count || (size_t)c->rows * (size_t)c->cols != count) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
+  }
+  if (a->isFp16 && b->isFp16 && c->isFp16 && op == 0) {
+    int32_t rc = KIT_OK;
+    @autoreleasepool {
+      uint32_t uCount = (uint32_t)(a->byteSize / sizeof(__fp16));
+      int isBatched = 0;
+      id<MTLCommandBuffer> cmd = active_cmd_locked(ctx, &isBatched);
+      id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+      [enc setComputePipelineState:g_shared.psoAddF16];
+      [enc setBuffer:a->buffer offset:0 atIndex:0];
+      [enc setBuffer:b->buffer offset:0 atIndex:1];
+      [enc setBuffer:c->buffer offset:0 atIndex:2];
+      [enc setBytes:&uCount length:sizeof(uint32_t) atIndex:3];
+      NSUInteger tg = g_shared.psoAddF16.maxTotalThreadsPerThreadgroup;
+      if (tg > 256) tg = 256;
+      [enc dispatchThreads:MTLSizeMake(uCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+      [enc endEncoding];
+      ctx->gpuOps += 1;
+      if (!isBatched) {
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
+      }
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
+  }
+  if (a->isFp16 || b->isFp16 || c->isFp16) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
   }
   int32_t rc = KIT_OK;
   @autoreleasepool {
@@ -942,7 +977,7 @@ int32_t kit_metal_dev_swiglu(int32_t ctxHandle, int32_t hGate, int32_t hUp, int3
   KitResidentBuffer *g = lookup_resident(ctx, hGate);
   KitResidentBuffer *u = lookup_resident(ctx, hUp);
   KitResidentBuffer *o = lookup_resident(ctx, hOut);
-  if (!g || !u || !o || g->isFp16 || u->isFp16 || o->isFp16) {
+  if (!g || !u || !o) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_INVALID_ARG;
   }
@@ -950,6 +985,36 @@ int32_t kit_metal_dev_swiglu(int32_t ctxHandle, int32_t hGate, int32_t hUp, int3
   if ((size_t)u->rows * (size_t)u->cols != count || (size_t)o->rows * (size_t)o->cols != count) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
+  }
+  if (g->isFp16 && u->isFp16 && o->isFp16) {
+    int32_t rc = KIT_OK;
+    @autoreleasepool {
+      uint32_t uCount = (uint32_t)(g->byteSize / sizeof(__fp16));
+      int isBatched = 0;
+      id<MTLCommandBuffer> cmd = active_cmd_locked(ctx, &isBatched);
+      id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+      [enc setComputePipelineState:g_shared.psoSwigluF16];
+      [enc setBuffer:g->buffer offset:0 atIndex:0];
+      [enc setBuffer:u->buffer offset:0 atIndex:1];
+      [enc setBuffer:o->buffer offset:0 atIndex:2];
+      [enc setBytes:&uCount length:sizeof(uint32_t) atIndex:3];
+      NSUInteger tg = g_shared.psoSwigluF16.maxTotalThreadsPerThreadgroup;
+      if (tg > 256) tg = 256;
+      [enc dispatchThreads:MTLSizeMake(uCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+      [enc endEncoding];
+      ctx->gpuOps += 1;
+      if (!isBatched) {
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
+      }
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
+  }
+  if (g->isFp16 || u->isFp16 || o->isFp16) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
   }
   int32_t rc = KIT_OK;
   @autoreleasepool {
@@ -988,13 +1053,48 @@ int32_t kit_metal_dev_rmsnorm(int32_t ctxHandle, int32_t hX, int32_t hW, int32_t
   KitResidentBuffer *x = lookup_resident(ctx, hX);
   KitResidentBuffer *w = lookup_resident(ctx, hW);
   KitResidentBuffer *o = lookup_resident(ctx, hOut);
-  if (!x || !w || !o || x->isFp16 || w->isFp16 || o->isFp16) {
+  if (!x || !w || !o) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_INVALID_ARG;
   }
   if ((size_t)w->rows * (size_t)w->cols != (size_t)x->cols || o->rows != x->rows || o->cols != x->cols) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
+  }
+  if (x->isFp16 && w->isFp16 && o->isFp16) {
+    int32_t rc = KIT_OK;
+    @autoreleasepool {
+      uint32_t uRows = (uint32_t)x->rows;
+      uint32_t uCols = (uint32_t)x->cols;
+      uint32_t uStride = (uint32_t)(x->rowBytes / sizeof(__fp16));
+      float fEps = (float)eps;
+      int isBatched = 0;
+      id<MTLCommandBuffer> cmd = active_cmd_locked(ctx, &isBatched);
+      id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+      [enc setComputePipelineState:g_shared.psoRmsNormF16];
+      [enc setBuffer:x->buffer offset:0 atIndex:0];
+      [enc setBuffer:w->buffer offset:0 atIndex:1];
+      [enc setBuffer:o->buffer offset:0 atIndex:2];
+      [enc setBytes:&uRows length:sizeof(uint32_t) atIndex:3];
+      [enc setBytes:&uCols length:sizeof(uint32_t) atIndex:4];
+      [enc setBytes:&uStride length:sizeof(uint32_t) atIndex:5];
+      [enc setBytes:&fEps length:sizeof(float) atIndex:6];
+      NSUInteger tg = (NSUInteger)x->cols < 256 ? 32 : 256;
+      [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)x->rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+      [enc endEncoding];
+      ctx->gpuOps += 1;
+      if (!isBatched) {
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
+      }
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
+  }
+  if (x->isFp16 || w->isFp16 || o->isFp16) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
   }
   int32_t rc = KIT_OK;
   @autoreleasepool {
