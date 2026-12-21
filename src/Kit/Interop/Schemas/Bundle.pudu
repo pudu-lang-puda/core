@@ -64,7 +64,7 @@ fn safePaths(files: &Array[Str]) -> Bool {
   if files.isEmpty() { return false }
 
   for path in *files {
-    if path.trim().isEmpty() || path.startsWith("/") || path.contains("..") || path.contains("\\") { return false }
+    if path.trim().isEmpty() || path.startsWith("/") || path.contains("..") || path.contains("\\") || path.contains(":") { return false }
   }
 
   true

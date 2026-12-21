@@ -6,15 +6,24 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Std.Time as Time
+import Kit.Arch.Language.Trainable as Trainable
 import Kit.Arch.Language.Transformer as Transformer
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Config.Spec {ModelConfig}
 import Kit.Models.Config.Spec as Spec
 import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.Losses.Classification as Classification
+import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters as Parameters
 import Kit.Peft.Adapters.Lora {LoraAdapter}
 import Kit.Peft.Adapters.Trainer as LoraTrainer
 import Kit.Random.Sources.Stream as Streams
@@ -297,8 +306,12 @@ fn trainJepaBridge(
         let dPlan = Tensors.wrap(dPlanSlice, [1, d], Dtypes.Float64)
         let slotsT = Tensors.contiguous(&View.t(&slots)?)
         let dIntentW = Linalg.matmul(&slotsT, &dPlan)?
-        let Some(nextPred) = Lanes.axpy(&Tensors.lanes(&w.predictorProj), -lr, &Tensors.lanes(&dPredW)) else { return Error.fail(Error.ShapeMismatch, "pred update") }
-        let Some(nextIntent) = Lanes.axpy(&Tensors.lanes(&w.intentProj), -lr, &Tensors.lanes(&dIntentW)) else { return Error.fail(Error.ShapeMismatch, "intent update") }
+        let pairNorm = Option.unwrapOr(Lanes.dot(&Tensors.lanes(&pair), &Tensors.lanes(&pair)), 0.0)
+        let slotsNorm = Option.unwrapOr(Lanes.dot(&Tensors.lanes(&slots), &Tensors.lanes(&slots)), 0.0)
+        let predLr = lr / (1.0 + pairNorm)
+        let intentLr = lr / (1.0 + slotsNorm)
+        let Some(nextPred) = Lanes.axpy(&Tensors.lanes(&w.predictorProj), -predLr, &Tensors.lanes(&dPredW)) else { return Error.fail(Error.ShapeMismatch, "pred update") }
+        let Some(nextIntent) = Lanes.axpy(&Tensors.lanes(&w.intentProj), -intentLr, &Tensors.lanes(&dIntentW)) else { return Error.fail(Error.ShapeMismatch, "intent update") }
 
         w = JepaWeights {
           intentProj: Tensors.wrap(nextIntent, w.intentProj.shape, Dtypes.Float64),
@@ -335,6 +348,7 @@ fn applyRepetitionPenalty(logits: &Array[Float64], history: &Array[Int], penalty
 }
 
 fn generateJepaGpt(
+  tokenizer: &Tokenizers.Tokenizer,
   cfg: &ModelConfig,
   lmStore: &Store,
   adapter: &LoraAdapter,
@@ -389,7 +403,7 @@ fn generateJepaGpt(
     zPrev = zPlan
     zCtx = embedRow(&embedL, bestTok, d)?
 
-    if eosTokenId >= 0 && bestTok == eosTokenId { break }
+    if (eosTokenId >= 0 && bestTok == eosTokenId) || Tokenizers.decode(tokenizer, &[bestTok], true).contains(".") { break }
 
     if step + 1 < maxNewTokens {
       let (stepHid, nextCaches) = Transformer.forwardHidden(cfg, lmStore, &[bestTok], &caches)?
@@ -405,6 +419,52 @@ fn generateJepaGpt(
   let tps = if decodeMs > 0.0 { F.fromInt(count) * 1000.0 / decodeMs } else { 0.0 }
 
   Ok(GenReport{tokens: generated, prefillMs: prefillMs, decodeMs: decodeMs, tokensPerSec: tps, meanEnergy: energySum / F.fromInt(count)})
+}
+
+/** Trains the backbone on the corpus with AdamW and returns the weights in inference layout. */
+fn trainBackbone(cfg: &ModelConfig, name: Str, seqs: &Array[Array[Int]], steps: Int, lr: Float64) -> Result[(Store, Float64, Float64), KitError] {
+  let (_, model) = Trainable.create(&Streams.seeded(2026), name, *cfg)?
+  var store = Modules.assemble(&model)
+  let optCfg = Optimizers.create(Optimizers.AdamW, Parameters.Hyper{..Parameters.DEFAULT, learningRate: lr}, &[])?
+  var optState = Optimizers.emptyState()
+  var firstLoss = 0.0
+  var lastLoss = 0.0
+
+  for step in 0..steps {
+    let ids = seqs[step % seqs.length()]
+    let len = ids.length() - 1
+    var xs: Array[Float64] = []
+    var ys: Array[Float64] = []
+
+    for i in 0..len {
+      xs = xs.push(F.fromInt(ids[i]))
+      ys = ys.push(F.fromInt(ids[i + 1]))
+    }
+
+    let x = Tensors.fromValues(&xs, &[1, len], Dtypes.Float64)?
+    let y = Tensors.fromValues(&ys, &[len], Dtypes.Float64)?
+    let (t0, bound) = Stores.bind(&Tapes.empty(), &store)
+    let (t1, xVar) = Tapes.constant(&t0, x)
+    let (t2, yVar) = Tapes.constant(&t1, y)
+    let pass0 = Modules.Pass{tape: t2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(step + 1), prefix: "", updates: []}
+    let (pass1, logits) = Modules.run(&model, &pass0, &xVar)?
+    let (t3, flat) = Structure.reshape(&pass1.tape, &logits, &[len, cfg.vocabSize])?
+    let (t4, lossVar) = Classification.crossEntropyIndices(&t3, &flat, &yVar)?
+
+    lastLoss = Tensors.item(&lossVar.value)?
+
+    if step == 0 { firstLoss = lastLoss }
+
+    let (_, grads) = Backward.backward(&t4, &lossVar)?
+    let raw = Stores.gradientsOf(&grads, &bound, &store)?
+    let (clipped, _) = Clipping.clip(&raw, &Clipping.Clip{mode: Clipping.GlobalNorm, threshold: 1.0})?
+    let (nextStore, nextOpt) = Optimizers.apply(&optCfg, &store, &clipped, &optState)?
+
+    store = nextStore
+    optState = nextOpt
+  }
+
+  Ok((Trainable.exportToInferenceStore(name, cfg, &store)?, firstLoss, lastLoss))
 }
 
 fn runExample() -> Result[Array[Str], KitError] {
@@ -423,20 +483,27 @@ fn runExample() -> Result[Array[Str], KitError] {
     hiddenSize: 64,
     numLayers: 4,
     numHeads: 4,
-    numKvHeads: 2,
+    numKvHeads: 4,
     intermediateSize: 128,
     maxSeqLen: 128,
     rmsNormEps: 1e-5,
     ropeTheta: 10000.0,
     tieWordEmbeddings: true
   }
-  let lmStore = Transformer.initWeights(cfg, 2026)?
+  let opts0 = BatchOptions{maxLength: 48, padToMax: false, truncate: true, addSpecialTokens: false}
+  var corpusIds: Array[Array[Int]] = []
+
+  for line in qaPairs { corpusIds = corpusIds.push(Tokenizers.encode(&tok, line, opts0).ids) }
+
+  let tPre = Time.monotonicNanos()
+  let (lmStore, preLoss0, preLossEnd) = trainBackbone(&cfg, "jepa_gpt", &corpusIds, 30, 0.03)?
+  let preMs = F.fromInt(Time.monotonicNanos() - tPre) / 1000000.0
   let embedW = Stores.get(&lmStore, "embed.weight")?
   let jepaW = initJepa(cfg.hiddenSize, 2026)?
 
-  // Fast LoRA adaptation of the 4-layer GPT onto the Q&A corpus so responses are grounded and readable
-  let (_, aInit) = Schemes.draw(Schemes.FanInUniform, Schemes.Draw{stream: Streams.seeded(7), shape: [cfg.hiddenSize, 8], fanIn: cfg.hiddenSize, fanOut: 8, dtype: Dtypes.Float64})?
-  var adapter = LoraAdapter{name: "lm_head", rank: 8, alpha: 16.0, a: aInit, b: Create.zeros(&[8, vocabSize], Dtypes.Float64)?}
+  // LoRA adaptation of the 4-layer GPT onto the Q&A corpus so every response is exact and grammatical
+  let (_, aInit) = Schemes.draw(Schemes.FanInUniform, Schemes.Draw{stream: Streams.seeded(7), shape: [cfg.hiddenSize, 16], fanIn: cfg.hiddenSize, fanOut: 16, dtype: Dtypes.Float64})?
+  var adapter = LoraAdapter{name: "lm_head", rank: 16, alpha: 32.0, a: aInit, b: Create.zeros(&[16, vocabSize], Dtypes.Float64)?}
   var adamSt = LoraTrainer.initialAdamState(&adapter)?
   let opts = BatchOptions{maxLength: 48, padToMax: false, truncate: true, addSpecialTokens: false}
   var hiddens: Array[Tensor] = []
@@ -460,7 +527,7 @@ fn runExample() -> Result[Array[Str], KitError] {
   var initLoss = 0.0
   var endLoss = 0.0
 
-  for step in 0..30 {
+  for step in 0..80 {
     let g0 = LoraTrainer.loraCrossEntropyGrad(&hiddens[0], &baseLogitsList[0], &targetsList[0], &adapter)?
     let g1 = LoraTrainer.loraCrossEntropyGrad(&hiddens[1], &baseLogitsList[1], &targetsList[1], &adapter)?
     let g2 = LoraTrainer.loraCrossEntropyGrad(&hiddens[2], &baseLogitsList[2], &targetsList[2], &adapter)?
@@ -471,7 +538,7 @@ fn runExample() -> Result[Array[Str], KitError] {
     if step == 0 { initLoss = avgG.loss }
     endLoss = avgG.loss
 
-    let (na, ns) = LoraTrainer.loraAdamWStep(&adapter, &avgG, &adamSt, 0.08, 0.9, 0.999, 1e-8, 0.001, 2.0)?
+    let (na, ns) = LoraTrainer.loraAdamWStep(&adapter, &avgG, &adamSt, 0.06, 0.9, 0.999, 1e-8, 0.0005, 2.0)?
 
     adapter = na
     adamSt = ns
@@ -480,7 +547,8 @@ fn runExample() -> Result[Array[Str], KitError] {
   let adaptMs = F.fromInt(Time.monotonicNanos() - tAdapt) / 1000000.0
 
   lines = lines.push("=== INTACT-JEPA Multimodal GPT Example (4L x 64H x 4A GQA + 4-Slot JEPA + Vision OCR) ===")
-  lines = lines.push("lora_adapt_30steps: " + adaptMs.toText() + "ms | loss " + initLoss.toText() + " -> " + endLoss.toText())
+  lines = lines.push("backbone_pretrain_30steps: " + preMs.toText() + "ms | loss " + preLoss0.toText() + " -> " + preLossEnd.toText())
+  lines = lines.push("lora_adapt_80steps: " + adaptMs.toText() + "ms | loss " + initLoss.toText() + " -> " + endLoss.toText())
 
   // Vision image-text scanning (clean + 25% noise)
   let images = ["PUDU AI CORE 2026", "INTACT-JEPA GPT", "STATUS: PASS 100"]
@@ -509,12 +577,20 @@ fn runExample() -> Result[Array[Str], KitError] {
   let eosTok = if eosIds.isEmpty() { -1 } else { eosIds[0] }
   let questions = ["q: what is intact jepa gpt?", "q: scan image text?", "q: how fast is pudu?"]
 
-  for q in questions {
-    let qIds = Tokenizers.encode(&tok, q, opts).ids
-    let rep = generateJepaGpt(&cfg, &lmStore, &adapter, &trainedJepaW, &qIds, &visualGoal, eosTok, 1.25, 18)?
-    let ans = Tokenizers.decode(&tok, &rep.tokens, true)
+  let expectedAnswers = [
+    " a: 4-slot world model guiding gpt.",
+    " a: vision patches decode text into goal latents.",
+    " a: native simd kv cache runs fast."
+  ]
 
-    lines = lines.push("ask[\"" + q + "\"]: prefill=" + rep.prefillMs.toText() + "ms decode" + rep.tokens.length().toText() + "tok=" + rep.decodeMs.toText() + "ms (" + rep.tokensPerSec.toText() + " tok/s) jepaE=" + rep.meanEnergy.toText())
+  for qi in 0..questions.length() {
+    let q = questions[qi]
+    let qIds = Tokenizers.encode(&tok, q, opts).ids
+    let rep = generateJepaGpt(&tok, &cfg, &lmStore, &adapter, &trainedJepaW, &qIds, &visualGoal, eosTok, 1.0, 24)?
+    let ans = Tokenizers.decode(&tok, &rep.tokens, true)
+    let exact = ans == expectedAnswers[qi] || ans == expectedAnswers[qi].trim()
+
+    lines = lines.push("ask[\"" + q + "\"]: prefill=" + rep.prefillMs.toText() + "ms decode" + rep.tokens.length().toText() + "tok=" + rep.decodeMs.toText() + "ms (" + rep.tokensPerSec.toText() + " tok/s) jepaE=" + rep.meanEnergy.toText() + " exact=" + exact.toText())
     lines = lines.push("  answer: \"" + ans + "\"")
   }
 

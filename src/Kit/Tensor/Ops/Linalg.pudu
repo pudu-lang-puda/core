@@ -10,6 +10,7 @@
 module Kit.Tensor.Ops.Linalg
 
 import Std.Lanes as Lanes
+import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
@@ -34,7 +35,7 @@ export fn matmul(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
     }
 
     let aRows = Tensors.lanes(left)
-    let product = if m > 64 && n * 4 < k { byDots(&aRows, right, 1, m, k, n)? } else { byRows(&aRows, right, 1, m, k, n)? }
+    let product = if n <= k && k >= 32 { byDots(&aRows, right, 1, m, k, n)? } else { byRows(&aRows, right, 1, m, k, n)? }
 
     return Ok(Tensors.wrapRounded(product, [m, n], Dtypes.promote(left.dtype, right.dtype)))
   }
@@ -56,7 +57,7 @@ export fn matmul(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
   let aFull = View.expand(&a, &batch.push(m).push(k))?
   let bFull = View.expand(&b, &batch.push(k).push(n))?
   let aRows = Tensors.lanes(&aFull)
-  let product = if m > 64 && n * 4 < k { byDots(&aRows, &bFull, Shape.count(&batch), m, k, n)? } else { byRows(&aRows, &bFull, Shape.count(&batch), m, k, n)? }
+  let product = if n <= k && k >= 32 { byDots(&aRows, &bFull, Shape.count(&batch), m, k, n)? } else { byRows(&aRows, &bFull, Shape.count(&batch), m, k, n)? }
   var shape = batch.push(m).push(n)
 
   if Tensors.rank(left) == 1 { shape = shape.remove(shape.length() - 2) }
@@ -265,6 +266,13 @@ export fn concatAll(pieces: &Array[Lanes.Lanes]) -> Lanes.Lanes {
 /// The normalized exponential along `axis`, shifted by the maximum so no exponent overflows.
 @since("0.1.0")
 export fn softmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+  let rank = Tensors.rank(tensor)
+  let resolved = Shape.normalizeAxis(axis, rank)?
+
+  if resolved == rank - 1 && tensor.shape[resolved] > 0 {
+    return softmaxLastAxis(tensor, false)
+  }
+
   let shifted = shiftByMax(tensor, axis)?
   let exps = Elementwise.unary(Elementwise.Exp, &shifted)?
   let total = Reduce.along(Reduce.Sum, &exps, axis, true)?
@@ -275,12 +283,54 @@ export fn softmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
 /// The logarithm of the normalized exponential along `axis`, computed without forming the quotient.
 @since("0.1.0")
 export fn logSoftmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+  let rank = Tensors.rank(tensor)
+  let resolved = Shape.normalizeAxis(axis, rank)?
+
+  if resolved == rank - 1 && tensor.shape[resolved] > 0 {
+    return softmaxLastAxis(tensor, true)
+  }
+
   let shifted = shiftByMax(tensor, axis)?
   let exps = Elementwise.unary(Elementwise.Exp, &shifted)?
   let total = Reduce.along(Reduce.Sum, &exps, axis, true)?
   let logTotal = Elementwise.unary(Elementwise.Log, &total)?
 
   Elementwise.binary(Elementwise.Subtract, &shifted, &logTotal)
+}
+
+/// Fast row-wise `Std.Lanes` softmax / logSoftmax along the trailing contiguous axis.
+fn softmaxLastAxis(tensor: &Tensor, takeLog: Bool) -> Result[Tensor, KitError] {
+  let width = tensor.shape[Tensors.rank(tensor) - 1]
+  let rows = Tensors.count(tensor) / width
+  let raw = Tensors.lanes(tensor)
+  var shiftedRows: Array[Lanes.Lanes] = []
+
+  for r in 0..rows {
+    let row = run(&raw, r * width, width)?
+    let m = Option.unwrapOr(Lanes.largest(&row), 0.0)
+
+    shiftedRows = shiftedRows.push(Lanes.addScalar(&row, -m))
+  }
+
+  let shiftedTensor = Tensors.wrap(concatAll(&shiftedRows), tensor.shape, Dtypes.Float64)
+  let expTensor = Elementwise.unary(Elementwise.Exp, &shiftedTensor)?
+  let expLanes = Tensors.lanes(&expTensor)
+  var outRows: Array[Lanes.Lanes] = []
+
+  for r in 0..rows {
+    let eRow = run(&expLanes, r * width, width)?
+    let total = Lanes.sum(&eRow)
+
+    if takeLog {
+      let logSum = Option.unwrapOr(F.ln(total), 0.0)
+
+      outRows = outRows.push(Lanes.addScalar(&shiftedRows[r], -logSum))
+    } else {
+      outRows = outRows.push(Lanes.scale(&eRow, 1.0 / total))
+    }
+  }
+
+  Ok(Tensors.wrapRounded(concatAll(&outRows), tensor.shape, tensor.dtype))
 }
 
 /// `tensor` minus its maximum along `axis`.

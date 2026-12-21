@@ -1,0 +1,439 @@
+/** @Kit.Core.Platform.RuntimeConfig — immutable runtime configuration, precision and autocast policy, determinism flags, thread-pool settings, and accelerator discovery */
+@since("0.1.0")
+module Kit.Core.Platform.RuntimeConfig
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Errors
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device {Device, DeviceKind}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as DTypes
+
+/** @Kit.Core.Platform.RuntimeConfig.PrintOptions — formatting policy for tensor text rendering */
+@since("0.1.0")
+export type PrintOptions = {
+  precision: Int,
+  threshold: Int,
+  edgeitems: Int,
+  linewidth: Int,
+  sciMode: Option[Bool]
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Core.Platform.RuntimeConfig.MatmulPrecision — closed set of float32 matrix-multiplication precision modes */
+@since("0.1.0")
+export type MatmulPrecision =
+  | Highest
+  | High
+  | Medium
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Core.Platform.RuntimeConfig.MatmulPrecisionInfo — canonical name and precision rank of a matmul mode */
+@since("0.1.0")
+export type MatmulPrecisionInfo = { name: Str, rank: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Core.Platform.RuntimeConfig.DeterministicMode — closed set of deterministic execution enforcement modes */
+@since("0.1.0")
+export type DeterministicMode =
+  | Off
+  | Warn
+  | Error
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Core.Platform.RuntimeConfig.DeterministicModeInfo — canonical name and enforcement flags of a determinism mode */
+@since("0.1.0")
+export type DeterministicModeInfo = { name: Str, enabled: Bool, warnOnly: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Core.Platform.RuntimeConfig.RuntimeSettings — immutable process-wide execution policy */
+@since("0.1.0")
+export type RuntimeSettings = {
+  defaultDtype: DType,
+  defaultDevice: Device,
+  numThreads: Int,
+  numInteropThreads: Int,
+  threadsInitialized: Bool,
+  matmulPrecision: MatmulPrecision,
+  deterministicMode: DeterministicMode,
+  anomalyEnabled: Bool,
+  anomalyCheckNan: Bool,
+  warnAlways: Bool,
+  flushDenormal: Bool,
+  printOptions: PrintOptions,
+  autocastEnabled: Bool,
+  autocastCpuEnabled: Bool,
+  autocastDtype: DType,
+  autocastCpuDtype: DType,
+  autocastGpuDtype: DType,
+  autocastCacheEnabled: Bool,
+  autocastCacheGeneration: Int,
+  autocastNesting: Int,
+  distributedEnabled: Bool
+} derives Show, Ord, Encode, Decode
+
+/// Facts of every matmul precision mode.
+const MATMUL_PRECISIONS: Map[MatmulPrecision, MatmulPrecisionInfo] = mapOf([
+    (Highest, MatmulPrecisionInfo{name: "highest", rank: 2}),
+    (High, MatmulPrecisionInfo{name: "high", rank: 1}),
+    (Medium, MatmulPrecisionInfo{name: "medium", rank: 0})
+  ])
+
+/// Fallback info for an unknown matmul precision mode; unreachable while the table is complete.
+const UNKNOWN_MATMUL_PRECISION: MatmulPrecisionInfo = MatmulPrecisionInfo{name: "unknown", rank: 0}
+
+/// Facts of every deterministic debug mode.
+const DETERMINISTIC_MODES: Map[DeterministicMode, DeterministicModeInfo] = mapOf([
+    (Off, DeterministicModeInfo{name: "default", enabled: false, warnOnly: false}),
+    (Warn, DeterministicModeInfo{name: "warn", enabled: true, warnOnly: true}),
+    (Error, DeterministicModeInfo{name: "error", enabled: true, warnOnly: false})
+  ])
+
+/// Fallback info for an unknown deterministic mode; unreachable while the table is complete.
+const UNKNOWN_DETERMINISTIC_MODE: DeterministicModeInfo = DeterministicModeInfo{name: "default", enabled: false, warnOnly: false}
+
+/// Baseline tensor formatting options.
+const DEFAULT_PRINT_OPTIONS: PrintOptions = PrintOptions{precision: 4, threshold: 1000, edgeitems: 3, linewidth: 80, sciMode: None}
+
+/// Checks that `dtype` is a real floating-point dtype.
+fn requireFloating(dtype: DType, label: Str) -> Result[DType, KitError] {
+  if DTypes.isFloating(dtype) {
+    Ok(dtype)
+  } else {
+    Errors.fail(Errors.UnsupportedDType, label + " must be a floating-point dtype, got " + DTypes.name(dtype))
+  }
+}
+
+/// Checks that a thread count is positive.
+fn requirePositiveThreads(threads: Int, label: Str) -> Result[Int, KitError] {
+  if threads >= 1 {
+    Ok(threads)
+  } else {
+    Errors.fail(Errors.InvalidArgument, label + " must be at least 1, got " + threads.toText())
+  }
+}
+
+/** Returns the baseline immutable `RuntimeSettings`. */
+@since("0.1.0")
+export fn defaultSettings() -> RuntimeSettings {
+  RuntimeSettings {
+    defaultDtype: DTypes.Float32,
+    defaultDevice: Devices.CPU,
+    numThreads: 1,
+    numInteropThreads: 1,
+    threadsInitialized: false,
+    matmulPrecision: Highest,
+    deterministicMode: Off,
+    anomalyEnabled: false,
+    anomalyCheckNan: true,
+    warnAlways: false,
+    flushDenormal: false,
+    printOptions: DEFAULT_PRINT_OPTIONS,
+    autocastEnabled: false,
+    autocastCpuEnabled: false,
+    autocastDtype: DTypes.Float16,
+    autocastCpuDtype: DTypes.BFloat16,
+    autocastGpuDtype: DTypes.Float16,
+    autocastCacheEnabled: true,
+    autocastCacheGeneration: 0,
+    autocastNesting: 0,
+    distributedEnabled: false
+  }
+}
+
+/** Returns the canonical metadata of `mode`. */
+@since("0.1.0")
+export fn matmulPrecisionInfo(mode: MatmulPrecision) -> MatmulPrecisionInfo {
+  match MATMUL_PRECISIONS.get(mode) {
+    case Some(found) => found
+    case None => UNKNOWN_MATMUL_PRECISION
+  }
+}
+
+/** Returns the canonical metadata of `mode`. */
+@since("0.1.0")
+export fn deterministicModeInfo(mode: DeterministicMode) -> DeterministicModeInfo {
+  match DETERMINISTIC_MODES.get(mode) {
+    case Some(found) => found
+    case None => UNKNOWN_DETERMINISTIC_MODE
+  }
+}
+
+/** Returns the default floating-point dtype from `settings`. */
+@since("0.1.0")
+export fn getDefaultDtype(settings: &RuntimeSettings) -> DType { settings.defaultDtype }
+
+/** Returns updated settings with `defaultDtype` set to `dtype`, refusing non-floating dtypes. */
+@since("0.1.0")
+export fn setDefaultDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError] {
+  let valid = requireFloating(dtype, "default dtype")?
+
+  Ok(RuntimeSettings{..*settings, defaultDtype: valid})
+}
+
+/** Returns the default execution device from `settings`. */
+@since("0.1.0")
+export fn getDefaultDevice(settings: &RuntimeSettings) -> Device { settings.defaultDevice }
+
+/** Returns updated settings with `defaultDevice` set to `device`, refusing negative ordinals. */
+@since("0.1.0")
+export fn setDefaultDevice(settings: &RuntimeSettings, device: Device) -> Result[RuntimeSettings, KitError] {
+  if device.ordinal < 0 {
+    return Errors.fail(Errors.InvalidArgument, "device ordinal must be non-negative, got " + device.ordinal.toText())
+  }
+
+  Ok(RuntimeSettings{..*settings, defaultDevice: device})
+}
+
+/** Returns updated settings with both `defaultDtype` and `defaultDevice` updated atomically. */
+@since("0.1.0")
+export fn setDefaultTensorType(settings: &RuntimeSettings, dtype: DType, device: Device) -> Result[RuntimeSettings, KitError] {
+  let withDtype = setDefaultDtype(settings, dtype)?
+
+  setDefaultDevice(&withDtype, device)
+}
+
+/** Returns the intra-op worker thread count from `settings`. */
+@since("0.1.0")
+export fn getNumThreads(settings: &RuntimeSettings) -> Int { settings.numThreads }
+
+/** Returns updated settings with `numThreads` set to `threads`, refusing counts below 1. */
+@since("0.1.0")
+export fn setNumThreads(settings: &RuntimeSettings, threads: Int) -> Result[RuntimeSettings, KitError] {
+  let valid = requirePositiveThreads(threads, "numThreads")?
+
+  Ok(RuntimeSettings{..*settings, numThreads: valid})
+}
+
+/** Returns the inter-op worker thread count from `settings`. */
+@since("0.1.0")
+export fn getNumInteropThreads(settings: &RuntimeSettings) -> Int { settings.numInteropThreads }
+
+/** Returns updated settings with `numInteropThreads` set to `threads`, refusing counts below 1. */
+@since("0.1.0")
+export fn setNumInteropThreads(settings: &RuntimeSettings, threads: Int) -> Result[RuntimeSettings, KitError] {
+  let valid = requirePositiveThreads(threads, "numInteropThreads")?
+
+  Ok(RuntimeSettings{..*settings, numInteropThreads: valid})
+}
+
+/** Marks the thread-pool configuration in `settings` as initialized. */
+@since("0.1.0")
+export fn initNumThreads(settings: &RuntimeSettings) -> RuntimeSettings {
+  RuntimeSettings{..*settings, threadsInitialized: true}
+}
+
+/** Returns the float32 matrix-multiplication precision mode from `settings`. */
+@since("0.1.0")
+export fn getFloat32MatmulPrecision(settings: &RuntimeSettings) -> MatmulPrecision { settings.matmulPrecision }
+
+/** Returns updated settings with `matmulPrecision` set to `precision`. */
+@since("0.1.0")
+export fn setFloat32MatmulPrecision(settings: &RuntimeSettings, precision: MatmulPrecision) -> RuntimeSettings {
+  RuntimeSettings{..*settings, matmulPrecision: precision}
+}
+
+/** Enables or disables deterministic algorithm enforcement, with optional warn-only mode. */
+@since("0.1.0")
+export fn useDeterministicAlgorithms(settings: &RuntimeSettings, enabled: Bool, warnOnly: Bool) -> RuntimeSettings {
+  let mode = if !enabled { Off } else if warnOnly { Warn } else { Error }
+
+  RuntimeSettings{..*settings, deterministicMode: mode}
+}
+
+/** Returns whether deterministic algorithm enforcement is active in `settings`. */
+@since("0.1.0")
+export fn areDeterministicAlgorithmsEnabled(settings: &RuntimeSettings) -> Bool {
+  deterministicModeInfo(settings.deterministicMode).enabled
+}
+
+/** Returns whether deterministic enforcement is configured to warn instead of failing. */
+@since("0.1.0")
+export fn isDeterministicAlgorithmsWarnOnlyEnabled(settings: &RuntimeSettings) -> Bool {
+  deterministicModeInfo(settings.deterministicMode).warnOnly
+}
+
+/** Returns the deterministic debug mode from `settings`. */
+@since("0.1.0")
+export fn getDeterministicDebugMode(settings: &RuntimeSettings) -> DeterministicMode { settings.deterministicMode }
+
+/** Returns updated settings with `deterministicMode` set to `mode`. */
+@since("0.1.0")
+export fn setDeterministicDebugMode(settings: &RuntimeSettings, mode: DeterministicMode) -> RuntimeSettings {
+  RuntimeSettings{..*settings, deterministicMode: mode}
+}
+
+/** Enables or disables anomaly detection and NaN checking in `settings`. */
+@since("0.1.0")
+export fn setAnomalyEnabled(settings: &RuntimeSettings, enabled: Bool, checkNan: Bool) -> RuntimeSettings {
+  RuntimeSettings{..*settings, anomalyEnabled: enabled, anomalyCheckNan: checkNan}
+}
+
+/** Returns whether anomaly detection is enabled in `settings`. */
+@since("0.1.0")
+export fn isAnomalyEnabled(settings: &RuntimeSettings) -> Bool { settings.anomalyEnabled }
+
+/** Returns whether NaN anomaly checking is enabled in `settings`. */
+@since("0.1.0")
+export fn isAnomalyCheckNanEnabled(settings: &RuntimeSettings) -> Bool { settings.anomalyCheckNan }
+
+/** Enables or disables repeated runtime warnings in `settings`. */
+@since("0.1.0")
+export fn setWarnAlways(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings {
+  RuntimeSettings{..*settings, warnAlways: enabled}
+}
+
+/** Returns whether repeated runtime warnings are enabled in `settings`. */
+@since("0.1.0")
+export fn isWarnAlwaysEnabled(settings: &RuntimeSettings) -> Bool { settings.warnAlways }
+
+/** Enables or disables flushing denormal floating-point values to zero in `settings`. */
+@since("0.1.0")
+export fn setFlushDenormal(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings {
+  RuntimeSettings{..*settings, flushDenormal: enabled}
+}
+
+/** Returns updated settings with `printOptions` set to `options`, refusing invalid bounds. */
+@since("0.1.0")
+export fn setPrintoptions(settings: &RuntimeSettings, options: PrintOptions) -> Result[RuntimeSettings, KitError] {
+  if options.precision < 0 { return Errors.fail(Errors.InvalidArgument, "print precision must be non-negative") }
+  if options.threshold < 0 { return Errors.fail(Errors.InvalidArgument, "print threshold must be non-negative") }
+  if options.edgeitems < 0 { return Errors.fail(Errors.InvalidArgument, "print edgeitems must be non-negative") }
+  if options.linewidth < 1 { return Errors.fail(Errors.InvalidArgument, "print linewidth must be at least 1") }
+
+  Ok(RuntimeSettings{..*settings, printOptions: options})
+}
+
+/** Returns whether general autocasting is enabled in `settings`. */
+@since("0.1.0")
+export fn isAutocastEnabled(settings: &RuntimeSettings) -> Bool { settings.autocastEnabled }
+
+/** Returns updated settings with `autocastEnabled` set to `enabled`. */
+@since("0.1.0")
+export fn setAutocastEnabled(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings {
+  RuntimeSettings{..*settings, autocastEnabled: enabled}
+}
+
+/** Returns whether CPU autocasting is enabled in `settings`. */
+@since("0.1.0")
+export fn isAutocastCpuEnabled(settings: &RuntimeSettings) -> Bool { settings.autocastCpuEnabled }
+
+/** Returns updated settings with `autocastCpuEnabled` set to `enabled`. */
+@since("0.1.0")
+export fn setAutocastCpuEnabled(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings {
+  RuntimeSettings{..*settings, autocastCpuEnabled: enabled}
+}
+
+/** Returns the active general autocast dtype from `settings`. */
+@since("0.1.0")
+export fn getAutocastDtype(settings: &RuntimeSettings) -> DType { settings.autocastDtype }
+
+/** Returns updated settings with `autocastDtype` set to `dtype`, refusing non-floating dtypes. */
+@since("0.1.0")
+export fn setAutocastDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError] {
+  let valid = requireFloating(dtype, "autocast dtype")?
+
+  Ok(RuntimeSettings{..*settings, autocastDtype: valid})
+}
+
+/** Returns the CPU autocast dtype from `settings`. */
+@since("0.1.0")
+export fn getAutocastCpuDtype(settings: &RuntimeSettings) -> DType { settings.autocastCpuDtype }
+
+/** Returns updated settings with `autocastCpuDtype` set to `dtype`, refusing non-floating dtypes. */
+@since("0.1.0")
+export fn setAutocastCpuDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError] {
+  let valid = requireFloating(dtype, "autocast CPU dtype")?
+
+  Ok(RuntimeSettings{..*settings, autocastCpuDtype: valid})
+}
+
+/** Returns the GPU autocast dtype from `settings`. */
+@since("0.1.0")
+export fn getAutocastGpuDtype(settings: &RuntimeSettings) -> DType { settings.autocastGpuDtype }
+
+/** Returns updated settings with `autocastGpuDtype` set to `dtype`, refusing non-floating dtypes. */
+@since("0.1.0")
+export fn setAutocastGpuDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError] {
+  let valid = requireFloating(dtype, "autocast GPU dtype")?
+
+  Ok(RuntimeSettings{..*settings, autocastGpuDtype: valid})
+}
+
+/** Returns whether autocast weight caching is enabled in `settings`. */
+@since("0.1.0")
+export fn isAutocastCacheEnabled(settings: &RuntimeSettings) -> Bool { settings.autocastCacheEnabled }
+
+/** Returns updated settings with `autocastCacheEnabled` set to `enabled`. */
+@since("0.1.0")
+export fn setAutocastCacheEnabled(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings {
+  RuntimeSettings{..*settings, autocastCacheEnabled: enabled}
+}
+
+/** Advances the autocast cache generation counter to invalidate cached entries. */
+@since("0.1.0")
+export fn clearAutocastCache(settings: &RuntimeSettings) -> RuntimeSettings {
+  RuntimeSettings{..*settings, autocastCacheGeneration: settings.autocastCacheGeneration + 1}
+}
+
+/** Increments the autocast scope nesting depth by one. */
+@since("0.1.0")
+export fn autocastIncrementNesting(settings: &RuntimeSettings) -> RuntimeSettings {
+  RuntimeSettings{..*settings, autocastNesting: settings.autocastNesting + 1}
+}
+
+/** Decrements the autocast scope nesting depth by one, refusing underflow below zero. */
+@since("0.1.0")
+export fn autocastDecrementNesting(settings: &RuntimeSettings) -> Result[RuntimeSettings, KitError] {
+  if settings.autocastNesting <= 0 {
+    return Errors.fail(Errors.InvalidArgument, "autocast nesting depth cannot drop below 0")
+  }
+
+  Ok(RuntimeSettings{..*settings, autocastNesting: settings.autocastNesting - 1})
+}
+
+/** Returns the active non-host accelerator device from `settings`, or `None` when targeting CPU. */
+@since("0.1.0")
+export fn currentAccelerator(settings: &RuntimeSettings) -> Option[Device] {
+  if settings.defaultDevice.kind == Devices.Cpu { None } else { Some(settings.defaultDevice) }
+}
+
+/** Returns whether device family `kind` is available under `settings`. */
+@since("0.1.0")
+export fn isAvailable(settings: &RuntimeSettings, kind: DeviceKind) -> Bool {
+  kind == Devices.Cpu || settings.defaultDevice.kind == kind
+}
+
+/** Returns the canonical family module name for `kind`. */
+@since("0.1.0")
+export fn getDeviceModule(kind: DeviceKind) -> Str { Devices.info(kind).name }
+
+/** Returns whether distributed execution mode is enabled in `settings`. */
+@since("0.1.0")
+export fn isDistributed(settings: &RuntimeSettings) -> Bool { settings.distributedEnabled }
+
+/** Validates `device` and performs a host-side synchronization barrier. */
+@since("0.1.0")
+export fn synchronize(device: &Device) -> Result[(), KitError] {
+  if device.ordinal < 0 {
+    return Errors.fail(Errors.DeviceUnavailable, "cannot synchronize invalid device " + Devices.render(device))
+  }
+
+  Ok(())
+}
+
+/** Validates `device` and waits for pending work on that device. */
+@since("0.1.0")
+export fn wait(device: &Device) -> Result[(), KitError] {
+  if device.ordinal < 0 {
+    return Errors.fail(Errors.DeviceUnavailable, "cannot wait on invalid device " + Devices.render(device))
+  }
+
+  Ok(())
+}
+
+/** Returns `Ok(())` when `condition` holds, else an invalid-argument `KitError` carrying `message`. */
+@since("0.1.0")
+export fn assertCondition(condition: Bool, message: Str) -> Result[(), KitError] {
+  if condition { Ok(()) } else { Errors.fail(Errors.InvalidArgument, message) }
+}

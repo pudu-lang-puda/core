@@ -1,0 +1,309 @@
+/** @Test.ExtendedApi.Suite — end-to-end verification of extended Tensor, Linalg, Spectral, NN, Optim, and Distribution APIs */
+module Kit.ExtendedApiTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Layers.Functional as NnFn
+import Kit.Nn.Layers.FunctionalExt as NnExt
+import Kit.Nn.Layers.Spatial as Spatial
+import Kit.Nn.Losses.Functional as LossFn
+import Kit.Nn.Losses.Ranking as Ranking
+import Kit.Optim.Schedule.Advanced as AdvSched
+import Kit.Random.Sources.Stream as Streams
+import Kit.Research.Probabilistic.Distributions as Dist
+import Kit.Tensor.Compose.Combine as Combine
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Construct.Factories as Factories
+import Kit.Tensor.Layout.Transform as Transform
+import Kit.Tensor.Ops.Analytics as Analytics
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Indexing as Indexing
+import Kit.Tensor.Ops.LinalgExt as LinalgExt
+import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Ops.MatrixOps as MatrixOps
+import Kit.Tensor.Ops.NumericExt as NumericExt
+import Kit.Tensor.Ops.Special as Special
+import Kit.Tensor.Ops.Spectral as Spectral
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type TensorExtFacts = { linOk: Bool, logOk: Bool, geomOk: Bool, diagOk: Bool, vanderOk: Bool, meshOk: Bool, blockOk: Bool, cartOk: Bool, transformOk: Bool, mathOk: Bool, specialOk: Bool, analyticsOk: Bool, combineOk: Bool }
+type LinalgSpecFacts = { rankOk: Bool, condOk: Bool, pinvOk: Bool, lstsqOk: Bool, powOk: Bool, slogOk: Bool, triSolveOk: Bool, normOk: Bool, freqOk: Bool, shiftOk: Bool, fft2Ok: Bool, windowsOk: Bool }
+type NnOptimDistFacts = { actOk: Bool, spatialOk: Bool, lossOk: Bool, schedOk: Bool, distOk: Bool }
+type Batch2Facts = { matrixOpsOk: Bool, numericExtOk: Bool, funcExtOk: Bool, rankingOk: Bool }
+
+fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Create.scalar(0.0, Dtypes.Float64))
+}
+
+fn near(a: Float64, b: Float64, tol: Float64) -> Bool { F.abs(a - b) <= tol }
+
+fn valsOf(res: Result[Tensor, Error.KitError]) -> Array[Float64] {
+  match res {
+    case Ok(x) => Tensors.values(&x)
+    case Err(_) => []
+  }
+}
+
+fn tensorExtFacts() -> TensorExtFacts {
+  let lin = valsOf(Factories.linspace(0.0, 1.0, 5, Dtypes.Float64))
+  let logS = valsOf(Factories.logspace(0.0, 2.0, 3, 10.0, Dtypes.Float64))
+  let geom = valsOf(Factories.geomspace(1.0, 16.0, 5, Dtypes.Float64))
+  let dMat = Result.unwrapOr(Factories.diag(&t([2.0, 3.0], [2]), 0), Create.scalar(0.0, Dtypes.Float64))
+  let dVec = valsOf(Factories.diag(&dMat, 0))
+  let van = valsOf(Factories.vander(&t([2.0, 3.0], [2]), 3, true))
+  let meshOk = match Factories.meshgrid(&t([1.0, 2.0], [2]), &t([10.0, 20.0, 30.0], [3]), true) {
+    case Ok((gx, gy)) => gx.shape == [3, 2] && gy.shape == [3, 2] && Tensors.values(&gx)[1] == 2.0 && Tensors.values(&gy)[2] == 20.0
+    case Err(_) => false
+  }
+  let b1 = t([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let b2 = t([5.0], [1, 1])
+  let blk = valsOf(Factories.blockDiag(&[b1, b2]))
+  let cart = valsOf(Factories.cartesianProd(&t([1.0, 2.0], [2]), &t([3.0, 4.0], [2])))
+  let m2 = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+  let rot = valsOf(Transform.rot90(&t([1.0, 2.0, 3.0, 4.0], [2, 2]), 1))
+  let rolled = valsOf(Transform.roll(&t([1.0, 2.0, 3.0, 4.0], [4]), 1, 0))
+  let flipped = valsOf(Transform.fliplr(&m2))
+  let rep = valsOf(Transform.repeat(&t([1.0, 2.0], [1, 2]), &[2, 2]))
+  let chunks = Result.unwrapOr(Transform.chunk(&t([1.0, 2.0, 3.0, 4.0, 5.0], [5]), 2, 0), [])
+  let transformOk = rot == [2.0, 4.0, 1.0, 3.0] && rolled == [4.0, 1.0, 2.0, 3.0] && flipped == [3.0, 2.0, 1.0, 6.0, 5.0, 4.0] && rep == [1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0] && chunks.length() == 2
+  let hyp = valsOf(Math.binaryMath(Math.Hypot, &t([3.0], [1]), &t([4.0], [1])))
+  let lrp = valsOf(Math.lerp(&t([0.0, 10.0], [2]), &t([10.0, 20.0], [2]), 0.25))
+  let acm = valsOf(Math.addcmul(&t([1.0], [1]), &t([2.0], [1]), &t([3.0], [1]), 0.5))
+  let closeOk = Result.unwrapOr(Math.allclose(&t([1.0, 2.0], [2]), &t([1.000001, 2.0], [2]), 1e-4, 1e-6), false)
+  let mathOk = hyp.length() == 1 && near(hyp[0], 5.0, 1e-12) && lrp == [2.5, 12.5] && acm == [4.0] && closeOk
+  let erf0 = valsOf(Special.specialUnary(Special.Erf, &t([0.0, 1.0], [2])))
+  let einv = valsOf(Special.specialUnary(Special.Erfinv, &t([0.5], [1])))
+  let lg = valsOf(Special.specialUnary(Special.Lgamma, &t([5.0], [1])))
+  let lae = valsOf(Special.specialBinary(Special.Logaddexp, &t([0.0], [1]), &t([0.0], [1])))
+  let specialOk = erf0.length() == 2 && near(erf0[0], 0.0, 1e-6) && near(erf0[1], 0.84270079, 1e-5) && einv.length() == 1 && near(einv[0], 0.47693627, 1e-5) && lg.length() == 1 && near(lg[0], 3.17805383, 1e-6) && lae.length() == 1 && near(lae[0], 0.69314718, 1e-6)
+  let lse = valsOf(Analytics.logsumexp(&t([0.0, 0.0], [2])))
+  let df = valsOf(Analytics.diff(&t([1.0, 4.0, 9.0, 16.0], [4]), 2))
+  let srt = match Analytics.sort(&t([3.0, 1.0, 2.0], [3]), false) {
+    case Ok(r) => Tensors.values(&r.values) == [1.0, 2.0, 3.0] && Tensors.values(&r.indices) == [1.0, 2.0, 0.0]
+    case Err(_) => false
+  }
+  let bc = valsOf(Indexing.bincount(&t([0.0, 2.0, 2.0, 1.0], [4]), 4))
+  let ss = valsOf(Indexing.searchsorted(&t([1.0, 3.0, 5.0], [3]), &t([0.0, 3.0, 6.0], [3]), false))
+  let analyticsOk = near(Analytics.prodAll(&t([2.0, 3.0, 4.0], [3])), 24.0, 1e-12) && lse.length() == 1 && near(lse[0], 0.69314718, 1e-6) && df == [2.0, 2.0] && srt && bc == [1.0, 1.0, 2.0, 0.0] && ss == [0.0, 1.0, 3.0] && Indexing.countNonzero(&t([0.0, 2.0, 0.0, -1.0], [4])) == 2
+  let cr = valsOf(Combine.cross(&t([1.0, 0.0, 0.0], [3]), &t([0.0, 1.0, 0.0], [3])))
+  let cd = valsOf(Combine.cdist(&t([0.0, 0.0, 3.0, 4.0], [2, 2]), &t([0.0, 0.0], [1, 2]), 2.0))
+  let kr = valsOf(Combine.kron(&t([1.0, 0.0, 0.0, 1.0], [2, 2]), &t([2.0, 3.0, 4.0, 5.0], [2, 2])))
+  let mf = valsOf(Combine.maskedFill(&t([1.0, 2.0, 3.0], [3]), &t([0.0, 1.0, 0.0], [3]), -9.0))
+  let combineOk = cr == [0.0, 0.0, 1.0] && cd.length() == 2 && near(cd[0], 0.0, 1e-12) && near(cd[1], 5.0, 1e-12) && kr.length() == 16 && mf == [1.0, -9.0, 3.0]
+
+  TensorExtFacts {
+    linOk: lin == [0.0, 0.25, 0.5, 0.75, 1.0],
+    logOk: logS.length() == 3 && near(logS[0], 1.0, 1e-9) && near(logS[1], 10.0, 1e-9) && near(logS[2], 100.0, 1e-9),
+    geomOk: geom.length() == 5 && near(geom[2], 4.0, 1e-9),
+    diagOk: dVec == [2.0, 3.0],
+    vanderOk: van == [1.0, 2.0, 4.0, 1.0, 3.0, 9.0],
+    meshOk: meshOk,
+    blockOk: blk == [1.0, 2.0, 0.0, 3.0, 4.0, 0.0, 0.0, 0.0, 5.0],
+    cartOk: cart == [1.0, 3.0, 1.0, 4.0, 2.0, 3.0, 2.0, 4.0],
+    transformOk: transformOk,
+    mathOk: mathOk,
+    specialOk: specialOk,
+    analyticsOk: analyticsOk,
+    combineOk: combineOk
+  }
+}
+
+fn linalgSpecFacts() -> LinalgSpecFacts {
+  let diagM = t([4.0, 0.0, 0.0, 2.0], [2, 2])
+  let rnk = Result.unwrapOr(LinalgExt.matrixRank(&t([1.0, 2.0, 2.0, 4.0], [2, 2]), 1e-9), -1)
+  let cnd = Result.unwrapOr(LinalgExt.cond(&diagM), -1.0)
+  let pinvV = valsOf(LinalgExt.pinv(&diagM, 1e-12))
+  let lst = valsOf(LinalgExt.lstsq(&t([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [3, 2]), &t([3.0, 5.0, 0.0], [3]), 1e-12))
+  let pw = valsOf(LinalgExt.matrixPower(&t([1.0, 1.0, 0.0, 1.0], [2, 2]), 4))
+  let slogOk = match LinalgExt.slogdet(&t([0.0, 1.0, 2.0, 0.0], [2, 2])) {
+    case Ok(s) => s.sign == -1.0 && near(s.logabsdet, 0.69314718, 1e-6)
+    case Err(_) => false
+  }
+  let tri = valsOf(LinalgExt.solveTriangular(&t([2.0, 0.0, 1.0, 3.0], [2, 2]), &t([4.0, 11.0], [2, 1]), false))
+  let vn = Result.unwrapOr(LinalgExt.vectorNorm(&t([3.0, -4.0], [2]), 2.0), -1.0)
+  let fq = valsOf(Spectral.fftfreq(4, 1.0))
+  let rfq = valsOf(Spectral.rfftfreq(4, 1.0))
+  let sh = valsOf(Spectral.fftshift(&t([0.0, 1.0, 2.0, 3.0], [4])))
+  let ish = valsOf(Spectral.ifftshift(&t([2.0, 3.0, 0.0, 1.0], [4])))
+  let re2 = t([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let im2 = t([0.0, 0.0, 0.0, 0.0], [2, 2])
+  let fft2Ok = match Spectral.fft2(&re2, &im2) {
+    case Ok(sp) => match Spectral.ifft2(&sp.real, &sp.imag) {
+      case Ok(inv) => Result.unwrapOr(Math.allclose(&inv.real, &re2, 1e-6, 1e-6), false)
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let blkW = valsOf(Spectral.blackmanWindow(5))
+  let barW = valsOf(Spectral.bartlettWindow(5))
+  let kaiW = valsOf(Spectral.kaiserWindow(5, 4.0))
+
+  LinalgSpecFacts {
+    rankOk: rnk == 1,
+    condOk: near(cnd, 2.0, 1e-6),
+    pinvOk: pinvV.length() == 4 && near(pinvV[0], 0.25, 1e-6) && near(pinvV[3], 0.5, 1e-6),
+    lstsqOk: lst.length() == 2 && near(lst[0], 3.0, 1e-6) && near(lst[1], 5.0, 1e-6),
+    powOk: pw == [1.0, 4.0, 0.0, 1.0],
+    slogOk: slogOk,
+    triSolveOk: tri.length() == 2 && near(tri[0], 2.0, 1e-12) && near(tri[1], 3.0, 1e-12),
+    normOk: near(vn, 5.0, 1e-12),
+    freqOk: fq == [0.0, 0.25, -0.5, -0.25] && rfq == [0.0, 0.25, 0.5],
+    shiftOk: sh == [2.0, 3.0, 0.0, 1.0] && ish == [0.0, 1.0, 2.0, 3.0],
+    fft2Ok: fft2Ok,
+    windowsOk: blkW.length() == 5 && near(blkW[2], 1.0, 1e-6) && barW == [0.0, 0.5, 1.0, 0.5, 0.0] && kaiW.length() == 5 && near(kaiW[2], 1.0, 1e-6)
+  }
+}
+
+fn nnOptimDistFacts() -> NnOptimDistFacts {
+  let lr = valsOf(NnFn.leakyRelu(&t([-2.0, 3.0], [2]), 0.1))
+  let r6 = valsOf(NnFn.relu6(&t([-1.0, 3.0, 9.0], [3])))
+  let gl = valsOf(NnFn.glu(&t([2.0, 0.0], [2])))
+  let oh = valsOf(NnFn.oneHot(&t([0.0, 2.0], [2]), 3))
+  let cs = valsOf(NnFn.cosineSimilarity(&t([1.0, 0.0], [1, 2]), &t([0.0, 1.0], [1, 2]), 1e-8))
+  let actOk = lr == [-0.2, 3.0] && r6 == [0.0, 3.0, 6.0] && gl.length() == 1 && near(gl[0], 1.0, 1e-12) && oh == [1.0, 0.0, 0.0, 0.0, 0.0, 1.0] && cs.length() == 1 && near(cs[0], 0.0, 1e-12)
+  let x4 = t([1.0, 2.0, 3.0, 4.0], [1, 4, 1, 1])
+  let shuf = Result.unwrapOr(Spatial.pixelShuffle(&x4, 2), x4)
+  let unshuf = Result.unwrapOr(Spatial.pixelUnshuffle(&shuf, 2), x4)
+  let poolA = valsOf(Spatial.adaptiveAvgPool2d(&shuf, 1, 1))
+  let poolM = valsOf(Spatial.adaptiveMaxPool2d(&shuf, 1, 1))
+  let bil = valsOf(Spatial.interpolateBilinear2d(&shuf, 3, 3))
+  let spatialOk = shuf.shape == [1, 1, 2, 2] && Tensors.values(&unshuf) == [1.0, 2.0, 3.0, 4.0] && poolA == [2.5] && poolM == [4.0] && bil.length() == 9 && near(bil[4], 2.5, 1e-12)
+  let sl1 = Result.unwrapOr(LossFn.smoothL1Loss(&t([0.0, 2.0], [2]), &t([0.5, 0.0], [2]), 1.0), -1.0)
+  let nll = Result.unwrapOr(LossFn.nllLoss(&t([-0.2, -1.8, -2.0, -0.1], [2, 2]), &t([0.0, 1.0], [2])), -1.0)
+  let mrl = Result.unwrapOr(LossFn.marginRankingLoss(&t([1.0], [1]), &t([0.5], [1]), &t([1.0], [1]), 1.0), -1.0)
+  let foc = Result.unwrapOr(LossFn.focalLoss(&t([0.0], [1]), &t([1.0], [1]), 0.5, 2.0), -1.0)
+  let lossOk = near(sl1, 0.8125, 1e-9) && near(nll, 0.15, 1e-9) && near(mrl, 0.5, 1e-9) && foc > 0.0 && foc < 0.2
+  let ms = Result.unwrapOr(AdvSched.multiStep(1.0, &[10, 20], 0.1, 20), -1.0)
+  let pl = Result.unwrapOr(AdvSched.polynomial(1.0, 0.0, 10, 2.0, 5), -1.0)
+  let oc = Result.unwrapOr(AdvSched.oneCycle(1.0, 10, 0.3, 10.0, 100.0, 3), -1.0)
+  let st0 = Result.unwrapOr(AdvSched.plateauCreate(1.0, 0.5, 1, 0.01, 0.0), AdvSched.PlateauState{lr: 0.0, factor: 0.5, patience: 1, minLr: 0.0, threshold: 0.0, best: 0.0, badEpochs: 0, initialized: false})
+  let st1 = AdvSched.plateauStep(&st0, 1.0)
+  let st2 = AdvSched.plateauStep(&st1, 1.1)
+  let st3 = AdvSched.plateauStep(&st2, 1.2)
+  let schedOk = near(ms, 0.01, 1e-9) && near(pl, 0.25, 1e-9) && near(oc, 1.0, 1e-9) && near(st3.lr, 0.5, 1e-9)
+  let kl = Result.unwrapOr(Dist.normalKl(0.0, 1.0, 0.0, 1.0), -1.0)
+  let cdf = valsOf(Dist.normalCdf(&t([0.0], [1]), 0.0, 1.0))
+  let ent = Result.unwrapOr(Dist.categoricalEntropy(&t([0.5, 0.5], [2])), -1.0)
+  let betaLp = valsOf(Dist.betaLogProb(&t([0.5], [1]), 2.0, 2.0))
+  let poisLp = valsOf(Dist.poissonLogProb(&t([0.0], [1]), 2.0))
+  let stream = Streams.seeded(42)
+  let (_, catS) = Result.unwrapOr(Dist.categoricalSample(&stream, &t([0.0, 1.0], [2]), 4), (stream, t([], [0])))
+  let distOk = near(kl, 0.0, 1e-12) && cdf.length() == 1 && near(cdf[0], 0.5, 1e-6) && near(ent, 0.69314718, 1e-6) && betaLp.length() == 1 && near(betaLp[0], 0.40546511, 1e-5) && poisLp.length() == 1 && near(poisLp[0], -2.0, 1e-6) && Tensors.values(&catS) == [1.0, 1.0, 1.0, 1.0]
+
+  NnOptimDistFacts{actOk: actOk, spatialOk: spatialOk, lossOk: lossOk, schedOk: schedOk, distOk: distOk}
+}
+
+fn tensorExtSchema() -> Validator.Validator[TensorExtFacts] {
+  Rules.schema([
+      Rules.check("linOk", |f: TensorExtFacts| f.linOk, Rules.isTrue, "Linspace", "linspace builds exact grid."),
+      Rules.check("logOk", |f: TensorExtFacts| f.logOk, Rules.isTrue, "Logspace", "logspace builds powers of base."),
+      Rules.check("geomOk", |f: TensorExtFacts| f.geomOk, Rules.isTrue, "Geomspace", "geomspace builds geometric ramp."),
+      Rules.check("diagOk", |f: TensorExtFacts| f.diagOk, Rules.isTrue, "Diag", "diag round-trips vector and matrix."),
+      Rules.check("vanderOk", |f: TensorExtFacts| f.vanderOk, Rules.isTrue, "Vander", "vander builds power columns."),
+      Rules.check("meshOk", |f: TensorExtFacts| f.meshOk, Rules.isTrue, "Meshgrid", "meshgrid constructs 2D coordinates."),
+      Rules.check("blockOk", |f: TensorExtFacts| f.blockOk, Rules.isTrue, "BlockDiag", "blockDiag assembles diagonal blocks."),
+      Rules.check("cartOk", |f: TensorExtFacts| f.cartOk, Rules.isTrue, "CartProd", "cartesianProd enumerates pairs."),
+      Rules.check("transformOk", |f: TensorExtFacts| f.transformOk, Rules.isTrue, "Transform", "rot90, roll, fliplr, repeat, chunk hold."),
+      Rules.check("mathOk", |f: TensorExtFacts| f.mathOk, Rules.isTrue, "Math", "hypot, lerp, addcmul, allclose hold."),
+      Rules.check("specialOk", |f: TensorExtFacts| f.specialOk, Rules.isTrue, "Special", "erf, erfinv, lgamma, logaddexp hold."),
+      Rules.check("analyticsOk", |f: TensorExtFacts| f.analyticsOk, Rules.isTrue, "Analytics", "prodAll, logsumexp, diff, sort, bincount, searchsorted hold."),
+      Rules.check("combineOk", |f: TensorExtFacts| f.combineOk, Rules.isTrue, "Combine", "cross, cdist, kron, maskedFill hold.")
+    ])
+}
+
+fn linalgSpecSchema() -> Validator.Validator[LinalgSpecFacts] {
+  Rules.schema([
+      Rules.check("rankOk", |f: LinalgSpecFacts| f.rankOk, Rules.isTrue, "Rank", "matrixRank detects rank-1 matrix."),
+      Rules.check("condOk", |f: LinalgSpecFacts| f.condOk, Rules.isTrue, "Cond", "cond computes sigma_max/sigma_min."),
+      Rules.check("pinvOk", |f: LinalgSpecFacts| f.pinvOk, Rules.isTrue, "Pinv", "pinv inverts diagonal singular values."),
+      Rules.check("lstsqOk", |f: LinalgSpecFacts| f.lstsqOk, Rules.isTrue, "Lstsq", "lstsq solves overdetermined system."),
+      Rules.check("powOk", |f: LinalgSpecFacts| f.powOk, Rules.isTrue, "Power", "matrixPower computes A^4."),
+      Rules.check("slogOk", |f: LinalgSpecFacts| f.slogOk, Rules.isTrue, "Slogdet", "slogdet returns sign and log|det|."),
+      Rules.check("triSolveOk", |f: LinalgSpecFacts| f.triSolveOk, Rules.isTrue, "TriSolve", "solveTriangular solves Lx=b."),
+      Rules.check("normOk", |f: LinalgSpecFacts| f.normOk, Rules.isTrue, "VecNorm", "vectorNorm computes L2 norm."),
+      Rules.check("freqOk", |f: LinalgSpecFacts| f.freqOk, Rules.isTrue, "FftFreq", "fftfreq and rfftfreq match bins."),
+      Rules.check("shiftOk", |f: LinalgSpecFacts| f.shiftOk, Rules.isTrue, "FftShift", "fftshift and ifftshift invert each other."),
+      Rules.check("fft2Ok", |f: LinalgSpecFacts| f.fft2Ok, Rules.isTrue, "Fft2", "ifft2(fft2(x)) recovers x."),
+      Rules.check("windowsOk", |f: LinalgSpecFacts| f.windowsOk, Rules.isTrue, "Windows", "Blackman, Bartlett, Kaiser windows peak at 1.")
+    ])
+}
+
+fn nnOptimDistSchema() -> Validator.Validator[NnOptimDistFacts] {
+  Rules.schema([
+      Rules.check("actOk", |f: NnOptimDistFacts| f.actOk, Rules.isTrue, "Activations", "leakyRelu, relu6, glu, oneHot, cosineSimilarity hold."),
+      Rules.check("spatialOk", |f: NnOptimDistFacts| f.spatialOk, Rules.isTrue, "Spatial", "pixelShuffle/Unshuffle, adaptive pools, bilinear interpolation hold."),
+      Rules.check("lossOk", |f: NnOptimDistFacts| f.lossOk, Rules.isTrue, "Losses", "smoothL1, nll, marginRanking, focal losses hold."),
+      Rules.check("schedOk", |f: NnOptimDistFacts| f.schedOk, Rules.isTrue, "Schedules", "multiStep, polynomial, oneCycle, plateau hold."),
+      Rules.check("distOk", |f: NnOptimDistFacts| f.distOk, Rules.isTrue, "Distributions", "Normal KL/CDF, Categorical, Beta, Poisson hold.")
+    ])
+}
+
+fn batch2Facts() -> Batch2Facts {
+  let a = t([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let eye2 = t([1.0, 0.0, 0.0, 1.0], [2, 2])
+  let amm = valsOf(MatrixOps.addmm(&eye2, &a, &eye2, 2.0, 1.0))
+  let mexp = valsOf(MatrixOps.matrixExp(&t([0.0, 0.0, 0.0, 0.0], [2, 2])))
+  let spd = t([4.0, 2.0, 2.0, 3.0], [2, 2])
+  let chol = Result.unwrapOr(Decomp.cholesky(&spd), eye2)
+  let cInv = valsOf(MatrixOps.choleskyInverse(&chol))
+  let nuc = Result.unwrapOr(MatrixOps.nuclearNorm(&t([3.0, 0.0, 0.0, 5.0], [2, 2])), -1.0)
+  let packed = Result.unwrapOr(MatrixOps.trilMatrixToVec(&t([1.0, 9.0, 2.0, 3.0], [2, 2]), 0), t([], [0]))
+  let unpacked = valsOf(MatrixOps.vecToTrilMatrix(&packed))
+  let matrixOpsOk = amm == [3.0, 2.0, 3.0, 6.0] && mexp.length() == 4 && near(mexp[0], 1.0, 1e-12) && near(mexp[3], 1.0, 1e-12) && cInv.length() == 4 && near(cInv[0], 0.375, 1e-6) && near(nuc, 8.0, 1e-6) && unpacked == [1.0, 0.0, 2.0, 3.0]
+  let rad = valsOf(NumericExt.deg2rad(&t([180.0], [1])))
+  let deg = valsOf(NumericExt.rad2deg(&t([F.pi()], [1])))
+  let lcse = valsOf(NumericExt.logcumsumexp(&t([0.0, 0.0], [2])))
+  let trap = Result.unwrapOr(NumericExt.trapezoid(&t([0.0, 1.0, 2.0], [3]), 1.0), -1.0)
+  let grad = valsOf(NumericExt.gradient1d(&t([0.0, 2.0, 4.0], [3]), 1.0))
+  let g = valsOf(NumericExt.gcd(&t([12.0, 15.0], [2]), &t([8.0, 10.0], [2])))
+  let l = valsOf(NumericExt.lcm(&t([4.0, 6.0], [2]), &t([6.0, 8.0], [2])))
+  let comb = valsOf(NumericExt.combinations2(&t([1.0, 2.0, 3.0], [3])))
+  let numericExtOk = rad.length() == 1 && near(rad[0], F.pi(), 1e-12) && deg.length() == 1 && near(deg[0], 180.0, 1e-12) && lcse.length() == 2 && near(lcse[1], 0.69314718, 1e-6) && near(trap, 2.0, 1e-12) && grad == [2.0, 2.0, 2.0] && g == [4.0, 5.0] && l == [12.0, 24.0] && comb == [1.0, 2.0, 1.0, 3.0, 2.0, 3.0]
+  let bl = valsOf(NnExt.bilinear(&t([1.0, 2.0], [1, 2]), &t([3.0, 4.0], [1, 2]), &t([1.0, 0.0, 0.0, 1.0], [1, 2, 2]), &t([0.5], [1])))
+  let cs = valsOf(NnExt.channelShuffle(&t([1.0, 2.0, 3.0, 4.0], [1, 4, 1, 1]), 2))
+  let inorm = valsOf(NnExt.instanceNorm2d(&t([1.0, 3.0, 1.0, 3.0], [1, 1, 2, 2]), 1e-8))
+  let stream = Streams.seeded(7)
+  let (_, gs) = Result.unwrapOr(NnExt.gumbelSoftmax(&stream, &t([0.0, 10.0], [1, 2]), 0.5, true), (stream, t([], [0])))
+  let unf = Result.unwrapOr(NnExt.unfold2d(&t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], [1, 1, 3, 3]), 2, 2, 1, 1), t([], [0]))
+  let ap1 = valsOf(NnExt.adaptiveAvgPool1d(&t([1.0, 3.0, 5.0, 7.0], [1, 1, 4]), 2))
+  let funcExtOk = bl == [11.5] && cs == [1.0, 3.0, 2.0, 4.0] && inorm.length() == 4 && near(inorm[0], -1.0, 1e-5) && Tensors.values(&gs) == [0.0, 1.0] && unf.shape == [1, 4, 4] && ap1 == [2.0, 6.0]
+  let bce = Result.unwrapOr(Ranking.bceWithLogitsLoss(&t([0.0], [1]), &t([1.0], [1])), -1.0)
+  let cosE = Result.unwrapOr(Ranking.cosineEmbeddingLoss(&t([1.0, 0.0], [1, 2]), &t([1.0, 0.0], [1, 2]), &t([1.0], [1]), 0.0), -1.0)
+  let trip = Result.unwrapOr(Ranking.tripletMarginLoss(&t([0.0, 0.0], [1, 2]), &t([1.0, 0.0], [1, 2]), &t([3.0, 0.0], [1, 2]), 1.0), -1.0)
+  let mmL = Result.unwrapOr(Ranking.multiMarginLoss(&t([2.0, 0.5], [1, 2]), &t([0.0], [1]), 1.0, 1.0), -1.0)
+  let rankingOk = near(bce, 0.69314718, 1e-6) && near(cosE, 0.0, 1e-9) && near(trip, 0.0, 1e-9) && near(mmL, 0.0, 1e-9)
+
+  Batch2Facts{matrixOpsOk: matrixOpsOk, numericExtOk: numericExtOk, funcExtOk: funcExtOk, rankingOk: rankingOk}
+}
+
+fn batch2Schema() -> Validator.Validator[Batch2Facts] {
+  Rules.schema([
+      Rules.check("matrixOpsOk", |f: Batch2Facts| f.matrixOpsOk, Rules.isTrue, "MatrixOps", "addmm, matrixExp, choleskyInverse, nuclearNorm, tril packing hold."),
+      Rules.check("numericExtOk", |f: Batch2Facts| f.numericExtOk, Rules.isTrue, "NumericExt", "deg2rad, logcumsumexp, trapezoid, gradient1d, gcd/lcm, combinations2 hold."),
+      Rules.check("funcExtOk", |f: Batch2Facts| f.funcExtOk, Rules.isTrue, "FunctionalExt", "bilinear, channelShuffle, instanceNorm2d, gumbelSoftmax, unfold2d, adaptiveAvgPool1d hold."),
+      Rules.check("rankingOk", |f: Batch2Facts| f.rankingOk, Rules.isTrue, "Ranking", "bceWithLogits, cosineEmbedding, tripletMargin, multiMargin losses hold.")
+    ])
+}
+
+fn main() -> Int {
+  let checks = Test.suite("ExtendedApi", &[
+      Test.that("extended Tensor factories, transforms, math, special, analytics, and combine", Rules.holds(&tensorExtSchema(), tensorExtFacts())),
+      Test.that("extended Linalg and 2D Spectral operations", Rules.holds(&linalgSpecSchema(), linalgSpecFacts())),
+      Test.that("extended NN functional/spatial/losses, Optim schedulers, and Distributions", Rules.holds(&nnOptimDistSchema(), nnOptimDistFacts())),
+      Test.that("matrix ops, numeric extensions, functional NN layers, and ranking losses", Rules.holds(&batch2Schema(), batch2Facts()))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

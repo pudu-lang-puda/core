@@ -1,0 +1,304 @@
+/** @Kit.Tensor.Ops.LinalgAdv — LU solve, polar decomposition, SPD matrix square root, low-rank SVD/PCA, matrix norms, vecdot, and einsum2 */
+@since("0.1.0")
+module Kit.Tensor.Ops.LinalgAdv
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Decomp {LuFactor}
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Ops.Eigen {SvdFactor}
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.LinalgExt as LinalgExt
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.LinalgAdv.MatrixNormKind — closed set of matrix norms */
+@since("0.1.0")
+export type MatrixNormKind =
+  | FrobeniusNorm
+  | NuclearNorm
+  | SpectralNorm
+  | OneNorm
+  | InfNorm
+
+/** @Kit.Tensor.Ops.LinalgAdv.PolarFactor — polar decomposition `A = u @ p` with orthogonal `u` and symmetric PSD `p` */
+@since("0.1.0")
+export type PolarFactor = { u: Tensor, p: Tensor }
+
+/**
+ * Solves `P A X = B` using a precomputed `Decomp.LuFactor`.
+ *
+ * @param b right-hand side `[n, k]`
+ * @param lu precomputed LU factorization of `A`
+ * @returns solution matrix `X [n, k]`
+ */
+
+@since("0.1.0")
+export fn luSolve(b: &Tensor, lu: &LuFactor) -> Result[Tensor, KitError] {
+  if Tensors.rank(b) != 2 || b.shape[0] != lu.pivot.length() {
+    return Error.fail(Error.ShapeMismatch, "luSolve requires B [n, k] matching LU pivot length")
+  }
+
+  let n = b.shape[0]
+  let k = b.shape[1]
+  let bv = Tensors.values(b)
+  var pb: Array[Float64] = []
+
+  for r in 0..n {
+    let srcRow = lu.pivot[r]
+
+    for c in 0..k { pb = pb.push(bv[srcRow * k + c]) }
+  }
+
+  let pbT = Tensors.fromValues(&pb, &[n, k], b.dtype)?
+  let y = LinalgExt.solveTriangular(&lu.l, &pbT, false)?
+
+  LinalgExt.solveTriangular(&lu.u, &y, true)
+}
+
+/**
+ * Polar decomposition `A = U @ P` where `U` has orthonormal columns and `P` is symmetric positive semi-definite.
+ *
+ * @param matrix rank-2 matrix `[m, n]`
+ * @returns `PolarFactor { u, p }`
+ */
+
+@since("0.1.0")
+export fn polar(matrix: &Tensor) -> Result[PolarFactor, KitError] {
+  let svd = Eigen.svd(matrix)?
+  let u = Linalg.matmul(&svd.u, &svd.vt)?
+  let v = View.t(&svd.vt)?
+  let sv = Tensors.values(&svd.s)
+  let k = sv.length()
+  let n = v.shape[0]
+  let vv = Tensors.values(&v)
+  let vtv = Tensors.values(&svd.vt)
+  var pVals: Array[Float64] = []
+
+  for r in 0..n {
+    for c in 0..n {
+      var acc = 0.0
+
+      for i in 0..k { acc = acc + vv[r * k + i] * sv[i] * vtv[i * n + c] }
+
+      pVals = pVals.push(acc)
+    }
+  }
+
+  let p = Tensors.fromValues(&pVals, &[n, n], matrix.dtype)?
+
+  Ok(PolarFactor{u: u, p: p})
+}
+
+/**
+ * Computes the symmetric positive semi-definite matrix square root `A^{1/2} = Q diag(sqrt(lambda)) Q^T`.
+ *
+ * @param matrix symmetric PSD matrix `[n, n]`
+ * @returns symmetric matrix square root `[n, n]`
+ */
+
+@since("0.1.0")
+export fn matrixSqrth(matrix: &Tensor) -> Result[Tensor, KitError] {
+  let eig = Eigen.eigh(matrix)?
+  let ev = Tensors.values(&eig.values)
+  let q = Tensors.values(&eig.vectors)
+  let n = ev.length()
+  var out: Array[Float64] = []
+
+  for r in 0..n {
+    for c in 0..n {
+      var acc = 0.0
+
+      for k in 0..n {
+        let lam = if ev[k] > 0.0 { ev[k] } else { 0.0 }
+
+        acc = acc + q[r * n + k] * Option.unwrapOr(F.sqrt(lam), 0.0) * q[c * n + k]
+      }
+
+      out = out.push(acc)
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, n], matrix.dtype)
+}
+
+/**
+ * Computes the row-wise dot product along the last axis of matching rank-2 matrices `a [n, d]` and `b [n, d]`.
+ *
+ * @param a first rank-2 tensor
+ * @param b second rank-2 tensor
+ * @returns rank-1 tensor `[n]` of dot products
+ */
+
+@since("0.1.0")
+export fn vecdot(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(a) != 2 || a.shape != b.shape { return Error.fail(Error.ShapeMismatch, "vecdot requires matching rank-2 tensors") }
+
+  let n = a.shape[0]
+  let d = a.shape[1]
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var out: Array[Float64] = []
+
+  for r in 0..n {
+    var acc = 0.0
+
+    for c in 0..d { acc = acc + av[r * d + c] * bv[r * d + c] }
+
+    out = out.push(acc)
+  }
+
+  Tensors.fromValues(&out, &[n], a.dtype)
+}
+
+/**
+ * Truncated rank-`q` SVD returning top `q` singular components `(u, s, vt)`.
+ *
+ * @param matrix rank-2 matrix `[m, n]`
+ * @param q positive target rank (`1 <= q <= min(m, n)`)
+ * @returns truncated `SvdFactor`
+ */
+
+@since("0.1.0")
+export fn svdLowrank(matrix: &Tensor, q: Int) -> Result[SvdFactor, KitError] {
+  let full = Eigen.svd(matrix)?
+  let k = full.s.shape[0]
+
+  if q < 1 || q > k { return Error.fail(Error.InvalidArgument, "svdLowrank q out of range 1.." + k.toText()) }
+
+  let u = View.slice(&full.u, 1, 0, q, 1)?
+  let s = View.slice(&full.s, 0, 0, q, 1)?
+  let vt = View.slice(&full.vt, 0, 0, q, 1)?
+
+  Ok(SvdFactor{u: Tensors.contiguous(&u), s: Tensors.contiguous(&s), vt: Tensors.contiguous(&vt)})
+}
+
+/**
+ * Principal Component Analysis via centered rank-`q` SVD.
+ *
+ * @param matrix rank-2 data matrix `[samples, features]`
+ * @param q number of principal components (`1 <= q <= min(samples, features)`)
+ * @returns centered truncated `SvdFactor`
+ */
+
+@since("0.1.0")
+export fn pcaLowrank(matrix: &Tensor, q: Int) -> Result[SvdFactor, KitError] {
+  if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "pcaLowrank requires a rank-2 matrix") }
+
+  let rows = matrix.shape[0]
+  let cols = matrix.shape[1]
+  let vals = Tensors.values(matrix)
+  var means: Array[Float64] = []
+
+  for c in 0..cols {
+    var sum = 0.0
+
+    for r in 0..rows { sum = sum + vals[r * cols + c] }
+
+    means = means.push(sum / F.fromInt(rows))
+  }
+
+  var centered: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols { centered = centered.push(vals[r * cols + c] - means[c]) }
+  }
+
+  let cT = Tensors.fromValues(&centered, &[rows, cols], Dtypes.Float64)?
+
+  svdLowrank(&cT, q)
+}
+
+/**
+ * Computes a matrix norm (`FrobeniusNorm`, `NuclearNorm`, `SpectralNorm`, `OneNorm`, `InfNorm`).
+ *
+ * @param matrix rank-2 matrix
+ * @param kind norm kind
+ * @returns scalar matrix norm
+ */
+
+@since("0.1.0")
+export fn matrixNorm(matrix: &Tensor, kind: MatrixNormKind) -> Result[Float64, KitError] {
+  if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "matrixNorm requires a rank-2 matrix") }
+
+  let rows = matrix.shape[0]
+  let cols = matrix.shape[1]
+  let vals = Tensors.values(matrix)
+
+  if kind == FrobeniusNorm { return LinalgExt.vectorNorm(matrix, 2.0) }
+  if kind == NuclearNorm {
+    let s = LinalgExt.svdvals(matrix)?
+    var acc = 0.0
+
+    for v in Tensors.values(&s) { acc = acc + v }
+
+    return Ok(acc)
+  }
+  if kind == SpectralNorm {
+    let s = LinalgExt.svdvals(matrix)?
+    let sv = Tensors.values(&s)
+
+    return Ok(if sv.isEmpty() { 0.0 } else { sv[0] })
+  }
+  if kind == OneNorm {
+    var best = 0.0
+
+    for c in 0..cols {
+      var colSum = 0.0
+
+      for r in 0..rows { colSum = colSum + F.abs(vals[r * cols + c]) }
+
+      if colSum > best { best = colSum }
+    }
+
+    return Ok(best)
+  }
+
+  var best = 0.0
+
+  for r in 0..rows {
+    var rowSum = 0.0
+
+    for c in 0..cols { rowSum = rowSum + F.abs(vals[r * cols + c]) }
+
+    if rowSum > best { best = rowSum }
+  }
+
+  Ok(best)
+}
+
+/**
+ * Evaluates common two-operand Einstein summation contractions:
+ * `"ij,jk->ik"`, `"ij,kj->ik"`, `"ji,jk->ik"`, `"i,j->ij"`, `"bij,bjk->bik"`, `"ij,ij->"`.
+ *
+ * @param equation contraction equation string
+ * @param a left operand tensor
+ * @param b right operand tensor
+ * @returns contracted tensor
+ */
+
+@since("0.1.0")
+export fn einsum2(equation: Str, a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  if equation == "ij,jk->ik" || equation == "bij,bjk->bik" { return Linalg.matmul(a, b) }
+  if equation == "ij,kj->ik" { return Linalg.matmul(a, &View.t(b)?) }
+  if equation == "ji,jk->ik" { return Linalg.matmul(&View.t(a)?, b) }
+  if equation == "i,j->ij" { return Decomp.outer(a, b) }
+  if equation == "ij,ij->" {
+    if a.shape != b.shape { return Error.fail(Error.ShapeMismatch, "einsum ij,ij-> requires identical shapes") }
+
+    let av = Tensors.values(a)
+    let bv = Tensors.values(b)
+    var acc = 0.0
+
+    for i in 0..av.length() { acc = acc + av[i] * bv[i] }
+
+    return Tensors.fromValues(&[acc], &[], a.dtype)
+  }
+
+  Error.fail(Error.UnsupportedOperation, "unsupported einsum2 equation: " + equation)
+}

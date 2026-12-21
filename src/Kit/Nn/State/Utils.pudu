@@ -1,0 +1,320 @@
+/** @Kit.Nn.State.Utils — parameter vectorization, sequence padding/unpadding, weight normalization, Conv+BN fusion, and structured random pruning */
+@since("0.1.0")
+module Kit.Nn.State.Utils
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.State.Pruning {FusedWeights, PrunedResult}
+import Kit.Nn.State.Pruning as Pruning
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Flattens and concatenates an array of parameter tensors into a single rank-1 vector.
+ *
+ * @param params non-empty array of parameter tensors
+ * @returns rank-1 concatenated parameter vector
+ */
+
+@since("0.1.0")
+export fn parametersToVector(params: &Array[Tensor]) -> Result[Tensor, KitError] {
+  if params.isEmpty() { return Error.fail(Error.InvalidArgument, "parametersToVector requires at least one tensor") }
+
+  var out: Array[Float64] = []
+
+  for p in *params {
+    for v in Tensors.values(&p) { out = out.push(v) }
+  }
+
+  Tensors.fromValues(&out, &[out.length()], params[0].dtype)
+}
+
+/**
+ * Splits a flat rank-1 parameter vector back into tensors matching the shapes and dtypes of `templates`.
+ *
+ * @param vec flat parameter vector
+ * @param templates template tensors specifying target shapes and dtypes
+ * @returns array of reconstructed parameter tensors
+ */
+
+@since("0.1.0")
+export fn vectorToParameters(vec: &Tensor, templates: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+  if Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "vectorToParameters requires a rank-1 vector") }
+
+  let vv = Tensors.values(vec)
+  var pos = 0
+  var out: Array[Tensor] = []
+
+  for tmpl in *templates {
+    let n = Tensors.count(&tmpl)
+
+    if pos + n > vv.length() { return Error.fail(Error.ShapeMismatch, "vectorToParameters vector too short for templates") }
+
+    var chunk: Array[Float64] = []
+
+    for i in 0..n { chunk = chunk.push(vv[pos + i]) }
+
+    out = out.push(Tensors.fromValues(&chunk, &tmpl.shape, tmpl.dtype)?)
+    pos = pos + n
+  }
+
+  if pos != vv.length() { return Error.fail(Error.ShapeMismatch, "vectorToParameters vector has trailing elements") }
+
+  Ok(out)
+}
+
+/**
+ * Pads a batch of variable-length rank-1 sequences to `[batch, maxLen]` with `padValue`.
+ *
+ * @param sequences non-empty array of rank-1 tensors
+ * @param padValue fill value for shorter sequences
+ * @returns `[batch, maxLen]` padded rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn padSequence(sequences: &Array[Tensor], padValue: Float64) -> Result[Tensor, KitError] {
+  if sequences.isEmpty() { return Error.fail(Error.InvalidArgument, "padSequence requires at least one sequence") }
+
+  var maxLen = 0
+
+  for s in *sequences {
+    if Tensors.rank(&s) != 1 { return Error.fail(Error.ShapeMismatch, "padSequence requires rank-1 sequences") }
+    if s.shape[0] > maxLen { maxLen = s.shape[0] }
+  }
+
+  var out: Array[Float64] = []
+
+  for s in *sequences {
+    let sv = Tensors.values(&s)
+
+    for i in 0..maxLen { out = out.push(if i < sv.length() { sv[i] } else { padValue }) }
+  }
+
+  Tensors.fromValues(&out, &[sequences.length(), maxLen], sequences[0].dtype)
+}
+
+/**
+ * Unpads a `[batch, maxLen]` padded matrix into variable-length rank-1 sequences using `lengths`.
+ *
+ * @param padded `[batch, maxLen]` tensor
+ * @param lengths per-row sequence lengths (`0 <= len <= maxLen`)
+ * @returns array of rank-1 tensors
+ */
+
+@since("0.1.0")
+export fn unpadSequence(padded: &Tensor, lengths: &Array[Int]) -> Result[Array[Tensor], KitError] {
+  if Tensors.rank(padded) != 2 || padded.shape[0] != lengths.length() {
+    return Error.fail(Error.ShapeMismatch, "unpadSequence requires [batch, maxLen] and matching lengths")
+  }
+
+  let maxLen = padded.shape[1]
+  let pv = Tensors.values(padded)
+  var out: Array[Tensor] = []
+
+  for r in 0..lengths.length() {
+    let len = lengths[r]
+
+    if len < 0 || len > maxLen { return Error.fail(Error.OutOfBounds, "unpadSequence length out of range") }
+
+    var seq: Array[Float64] = []
+
+    for c in 0..len { seq = seq.push(pv[r * maxLen + c]) }
+
+    out = out.push(Tensors.fromValues(&seq, &[len], padded.dtype)?)
+  }
+
+  Ok(out)
+}
+
+/**
+ * Weight normalization `w = g * v / ||v||_2` computed row-wise over rank-2 `v [out, in]` and `g [out]`.
+ *
+ * @param v `[out, in]` direction weight matrix
+ * @param g `[out]` magnitude scale vector
+ * @returns `[out, in]` normalized weight matrix
+ */
+
+@since("0.1.0")
+export fn weightNorm(v: &Tensor, g: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(v) != 2 || Tensors.rank(g) != 1 || v.shape[0] != g.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "weightNorm requires v [out, in] and g [out]")
+  }
+
+  let rows = v.shape[0]
+  let cols = v.shape[1]
+  let vv = Tensors.values(v)
+  let gv = Tensors.values(g)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    var sq = 0.0
+
+    for c in 0..cols { sq = sq + vv[r * cols + c] * vv[r * cols + c] }
+
+    let nrm = Option.unwrapOr(F.sqrt(sq), 0.0)
+    let scale = if nrm > 1e-12 { gv[r] / nrm } else { 0.0 }
+
+    for c in 0..cols { out = out.push(vv[r * cols + c] * scale) }
+  }
+
+  Tensors.fromValues(&out, &[rows, cols], v.dtype)
+}
+
+/**
+ * Computes the global `p`-norm across an array of gradient tensors.
+ *
+ * @param tensors array of tensors
+ * @param p norm exponent (`>= 1.0`)
+ * @returns scalar total norm
+ */
+
+@since("0.1.0")
+export fn getTotalNorm(tensors: &Array[Tensor], p: Float64) -> Result[Float64, KitError] {
+  if p < 1.0 { return Error.fail(Error.InvalidArgument, "getTotalNorm p must be >= 1.0") }
+
+  var acc = 0.0
+
+  for t in *tensors {
+    for v in Tensors.values(&t) {
+      let a = F.abs(v)
+
+      acc = acc + if p == 2.0 { a * a } else if p == 1.0 { a } else { Option.unwrapOr(F.powf(a, p), 0.0) }
+    }
+  }
+
+  if p == 2.0 { return Ok(Option.unwrapOr(F.sqrt(acc), 0.0)) }
+  if p == 1.0 { return Ok(acc) }
+
+  Ok(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+}
+
+/**
+ * Clips an array of gradient tensors globally so their total L2 norm does not exceed `maxNorm`.
+ *
+ * @param grads array of gradient tensors
+ * @param maxNorm positive norm ceiling
+ * @returns `(clippedGrads, totalNormBeforeClip)`
+ */
+
+@since("0.1.0")
+export fn clipGradNorm(grads: &Array[Tensor], maxNorm: Float64) -> Result[(Array[Tensor], Float64), KitError] {
+  if maxNorm <= 0.0 { return Error.fail(Error.InvalidArgument, "clipGradNorm maxNorm must be > 0") }
+
+  let total = getTotalNorm(grads, 2.0)?
+  let coeff = if total > maxNorm { maxNorm / (total + 1e-12) } else { 1.0 }
+  var out: Array[Tensor] = []
+
+  for g in *grads {
+    var vals: Array[Float64] = []
+
+    for v in Tensors.values(&g) { vals = vals.push(v * coeff) }
+
+    out = out.push(Tensors.fromValues(&vals, &g.shape, g.dtype)?)
+  }
+
+  Ok((out, total))
+}
+
+/**
+ * Orthogonal matrix parametrization via QR decomposition returning an orthonormal `Q` factor.
+ *
+ * @param matrix rank-2 matrix `[m, n]` with `m >= n`
+ * @returns orthonormal `[m, n]` matrix
+ */
+
+@since("0.1.0")
+export fn orthogonal(matrix: &Tensor) -> Result[Tensor, KitError] {
+  let factor = Decomp.qr(matrix)?
+
+  Ok(factor.q)
+}
+
+/**
+ * Structured random row pruning on a rank-2 weight matrix `[rows, cols]`.
+ *
+ * @param stream random stream
+ * @param matrix rank-2 matrix
+ * @param amount drop fraction in `[0, 1]`
+ * @returns updated stream and `PrunedResult`
+ */
+
+@since("0.1.0")
+export fn randomStructured(stream: &Stream, matrix: &Tensor, amount: Float64) -> Result[(Stream, PrunedResult), KitError] {
+  if Tensors.rank(matrix) != 2 || amount < 0.0 || amount > 1.0 {
+    return Error.fail(Error.InvalidArgument, "randomStructured requires rank-2 matrix and amount in [0, 1]")
+  }
+
+  let rows = matrix.shape[0]
+  let cols = matrix.shape[1]
+  let (next, draws) = Streams.many(stream, rows, |s: &Stream| Streams.between(s, 0.0, 1.0))
+  var maskVals: Array[Float64] = []
+
+  for r in 0..rows {
+    let m = if draws[r] < amount { 0.0 } else { 1.0 }
+
+    for _ in 0..cols { maskVals = maskVals.push(m) }
+  }
+
+  let maskT = Tensors.fromValues(&maskVals, &[rows, cols], Dtypes.Float64)?
+  let res = Pruning.customFromMask(matrix, &maskT)?
+
+  Ok((next, res))
+}
+
+/**
+ * Fuses a 4D Conv2d kernel `[cOut, cIn, kH, kW]` and bias `[cOut]` with BatchNorm inference statistics.
+ *
+ * @param w 4D conv kernel
+ * @param b 1D conv bias
+ * @param runningMean `[cOut]` BN mean
+ * @param runningVar `[cOut]` BN variance
+ * @param bnWeight `[cOut]` BN gamma
+ * @param bnBias `[cOut]` BN beta
+ * @param eps positive BN epsilon
+ * @returns `FusedWeights { weight, bias }`
+ */
+
+@since("0.1.0")
+export fn fuseConvBnWeights(
+  w: &Tensor,
+  b: &Tensor,
+  runningMean: &Tensor,
+  runningVar: &Tensor,
+  bnWeight: &Tensor,
+  bnBias: &Tensor,
+  eps: Float64
+) -> Result[FusedWeights, KitError] {
+  if Tensors.rank(w) != 4 || Tensors.rank(b) != 1 || w.shape[0] != b.shape[0] || eps <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "invalid fuseConvBnWeights shapes or eps")
+  }
+
+  let cOut = w.shape[0]
+  let perFilter = w.shape[1] * w.shape[2] * w.shape[3]
+  let wv = Tensors.values(w)
+  let bv = Tensors.values(b)
+  let mv = Tensors.values(runningMean)
+  let vv = Tensors.values(runningVar)
+  let gv = Tensors.values(bnWeight)
+  let betav = Tensors.values(bnBias)
+  var fusedW: Array[Float64] = []
+  var fusedB: Array[Float64] = []
+
+  for o in 0..cOut {
+    let scale = gv[o] / Option.unwrapOr(F.sqrt(vv[o] + eps), 1.0)
+
+    fusedB = fusedB.push((bv[o] - mv[o]) * scale + betav[o])
+
+    for i in 0..perFilter { fusedW = fusedW.push(wv[o * perFilter + i] * scale) }
+  }
+
+  let wT = Tensors.fromValues(&fusedW, &w.shape, w.dtype)?
+  let bT = Tensors.fromValues(&fusedB, &[cOut], b.dtype)?
+
+  Ok(FusedWeights{weight: wT, bias: bT})
+}

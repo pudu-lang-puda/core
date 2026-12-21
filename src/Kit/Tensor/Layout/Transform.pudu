@@ -1,0 +1,372 @@
+/** @Kit.Tensor.Layout.Transform — axis manipulation, flips, rotations, rolls, tiling, chunking, and unbinding */
+@since("0.1.0")
+module Kit.Tensor.Layout.Transform
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Flattens contiguous dimensions `[startDim .. endDim]` into a single dimension.
+ *
+ * @param tensor input tensor
+ * @param startDim first dimension to collapse (supports negative indexing)
+ * @param endDim last dimension to collapse inclusive (supports negative indexing)
+ * @returns reshaped tensor with dimensions `[startDim .. endDim]` merged
+ */
+
+@since("0.1.0")
+export fn flattenRange(tensor: &Tensor, startDim: Int, endDim: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r == 0 { return View.reshape(tensor, &[1]) }
+
+  let s = Shape.normalizeAxis(startDim, r)?
+  let e = Shape.normalizeAxis(endDim, r)?
+
+  if s > e { return Error.fail(Error.InvalidArgument, "flattenRange requires startDim <= endDim") }
+
+  var nextShape: Array[Int] = []
+
+  for i in 0..s { nextShape = nextShape.push(tensor.shape[i]) }
+
+  var merged = 1
+
+  for i in s..(e + 1) { merged = merged * tensor.shape[i] }
+
+  nextShape = nextShape.push(merged)
+
+  for i in (e + 1)..r { nextShape = nextShape.push(tensor.shape[i]) }
+
+  View.reshape(tensor, &nextShape)
+}
+
+/**
+ * Expands dimension `dim` into multiple dimensions specified by `sizes`.
+ *
+ * @param tensor input tensor
+ * @param dim dimension to expand
+ * @param sizes replacement extents whose product must equal `tensor.shape[dim]`
+ * @returns reshaped tensor
+ */
+
+@since("0.1.0")
+export fn unflatten(tensor: &Tensor, dim: Int, sizes: &Array[Int]) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+  let d = Shape.normalizeAxis(dim, r)?
+  let _ = Shape.validate(sizes)?
+  var prod = 1
+
+  for s in *sizes { prod = prod * s }
+
+  if prod != tensor.shape[d] {
+    return Error.fail(Error.ShapeMismatch, "unflatten sizes product " + prod.toText() + " != extent " + tensor.shape[d].toText())
+  }
+
+  var nextShape: Array[Int] = []
+
+  for i in 0..d { nextShape = nextShape.push(tensor.shape[i]) }
+  for s in *sizes { nextShape = nextShape.push(s) }
+  for i in (d + 1)..r { nextShape = nextShape.push(tensor.shape[i]) }
+
+  View.reshape(tensor, &nextShape)
+}
+
+/**
+ * Moves axis `src` to position `dst`, preserving the relative order of all other axes.
+ *
+ * @param tensor input tensor
+ * @param src source axis
+ * @param dst destination axis
+ * @returns permuted view
+ */
+
+@since("0.1.0")
+export fn moveaxis(tensor: &Tensor, src: Int, dst: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+  let s = Shape.normalizeAxis(src, r)?
+  let d = Shape.normalizeAxis(dst, r)?
+  var order: Array[Int] = []
+
+  for i in 0..r {
+    if i != s { order = order.push(i) }
+  }
+
+  order = order.insert(d, s)
+
+  View.permute(tensor, &order)
+}
+
+/**
+ * Swaps axes `dim0` and `dim1`.
+ *
+ * @param tensor input tensor
+ * @param dim0 first axis
+ * @param dim1 second axis
+ * @returns transposed view
+ */
+
+@since("0.1.0")
+export fn swapaxes(tensor: &Tensor, dim0: Int, dim1: Int) -> Result[Tensor, KitError] { View.transpose(tensor, dim0, dim1) }
+
+/**
+ * Narrows `tensor` along `dim` to `[start, start + length)`.
+ *
+ * @param tensor input tensor
+ * @param dim axis to narrow
+ * @param start inclusive starting index
+ * @param length number of slices to keep (`>= 0`)
+ * @returns narrowed strided view
+ */
+
+@since("0.1.0")
+export fn narrow(tensor: &Tensor, dim: Int, start: Int, length: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+  let d = Shape.normalizeAxis(dim, r)?
+  let extent = tensor.shape[d]
+  let resolvedStart = if start < 0 { start + extent } else { start }
+
+  if resolvedStart < 0 || length < 0 || resolvedStart + length > extent {
+    return Error.fail(Error.OutOfBounds, "narrow [" + start.toText() + ", +" + length.toText() + ") outside extent " + extent.toText())
+  }
+
+  View.slice(tensor, d, resolvedStart, resolvedStart + length, 1)
+}
+
+/**
+ * Splits `tensor` into at most `chunks` nearly equal pieces along `dim`.
+ *
+ * @param tensor input tensor
+ * @param chunks requested positive chunk count
+ * @param dim axis along which to split
+ * @returns array of chunk views
+ */
+
+@since("0.1.0")
+export fn chunk(tensor: &Tensor, chunks: Int, dim: Int) -> Result[Array[Tensor], KitError] {
+  if chunks < 1 { return Error.fail(Error.InvalidArgument, "chunk count must be >= 1") }
+
+  let r = Tensors.rank(tensor)
+  let d = Shape.normalizeAxis(dim, r)?
+  let extent = tensor.shape[d]
+  let size = (extent + chunks - 1) / chunks
+  var parts: Array[Tensor] = []
+  var pos = 0
+
+  while pos < extent {
+    let take = if pos + size > extent { extent - pos } else { size }
+
+    parts = parts.push(View.slice(tensor, d, pos, pos + take, 1)?)
+    pos = pos + take
+  }
+
+  Ok(parts)
+}
+
+/**
+ * Removes dimension `dim` by returning one slice view per index along `dim`.
+ *
+ * @param tensor input tensor
+ * @param dim axis to unbind
+ * @returns array of views with rank `rank(tensor) - 1`
+ */
+
+@since("0.1.0")
+export fn unbind(tensor: &Tensor, dim: Int) -> Result[Array[Tensor], KitError] {
+  let r = Tensors.rank(tensor)
+  let d = Shape.normalizeAxis(dim, r)?
+  let extent = tensor.shape[d]
+  var out: Array[Tensor] = []
+
+  for i in 0..extent { out = out.push(View.select(tensor, d, i)?) }
+
+  Ok(out)
+}
+
+/**
+ * Reverses the order of elements along every axis listed in `dims`.
+ *
+ * @param tensor input tensor
+ * @param dims axes to reverse
+ * @returns flipped tensor
+ */
+
+@since("0.1.0")
+export fn flip(tensor: &Tensor, dims: &Array[Int]) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+  var flipFlags: Array[Bool] = []
+
+  for _ in 0..r { flipFlags = flipFlags.push(false) }
+
+  for axis in *dims {
+    let d = Shape.normalizeAxis(axis, r)?
+
+    flipFlags[d] = !flipFlags[d]
+  }
+
+  let total = Tensors.count(tensor)
+  let src = Tensors.values(tensor)
+  let rowStrides = Shape.rowMajor(&tensor.shape)
+  var out: Array[Float64] = []
+
+  for flat in 0..total {
+    var rem = flat
+    var srcFlat = 0
+
+    for axis in 0..r {
+      let stride = rowStrides[axis]
+      let coord = rem / stride
+
+      rem = rem % stride
+
+      let srcCoord = if flipFlags[axis] { tensor.shape[axis] - 1 - coord } else { coord }
+
+      srcFlat = srcFlat + srcCoord * stride
+    }
+
+    out = out.push(src[srcFlat])
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Reverses a tensor left-to-right along axis 1 (requires rank >= 2).
+ *
+ * @param tensor rank >= 2 tensor
+ * @returns horizontally flipped tensor
+ */
+
+@since("0.1.0")
+export fn fliplr(tensor: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) < 2 { return Error.fail(Error.ShapeMismatch, "fliplr requires rank >= 2") }
+
+  flip(tensor, &[1])
+}
+
+/**
+ * Reverses a tensor up-to-down along axis 0 (requires rank >= 1).
+ *
+ * @param tensor rank >= 1 tensor
+ * @returns vertically flipped tensor
+ */
+
+@since("0.1.0")
+export fn flipud(tensor: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) < 1 { return Error.fail(Error.ShapeMismatch, "flipud requires rank >= 1") }
+
+  flip(tensor, &[0])
+}
+
+/**
+ * Rotates a rank-2 tensor counter-clockwise by `k * 90` degrees.
+ *
+ * @param tensor rank-2 tensor
+ * @param k number of 90-degree counter-clockwise rotations (may be negative)
+ * @returns rotated tensor
+ */
+
+@since("0.1.0")
+export fn rot90(tensor: &Tensor, k: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "rot90 requires a rank-2 tensor") }
+
+  let turns = ((k % 4) + 4) % 4
+
+  if turns == 0 { return Ok(Tensors.contiguous(tensor)) }
+  if turns == 1 { return View.t(&flip(tensor, &[1])?) }
+  if turns == 2 { return flip(tensor, &[0, 1]) }
+
+  flip(&View.t(tensor)?, &[1])
+}
+
+/**
+ * Circularly shifts elements along `dim` by `shift` positions.
+ *
+ * @param tensor input tensor
+ * @param shift number of positions to shift (positive shifts right/down, negative left/up)
+ * @param dim axis along which to roll
+ * @returns rolled tensor
+ */
+
+@since("0.1.0")
+export fn roll(tensor: &Tensor, shift: Int, dim: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+  let d = Shape.normalizeAxis(dim, r)?
+  let extent = tensor.shape[d]
+
+  if extent == 0 { return Ok(Tensors.contiguous(tensor)) }
+
+  let total = Tensors.count(tensor)
+  let src = Tensors.values(tensor)
+  let rowStrides = Shape.rowMajor(&tensor.shape)
+  let normShift = ((shift % extent) + extent) % extent
+  var out: Array[Float64] = []
+
+  for flat in 0..total {
+    var rem = flat
+    var srcFlat = 0
+
+    for axis in 0..r {
+      let stride = rowStrides[axis]
+      let coord = rem / stride
+
+      rem = rem % stride
+
+      let srcCoord = if axis == d { ((coord - normShift) % extent + extent) % extent } else { coord }
+
+      srcFlat = srcFlat + srcCoord * stride
+    }
+
+    out = out.push(src[srcFlat])
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Repeats `tensor` along each axis according to `repeats` (`repeats.length() == rank(tensor)`).
+ *
+ * @param tensor input tensor
+ * @param repeats positive repeat count per axis
+ * @returns tiled tensor
+ */
+
+@since("0.1.0")
+export fn repeat(tensor: &Tensor, repeats: &Array[Int]) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if repeats.length() != r { return Error.fail(Error.InvalidArgument, "repeat count length must match tensor rank") }
+
+  var outShape: Array[Int] = []
+
+  for i in 0..r {
+    if repeats[i] < 0 { return Error.fail(Error.InvalidArgument, "repeat counts must be non-negative") }
+
+    outShape = outShape.push(tensor.shape[i] * repeats[i])
+  }
+
+  let total = Shape.validate(&outShape)?
+  let src = Tensors.values(tensor)
+  let srcStrides = Shape.rowMajor(&tensor.shape)
+  let outStrides = Shape.rowMajor(&outShape)
+  var out: Array[Float64] = []
+
+  for flat in 0..total {
+    var rem = flat
+    var srcFlat = 0
+
+    for axis in 0..r {
+      let coord = rem / outStrides[axis]
+
+      rem = rem % outStrides[axis]
+      srcFlat = srcFlat + (coord % tensor.shape[axis]) * srcStrides[axis]
+    }
+
+    out = out.push(src[srcFlat])
+  }
+
+  Tensors.fromValues(&out, &outShape, tensor.dtype)
+}

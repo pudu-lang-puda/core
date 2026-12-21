@@ -25,5 +25,5 @@ $$
 | `Errors` | `Error` | Closed `KitError` taxonomy and diagnostic constructors |
 | `Validation` | `Predicates`, `Rules`, `Provider` | Fluent rule schemas and generic `HasValidator` enforcement |
 | `Types` | `DType`, `Shape` | Scalar dtype metadata, interchange codes, broadcasting, strides |
-| `Platform` | `Device` | Compute device kinds and placement identifiers |
+| `Platform` | `Device`, `Host`, `RuntimeConfig` | Compute device kinds, cross-platform OS/CPU/SIMD host probing, portable path/dylib conventions, immutable runtime settings |
 | `Numeric` | `Precision` | Saturation bounds and `binary64` numeric utilities |

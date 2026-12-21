@@ -1,0 +1,169 @@
+/** @Kit.Autograd.Engine.TensorHooks — post-accumulate gradient hook registry, native backward kernel descriptors, and timing summary formatting */
+@since("0.1.0")
+module Kit.Autograd.Engine.TensorHooks
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryTransform}
+import Kit.Core.Functions.Combinators as Combinators
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Autograd.Engine.TensorHooks.PostAccumulateGradHook — fallible callback invoked after a variable's gradient has been accumulated */
+@since("0.1.0")
+export type PostAccumulateGradHook = TryTransform[Tensor, KitError]
+
+/** @Kit.Autograd.Engine.TensorHooks.PostAccumulateHookHandle — opaque handle identifying a registered post-accumulate gradient hook
+ *
+ * @field id    monotonic registration identifier assigned by `PostAccumulateHookRegistry`
+ * @field varId tape variable identifier to which the hook is bound
+ */
+
+@since("0.1.0")
+export type PostAccumulateHookHandle = { id: Int, varId: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Engine.TensorHooks.PostAccumulateHookRegistry — immutable registry of post-accumulate gradient hooks ordered by registration
+ *
+ * @field nextId  next monotonic hook identifier to assign
+ * @field entries registered `(handle, hook)` pairs in registration order
+ */
+
+@since("0.1.0")
+export type PostAccumulateHookRegistry = {
+  nextId: Int,
+  entries: Array[(PostAccumulateHookHandle, PostAccumulateGradHook)]
+}
+
+/** @Kit.Autograd.Engine.TensorHooks.BackwardCFunction — metadata descriptor for a native reverse-mode backward kernel
+ *
+ * @field name           canonical kernel name
+ * @field inputCount     number of forward inputs consumed by the operation
+ * @field outputCount    number of forward outputs produced by the operation
+ * @field needsInputGrad per-input flags indicating which forward inputs require gradient computation
+ */
+
+@since("0.1.0")
+export type BackwardCFunction = {
+  name: Str,
+  inputCount: Int,
+  outputCount: Int,
+  needsInputGrad: Array[Bool]
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Engine.TensorHooks.FormattedTimesMixin — timing counters for host and accelerator execution summaries
+ *
+ * @field cpuTimeUs    total host execution time in microseconds
+ * @field deviceTimeUs total accelerator execution time in microseconds
+ * @field count        number of recorded invocations
+ */
+
+@since("0.1.0")
+export type FormattedTimesMixin = {
+  cpuTimeUs: Int,
+  deviceTimeUs: Int,
+  count: Int
+} derives Show, Ord, Encode, Decode
+
+/// Zero-pads a non-negative integer in `[0, 999]` to three decimal digits.
+fn pad3(value: Int) -> Str {
+  if value < 10 { return "00" + value.toText() }
+  if value < 100 { return "0" + value.toText() }
+  value.toText()
+}
+
+/// Formats a microsecond duration using `us`, `ms`, or `s` units with exact integer scaling.
+fn formatDurationUs(us: Int) -> Str {
+  let sign = if us < 0 { "-" } else { "" }
+  let mag = if us < 0 { 0 - us } else { us }
+
+  if mag < 1000 { return sign + mag.toText() + "us" }
+
+  if mag < 1000000 {
+    let ms = mag / 1000
+    let rem = mag % 1000
+
+    return sign + ms.toText() + "." + pad3(rem) + "ms"
+  }
+
+  let secs = mag / 1000000
+  let remMs = (mag % 1000000) / 1000
+
+  sign + secs.toText() + "." + pad3(remMs) + "s"
+}
+
+/**
+ * Returns an empty `PostAccumulateHookRegistry` with `nextId = 0` and no registered hooks.
+ *
+ * @returns empty `PostAccumulateHookRegistry`
+ */
+
+@since("0.1.0")
+export fn emptyPostAccumulateRegistry() -> PostAccumulateHookRegistry {
+  PostAccumulateHookRegistry{nextId: 0, entries: []}
+}
+
+/**
+ * Registers a post-accumulate gradient `hook` for variable `varId`, returning the updated registry and its handle.
+ *
+ * @param registry existing post-accumulate hook registry
+ * @param varId    target variable identifier
+ * @param hook     fallible gradient transform executed after gradient accumulation
+ * @returns pair `(updatedRegistry, handle)`
+ */
+
+@since("0.1.0")
+export fn registerPostAccumulateGradHook(
+  registry: &PostAccumulateHookRegistry,
+  varId: Int,
+  hook: PostAccumulateGradHook
+) -> (PostAccumulateHookRegistry, PostAccumulateHookHandle) {
+  let handle = PostAccumulateHookHandle{id: registry.nextId, varId: varId}
+  let next = PostAccumulateHookRegistry {
+    nextId: registry.nextId + 1,
+    entries: registry.entries.push((handle, hook))
+  }
+
+  (next, handle)
+}
+
+/**
+ * Executes all post-accumulate hooks registered for `varId` in registration order, threading `grad` through each hook.
+ *
+ * @param registry post-accumulate hook registry
+ * @param varId    target variable identifier
+ * @param grad     accumulated gradient tensor
+ * @returns final transformed gradient tensor, or the first `KitError` returned by a hook
+ */
+
+@since("0.1.0")
+export fn runPostAccumulateGradHooks(
+  registry: &PostAccumulateHookRegistry,
+  varId: Int,
+  grad: &Tensor
+) -> Result[Tensor, KitError] {
+  let matching = Combinators.filterBy(&registry.entries, |entry: &(PostAccumulateHookHandle, PostAccumulateGradHook)| {
+      let (handle, _) = *entry
+
+      handle.varId == varId
+    })
+  let hooks = Combinators.mapAll(&matching, |entry: (PostAccumulateHookHandle, PostAccumulateGradHook)| {
+      let (_, hook) = entry
+
+      hook
+    })
+
+  Combinators.tryPipe(*grad, &hooks)
+}
+
+/**
+ * Formats host and accelerator timing totals from `times` into a compact human-readable summary string.
+ *
+ * @param times timing counters to format
+ * @returns summary string `"cpu=<cpu>, device=<device>, count=<count>"`
+ */
+
+@since("0.1.0")
+export fn formatTimes(times: &FormattedTimesMixin) -> Str {
+  "cpu=" + formatDurationUs(times.cpuTimeUs) + ", device=" + formatDurationUs(times.deviceTimeUs) + ", count=" + times.count.toText()
+}

@@ -1,0 +1,337 @@
+/** @Kit.Tensor.Ops.SymOps — portable symbolic scalar/shape operations, complex dtype casts, and storage introspection */
+@since("0.1.0")
+module Kit.Tensor.Ops.SymOps
+
+import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Combinators as Combinators
+import Kit.Core.Platform.Device {Device}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.SymOps.UntypedStorage — raw backing-storage descriptor for a dense tensor
+ *
+ * @field nbytes       physical byte capacity of the backing binary64 lane buffer
+ * @field elementCount number of backing lane slots
+ * @field device       device where the backing storage resides
+ */
+
+@since("0.1.0")
+export type UntypedStorage = { nbytes: Int, elementCount: Int, device: Device } derives Show, Ord, Encode, Decode
+
+/**
+ * Converts a finite real value to a symbolic integer by truncating toward zero.
+ *
+ * @param value finite real number to truncate
+ * @returns truncated integer or `InvalidArgument` on non-finite or out-of-range input
+ */
+
+@since("0.1.0")
+export fn symInt(value: Float64) -> Result[Int, KitError] {
+  if F.isNan(value) || F.isInfinite(value) {
+    return Error.fail(Error.InvalidArgument, "symInt requires a finite value")
+  }
+
+  match F.toInt(F.trunc(value)) {
+    case Some(converted) => Ok(converted)
+    case None => Error.fail(Error.InvalidArgument, "symInt value is outside integer range")
+  }
+}
+
+/**
+ * Converts a symbolic integer to `Float64`.
+ *
+ * @param value integer value to convert
+ * @returns floating-point representation
+ */
+
+@since("0.1.0")
+export fn symFloat(value: Int) -> Float64 { F.fromInt(value) }
+
+/**
+ * Selects `whenTrue` when `cond` is `true`, otherwise `whenFalse`.
+ *
+ * @param cond      boolean branch predicate
+ * @param whenTrue  result when `cond` holds
+ * @param whenFalse result when `cond` is false
+ * @returns selected symbolic integer
+ */
+
+@since("0.1.0")
+export fn symIte(cond: Bool, whenTrue: Int, whenFalse: Int) -> Int {
+  if cond { whenTrue } else { whenFalse }
+}
+
+/**
+ * Returns the maximum of two symbolic integers `a` and `b`.
+ *
+ * @param a first integer
+ * @param b second integer
+ * @returns larger of `a` and `b`
+ */
+
+@since("0.1.0")
+export fn symMax(a: Int, b: Int) -> Int {
+  if a >= b { a } else { b }
+}
+
+/**
+ * Returns the minimum of two symbolic integers `a` and `b`.
+ *
+ * @param a first integer
+ * @param b second integer
+ * @returns smaller of `a` and `b`
+ */
+
+@since("0.1.0")
+export fn symMin(a: Int, b: Int) -> Int {
+  if a <= b { a } else { b }
+}
+
+/**
+ * Returns the logical negation of a symbolic boolean predicate.
+ *
+ * @param cond boolean value to negate
+ * @returns negated boolean
+ */
+
+@since("0.1.0")
+export fn symNot(cond: Bool) -> Bool { !cond }
+
+/**
+ * Computes the square root of a non-negative real value, refusing `NaN` or negative inputs.
+ *
+ * @param value non-negative real operand
+ * @returns square root of `value` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn symSqrt(value: Float64) -> Result[Float64, KitError] {
+  if F.isNan(value) || value < 0.0 {
+    return Error.fail(Error.InvalidArgument, "symSqrt requires a non-negative real value")
+  }
+
+  match F.sqrt(value) {
+    case Some(root) => Ok(root)
+    case None => Error.fail(Error.InvalidArgument, "symSqrt failed to evaluate input")
+  }
+}
+
+/**
+ * Computes the sum of all symbolic integer entries in `values` (`0` when empty).
+ *
+ * @param values array of integers to sum
+ * @returns integer sum
+ */
+
+@since("0.1.0")
+export fn symSum(values: &Array[Int]) -> Int {
+  Combinators.fold(values, 0, |acc: Int, entry: Int| acc + entry)
+}
+
+/**
+ * Validates that `value` satisfies optional closed bounds `[minVal, maxVal]`.
+ *
+ * @param value  integer to constrain
+ * @param minVal optional inclusive lower bound
+ * @param maxVal optional inclusive upper bound
+ * @returns `value` if within bounds, or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn symConstrainRange(value: Int, minVal: Option[Int], maxVal: Option[Int]) -> Result[Int, KitError] {
+  if let Some(lo) = minVal {
+    if let Some(hi) = maxVal {
+      if lo > hi {
+        return Error.fail(Error.InvalidArgument, "symConstrainRange requires minVal <= maxVal")
+      }
+    }
+
+    if value < lo {
+      return Error.fail(Error.InvalidArgument, "symConstrainRange value " + value.toText() + " is below minVal " + lo.toText())
+    }
+  }
+
+  if let Some(hi) = maxVal {
+    if value > hi {
+      return Error.fail(Error.InvalidArgument, "symConstrainRange value " + value.toText() + " exceeds maxVal " + hi.toText())
+    }
+  }
+
+  Ok(value)
+}
+
+/**
+ * Validates that a non-negative tensor dimension `size` satisfies optional non-negative bounds `[minVal, maxVal]`.
+ *
+ * @param size   non-negative size extent to constrain
+ * @param minVal optional inclusive non-negative lower bound
+ * @param maxVal optional inclusive non-negative upper bound
+ * @returns `size` if valid and within bounds, or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn symConstrainRangeForSize(size: Int, minVal: Option[Int], maxVal: Option[Int]) -> Result[Int, KitError] {
+  if size < 0 {
+    return Error.fail(Error.InvalidArgument, "symConstrainRangeForSize requires a non-negative size")
+  }
+
+  if let Some(lo) = minVal {
+    if lo < 0 {
+      return Error.fail(Error.InvalidArgument, "symConstrainRangeForSize requires a non-negative minVal")
+    }
+  }
+
+  if let Some(hi) = maxVal {
+    if hi < 0 {
+      return Error.fail(Error.InvalidArgument, "symConstrainRangeForSize requires a non-negative maxVal")
+    }
+  }
+
+  symConstrainRange(size, minVal, maxVal)
+}
+
+/**
+ * Allocates the next fresh symbolic size identifier from `counter`, returning `(nextCounter, allocatedId)`.
+ *
+ * @param counter current non-negative allocator counter
+ * @returns pair `(counter + 1, counter)` or `InvalidArgument` if `counter < 0`
+ */
+
+@since("0.1.0")
+export fn symFreshSize(counter: Int) -> Result[(Int, Int), KitError] {
+  if counter < 0 {
+    return Error.fail(Error.InvalidArgument, "symFreshSize counter must be non-negative")
+  }
+
+  Ok((counter + 1, counter))
+}
+
+/**
+ * Casts `x` to `Complex128`.
+ *
+ * @param x source tensor
+ * @returns tensor cast to `Complex128`
+ */
+
+@since("0.1.0")
+export fn cdouble(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Complex128) }
+
+/**
+ * Casts `x` to `Complex64`.
+ *
+ * @param x source tensor
+ * @returns tensor cast to `Complex64`
+ */
+
+@since("0.1.0")
+export fn cfloat(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Complex64) }
+
+/**
+ * Casts `x` to `Complex64`, the narrowest complex dtype supported by `Kit.Core.Types.DType`.
+ *
+ * @param x source tensor
+ * @returns tensor cast to `Complex64`
+ */
+
+@since("0.1.0")
+export fn chalf(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Complex64) }
+
+/**
+ * Returns the quantization scheme name for dense `Tensor` values (`"none"`).
+ *
+ * @param x target tensor
+ * @returns quantization scheme identifier
+ */
+
+@since("0.1.0")
+export fn qscheme(x: &Tensor) -> Str {
+  let _ = x.offset
+
+  "none"
+}
+
+/**
+ * Returns a copy of the raw backing `Float64` lane array underlying `x`.
+ *
+ * @param x target tensor
+ * @returns backing storage elements
+ */
+
+@since("0.1.0")
+export fn storage(x: &Tensor) -> Array[Float64] { Lanes.toArray(&x.data) }
+
+/**
+ * Returns the qualified storage type name combining `x`'s device family and element dtype.
+ *
+ * @param x target tensor
+ * @returns storage type name such as `"cpu.float32.Storage"`
+ */
+
+@since("0.1.0")
+export fn storageType(x: &Tensor) -> Str {
+  Devices.info(x.device.kind).name + "." + Dtypes.name(x.dtype) + ".Storage"
+}
+
+/**
+ * Returns an `UntypedStorage` descriptor summarizing `x`'s physical backing buffer.
+ *
+ * @param x target tensor
+ * @returns untyped storage descriptor
+ */
+
+@since("0.1.0")
+export fn untypedStorage(x: &Tensor) -> UntypedStorage {
+  UntypedStorage{nbytes: Tensors.physicalByteSize(x), elementCount: Lanes.count(&x.data), device: x.device}
+}
+
+/**
+ * Returns `true` when `a` and `b` describe identical storage metadata and backing lane contents.
+ *
+ * @param a first tensor
+ * @param b second tensor
+ * @returns whether `a` and `b` represent the same storage view
+ */
+
+@since("0.1.0")
+export fn isSetTo(a: &Tensor, b: &Tensor) -> Bool {
+  if a.dtype != b.dtype || a.shape != b.shape || a.strides != b.strides || a.offset != b.offset || a.device != b.device {
+    return false
+  }
+
+  Lanes.toArray(&a.data) == Lanes.toArray(&b.data)
+}
+
+/**
+ * Records that `x` is used on execution stream `streamId`, validating `streamId >= 0`.
+ *
+ * @param x        target tensor
+ * @param streamId non-negative stream identifier
+ * @returns unchanged tensor value or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn recordStream(x: &Tensor, streamId: Int) -> Result[Tensor, KitError] {
+  if streamId < 0 {
+    return Error.fail(Error.InvalidArgument, "recordStream requires a non-negative streamId")
+  }
+
+  Ok(*x)
+}
+
+/**
+ * Returns the canonical runtime type name of `x`, such as `"Kit.Tensor.float32Tensor"`.
+ *
+ * @param x target tensor
+ * @returns canonical tensor type name
+ */
+
+@since("0.1.0")
+export fn typename(x: &Tensor) -> Str { "Kit.Tensor." + Dtypes.name(x.dtype) + "Tensor" }

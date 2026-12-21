@@ -23,8 +23,13 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: linux-amd64
+            exe_ext: ""
           - os: macos-14
             target: darwin-arm64
+            exe_ext: ""
+          - os: windows-latest
+            target: windows-amd64
+            exe_ext: ".exe"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -45,33 +50,53 @@ jobs:
           fi
           tar -xzf "$archive"
           echo "$RUNNER_TEMP/pudu-${PUDU_VERSION}-${{ matrix.target }}/bin" >> "$GITHUB_PATH"
-      - run: pudu version
+      - name: Pudu version
+        shell: bash
+        run: pudu version
       - name: Install package dependencies
+        shell: bash
         run: pudu install --locked
       - name: Build macOS Metal FFI library
         if: runner.os == 'macOS'
         shell: bash
         run: bash native/metal/build.sh
       - name: Check
+        shell: bash
         run: pudu check $(find src test tools examples -name '*.pudu')
       - name: Format
+        shell: bash
         run: pudu fmt --check src test tools examples
       - name: Lint
+        shell: bash
         run: pudu lint src test tools examples
       - name: Unit dependency graph
+        shell: bash
         run: pudu run tools/Dag.pudu check
       - name: Unit dependency graph suite
+        shell: bash
         run: pudu test tools/DagTest.pudu
       - name: Test
+        shell: bash
         run: pudu test test
       - name: Benchmark harness
+        shell: bash
         run: pudu run tools/Bench.pudu
       - name: Native C11 build verification
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          pudu build tools/Bench.pudu --native -o "$RUNNER_TEMP/bench_native"
-          "$RUNNER_TEMP/bench_native"
+          pudu build tools/Bench.pudu --native -o "$RUNNER_TEMP/bench_native${{ matrix.exe_ext }}"
+          "$RUNNER_TEMP/bench_native${{ matrix.exe_ext }}"
+      - name: macOS Metal backend native build verification
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -O2 native/metal/test_native.c -Lnative/metal -lkit_metal -Wl,-rpath,native/metal -lpthread -lm -o "$RUNNER_TEMP/test_kit_metal_native"
+          pudu build tools/QualifyMetalBackend.pudu --native -o "$RUNNER_TEMP/qualify_metal"
+          pudu build tools/BenchMetalGpu.pudu --native -o "$RUNNER_TEMP/bench_metal"
+          "$RUNNER_TEMP/bench_metal"
       - name: Examples
         shell: bash
         run: |

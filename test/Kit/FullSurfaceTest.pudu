@@ -1,0 +1,361 @@
+/** @Test.FullSurface.Suite — verifies all 17 surface modules across Tensor, Autograd, Nn, Optim, and Research */
+module Kit.FullSurfaceTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Autograd.Check.GradcheckApi as GradApi
+import Kit.Autograd.Check.Profiler as Prof
+import Kit.Autograd.Engine.ForwardAdApi as FwdAd
+import Kit.Autograd.Engine.TensorHooks as THooks
+import Kit.Autograd.Graph.NodeMeta as NodeMeta
+import Kit.Autograd.Graph.Tape as Tape
+import Kit.Autograd.Ops.Arith as AutoArith
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Platform.RuntimeConfig as RtCfg
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Interop.Onnx.SchemaParser as SchemaP
+import Kit.Nn.Layers.BatchNormOps as BnOps
+import Kit.Nn.Layers.FunctionalSurface as FnSurf
+import Kit.Nn.Layers.LazyModules as LazyMod
+import Kit.Nn.Modules.Hooks as NnHooks
+import Kit.Nn.Modules.Module as Mod
+import Kit.Nn.Recurrent.RnnSurface as RnnSurf
+import Kit.Nn.Recurrent.TransformerModules as TrMod
+import Kit.Nn.State.Parametrize as Param
+import Kit.Nn.State.Store as Store
+import Kit.Optim.Engine.FunctionalOptim as FnOpt
+import Kit.Optim.Engine.Hooks as OptHooks
+import Kit.Optim.Engine.Optimizers as Opt
+import Kit.Random.Sources.Stream as Streams
+import Kit.Research.Probabilistic.IdentityTransform as IdTr
+import Kit.Tensor.Compose.CompareLogic as Cmp
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.BufferInterop as BufInterop
+import Kit.Tensor.Ops.CopyViews as CopyV
+import Kit.Tensor.Ops.MathSurface as MathSurf
+import Kit.Tensor.Ops.QuantSurface as QuantSurf
+import Kit.Tensor.Ops.SymOps as SymOps
+import Kit.Tensor.Ops.TensorMeta as TMeta
+import Kit.Tensor.Sparse.CompressedApi as CompSp
+import Kit.Tensor.Sparse.Csr as Csr
+import Kit.Tensor.Sparse.SparseCopy as SpCopy
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type TensorSurfaceFacts = {
+  mathOk: Bool,
+  compareOk: Bool,
+  metaOk: Bool,
+  quantOk: Bool,
+  compressedOk: Bool,
+  symOk: Bool
+}
+
+type StackSurfaceFacts = {
+  nodeMetaOk: Bool,
+  fwdAdOk: Bool,
+  gradApiOk: Bool,
+  parametrizeOk: Bool,
+  fnSurfaceOk: Bool,
+  bnOpsOk: Bool,
+  lazyOk: Bool,
+  rnnOk: Bool,
+  transformerOk: Bool,
+  fnOptOk: Bool,
+  idTrOk: Bool
+}
+
+type InfraSurfaceFacts = {
+  copyViewsOk: Bool,
+  sparseCopyOk: Bool,
+  runtimeCfgOk: Bool,
+  nnHooksOk: Bool,
+  optimHooksOk: Bool,
+  profilerOk: Bool,
+  schemaParserOk: Bool,
+  bufInteropOk: Bool,
+  tensorHooksOk: Bool
+}
+
+fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Create.scalar(0.0, Dtypes.Float64))
+}
+
+fn near(a: Float64, b: Float64, tol: Float64) -> Bool { F.abs(a - b) <= tol }
+
+fn valsOf(res: Result[Tensor, Error.KitError]) -> Array[Float64] {
+  match res {
+    case Ok(x) => Tensors.values(&x)
+    case Err(_) => []
+  }
+}
+
+fn tensorSurfaceFacts() -> TensorSurfaceFacts {
+  let x = t([-1.0, 0.0, 0.5, 1.0], [4])
+  let a = t([1.0, 4.0], [2])
+  let b = t([2.0, 3.0], [2])
+  let absV = valsOf(MathSurf.absolute(&x))
+  let sqV = valsOf(MathSurf.square(&b))
+  let erfV = valsOf(MathSurf.erf(&t([0.0], [1])))
+  let l1pV = valsOf(MathSurf.log1p(&t([0.0], [1])))
+  let maxV = valsOf(MathSurf.maximum(&a, &b))
+  let mathOk = absV == [1.0, 0.0, 0.5, 1.0] && sqV == [4.0, 9.0] && erfV.length() == 1 && near(erfV[0], 0.0, 1e-6) && l1pV.length() == 1 && near(l1pV[0], 0.0, 1e-9) && maxV == [2.0, 4.0]
+  let gtV = valsOf(Cmp.greater(&a, &b))
+  let catV = valsOf(Cmp.cat(&[a, b], 0))
+  let selV = valsOf(Cmp.selectWhere(&t([1.0, 0.0], [2]), &a, &b))
+  let h1 = Cmp.hashTensor(&a)
+  let h2 = Cmp.hashTensor(&b)
+  let normV = Result.unwrapOr(Cmp.nativeNorm(&t([3.0, 4.0], [2]), 2.0), -1.0)
+  let compareOk = gtV == [0.0, 1.0] && catV == [1.0, 4.0, 2.0, 3.0] && selV == [1.0, 3.0] && h1 != h2 && near(normV, 5.0, 1e-9)
+  let gen = TMeta.manualSeed(42)
+  let sobOk = match TMeta.sobolEngine(2, false, 1) {
+    case Ok(eng) => match TMeta.sobolDraw(&eng, 3) {
+      case Ok((_, pts)) => pts.shape == [3, 2]
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let metaOk = TMeta.isTensor(&a) && TMeta.shape(&a) == [2] && TMeta.initialSeed(&gen) == 42 && TMeta.bfloat16(&a).dtype == Dtypes.BFloat16 && sobOk
+  let quantOk = match QuantSurf.quantizePerTensor(&t([-1.0, 0.0, 1.0], [3]), 0.1, 0, Dtypes.Int8) {
+    case Ok(qt) => near(QuantSurf.qScale(&qt), 0.1, 1e-12) && QuantSurf.qZeroPoint(&qt) == 0 && QuantSurf.intRepr(&qt).shape == [3]
+    case Err(_) => false
+  }
+  let compressedOk = match CompSp.sparseCompressedTensor(CompSp.CrowCol, &[0, 1, 2], &[0, 1], &[2.0, 5.0], 2, 2, 1, 1, Dtypes.Float64) {
+    case Ok(dense) => Tensors.values(&dense) == [2.0, 0.0, 0.0, 5.0]
+    case Err(_) => false
+  }
+  let symOk = Result.unwrapOr(SymOps.symInt(3.7), 0) == 3 && SymOps.symMax(2, 5) == 5 && SymOps.symSum(&[1, 2, 3]) == 6 && SymOps.untypedStorage(&a).elementCount == 2 && SymOps.typename(&a) == "Kit.Tensor.float64Tensor"
+
+  TensorSurfaceFacts {
+    mathOk: mathOk,
+    compareOk: compareOk,
+    metaOk: metaOk,
+    quantOk: quantOk,
+    compressedOk: compressedOk,
+    symOk: symOk
+  }
+}
+
+fn stackSurfaceFacts() -> StackSurfaceFacts {
+  let emptyT = Tape.empty()
+  let (t0, v0) = Tape.leaf(&emptyT, t([2.0, 3.0], [2]))
+  let nodeMetaOk = match AutoArith.multiply(&t0, &v0, &v0) {
+    case Ok((t1, _)) => {
+      let node = t1.nodes[0]
+      let md = NodeMeta.metadata(&node)
+      let nf = NodeMeta.nextFunctions(&t1, &node)
+
+      md.inputCount == 2 && nf.length() == 2 && NodeMeta.requiresGrad(&node) && NodeMeta.setMultithreadingEnabled(true).multithreadingEnabled
+    }
+    case Err(_) => false
+  }
+  let d0 = FwdAd.enterDualLevel(&FwdAd.DualLevelState{depth: 0})
+  let gm = FwdAd.inferenceMode(&FwdAd.GradModeState{gradEnabled: true, inferenceMode: false}, true)
+  let ctx = FwdAd.incrementVersion(&FwdAd.saveForBackward(&FwdAd.newFunctionCtx(), &[t([1.0], [1])]))
+  let fwdAdOk = FwdAd.dualLevel(&d0) == 1 && !FwdAd.isGradEnabled(&gm) && FwdAd.isInferenceModeEnabled(&gm) && ctx.version == 1 && ctx.savedTensors.length() == 1
+  let gradApiOk = match GradApi.getNumericalJacobianWrtSpecificInput(|x: &Tensor| MathSurf.square(x), &t([2.0, 3.0], [2]), 1e-5) {
+    case Ok(jac) => {
+      let jv = Tensors.values(&jac)
+
+      jac.shape == [2, 2] && near(jv[0], 4.0, 1e-4) && near(jv[3], 6.0, 1e-4)
+    }
+    case Err(_) => false
+  }
+  let parametrizeOk = match Param.spectralNorm(&t([3.0, 0.0, 0.0, 1.0], [2, 2]), &t([1.0, 0.0], [2]), 5, 1e-12) {
+    case Ok((wn, _, sigma)) => near(sigma, 3.0, 1e-3) && wn.shape == [2, 2]
+    case Err(_) => false
+  }
+  let linV = valsOf(FnSurf.linear(&t([1.0, 2.0], [1, 2]), &t([3.0, 4.0], [1, 2]), &Option.Some(t([1.0], [1]))))
+  let fnSurfaceOk = linV.length() == 1 && near(linV[0], 12.0, 1e-9)
+  let bnOpsOk = match BnOps.batchNormStats(&t([1.0, 3.0, 2.0, 4.0], [2, 2]), 1e-5) {
+    case Ok(st) => st.mean.shape == [2] && st.invstd.shape == [2]
+    case Err(_) => false
+  }
+  let lazyOk = match LazyMod.factoryKwargs("cpu", Dtypes.Float32) {
+    case Ok(fk) => match LazyMod.createBatchNorm1d("bn", 4, 1e-5, 0.1, Dtypes.Float64) {
+      case Ok(bn) => fk.dtype == Dtypes.Float32 && bn.channels == 4
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let rnnOk = match RnnSurf.rnnReluCell(&t([1.0, 0.0], [1, 2]), &t([0.0, 0.0], [1, 2]), &t([1.0, 0.0, 0.0, 1.0], [2, 2]), &t([0.0, 0.0, 0.0, 0.0], [2, 2]), &t([0.0, 0.0], [2]), &t([0.0, 0.0], [2])) {
+    case Ok(h) => Tensors.values(&h) == [1.0, 0.0]
+    case Err(_) => false
+  }
+  let s0 = Streams.seeded(7)
+  let transformerOk = match TrMod.createMultiheadAttention(&s0, "mha", 4, 2, 0.0, true, Dtypes.Float64) {
+    case Ok((_, mha)) => {
+      let baseTape = Tape.empty()
+      let (tape1, bound) = Store.bind(&baseTape, &Mod.assemble(&mha.inner))
+      let (tape2, xVar) = Tape.constant(&tape1, t([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], [1, 2, 4]))
+      let pass0 = Mod.begin(&tape2, &bound, Mod.EVALUATION, Streams.seeded(1))
+
+      match TrMod.multiheadAttentionForward(&mha, &pass0, &xVar) {
+        case Ok((_, outVar)) => outVar.value.shape == [1, 2, 4]
+        case Err(_) => false
+      }
+    }
+    case Err(_) => false
+  }
+  let fnOptOk = match Store.insert(&Store.empty(), "w", t([2.0, -2.0], [2])) {
+    case Ok(params) => match Store.insert(&Store.empty(), "w", t([1.0, -1.0], [2])) {
+      case Ok(grads) => match FnOpt.sgd(&params, &grads, &Opt.emptyState(), 0.5, 0.0, 0.0) {
+        case Ok((np, _)) => match Store.get(&np, "w") {
+          case Ok(wv) => Tensors.values(&wv) == [1.5, -1.5]
+          case Err(_) => false
+        }
+        case Err(_) => false
+      }
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let idSpec = IdTr.identityTransform()
+  let idTrOk = valsOf((idSpec.forward)(&t([1.5, -2.5], [2]))) == [1.5, -2.5] && valsOf((idSpec.logAbsDetJacobian)(&t([1.5, -2.5], [2]))) == [0.0, 0.0]
+
+  StackSurfaceFacts {
+    nodeMetaOk: nodeMetaOk,
+    fwdAdOk: fwdAdOk,
+    gradApiOk: gradApiOk,
+    parametrizeOk: parametrizeOk,
+    fnSurfaceOk: fnSurfaceOk,
+    bnOpsOk: bnOpsOk,
+    lazyOk: lazyOk,
+    rnnOk: rnnOk,
+    transformerOk: transformerOk,
+    fnOptOk: fnOptOk,
+    idTrOk: idTrOk
+  }
+}
+
+fn tensorSurfaceSchema() -> Validator.Validator[TensorSurfaceFacts] {
+  Rules.schema([
+      Rules.check("mathOk", |f: TensorSurfaceFacts| f.mathOk, Rules.isTrue, "MathSurface", "Direct math and special ops hold."),
+      Rules.check("compareOk", |f: TensorSurfaceFacts| f.compareOk, Rules.isTrue, "CompareLogic", "Comparisons, cat, selectWhere, hash, and norm hold."),
+      Rules.check("metaOk", |f: TensorSurfaceFacts| f.metaOk, Rules.isTrue, "TensorMeta", "Tensor metadata, casts, RNG, and Sobol hold."),
+      Rules.check("quantOk", |f: TensorSurfaceFacts| f.quantOk, Rules.isTrue, "QuantSurface", "Per-tensor quantization and accessors hold."),
+      Rules.check("compressedOk", |f: TensorSurfaceFacts| f.compressedOk, Rules.isTrue, "CompressedApi", "Compressed sparse tensor construction holds."),
+      Rules.check("symOk", |f: TensorSurfaceFacts| f.symOk, Rules.isTrue, "SymOps", "Symbolic scalar/shape ops and storage info hold.")
+    ])
+}
+
+fn stackSurfaceSchema() -> Validator.Validator[StackSurfaceFacts] {
+  Rules.schema([
+      Rules.check("nodeMetaOk", |f: StackSurfaceFacts| f.nodeMetaOk, Rules.isTrue, "NodeMeta", "Autograd node metadata and nextFunctions hold."),
+      Rules.check("fwdAdOk", |f: StackSurfaceFacts| f.fwdAdOk, Rules.isTrue, "ForwardAdApi", "Dual levels, grad modes, and FunctionCtx hold."),
+      Rules.check("gradApiOk", |f: StackSurfaceFacts| f.gradApiOk, Rules.isTrue, "GradcheckApi", "Numerical Jacobian matches analytical derivative."),
+      Rules.check("parametrizeOk", |f: StackSurfaceFacts| f.parametrizeOk, Rules.isTrue, "Parametrize", "Spectral norm power iteration converges."),
+      Rules.check("fnSurfaceOk", |f: StackSurfaceFacts| f.fnSurfaceOk, Rules.isTrue, "FunctionalSurface", "Functional linear projection holds."),
+      Rules.check("bnOpsOk", |f: StackSurfaceFacts| f.bnOpsOk, Rules.isTrue, "BatchNormOps", "BatchNorm stats compute channel mean and invstd."),
+      Rules.check("lazyOk", |f: StackSurfaceFacts| f.lazyOk, Rules.isTrue, "LazyModules", "Factory kwargs and BatchNorm1d facade hold."),
+      Rules.check("rnnOk", |f: StackSurfaceFacts| f.rnnOk, Rules.isTrue, "RnnSurface", "RNN ReLU cell matches exact projection."),
+      Rules.check("transformerOk", |f: StackSurfaceFacts| f.transformerOk, Rules.isTrue, "TransformerModules", "MultiheadAttention forward preserves shape."),
+      Rules.check("fnOptOk", |f: StackSurfaceFacts| f.fnOptOk, Rules.isTrue, "FunctionalOptim", "Functional SGD step updates parameter store."),
+      Rules.check("idTrOk", |f: StackSurfaceFacts| f.idTrOk, Rules.isTrue, "IdentityTransform", "Identity transform has zero log-det Jacobian.")
+    ])
+}
+
+fn infraSurfaceFacts() -> InfraSurfaceFacts {
+  let m = t([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let tc = valsOf(CopyV.tCopy(&m))
+  let zc = valsOf(CopyV.zero(&m))
+  let copyViewsOk = tc == [1.0, 3.0, 2.0, 4.0] && zc == [0.0, 0.0, 0.0, 0.0]
+  let sparseCopyOk = match Csr.fromDense(&t([1.0, 0.0, 0.0, 2.0], [2, 2]), 0.0) {
+    case Ok(csr) => match SpCopy.crowIndicesCopy(&csr) {
+      case Ok(crow) => Tensors.values(&crow) == [0.0, 1.0, 2.0]
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let s0 = RtCfg.defaultSettings()
+  let runtimeCfgOk = match RtCfg.setDefaultDtype(&s0, Dtypes.Float32) {
+    case Ok(s1) => {
+      let s2 = RtCfg.setAutocastEnabled(&s1, true)
+
+      RtCfg.getDefaultDtype(&s2) == Dtypes.Float32 && RtCfg.isAutocastEnabled(&s2) && RtCfg.isAvailable(&s2, Devices.Cpu)
+    }
+    case Err(_) => false
+  }
+  let (reg1, h1) = NnHooks.registerModuleForwardPreHook(&NnHooks.emptyRegistry(), |_m: Mod.Module, x: Tape.Var| Ok(x))
+  let emptyMod = Mod.empty("Linear")
+  let nnHooksOk = NnHooks.hookCount(&reg1) == 1 && NnHooks.hookCount(&NnHooks.removeHook(&reg1, &h1)) == 0 && NnHooks.typeBeforeParametrizations(&emptyMod) == "Linear"
+  let (oreg1, oh1) = OptHooks.registerStepPreHook(&OptHooks.emptyHooks(), |ctx: OptHooks.StepContext| Ok(ctx))
+  let optimHooksOk = OptHooks.hookCount(&oreg1, OptHooks.StepPre) == 1 && OptHooks.hookCount(&OptHooks.removeOptimHook(&oreg1, &oh1), OptHooks.StepPre) == 0
+  let ev = Prof.FunctionEvent {
+    id: 1,
+    name: "matmul",
+    cpuTimeUs: 120,
+    deviceTimeUs: 40,
+    cpuMemoryBytes: 512,
+    count: 1,
+    interval: Prof.Interval{startUs: 0, endUs: 120}
+  }
+  let profilerOk = match Prof.recordFunction(&Prof.EventList{events: []}, ev) {
+    case Ok(el) => Prof.selfCpuTimeTotal(&el) == 120 && Prof.keyAverages(&el).length() == 1 && Prof.exportChromeTrace(&el).contains("matmul")
+    case Err(_) => false
+  }
+  let schemaParserOk = match SchemaP.parseSchema("kit::add.Tensor(Tensor a, Tensor b) -> Tensor") {
+    case Ok(ps) => ps.name == "kit::add" && ps.overload == "Tensor" && ps.argNames == ["a", "b"]
+    case Err(_) => false
+  }
+  let cap = BufInterop.DlpackCapsule{values: [1.0, 2.0, 3.0, 4.0], shape: [2, 2], strides: [2, 1], dtype: Dtypes.Float64, byteOffset: 0}
+  let bufInteropOk = match BufInterop.fromDlpack(&cap) {
+    case Ok(dt) => match BufInterop.asSubclass(&dt, "Tagged") {
+      case Ok(tt) => tt.tag == "Tagged" && BufInterop.dataPtr(&dt) == BufInterop.constDataPtr(&dt)
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let (thReg, _) = THooks.registerPostAccumulateGradHook(&THooks.emptyPostAccumulateRegistry(), 1, |g: Tensor| MathSurf.square(&g))
+  let tensorHooksOk = match THooks.runPostAccumulateGradHooks(&thReg, 1, &t([2.0, 3.0], [2])) {
+    case Ok(g2) => Tensors.values(&g2) == [4.0, 9.0] && THooks.formatTimes(&THooks.FormattedTimesMixin{cpuTimeUs: 100, deviceTimeUs: 50, count: 1}).length() > 0
+    case Err(_) => false
+  }
+
+  InfraSurfaceFacts {
+    copyViewsOk: copyViewsOk,
+    sparseCopyOk: sparseCopyOk,
+    runtimeCfgOk: runtimeCfgOk,
+    nnHooksOk: nnHooksOk,
+    optimHooksOk: optimHooksOk,
+    profilerOk: profilerOk,
+    schemaParserOk: schemaParserOk,
+    bufInteropOk: bufInteropOk,
+    tensorHooksOk: tensorHooksOk
+  }
+}
+
+fn infraSurfaceSchema() -> Validator.Validator[InfraSurfaceFacts] {
+  Rules.schema([
+      Rules.check("copyViewsOk", |f: InfraSurfaceFacts| f.copyViewsOk, Rules.isTrue, "CopyViews", "tCopy and zero hold."),
+      Rules.check("sparseCopyOk", |f: InfraSurfaceFacts| f.sparseCopyOk, Rules.isTrue, "SparseCopy", "crowIndicesCopy holds."),
+      Rules.check("runtimeCfgOk", |f: InfraSurfaceFacts| f.runtimeCfgOk, Rules.isTrue, "RuntimeConfig", "Default dtype, autocast, and accelerator discovery hold."),
+      Rules.check("nnHooksOk", |f: InfraSurfaceFacts| f.nnHooksOk, Rules.isTrue, "NnHooks", "Module hook register/remove and typeBeforeParametrizations hold."),
+      Rules.check("optimHooksOk", |f: InfraSurfaceFacts| f.optimHooksOk, Rules.isTrue, "OptimHooks", "Optimizer hook register/remove holds."),
+      Rules.check("profilerOk", |f: InfraSurfaceFacts| f.profilerOk, Rules.isTrue, "Profiler", "recordFunction, keyAverages, selfCpuTimeTotal, and trace export hold."),
+      Rules.check("schemaParserOk", |f: InfraSurfaceFacts| f.schemaParserOk, Rules.isTrue, "SchemaParser", "parseSchema parses operator signatures cleanly."),
+      Rules.check("bufInteropOk", |f: InfraSurfaceFacts| f.bufInteropOk, Rules.isTrue, "BufferInterop", "fromDlpack, asSubclass, dataPtr, and constDataPtr hold."),
+      Rules.check("tensorHooksOk", |f: InfraSurfaceFacts| f.tensorHooksOk, Rules.isTrue, "TensorHooks", "registerPostAccumulateGradHook and formatTimes hold.")
+    ])
+}
+
+fn main() -> Int {
+  let checks = Test.suite("FullSurface", &[
+      Test.that("Tensor MathSurface, CompareLogic, TensorMeta, QuantSurface, CompressedApi, and SymOps", Rules.holds(&tensorSurfaceSchema(), tensorSurfaceFacts())),
+      Test.that("Autograd, Nn Surface/BatchNorm/Lazy/RNN/Transformer, FunctionalOptim, and IdentityTransform", Rules.holds(&stackSurfaceSchema(), stackSurfaceFacts())),
+      Test.that("CopyViews, SparseCopy, RuntimeConfig, Nn/Optim Hooks, Profiler, and SchemaParser", Rules.holds(&infraSurfaceSchema(), infraSurfaceFacts()))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

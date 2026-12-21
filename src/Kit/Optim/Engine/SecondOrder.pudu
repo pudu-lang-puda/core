@@ -1,0 +1,222 @@
+/** @Kit.Optim.Engine.SecondOrder — two-loop L-BFGS quasi-Newton optimizer, Averaged SGD (ASGD), and composable LR lambdas */
+@since("0.1.0")
+module Kit.Optim.Engine.SecondOrder
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Projection}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Optim.Engine.SecondOrder.LbfgsState — bounded history of `(s_k, y_k, rho_k)` curvature pairs */
+@since("0.1.0")
+export type LbfgsState = { prevParam: Tensor, prevGrad: Tensor, sHistory: Array[Tensor], yHistory: Array[Tensor], rhoHistory: Array[Float64], initialized: Bool }
+
+/** @Kit.Optim.Engine.SecondOrder.AsgdState — Polyak-Ruppert Averaged SGD state */
+@since("0.1.0")
+export type AsgdState = { ax: Tensor, step: Int, mu: Float64 }
+
+fn dotArr(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  var acc = 0.0
+
+  for i in 0..a.length() { acc = acc + a[i] * b[i] }
+
+  acc
+}
+
+/**
+ * Initializes an empty `LbfgsState` for parameter shape matching `template`.
+ *
+ * @param template initial parameter tensor
+ * @returns fresh `LbfgsState`
+ */
+
+@since("0.1.0")
+export fn lbfgsInit(template: &Tensor) -> LbfgsState {
+  LbfgsState{prevParam: *template, prevGrad: *template, sHistory: [], yHistory: [], rhoHistory: [], initialized: false}
+}
+
+/**
+ * Single two-loop recursion L-BFGS quasi-Newton step with bounded `historySize`.
+ *
+ * @param param current parameter tensor
+ * @param grad current gradient tensor
+ * @param state previous `LbfgsState`
+ * @param lr step length (`> 0`)
+ * @param historySize maximum curvature pairs retained (`>= 1`)
+ * @returns `(updatedParam, nextState)`
+ */
+
+@since("0.1.0")
+export fn lbfgsStep(
+  param: &Tensor,
+  grad: &Tensor,
+  state: &LbfgsState,
+  lr: Float64,
+  historySize: Int
+) -> Result[(Tensor, LbfgsState), KitError] {
+  if param.shape != grad.shape || lr <= 0.0 || historySize < 1 {
+    return Error.fail(Error.InvalidArgument, "invalid lbfgsStep arguments")
+  }
+
+  let pv = Tensors.values(param)
+  let gv = Tensors.values(grad)
+  var sHist = state.sHistory
+  var yHist = state.yHistory
+  var rhoHist = state.rhoHistory
+
+  if state.initialized {
+    let ppv = Tensors.values(&state.prevParam)
+    let pgv = Tensors.values(&state.prevGrad)
+    var sk: Array[Float64] = []
+    var yk: Array[Float64] = []
+
+    for i in 0..pv.length() {
+      sk = sk.push(pv[i] - ppv[i])
+      yk = yk.push(gv[i] - pgv[i])
+    }
+
+    let sy = dotArr(&sk, &yk)
+
+    if sy > 1e-12 {
+      sHist = sHist.push(Tensors.fromValues(&sk, &param.shape, param.dtype)?)
+      yHist = yHist.push(Tensors.fromValues(&yk, &param.shape, param.dtype)?)
+      rhoHist = rhoHist.push(1.0 / sy)
+
+      if sHist.length() > historySize {
+        sHist = sHist.remove(0)
+        yHist = yHist.remove(0)
+        rhoHist = rhoHist.remove(0)
+      }
+    }
+  }
+
+  let m = sHist.length()
+  var q = gv
+  var alphas: Array[Float64] = []
+
+  for _ in 0..m { alphas = alphas.push(0.0) }
+
+  var k = m - 1
+
+  while k >= 0 {
+    let sv = Tensors.values(&sHist[k])
+    let yv = Tensors.values(&yHist[k])
+    let a = rhoHist[k] * dotArr(&sv, &q)
+
+    alphas[k] = a
+
+    for i in 0..q.length() { q[i] = q[i] - a * yv[i] }
+
+    k = k - 1
+  }
+
+  let gamma = if m > 0 {
+    let sv = Tensors.values(&sHist[m - 1])
+    let yv = Tensors.values(&yHist[m - 1])
+    let yy = dotArr(&yv, &yv)
+
+    if yy > 1e-12 { dotArr(&sv, &yv) / yy } else { 1.0 }
+  } else {
+    1.0
+  }
+
+  var rVec: Array[Float64] = []
+
+  for v in q { rVec = rVec.push(gamma * v) }
+
+  for idx in 0..m {
+    let sv = Tensors.values(&sHist[idx])
+    let yv = Tensors.values(&yHist[idx])
+    let beta = rhoHist[idx] * dotArr(&yv, &rVec)
+    let diff = alphas[idx] - beta
+
+    for i in 0..rVec.length() { rVec[i] = rVec[i] + sv[i] * diff }
+  }
+
+  var nextP: Array[Float64] = []
+
+  for i in 0..pv.length() { nextP = nextP.push(pv[i] - lr * rVec[i]) }
+
+  let pT = Tensors.fromValues(&nextP, &param.shape, param.dtype)?
+  let nextSt = LbfgsState{prevParam: *param, prevGrad: *grad, sHistory: sHist, yHistory: yHist, rhoHistory: rhoHist, initialized: true}
+
+  Ok((pT, nextSt))
+}
+
+/**
+ * Single Polyak-Ruppert Averaged SGD (ASGD) step.
+ *
+ * @param param parameter tensor
+ * @param grad gradient tensor
+ * @param state previous `AsgdState`
+ * @param lr initial learning rate (`> 0`)
+ * @param lambd decay term (`>= 0`)
+ * @param alpha power for eta decay (`> 0`)
+ * @param t0 averaging start step (`>= 0`)
+ * @returns `(updatedParam, nextState)`
+ */
+
+@since("0.1.0")
+export fn asgdStep(
+  param: &Tensor,
+  grad: &Tensor,
+  state: &AsgdState,
+  lr: Float64,
+  lambd: Float64,
+  alpha: Float64,
+  t0: Float64
+) -> Result[(Tensor, AsgdState), KitError] {
+  if param.shape != grad.shape || param.shape != state.ax.shape || lr <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "invalid asgdStep arguments")
+  }
+
+  let t = state.step + 1
+  let tf = F.fromInt(t)
+  let eta = lr / Option.unwrapOr(F.powf(1.0 + lambd * lr * tf, alpha), 1.0)
+  let mu = if tf > t0 { 1.0 / (tf - t0) } else { 1.0 }
+  let pv = Tensors.values(param)
+  let gv = Tensors.values(grad)
+  let axv = Tensors.values(&state.ax)
+  var nextP: Array[Float64] = []
+  var nextAx: Array[Float64] = []
+
+  for i in 0..pv.length() {
+    let pNew = pv[i] - eta * gv[i]
+    let axNew = if mu >= 1.0 { pNew } else { axv[i] + mu * (pNew - axv[i]) }
+
+    nextP = nextP.push(pNew)
+    nextAx = nextAx.push(axNew)
+  }
+
+  let pT = Tensors.fromValues(&nextP, &param.shape, param.dtype)?
+  let axT = Tensors.fromValues(&nextAx, &param.shape, param.dtype)?
+
+  Ok((pT, AsgdState{ax: axT, step: t, mu: mu}))
+}
+
+/**
+ * Lambda learning-rate scheduler: returns `base * factorFn(step)`.
+ *
+ * @param base base learning rate
+ * @param factorFn step-to-multiplier projection
+ * @param step non-negative step index
+ * @returns scaled learning rate
+ */
+
+@since("0.1.0")
+export fn lambdaLr(base: Float64, factorFn: Projection[Int, Float64], step: Int) -> Float64 { base * factorFn(&step) }
+
+/**
+ * Multiplicative learning-rate scheduler: returns `currentLr * factorFn(step)`.
+ *
+ * @param currentLr current learning rate
+ * @param factorFn step-to-multiplier projection
+ * @param step non-negative step index
+ * @returns updated learning rate
+ */
+
+@since("0.1.0")
+export fn multiplicativeLr(currentLr: Float64, factorFn: Projection[Int, Float64], step: Int) -> Float64 { currentLr * factorFn(&step) }

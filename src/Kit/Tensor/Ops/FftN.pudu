@@ -1,0 +1,166 @@
+/** @Kit.Tensor.Ops.FftN — rank-dispatched N-dimensional FFT, IFFT, real FFT, and Hermitian FFT transforms */
+@since("0.1.0")
+module Kit.Tensor.Ops.FftN
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.FinalExt as FinalExt
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Ops.Spectral as Spectral
+import Kit.Tensor.Ops.Spectral3d as Spectral3d
+import Kit.Tensor.Ops.SpectralExt as SpectralExt
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Computes the N-dimensional forward complex Discrete Fourier Transform for rank 1, 2, or 3 tensors.
+ *
+ * @param real real part tensor (rank 1, 2, or 3)
+ * @param imag imaginary part tensor matching `real.shape`
+ * @returns transformed `ComplexPair`
+ */
+
+@since("0.1.0")
+export fn fftn(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
+  if real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "fftn requires matching real and imag shapes") }
+
+  let r = Tensors.rank(real)
+
+  if r == 1 { return Signal.fft(real, imag) }
+  if r == 2 { return Spectral.fft2(real, imag) }
+  if r == 3 { return Spectral3d.fftn3d(real, imag) }
+
+  Error.fail(Error.ShapeMismatch, "fftn supports rank 1, 2, or 3 tensors")
+}
+
+/**
+ * Computes the N-dimensional inverse complex Discrete Fourier Transform for rank 1, 2, or 3 tensors.
+ *
+ * @param real real spectrum tensor (rank 1, 2, or 3)
+ * @param imag imaginary spectrum tensor matching `real.shape`
+ * @returns inverse-transformed `ComplexPair`
+ */
+
+@since("0.1.0")
+export fn ifftn(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
+  if real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "ifftn requires matching real and imag shapes") }
+
+  let r = Tensors.rank(real)
+
+  if r == 1 { return Signal.ifft(real, imag) }
+  if r == 2 { return Spectral.ifft2(real, imag) }
+  if r == 3 { return Spectral3d.ifftn3d(real, imag) }
+
+  Error.fail(Error.ShapeMismatch, "ifftn supports rank 1, 2, or 3 tensors")
+}
+
+/**
+ * Computes the N-dimensional real-input FFT returning the one-sided last-axis spectrum (rank 1 or 2).
+ *
+ * @param real rank-1 `[n]` or rank-2 `[rows, cols]` real tensor
+ * @returns one-sided `ComplexPair` (`[n / 2 + 1]` or `[rows, cols / 2 + 1]`)
+ */
+
+@since("0.1.0")
+export fn rfftn(real: &Tensor) -> Result[ComplexPair, KitError] {
+  let r = Tensors.rank(real)
+
+  if r == 1 { return rfft1OneSided(real) }
+  if r == 2 { return SpectralExt.rfft2(real) }
+
+  Error.fail(Error.ShapeMismatch, "rfftn supports rank 1 or 2 tensors")
+}
+
+fn rfft1OneSided(real: &Tensor) -> Result[ComplexPair, KitError] {
+  let full = Signal.rfft(real)?
+  let half = real.shape[0] / 2 + 1
+  let fr = Tensors.values(&full.real)
+  let fi = Tensors.values(&full.imag)
+  var outRe: Array[Float64] = []
+  var outIm: Array[Float64] = []
+
+  for k in 0..half {
+    outRe = outRe.push(fr[k])
+    outIm = outIm.push(fi[k])
+  }
+
+  let rT = Tensors.fromValues(&outRe, &[half], Dtypes.Float64)?
+  let iT = Tensors.fromValues(&outIm, &[half], Dtypes.Float64)?
+
+  Ok(ComplexPair{real: rT, imag: iT})
+}
+
+/**
+ * Computes the N-dimensional inverse real FFT reconstructing a real tensor with last axis `outLast` (rank 1 or 2).
+ *
+ * @param real real half-spectrum tensor (rank 1 or 2)
+ * @param imag imaginary half-spectrum tensor matching `real.shape`
+ * @param outLast target last-axis length (`>= 2`)
+ * @returns reconstructed real tensor
+ */
+
+@since("0.1.0")
+export fn irfftn(real: &Tensor, imag: &Tensor, outLast: Int) -> Result[Tensor, KitError] {
+  if real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "irfftn requires matching real and imag shapes") }
+
+  let r = Tensors.rank(real)
+
+  if r == 1 { return SpectralExt.irfft(real, imag, outLast) }
+  if r == 2 { return SpectralExt.irfft2(real, imag, outLast) }
+
+  Error.fail(Error.ShapeMismatch, "irfftn supports rank 1 or 2 tensors")
+}
+
+/**
+ * Computes the N-dimensional Hermitian FFT returning a real spectrum with last axis `outLast` (rank 1 or 2).
+ *
+ * @param real real half-spectrum tensor (rank 1 or 2)
+ * @param imag imaginary half-spectrum tensor matching `real.shape`
+ * @param outLast target last-axis length (`>= 2`)
+ * @returns real spectrum tensor
+ */
+
+@since("0.1.0")
+export fn hfftn(real: &Tensor, imag: &Tensor, outLast: Int) -> Result[Tensor, KitError] {
+  if real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "hfftn requires matching real and imag shapes") }
+
+  let r = Tensors.rank(real)
+
+  if r == 1 { return SpectralExt.hfft(real, imag, outLast) }
+  if r == 2 { return FinalExt.hfft2(real, imag, outLast) }
+
+  Error.fail(Error.ShapeMismatch, "hfftn supports rank 1 or 2 tensors")
+}
+
+/**
+ * Computes the N-dimensional inverse Hermitian FFT returning a one-sided complex spectrum (rank 1 or 2).
+ *
+ * @param signal rank-1 or rank-2 real input tensor
+ * @returns one-sided Hermitian `ComplexPair`
+ */
+
+@since("0.1.0")
+export fn ihfftn(signal: &Tensor) -> Result[ComplexPair, KitError] {
+  let r = Tensors.rank(signal)
+
+  if r == 1 {
+    let spec = rfft1OneSided(signal)?
+    let scale = 1.0 / F.fromInt(signal.shape[0])
+    var re: Array[Float64] = []
+    var im: Array[Float64] = []
+
+    for v in Tensors.values(&spec.real) { re = re.push(v * scale) }
+    for v in Tensors.values(&spec.imag) { im = im.push(-v * scale) }
+
+    let rT = Tensors.fromValues(&re, &spec.real.shape, Dtypes.Float64)?
+    let iT = Tensors.fromValues(&im, &spec.imag.shape, Dtypes.Float64)?
+
+    return Ok(ComplexPair{real: rT, imag: iT})
+  }
+  if r == 2 { return FinalExt.ihfft2(signal) }
+
+  Error.fail(Error.ShapeMismatch, "ihfftn supports rank 1 or 2 tensors")
+}

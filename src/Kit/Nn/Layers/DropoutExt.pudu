@@ -1,0 +1,220 @@
+/** @Kit.Nn.Layers.DropoutExt — spatial 1D/2D/3D channel dropout, SELU-preserving alphaDropout, LpPool3d, and MaxUnpool3d */
+@since("0.1.0")
+module Kit.Nn.Layers.DropoutExt
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+const ALPHA_PRIME: Float64 = -1.7580993408473768
+
+fn channelDrop(stream: &Stream, x: &Tensor, p: Float64, training: Bool, expectedRank: Int) -> Result[(Stream, Tensor), KitError] {
+  if Tensors.rank(x) != expectedRank { return Error.fail(Error.ShapeMismatch, "channel dropout rank mismatch") }
+  if p < 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "dropout p must be in [0, 1)") }
+  if !training || p == 0.0 { return Ok((*stream, *x)) }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let total = Tensors.count(x)
+  let spatial = total / (n * c)
+  let scale = 1.0 / (1.0 - p)
+  let (next, draws) = Streams.many(stream, n * c, |s: &Stream| Streams.between(s, 0.0, 1.0))
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let keep = draws[bi * c + ci] >= p
+      let off = (bi * c + ci) * spatial
+
+      for s in 0..spatial { out = out.push(if keep { vals[off + s] * scale } else { 0.0 }) }
+    }
+  }
+
+  Ok((next, Tensors.fromValues(&out, &x.shape, x.dtype)?))
+}
+
+/**
+ * 1D channel-wise dropout over 3D `[N, C, L]` tensors.
+ *
+ * @param stream random stream
+ * @param x rank-3 NCL tensor
+ * @param p channel drop probability in `[0, 1)`
+ * @param training active when `true`
+ * @returns updated stream and dropped tensor
+ */
+
+@since("0.1.0")
+export fn dropout1d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+  channelDrop(stream, x, p, training, 3)
+}
+
+/**
+ * 2D channel-wise spatial dropout over 4D `[N, C, H, W]` tensors.
+ *
+ * @param stream random stream
+ * @param x rank-4 NCHW tensor
+ * @param p channel drop probability in `[0, 1)`
+ * @param training active when `true`
+ * @returns updated stream and dropped tensor
+ */
+
+@since("0.1.0")
+export fn dropout2d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+  channelDrop(stream, x, p, training, 4)
+}
+
+/**
+ * 3D channel-wise volumetric dropout over 5D `[N, C, D, H, W]` tensors.
+ *
+ * @param stream random stream
+ * @param x rank-5 NCDHW tensor
+ * @param p channel drop probability in `[0, 1)`
+ * @param training active when `true`
+ * @returns updated stream and dropped tensor
+ */
+
+@since("0.1.0")
+export fn dropout3d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+  channelDrop(stream, x, p, training, 5)
+}
+
+/**
+ * Self-normalizing Alpha Dropout preserving zero mean and unit variance for SELU activations.
+ *
+ * @param stream random stream
+ * @param x input tensor
+ * @param p drop probability in `[0, 1)`
+ * @param training active when `true`
+ * @returns updated stream and alpha-dropped tensor
+ */
+
+@since("0.1.0")
+export fn alphaDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+  if p < 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "alphaDropout p must be in [0, 1)") }
+  if !training || p == 0.0 { return Ok((*stream, *x)) }
+
+  let keepProb = 1.0 - p
+  let denom = keepProb * (1.0 + p * ALPHA_PRIME * ALPHA_PRIME)
+  let a = 1.0 / Option.unwrapOr(F.sqrt(denom), 1.0)
+  let b = -a * ALPHA_PRIME * p
+  let vals = Tensors.values(x)
+  let (next, draws) = Streams.many(stream, vals.length(), |s: &Stream| Streams.between(s, 0.0, 1.0))
+  var out: Array[Float64] = []
+
+  for i in 0..vals.length() {
+    let raw = if draws[i] < p { ALPHA_PRIME } else { vals[i] }
+
+    out = out.push(a * raw + b)
+  }
+
+  Ok((next, Tensors.fromValues(&out, &x.shape, x.dtype)?))
+}
+
+/**
+ * 3D power-average (`Lp`) pooling over 5D `[N, C, D, H, W]`.
+ *
+ * @param x rank-5 NCDHW tensor
+ * @param p positive norm exponent
+ * @param kD kernel depth
+ * @param kH kernel height
+ * @param kW kernel width
+ * @param stride positive cubic stride
+ * @returns pooled 5D tensor
+ */
+
+@since("0.1.0")
+export fn lpPool3d(x: &Tensor, p: Float64, kD: Int, kH: Int, kW: Int, stride: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 5 || p <= 0.0 || kD < 1 || kH < 1 || kW < 1 || stride < 1 || kD > x.shape[2] || kH > x.shape[3] || kW > x.shape[4] {
+    return Error.fail(Error.InvalidArgument, "invalid lpPool3d arguments")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let d = x.shape[2]
+  let h = x.shape[3]
+  let w = x.shape[4]
+  let outD = (d - kD) / stride + 1
+  let outH = (h - kH) / stride + 1
+  let outW = (w - kW) / stride + 1
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * d * h * w
+
+      for od in 0..outD {
+        for oh in 0..outH {
+          for ow in 0..outW {
+            var acc = 0.0
+
+            for kd in 0..kD {
+              for kh in 0..kH {
+                for kw in 0..kW {
+                  let v = F.abs(vals[off + ((od * stride + kd) * h + (oh * stride + kh)) * w + (ow * stride + kw)])
+
+                  acc = acc + Option.unwrapOr(F.powf(v, p), 0.0)
+                }
+              }
+            }
+
+            out = out.push(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+          }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outD, outH, outW], x.dtype)
+}
+
+/**
+ * 3D max unpooling: scatters `[N, C, D, H, W]` into a zero-filled `[N, C, outD, outH, outW]` tensor using flat volumetric `indices`.
+ *
+ * @param x pooled 5D tensor
+ * @param indices matching 5D flat indices in `[0, outD * outH * outW)`
+ * @param outD target depth
+ * @param outH target height
+ * @param outW target width
+ * @returns unpooled 5D tensor
+ */
+
+@since("0.1.0")
+export fn maxUnpool3d(x: &Tensor, indices: &Tensor, outD: Int, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 5 || x.shape != indices.shape || outD < 1 || outH < 1 || outW < 1 {
+    return Error.fail(Error.InvalidArgument, "maxUnpool3d requires matching 5D x and indices and positive output dims")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inVol = x.shape[2] * x.shape[3] * x.shape[4]
+  let outVol = outD * outH * outW
+  let xv = Tensors.values(x)
+  let iv = Tensors.values(indices)
+  var out: Array[Float64] = []
+
+  for _ in 0..(n * c * outVol) { out = out.push(0.0) }
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let inOff = (bi * c + ci) * inVol
+      let outOff = (bi * c + ci) * outVol
+
+      for i in 0..inVol {
+        let dst = Option.unwrapOr(F.toInt(F.trunc(iv[inOff + i])), -1)
+
+        if dst < 0 || dst >= outVol { return Error.fail(Error.OutOfBounds, "maxUnpool3d index out of bounds") }
+
+        out[outOff + dst] = xv[inOff + i]
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outD, outH, outW], x.dtype)
+}

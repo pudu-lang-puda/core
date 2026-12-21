@@ -235,7 +235,7 @@ module = "Kit.Arch"
 layer = 9
 status = "active"
 summary = "Transformer language models (GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5), Vision, Audio, Multimodal, Diffusion, and RL"
-requires = ["core", "random", "tensor", "autograd", "nn", "models"]
+requires = ["core", "random", "tensor", "compute", "autograd", "nn", "models"]
 tiers = ["Blocks", "Language", "Modalities"]
 
 [[unit]]

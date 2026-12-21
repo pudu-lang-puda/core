@@ -1,0 +1,178 @@
+/** @Kit.Nn.Recurrent.Cells — stateless single-step RNN, GRU, and LSTM recurrent cells */
+@since("0.1.0")
+module Kit.Nn.Recurrent.Cells
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+fn sigm(x: Float64) -> Float64 {
+  if x >= 0.0 { 1.0 / (1.0 + F.exp(-x)) } else {
+    let e = F.exp(x)
+
+    e / (1.0 + e)
+  }
+}
+
+fn affine(x: &Tensor, w: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  let prod = Linalg.matmul(x, &View.t(w)?)?
+  let rows = prod.shape[0]
+  let cols = prod.shape[1]
+  let pv = Tensors.values(&prod)
+  let bv = Tensors.values(b)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols { out = out.push(pv[r * cols + c] + bv[c]) }
+  }
+
+  Tensors.fromValues(&out, &[rows, cols], x.dtype)
+}
+
+/**
+ * Single-step Elman RNN cell: `h' = act(x @ wIh^T + bIh + h @ wHh^T + bHh)` with `tanh` or `relu`.
+ *
+ * @param x `[batch, inDim]` input
+ * @param h `[batch, hiddenDim]` previous hidden state
+ * @param wIh `[hiddenDim, inDim]` input weights
+ * @param wHh `[hiddenDim, hiddenDim]` recurrent weights
+ * @param bIh `[hiddenDim]` input bias
+ * @param bHh `[hiddenDim]` recurrent bias
+ * @param useRelu uses ReLU when `true`, Tanh when `false`
+ * @returns `[batch, hiddenDim]` next hidden state
+ */
+
+@since("0.1.0")
+export fn rnnCell(
+  x: &Tensor,
+  h: &Tensor,
+  wIh: &Tensor,
+  wHh: &Tensor,
+  bIh: &Tensor,
+  bHh: &Tensor,
+  useRelu: Bool
+) -> Result[Tensor, KitError] {
+  let gx = affine(x, wIh, bIh)?
+  let gh = affine(h, wHh, bHh)?
+  let vx = Tensors.values(&gx)
+  let vh = Tensors.values(&gh)
+  var out: Array[Float64] = []
+
+  for i in 0..vx.length() {
+    let s = vx[i] + vh[i]
+    let a = if useRelu { if s > 0.0 { s } else { 0.0 } } else { F.tanh(s) }
+
+    out = out.push(a)
+  }
+
+  Tensors.fromValues(&out, &h.shape, x.dtype)
+}
+
+/**
+ * Single-step GRU cell computing reset, update, and candidate gates.
+ *
+ * @param x `[batch, inDim]` input
+ * @param h `[batch, hiddenDim]` previous hidden state
+ * @param wIh `[3 * hiddenDim, inDim]` input gate weights (reset, update, new)
+ * @param wHh `[3 * hiddenDim, hiddenDim]` hidden gate weights
+ * @param bIh `[3 * hiddenDim]` input gate bias
+ * @param bHh `[3 * hiddenDim]` hidden gate bias
+ * @returns `[batch, hiddenDim]` next hidden state
+ */
+
+@since("0.1.0")
+export fn gruCell(
+  x: &Tensor,
+  h: &Tensor,
+  wIh: &Tensor,
+  wHh: &Tensor,
+  bIh: &Tensor,
+  bHh: &Tensor
+) -> Result[Tensor, KitError] {
+  let batch = h.shape[0]
+  let hid = h.shape[1]
+
+  if wIh.shape[0] != 3 * hid || wHh.shape[0] != 3 * hid { return Error.fail(Error.ShapeMismatch, "gruCell weights must have 3 * hiddenDim rows") }
+
+  let gi = Tensors.values(&affine(x, wIh, bIh)?)
+  let gh = Tensors.values(&affine(h, wHh, bHh)?)
+  let hv = Tensors.values(h)
+  var out: Array[Float64] = []
+
+  for b in 0..batch {
+    let gOff = b * 3 * hid
+    let hOff = b * hid
+
+    for j in 0..hid {
+      let r = sigm(gi[gOff + j] + gh[gOff + j])
+      let z = sigm(gi[gOff + hid + j] + gh[gOff + hid + j])
+      let n = F.tanh(gi[gOff + 2 * hid + j] + r * gh[gOff + 2 * hid + j])
+
+      out = out.push((1.0 - z) * n + z * hv[hOff + j])
+    }
+  }
+
+  Tensors.fromValues(&out, &[batch, hid], x.dtype)
+}
+
+/**
+ * Single-step LSTM cell computing input, forget, cell, and output gates.
+ *
+ * @param x `[batch, inDim]` input
+ * @param h `[batch, hiddenDim]` previous hidden state
+ * @param c `[batch, hiddenDim]` previous cell state
+ * @param wIh `[4 * hiddenDim, inDim]` input gate weights (`i, f, g, o`)
+ * @param wHh `[4 * hiddenDim, hiddenDim]` hidden gate weights
+ * @param bIh `[4 * hiddenDim]` input gate bias
+ * @param bHh `[4 * hiddenDim]` hidden gate bias
+ * @returns `(nextH, nextC)` pair of `[batch, hiddenDim]` tensors
+ */
+
+@since("0.1.0")
+export fn lstmCell(
+  x: &Tensor,
+  h: &Tensor,
+  c: &Tensor,
+  wIh: &Tensor,
+  wHh: &Tensor,
+  bIh: &Tensor,
+  bHh: &Tensor
+) -> Result[(Tensor, Tensor), KitError] {
+  let batch = h.shape[0]
+  let hid = h.shape[1]
+
+  if c.shape != h.shape || wIh.shape[0] != 4 * hid || wHh.shape[0] != 4 * hid {
+    return Error.fail(Error.ShapeMismatch, "lstmCell weights must have 4 * hiddenDim rows and matching c/h")
+  }
+
+  let gi = Tensors.values(&affine(x, wIh, bIh)?)
+  let gh = Tensors.values(&affine(h, wHh, bHh)?)
+  let cv = Tensors.values(c)
+  var nextH: Array[Float64] = []
+  var nextC: Array[Float64] = []
+
+  for b in 0..batch {
+    let gOff = b * 4 * hid
+    let cOff = b * hid
+
+    for j in 0..hid {
+      let iGate = sigm(gi[gOff + j] + gh[gOff + j])
+      let fGate = sigm(gi[gOff + hid + j] + gh[gOff + hid + j])
+      let gGate = F.tanh(gi[gOff + 2 * hid + j] + gh[gOff + 2 * hid + j])
+      let oGate = sigm(gi[gOff + 3 * hid + j] + gh[gOff + 3 * hid + j])
+      let cVal = fGate * cv[cOff + j] + iGate * gGate
+
+      nextC = nextC.push(cVal)
+      nextH = nextH.push(oGate * F.tanh(cVal))
+    }
+  }
+
+  let hT = Tensors.fromValues(&nextH, &[batch, hid], x.dtype)?
+  let cT = Tensors.fromValues(&nextC, &[batch, hid], x.dtype)?
+
+  Ok((hT, cT))
+}

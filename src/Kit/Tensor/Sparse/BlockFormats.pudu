@@ -1,0 +1,384 @@
+/** @Kit.Tensor.Sparse.BlockFormats — BSR/BSC block sparse formats, sparse predicates, hybrid products, and sparse-dense addmm */
+@since("0.1.0")
+module Kit.Tensor.Sparse.BlockFormats
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Sparse.Csr as Csr
+import Kit.Tensor.Sparse.Csr {CsrMatrix}
+import Kit.Tensor.Sparse.Formats as Formats
+import Kit.Tensor.Sparse.SparseOps {CooMatrix}
+import Kit.Tensor.Sparse.SparseOps as SparseOps
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Sparse.BlockFormats.BsrMatrix — Block Sparse Row (BSR) 2D matrix
+ *
+ * @field rows        total number of dense rows (divisible by `blockR`)
+ * @field cols        total number of dense columns (divisible by `blockC`)
+ * @field blockR      block height (`>= 1`)
+ * @field blockC      block width (`>= 1`)
+ * @field crowIndices compressed block-row offsets of length `rows / blockR + 1`
+ * @field colIndices  block-column index for each stored non-zero block
+ * @field values      flattened row-major entries of all stored blocks
+ * @field dtype       element dtype of stored values
+ */
+
+@since("0.1.0")
+export type BsrMatrix = { rows: Int, cols: Int, blockR: Int, blockC: Int, crowIndices: Array[Int], colIndices: Array[Int], values: Array[Float64], dtype: DType } derives Show, Ord, Encode, Decode
+
+/** @Kit.Tensor.Sparse.BlockFormats.BscMatrix — Block Sparse Column (BSC) 2D matrix
+ *
+ * @field rows        total number of dense rows (divisible by `blockR`)
+ * @field cols        total number of dense columns (divisible by `blockC`)
+ * @field blockR      block height (`>= 1`)
+ * @field blockC      block width (`>= 1`)
+ * @field ccolIndices compressed block-column offsets of length `cols / blockC + 1`
+ * @field rowIndices  block-row index for each stored non-zero block
+ * @field values      flattened row-major entries of all stored blocks
+ * @field dtype       element dtype of stored values
+ */
+
+@since("0.1.0")
+export type BscMatrix = { rows: Int, cols: Int, blockR: Int, blockC: Int, ccolIndices: Array[Int], rowIndices: Array[Int], values: Array[Float64], dtype: DType } derives Show, Ord, Encode, Decode
+
+/// Validates rank-2 dense input and exact block divisibility for BSR/BSC conversion.
+fn validateBlockInput(dense: &Tensor, blockR: Int, blockC: Int) -> Result[(Int, Int), KitError] {
+  if Tensors.rank(dense) != 2 {
+    return Error.fail(Error.ShapeMismatch, "block sparse conversion requires a rank-2 tensor, got " + Shape.render(&dense.shape))
+  }
+  if blockR < 1 || blockC < 1 {
+    return Error.fail(Error.InvalidArgument, "block dimensions blockR and blockC must be >= 1")
+  }
+
+  let rows = dense.shape[0]
+  let cols = dense.shape[1]
+
+  if rows % blockR != 0 || cols % blockC != 0 {
+    return Error.fail(Error.ShapeMismatch, "dense dimensions must be divisible by block dimensions")
+  }
+
+  Ok((rows, cols))
+}
+
+/// Returns `true` if any element in the `(br, bc)` block is non-zero.
+fn blockHasNonZero(raw: &Array[Float64], cols: Int, br: Int, bc: Int, blockR: Int, blockC: Int) -> Bool {
+  let rBase = br * blockR
+  let cBase = bc * blockC
+
+  for dr in 0..blockR {
+    let rowOff = (rBase + dr) * cols + cBase
+
+    for dc in 0..blockC {
+      if F.abs(raw[rowOff + dc]) > 0.0 { return true }
+    }
+  }
+
+  false
+}
+
+/// Appends the row-major entries of block `(br, bc)` onto `dst`.
+fn appendBlock(dst: Array[Float64], raw: &Array[Float64], cols: Int, br: Int, bc: Int, blockR: Int, blockC: Int) -> Array[Float64] {
+  let rBase = br * blockR
+  let cBase = bc * blockC
+  var acc = dst
+
+  for dr in 0..blockR {
+    let rowOff = (rBase + dr) * cols + cBase
+
+    for dc in 0..blockC { acc = acc.push(raw[rowOff + dc]) }
+  }
+
+  acc
+}
+
+/**
+ * Compresses a rank-2 dense tensor into Block Sparse Row (`BsrMatrix`) format with block size `[blockR, blockC]`.
+ *
+ * @param dense rank-2 dense tensor `[rows, cols]`
+ * @param blockR block height dividing `rows`
+ * @param blockC block width dividing `cols`
+ * @returns `BsrMatrix` storing all non-zero blocks
+ */
+
+@since("0.1.0")
+export fn sparseBsrTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BsrMatrix, KitError] {
+  let (rows, cols) = validateBlockInput(dense, blockR, blockC)?
+  let nBr = rows / blockR
+  let nBc = cols / blockC
+  let raw = Tensors.values(dense)
+  var crowIdx: Array[Int] = [0]
+  var colIdx: Array[Int] = []
+  var vals: Array[Float64] = []
+
+  for br in 0..nBr {
+    for bc in 0..nBc {
+      if blockHasNonZero(&raw, cols, br, bc, blockR, blockC) {
+        colIdx = colIdx.push(bc)
+        vals = appendBlock(vals, &raw, cols, br, bc, blockR, blockC)
+      }
+    }
+
+    crowIdx = crowIdx.push(colIdx.length())
+  }
+
+  Ok(BsrMatrix{rows: rows, cols: cols, blockR: blockR, blockC: blockC, crowIndices: crowIdx, colIndices: colIdx, values: vals, dtype: dense.dtype})
+}
+
+/**
+ * Compresses a rank-2 dense tensor into Block Sparse Column (`BscMatrix`) format with block size `[blockR, blockC]`.
+ *
+ * @param dense rank-2 dense tensor `[rows, cols]`
+ * @param blockR block height dividing `rows`
+ * @param blockC block width dividing `cols`
+ * @returns `BscMatrix` storing all non-zero blocks
+ */
+
+@since("0.1.0")
+export fn sparseBscTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BscMatrix, KitError] {
+  let (rows, cols) = validateBlockInput(dense, blockR, blockC)?
+  let nBr = rows / blockR
+  let nBc = cols / blockC
+  let raw = Tensors.values(dense)
+  var ccolIdx: Array[Int] = [0]
+  var rowIdx: Array[Int] = []
+  var vals: Array[Float64] = []
+
+  for bc in 0..nBc {
+    for br in 0..nBr {
+      if blockHasNonZero(&raw, cols, br, bc, blockR, blockC) {
+        rowIdx = rowIdx.push(br)
+        vals = appendBlock(vals, &raw, cols, br, bc, blockR, blockC)
+      }
+    }
+
+    ccolIdx = ccolIdx.push(rowIdx.length())
+  }
+
+  Ok(BscMatrix{rows: rows, cols: cols, blockR: blockR, blockC: blockC, ccolIndices: ccolIdx, rowIndices: rowIdx, values: vals, dtype: dense.dtype})
+}
+
+/**
+ * Converts a rank-2 dense tensor to `BsrMatrix` format with block dimensions `[blockR, blockC]`.
+ *
+ * @param dense rank-2 dense tensor
+ * @param blockR block height
+ * @param blockC block width
+ * @returns `BsrMatrix`
+ */
+
+@since("0.1.0")
+export fn toSparseBsr(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BsrMatrix, KitError] {
+  sparseBsrTensor(dense, blockR, blockC)
+}
+
+/**
+ * Converts a rank-2 dense tensor to `BscMatrix` format with block dimensions `[blockR, blockC]`.
+ *
+ * @param dense rank-2 dense tensor
+ * @param blockR block height
+ * @param blockC block width
+ * @returns `BscMatrix`
+ */
+
+@since("0.1.0")
+export fn toSparseBsc(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BscMatrix, KitError] {
+  sparseBscTensor(dense, blockR, blockC)
+}
+
+/**
+ * Converts a rank-2 dense tensor into COO sparse format, dropping exact zeros.
+ *
+ * @param dense rank-2 dense tensor
+ * @returns `CooMatrix`
+ */
+
+@since("0.1.0")
+export fn toSparse(dense: &Tensor) -> Result[CooMatrix, KitError] { SparseOps.cooFromDense(dense, 0.0) }
+
+/**
+ * Returns `true` when `csr` satisfies all CSR structural invariants.
+ *
+ * @param csr CSR sparse matrix
+ * @returns whether `csr` is a valid sparse CSR matrix
+ */
+
+@since("0.1.0")
+export fn isSparse(csr: &CsrMatrix) -> Bool { Formats.isSparseCsr(csr) }
+
+/**
+ * Returns `true` when `coo` has valid bounds, matching lengths, and strictly increasing `(row, col)` coordinates with no duplicates.
+ *
+ * @param coo COO sparse matrix
+ * @returns whether `coo` is coalesced
+ */
+
+@since("0.1.0")
+export fn isCoalesced(coo: &CooMatrix) -> Bool {
+  if coo.rows < 0 || coo.cols < 0 { return false }
+
+  let nnz = coo.values.length()
+
+  if coo.rowIndices.length() != nnz || coo.colIndices.length() != nnz { return false }
+
+  for i in 0..nnz {
+    let r = coo.rowIndices[i]
+    let c = coo.colIndices[i]
+
+    if r < 0 || r >= coo.rows || c < 0 || c >= coo.cols { return false }
+    if i > 0 {
+      let pr = coo.rowIndices[i - 1]
+      let pc = coo.colIndices[i - 1]
+
+      if r < pr || (r == pr && c <= pc) { return false }
+    }
+  }
+
+  true
+}
+
+/**
+ * Returns the number of trailing dense value dimensions for a scalar-valued 2D CSR matrix (`0`).
+ *
+ * @param csr CSR sparse matrix
+ * @returns `0`
+ */
+
+@since("0.1.0")
+export fn denseDim(csr: &CsrMatrix) -> Int {
+  let _ = csr.rows
+
+  0
+}
+
+/**
+ * Returns the number of sparse coordinate dimensions for a 2D CSR matrix (`2`).
+ *
+ * @param csr CSR sparse matrix
+ * @returns `2`
+ */
+
+@since("0.1.0")
+export fn sparseDim(csr: &CsrMatrix) -> Int {
+  let _ = csr.rows
+
+  2
+}
+
+/**
+ * Computes sparse-dense matrix multiplication `a @ b`, returning a dense rank-2 tensor.
+ *
+ * @param a CSR sparse matrix `[m, k]`
+ * @param b rank-2 dense tensor `[k, n]`
+ * @returns dense `[m, n]` product tensor
+ */
+
+@since("0.1.0")
+export fn smm(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError] { Csr.spmm(a, b) }
+
+/**
+ * Computes dense-output sparse-dense matrix multiplication `a @ b`.
+ *
+ * @param a CSR sparse matrix `[m, k]`
+ * @param b rank-2 dense tensor `[k, n]`
+ * @returns dense `[m, n]` product tensor
+ */
+
+@since("0.1.0")
+export fn dsmm(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError] { Csr.spmm(a, b) }
+
+/**
+ * Computes hybrid sparse-dense matrix multiplication `a @ b`, returning a compressed `CsrMatrix`.
+ *
+ * @param a CSR sparse matrix `[m, k]`
+ * @param b rank-2 dense tensor `[k, n]`
+ * @returns sparse `CsrMatrix` `[m, n]`
+ */
+
+@since("0.1.0")
+export fn hsmm(a: &CsrMatrix, b: &Tensor) -> Result[CsrMatrix, KitError] {
+  let dense = Csr.spmm(a, b)?
+
+  Csr.fromDense(&dense, 0.0)
+}
+
+/**
+ * Computes hybrid sparse-dense matrix multiplication `a @ b`, returning a compressed `CsrMatrix`.
+ *
+ * @param a CSR sparse matrix `[m, k]`
+ * @param b rank-2 dense tensor `[k, n]`
+ * @returns sparse `CsrMatrix` `[m, n]`
+ */
+
+@since("0.1.0")
+export fn hspmm(a: &CsrMatrix, b: &Tensor) -> Result[CsrMatrix, KitError] { hsmm(a, b) }
+
+/**
+ * Computes `beta * input + alpha * (a @ b)` for dense `input`, sparse CSR `a`, and dense `b`.
+ *
+ * @param input dense accumulator `[m, n]`
+ * @param a CSR sparse matrix `[m, k]`
+ * @param b dense matrix `[k, n]`
+ * @param beta finite scalar multiplier for `input`
+ * @param alpha finite scalar multiplier for `a @ b`
+ * @returns dense rank-2 tensor `[m, n]`
+ */
+
+@since("0.1.0")
+export fn saddmm(input: &Tensor, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+  if !F.isFinite(beta) || !F.isFinite(alpha) {
+    return Error.fail(Error.InvalidArgument, "saddmm beta and alpha must be finite")
+  }
+
+  let prod = Csr.spmm(a, b)?
+
+  if Tensors.rank(input) != 2 || input.shape != prod.shape {
+    return Error.fail(Error.ShapeMismatch, "saddmm input shape must match product shape " + Shape.render(&prod.shape))
+  }
+
+  let iv = Tensors.values(input)
+  let pv = Tensors.values(&prod)
+  var out: Array[Float64] = []
+
+  for i in 0..iv.length() { out = out.push(beta * iv[i] + alpha * pv[i]) }
+
+  Tensors.fromValues(&out, &prod.shape, Dtypes.promote(input.dtype, prod.dtype))
+}
+
+/**
+ * Computes `beta * input + alpha * (a @ b)` for sparse CSR `input`, sparse CSR `a`, and dense `b`, returning a `CsrMatrix`.
+ *
+ * @param input CSR sparse accumulator `[m, n]`
+ * @param a CSR sparse matrix `[m, k]`
+ * @param b dense matrix `[k, n]`
+ * @param beta finite scalar multiplier for `input`
+ * @param alpha finite scalar multiplier for `a @ b`
+ * @returns compressed `CsrMatrix` `[m, n]`
+ */
+
+@since("0.1.0")
+export fn sspaddmm(input: &CsrMatrix, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Result[CsrMatrix, KitError] {
+  let denseIn = Csr.toDense(input)?
+  let res = saddmm(&denseIn, a, b, beta, alpha)?
+
+  Csr.fromDense(&res, 0.0)
+}
+
+/**
+ * Validates all structural invariants of a CSR sparse tensor.
+ *
+ * @param csr CSR sparse matrix to check
+ * @returns `Ok(true)` when all invariants hold, or a `KitError`
+ */
+
+@since("0.1.0")
+export fn checkSparseTensorInvariants(csr: &CsrMatrix) -> Result[Bool, KitError] {
+  Formats.checkSparseInvariants(csr)
+}

@@ -1,0 +1,388 @@
+/** @Kit.Tensor.Compose.CompareLogic — direct comparisons, boolean logic, extrema, joining, gradients, histograms, strided scatter, hashing, and Lp norms */
+@since("0.1.0")
+module Kit.Tensor.Compose.CompareLogic
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+const FNV_OFFSET: UInt64 = 0xcbf29ce484222325u64
+const FNV_PRIME: UInt64 = 0x100000001b3u64
+const CANONICAL_NAN_BITS: UInt64 = 0x7ff8000000000000u64
+
+/** Elementwise equality `a == b` returning a `Bool` tensor with broadcasting. */
+@since("0.1.0")
+export fn equal(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.Equal, a, b) }
+
+/** Elementwise greater-than `a > b` returning a `Bool` tensor with broadcasting. */
+@since("0.1.0")
+export fn greater(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.Greater, a, b) }
+
+/** Elementwise greater-or-equal `a >= b` returning a `Bool` tensor with broadcasting. */
+@since("0.1.0")
+export fn greaterEqual(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.GreaterEqual, a, b) }
+
+/** Elementwise less-than `a < b` returning a `Bool` tensor with broadcasting. */
+@since("0.1.0")
+export fn less(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.Less, a, b) }
+
+/** Elementwise less-or-equal `a <= b` returning a `Bool` tensor with broadcasting. */
+@since("0.1.0")
+export fn lessEqual(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.LessEqual, a, b) }
+
+/** Elementwise inequality `a != b` returning a `Bool` tensor with broadcasting. */
+@since("0.1.0")
+export fn notEqual(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.NotEqual, a, b) }
+
+/** Elementwise logical AND with broadcasting. */
+@since("0.1.0")
+export fn logicalAnd(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.LogicalAnd, a, b) }
+
+/** Elementwise logical OR with broadcasting. */
+@since("0.1.0")
+export fn logicalOr(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.LogicalOr, a, b) }
+
+/** Elementwise logical XOR with broadcasting. */
+@since("0.1.0")
+export fn logicalXor(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.LogicalXor, a, b) }
+
+/** Elementwise conditional selection: picks `whenTrue` where `condition` is non-zero, else `whenFalse`. */
+@since("0.1.0")
+export fn selectWhere(condition: &Tensor, whenTrue: &Tensor, whenFalse: &Tensor) -> Result[Tensor, KitError] {
+  Elementwise.choose(condition, whenTrue, whenFalse)
+}
+
+/** Global maximum over all elements of `tensor`, returning a rank-0 tensor. */
+@since("0.1.0")
+export fn max(tensor: &Tensor) -> Result[Tensor, KitError] { Reduce.all(Reduce.Max, tensor) }
+
+/** Global minimum over all elements of `tensor`, returning a rank-0 tensor. */
+@since("0.1.0")
+export fn min(tensor: &Tensor) -> Result[Tensor, KitError] { Reduce.all(Reduce.Min, tensor) }
+
+/** Concatenates `parts` end-to-end along `axis`. */
+@since("0.1.0")
+export fn cat(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitError] { Join.concat(parts, axis) }
+
+/** Concatenates `parts` end-to-end along `axis`. */
+@since("0.1.0")
+export fn concatenate(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitError] { Join.concat(parts, axis) }
+
+/**
+ * Computes central finite-difference gradients along every axis of a 1D or ND tensor with uniform `spacing`.
+ * Uses second-order central differences in the interior and first-order one-sided differences at boundaries.
+ *
+ * @param tensor input tensor with rank >= 1 and extent >= 2 on every axis
+ * @param spacing positive grid spacing `h > 0`
+ * @returns array of gradient tensors, one per axis
+ */
+
+@since("0.1.0")
+export fn gradient(tensor: &Tensor, spacing: Float64) -> Result[Array[Tensor], KitError] {
+  if !(spacing > 0.0) || F.isInfinite(spacing) {
+    return Error.fail(Error.InvalidArgument, "gradient requires finite positive spacing")
+  }
+
+  let r = Tensors.rank(tensor)
+
+  if r < 1 { return Error.fail(Error.ShapeMismatch, "gradient requires rank >= 1") }
+
+  let vals = Tensors.values(tensor)
+  let total = vals.length()
+  let strides = Shape.rowMajor(&tensor.shape)
+  var grads: Array[Tensor] = []
+
+  for axis in 0..r {
+    let extent = tensor.shape[axis]
+
+    if extent < 2 { return Error.fail(Error.InvalidArgument, "gradient requires extent >= 2 along every axis") }
+
+    let step = strides[axis]
+    var out: Array[Float64] = []
+
+    for i in 0..total {
+      let coord = (i / step) % extent
+      let g = if coord == 0 {
+        (vals[i + step] - vals[i]) / spacing
+      } else if coord == extent - 1 {
+        (vals[i] - vals[i - step]) / spacing
+      } else {
+        (vals[i + step] - vals[i - step]) / (2.0 * spacing)
+      }
+
+      out = out.push(g)
+    }
+
+    grads = grads.push(Tensors.fromValues(&out, &tensor.shape, tensor.dtype)?)
+  }
+
+  Ok(grads)
+}
+
+/**
+ * Computes an N-dimensional histogram over a `[n, d]` sample tensor using `bins[j]` equal-width bins per dimension.
+ *
+ * @param sample rank-2 tensor `[n, d]` of `n` points in `d` dimensions
+ * @param bins array of length `d` giving positive bin counts per dimension
+ * @returns `Float64` count tensor of shape `bins`
+ */
+
+@since("0.1.0")
+export fn histogramdd(sample: &Tensor, bins: &Array[Int]) -> Result[Tensor, KitError] {
+  if Tensors.rank(sample) != 2 { return Error.fail(Error.ShapeMismatch, "histogramdd requires a rank-2 [n, d] sample") }
+
+  let n = sample.shape[0]
+  let d = sample.shape[1]
+
+  if d < 1 || bins.length() != d {
+    return Error.fail(Error.InvalidArgument, "histogramdd requires bins length matching sample columns >= 1")
+  }
+
+  for b in *bins {
+    if b < 1 { return Error.fail(Error.InvalidArgument, "histogramdd requires every bin count >= 1") }
+  }
+
+  let totalBins = Shape.validate(bins)?
+  var counts: Array[Float64] = []
+
+  for _ in 0..totalBins { counts = counts.push(0.0) }
+  if n == 0 { return Tensors.fromValues(&counts, bins, Dtypes.Float64) }
+
+  let vals = Tensors.values(sample)
+  var lo: Array[Float64] = []
+  var hi: Array[Float64] = []
+
+  for j in 0..d {
+    var mn = vals[j]
+    var mx = vals[j]
+
+    for i in 1..n {
+      let v = vals[i * d + j]
+
+      if v < mn { mn = v }
+      if v > mx { mx = v }
+    }
+
+    if mx == mn {
+      lo = lo.push(mn - 0.5)
+      hi = hi.push(mx + 0.5)
+    } else {
+      lo = lo.push(mn)
+      hi = hi.push(mx)
+    }
+  }
+
+  let binStrides = Shape.rowMajor(bins)
+
+  for i in 0..n {
+    var flat = 0
+
+    for j in 0..d {
+      let v = vals[i * d + j]
+      let scaled = ((v - lo[j]) / (hi[j] - lo[j])) * F.fromInt(bins[j])
+      let raw = Option.unwrapOr(F.toInt(F.floor(scaled)), 0)
+      let clamped = if raw < 0 { 0 } else if raw >= bins[j] { bins[j] - 1 } else { raw }
+
+      flat = flat + clamped * binStrides[j]
+    }
+
+    counts[flat] = counts[flat] + 1.0
+  }
+
+  Tensors.fromValues(&counts, bins, Dtypes.Float64)
+}
+
+/**
+ * Returns fixed-size `[size, rank]` `Int64` coordinates of non-zero elements in row-major order,
+ * padded with `fillValue` when fewer than `size` non-zero elements exist.
+ *
+ * @param tensor input tensor with rank >= 1
+ * @param size non-negative fixed output row count
+ * @param fillValue padding coordinate value for unused rows
+ * @returns `[size, rank]` `Int64` index tensor
+ */
+
+@since("0.1.0")
+export fn nonzeroStatic(tensor: &Tensor, size: Int, fillValue: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 { return Error.fail(Error.ShapeMismatch, "nonzeroStatic requires rank >= 1") }
+  if size < 0 { return Error.fail(Error.InvalidArgument, "nonzeroStatic requires size >= 0") }
+
+  let vals = Tensors.values(tensor)
+  let strides = Shape.rowMajor(&tensor.shape)
+  var out: Array[Float64] = []
+  var found = 0
+
+  for i in 0..vals.length() {
+    if found >= size { break }
+    if vals[i] != 0.0 {
+      for axis in 0..r { out = out.push(F.fromInt((i / strides[axis]) % tensor.shape[axis])) }
+      found = found + 1
+    }
+  }
+
+  let pad = F.fromInt(fillValue)
+
+  while found < size {
+    for _ in 0..r { out = out.push(pad) }
+    found = found + 1
+  }
+
+  Tensors.fromValues(&out, &[size, r], Dtypes.Int64)
+}
+
+/**
+ * Writes `src` into a copy of `target` at storage positions specified by `(size, stride, storageOffset)`.
+ *
+ * @param target destination tensor whose shape and dtype are preserved
+ * @param src source tensor whose shape must match `size`
+ * @param size shape of the strided view
+ * @param stride element strides of the strided view
+ * @param storageOffset non-negative base storage offset
+ * @returns updated copy of `target`
+ */
+
+@since("0.1.0")
+export fn asStridedScatter(target: &Tensor, src: &Tensor, size: &Array[Int], stride: &Array[Int], storageOffset: Int) -> Result[Tensor, KitError] {
+  if size.length() != stride.length() || storageOffset < 0 {
+    return Error.fail(Error.InvalidArgument, "asStridedScatter requires matching size/stride rank and storageOffset >= 0")
+  }
+  if src.shape != *size {
+    return Error.fail(Error.ShapeMismatch, "asStridedScatter requires src.shape to equal size")
+  }
+
+  let positions = Tensors.positionsOf(size, stride, storageOffset)
+  var out = Tensors.values(target)
+  let srcVals = Tensors.values(src)
+
+  for i in 0..positions.length() {
+    let pos = positions[i]
+
+    if pos < 0 || pos >= out.length() {
+      return Error.fail(Error.OutOfBounds, "asStridedScatter position outside target storage")
+    }
+
+    out[pos] = srcVals[i]
+  }
+
+  Tensors.fromValues(&out, &target.shape, target.dtype)
+}
+
+fn fnvMix(hash: UInt64, word: UInt64) -> UInt64 {
+  var h = hash
+
+  for shift in [0, 8, 16, 24, 32, 40, 48, 56] {
+    let byte = (word >> shift) & 0xFFu64
+
+    h = (h ^ byte) &* FNV_PRIME
+  }
+
+  h
+}
+
+fn intToU64(n: Int) -> UInt64 {
+  match convertInteger[UInt64](n) {
+    case Some(bits) => bits
+    case None => F.toBits(F.fromInt(n))
+  }
+}
+
+/**
+ * Computes a deterministic 64-bit FNV-1a content hash over dtype width, rank, shape, and element bit patterns.
+ *
+ * @param tensor input tensor
+ * @returns deterministic 64-bit FNV-1a digest
+ */
+
+@since("0.1.0")
+export fn hashTensor(tensor: &Tensor) -> UInt64 {
+  var h = fnvMix(FNV_OFFSET, intToU64(Dtypes.bytes(tensor.dtype)))
+
+  h = fnvMix(h, intToU64(tensor.shape.length()))
+
+  for extent in tensor.shape { h = fnvMix(h, intToU64(extent)) }
+
+  for v in Tensors.values(tensor) {
+    let bits = if F.isNan(v) { CANONICAL_NAN_BITS } else if v == 0.0 { 0u64 } else { F.toBits(v) }
+
+    h = fnvMix(h, bits)
+  }
+
+  h
+}
+
+/**
+ * Computes the general `L_p` norm of all elements in `tensor` (`p = 0`, `1`, `2`, `±Inf`, or finite `p != 0`).
+ *
+ * @param tensor input tensor
+ * @param p norm order (must not be NaN)
+ * @returns scalar `L_p` norm value
+ */
+
+@since("0.1.0")
+export fn nativeNorm(tensor: &Tensor, p: Float64) -> Result[Float64, KitError] {
+  if F.isNan(p) { return Error.fail(Error.InvalidArgument, "nativeNorm requires non-NaN order p") }
+
+  let vals = Tensors.values(tensor)
+
+  if vals.isEmpty() { return Ok(0.0) }
+
+  if p == 0.0 {
+    var count = 0
+
+    for v in vals {
+      if v != 0.0 { count = count + 1 }
+    }
+
+    return Ok(F.fromInt(count))
+  }
+
+  if F.isInfinite(p) {
+    var best = F.abs(vals[0])
+
+    for i in 1..vals.length() {
+      let a = F.abs(vals[i])
+
+      if F.isNan(a) { return Ok(a) }
+      if p > 0.0 {
+        if a > best { best = a }
+      } else {
+        if a < best { best = a }
+      }
+    }
+
+    return Ok(best)
+  }
+
+  if p == 1.0 {
+    var acc = 0.0
+
+    for v in vals { acc = acc + F.abs(v) }
+
+    return Ok(acc)
+  }
+
+  if p == 2.0 {
+    var acc = 0.0
+
+    for v in vals { acc = acc + v * v }
+
+    return Ok(Option.unwrapOr(F.sqrt(acc), 0.0 / 0.0))
+  }
+
+  var acc = 0.0
+
+  for v in vals { acc = acc + Option.unwrapOr(F.powf(F.abs(v), p), 0.0 / 0.0) }
+
+  Ok(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0 / 0.0))
+}

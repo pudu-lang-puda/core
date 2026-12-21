@@ -1,0 +1,157 @@
+/** @Kit.Research.Probabilistic.Transforms — bijective probability distribution transforms, log-abs-det-Jacobian, and constraint bijectors */
+@since("0.1.0")
+module Kit.Research.Probabilistic.Transforms
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Transform}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Research.Probabilistic.Transforms.TransformKind — closed set of bijective distribution transforms */
+@since("0.1.0")
+export type TransformKind =
+  | IdentityTransform
+  | ExpTransform
+  | SigmoidTransform
+  | TanhTransform
+  | SoftplusTransform
+
+/** @Kit.Research.Probabilistic.Transforms.ConstraintKind — closed set of support constraints */
+@since("0.1.0")
+export type ConstraintKind =
+  | RealConstraint
+  | PositiveConstraint
+  | UnitIntervalConstraint
+  | NegOneToOneConstraint
+
+const BIJECT_TABLE: Map[ConstraintKind, TransformKind] = mapOf([
+    (RealConstraint, IdentityTransform),
+    (PositiveConstraint, ExpTransform),
+    (UnitIntervalConstraint, SigmoidTransform),
+    (NegOneToOneConstraint, TanhTransform)
+  ])
+
+const FWD_TABLE: Map[TransformKind, Transform[Float64]] = mapOf([
+    (IdentityTransform, idFn),
+    (ExpTransform, F.exp),
+    (SigmoidTransform, sigmFn),
+    (TanhTransform, F.tanh),
+    (SoftplusTransform, softplusFn)
+  ])
+
+const INV_TABLE: Map[TransformKind, Transform[Float64]] = mapOf([
+    (IdentityTransform, idFn),
+    (ExpTransform, lnFn),
+    (SigmoidTransform, logitFn),
+    (TanhTransform, atanhFn),
+    (SoftplusTransform, invSoftplusFn)
+  ])
+
+const LADJ_TABLE: Map[TransformKind, Transform[Float64]] = mapOf([
+    (IdentityTransform, zeroFn),
+    (ExpTransform, idFn),
+    (SigmoidTransform, sigmLadj),
+    (TanhTransform, tanhLadj),
+    (SoftplusTransform, softplusLadj)
+  ])
+
+fn idFn(x: Float64) -> Float64 { x }
+
+fn zeroFn(_x: Float64) -> Float64 { 0.0 }
+
+fn lnFn(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), 0.0 / 0.0) }
+
+fn sigmFn(x: Float64) -> Float64 {
+  if x >= 0.0 { 1.0 / (1.0 + F.exp(-x)) } else {
+    let e = F.exp(x)
+
+    e / (1.0 + e)
+  }
+}
+
+fn logitFn(y: Float64) -> Float64 { lnFn(y / (1.0 - y)) }
+
+fn atanhFn(y: Float64) -> Float64 { 0.5 * lnFn((1.0 + y) / (1.0 - y)) }
+
+fn softplusFn(x: Float64) -> Float64 { if x > 20.0 { x } else { lnFn(1.0 + F.exp(x)) } }
+
+fn invSoftplusFn(y: Float64) -> Float64 { if y > 20.0 { y } else { lnFn(F.exp(y) - 1.0) } }
+
+fn sigmLadj(x: Float64) -> Float64 { -softplusFn(-x) - softplusFn(x) }
+
+fn tanhLadj(x: Float64) -> Float64 { 2.0 * (0.6931471805599453 - x - softplusFn(-2.0 * x)) }
+
+fn softplusLadj(x: Float64) -> Float64 { -softplusFn(-x) }
+
+/**
+ * Returns the canonical bijective `TransformKind` mapping unconstrained reals to `constraint`.
+ *
+ * @param constraint target domain constraint
+ * @returns `TransformKind`
+ */
+
+@since("0.1.0")
+export fn bijectTo(constraint: ConstraintKind) -> Result[TransformKind, KitError] {
+  match BIJECT_TABLE.get(constraint) {
+    case Some(t) => Ok(t)
+    case None => Error.fail(Error.UnsupportedOperation, "unknown constraint")
+  }
+}
+
+/**
+ * Applies the forward bijection `y = f(x)` elementwise.
+ *
+ * @param kind transform kind
+ * @param x unconstrained input tensor
+ * @returns constrained output tensor
+ */
+
+@since("0.1.0")
+export fn forwardTransform(kind: TransformKind, x: &Tensor) -> Result[Tensor, KitError] {
+  let Some(op) = FWD_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown transform") }
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) { out = out.push(op(v)) }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Applies the inverse bijection `x = f^{-1}(y)` elementwise.
+ *
+ * @param kind transform kind
+ * @param y constrained tensor
+ * @returns unconstrained tensor
+ */
+
+@since("0.1.0")
+export fn inverseTransform(kind: TransformKind, y: &Tensor) -> Result[Tensor, KitError] {
+  let Some(op) = INV_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown transform") }
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(y) { out = out.push(op(v)) }
+
+  Tensors.fromValues(&out, &y.shape, Dtypes.Float64)
+}
+
+/**
+ * Computes `log |det(df / dx)|` elementwise at unconstrained input `x`.
+ *
+ * @param kind transform kind
+ * @param x unconstrained input tensor
+ * @returns log-abs-det-Jacobian tensor
+ */
+
+@since("0.1.0")
+export fn logAbsDetJacobian(kind: TransformKind, x: &Tensor) -> Result[Tensor, KitError] {
+  let Some(op) = LADJ_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown transform") }
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) { out = out.push(op(v)) }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}

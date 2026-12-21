@@ -1,0 +1,139 @@
+/** @Kit.Metal.Backend.Session — managed model-weight residency session over an isolated MetalContext */
+@since("0.1.0")
+module Kit.Metal.Backend.Session
+
+import Kit.Compute.Memory.Residency as Residency
+import Kit.Compute.Memory.Residency {ResidencyLedger}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Metal.Backend.Context {DeviceBuffer, MetalContext}
+import Kit.Metal.Backend.Context as MtlCtx
+import Kit.Metal.Backend.Metal as Metal
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Metal.Backend.Session.ModelSession — owns a MetalContext, named resident weight buffers, and budget ledger */
+@since("0.1.0")
+export type ModelSession = {
+  modelId: Str,
+  ctx: MetalContext,
+  weights: Map[Str, DeviceBuffer],
+  weightNames: Array[Str],
+  ledger: ResidencyLedger,
+  fp16: Bool
+}
+
+/**
+ * Creates a new empty `ModelSession` with an isolated `MetalContext` and enforced `budgetBytes`.
+ *
+ * @param modelId model identifier
+ * @param budgetBytes maximum resident GPU memory in bytes
+ * @param fp16 store resident weights in IEEE-754 float16 when `true`, else float32
+ * @returns initialized `ModelSession`
+ */
+
+@since("0.1.0")
+export fn create(modelId: Str, budgetBytes: Int, fp16: Bool) -> Result[ModelSession, KitError] {
+  let ctx = MtlCtx.create(budgetBytes)?
+  let ledger = Residency.empty(budgetBytes)?
+
+  Ok(ModelSession{modelId: modelId, ctx: ctx, weights: mapOf([]), weightNames: [], ledger: ledger, fp16: fp16})
+}
+
+/**
+ * Uploads one named 1D or 2D weight tensor into `session`'s resident GPU memory, tracking it in `ledger`.
+ *
+ * @param session active model session
+ * @param name parameter name
+ * @param weight source tensor
+ * @returns updated `ModelSession`
+ */
+
+@since("0.1.0")
+export fn uploadWeight(session: &ModelSession, name: Str, weight: &Tensor) -> Result[ModelSession, KitError] {
+  let buf = MtlCtx.uploadTensor(&session.ctx, weight, session.fp16)?
+  let elemBytes = if session.fp16 { 2 } else { 4 }
+  let rowBytes = ((buf.cols * elemBytes + 3) / 4) * 4
+  let physBytes = buf.rows * rowBytes
+  let refEntry = Residency.makeRef(
+    buf.handle,
+    session.ctx.handle,
+    Metal.METAL_DEVICE,
+    Residency.SharedUnified,
+    if session.fp16 { Dtypes.Float16 } else { Dtypes.Float32 },
+    [buf.rows, buf.cols],
+    physBytes
+  )?
+  let nextLedger = Residency.register(&session.ledger, refEntry)?
+
+  Ok(ModelSession {
+      ..*session,
+      weights: session.weights.insert(name, buf),
+      weightNames: session.weightNames.push(name),
+      ledger: nextLedger
+    })
+}
+
+/**
+ * Executes `input @ weight` (or `input @ weight^T`) on GPU against a resident weight owned by `session`
+ * without re-uploading the weight matrix.
+ *
+ * @param session active model session
+ * @param weightName registered resident weight name
+ * @param input activation tensor `[m, k]`
+ * @param transposeB transpose the resident weight when `true`
+ * @returns output tensor `[m, n]`
+ */
+
+@since("0.1.0")
+export fn matmulWeight(session: &ModelSession, weightName: Str, input: &Tensor, transposeB: Bool) -> Result[Tensor, KitError] {
+  let Some(wBuf) = session.weights.get(weightName) else {
+    return Error.fail(Error.InvalidArgument, "ModelSession " + session.modelId + " has no resident weight " + weightName)
+  }
+  let inBuf = MtlCtx.uploadTensor(&session.ctx, input, session.fp16)?
+  let outCols = if transposeB { wBuf.rows } else { wBuf.cols }
+  let outBuf = MtlCtx.allocBuffer(&session.ctx, inBuf.rows, outCols, session.fp16)?
+  let mmRes = MtlCtx.devMatmul(&session.ctx, &inBuf, &wBuf, &outBuf, transposeB)
+
+  if let Err(e) = mmRes {
+    let _r1 = MtlCtx.releaseBuffer(&session.ctx, &inBuf)
+    let _r2 = MtlCtx.releaseBuffer(&session.ctx, &outBuf)
+
+    return Err(e)
+  }
+
+  let outTensor = MtlCtx.downloadTensor(&session.ctx, &outBuf)?
+  let _r1 = MtlCtx.releaseBuffer(&session.ctx, &inBuf)
+  let _r2 = MtlCtx.releaseBuffer(&session.ctx, &outBuf)
+
+  Ok(outTensor)
+}
+
+/**
+ * Releases every resident weight buffer in `session` and destroys its owning `MetalContext`.
+ *
+ * @param session model session to unload
+ * @returns `Ok(())` on clean unload
+ */
+
+@since("0.1.0")
+export fn unload(session: &ModelSession) -> Result[(), KitError] {
+  for name in session.weightNames {
+    if let Some(buf) = session.weights.get(name) {
+      let _r = MtlCtx.releaseBuffer(&session.ctx, &buf)
+    }
+  }
+
+  MtlCtx.destroy(&session.ctx)
+}
+
+/**
+ * Reports currently active resident GPU bytes owned by `session`.
+ *
+ * @param session model session
+ * @returns resident byte count
+ */
+
+@since("0.1.0")
+export fn residentBytes(session: &ModelSession) -> Int { MtlCtx.stats(&session.ctx).residentBytes }

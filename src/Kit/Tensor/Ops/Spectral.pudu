@@ -1,0 +1,269 @@
+/** @Kit.Tensor.Ops.Spectral — frequency grids, FFT shifts, 2D separable FFT/IFFT, and Blackman/Bartlett/Kaiser windows */
+@since("0.1.0")
+module Kit.Tensor.Ops.Spectral
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Ops.Special as Special
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Returns the Discrete Fourier Transform sample frequencies for window length `n` and sample spacing `d`.
+ *
+ * @param n positive window length
+ * @param d positive sample spacing
+ * @returns rank-1 frequency bin tensor of length `n`
+ */
+
+@since("0.1.0")
+export fn fftfreq(n: Int, d: Float64) -> Result[Tensor, KitError] {
+  if n < 1 { return Error.fail(Error.InvalidArgument, "fftfreq n must be >= 1") }
+  if d <= 0.0 { return Error.fail(Error.InvalidArgument, "fftfreq spacing d must be > 0") }
+
+  let scale = 1.0 / (F.fromInt(n) * d)
+  let posEnd = (n - 1) / 2 + 1
+  var out: Array[Float64] = []
+
+  for i in 0..posEnd { out = out.push(F.fromInt(i) * scale) }
+  for i in posEnd..n { out = out.push(F.fromInt(i - n) * scale) }
+
+  Tensors.fromValues(&out, &[n], Dtypes.Float64)
+}
+
+/**
+ * Returns the one-sided real-FFT sample frequencies (`n / 2 + 1` bins).
+ *
+ * @param n positive window length
+ * @param d positive sample spacing
+ * @returns rank-1 non-negative frequency tensor
+ */
+
+@since("0.1.0")
+export fn rfftfreq(n: Int, d: Float64) -> Result[Tensor, KitError] {
+  if n < 1 { return Error.fail(Error.InvalidArgument, "rfftfreq n must be >= 1") }
+  if d <= 0.0 { return Error.fail(Error.InvalidArgument, "rfftfreq spacing d must be > 0") }
+
+  let bins = n / 2 + 1
+  let scale = 1.0 / (F.fromInt(n) * d)
+  var out: Array[Float64] = []
+
+  for i in 0..bins { out = out.push(F.fromInt(i) * scale) }
+
+  Tensors.fromValues(&out, &[bins], Dtypes.Float64)
+}
+
+/**
+ * Shifts the zero-frequency component of a rank-1 spectrum to the center.
+ *
+ * @param tensor rank-1 tensor
+ * @returns shifted tensor
+ */
+
+@since("0.1.0")
+export fn fftshift(tensor: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 1 { return Error.fail(Error.ShapeMismatch, "fftshift requires a rank-1 tensor") }
+
+  let vals = Tensors.values(tensor)
+  let n = vals.length()
+  let pivot = (n + 1) / 2
+  var out: Array[Float64] = []
+
+  for i in pivot..n { out = out.push(vals[i]) }
+  for i in 0..pivot { out = out.push(vals[i]) }
+
+  Tensors.fromValues(&out, &[n], tensor.dtype)
+}
+
+/**
+ * Inverse of `fftshift`, restoring the zero-frequency component to index 0.
+ *
+ * @param tensor rank-1 shifted tensor
+ * @returns unshifted tensor
+ */
+
+@since("0.1.0")
+export fn ifftshift(tensor: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 1 { return Error.fail(Error.ShapeMismatch, "ifftshift requires a rank-1 tensor") }
+
+  let vals = Tensors.values(tensor)
+  let n = vals.length()
+  let pivot = n / 2
+  var out: Array[Float64] = []
+
+  for i in pivot..n { out = out.push(vals[i]) }
+  for i in 0..pivot { out = out.push(vals[i]) }
+
+  Tensors.fromValues(&out, &[n], tensor.dtype)
+}
+
+/**
+ * Computes the separable 2D Discrete Fourier Transform of rank-2 `(real, imag)` matrices.
+ *
+ * @param real rank-2 real part `[rows, cols]`
+ * @param imag rank-2 imaginary part `[rows, cols]`
+ * @returns `ComplexPair` of `[rows, cols]` transformed matrices
+ */
+
+@since("0.1.0")
+export fn fft2(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] { transform2d(real, imag, false) }
+
+/**
+ * Computes the separable 2D Inverse Discrete Fourier Transform of rank-2 `(real, imag)` matrices.
+ *
+ * @param real rank-2 real part `[rows, cols]`
+ * @param imag rank-2 imaginary part `[rows, cols]`
+ * @returns `ComplexPair` of `[rows, cols]` inverse-transformed matrices
+ */
+
+@since("0.1.0")
+export fn ifft2(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] { transform2d(real, imag, true) }
+
+fn transform2d(real: &Tensor, imag: &Tensor, inverse: Bool) -> Result[ComplexPair, KitError] {
+  if Tensors.rank(real) != 2 || real.shape != imag.shape {
+    return Error.fail(Error.ShapeMismatch, "fft2/ifft2 requires matching rank-2 real and imag tensors")
+  }
+
+  let rows = real.shape[0]
+  let cols = real.shape[1]
+  let rv = Tensors.values(real)
+  let iv = Tensors.values(imag)
+  var rowRe: Array[Float64] = []
+  var rowIm: Array[Float64] = []
+
+  for r in 0..rows {
+    var rr: Array[Float64] = []
+    var ri: Array[Float64] = []
+
+    for c in 0..cols {
+      rr = rr.push(rv[r * cols + c])
+      ri = ri.push(iv[r * cols + c])
+    }
+
+    let rt = Tensors.fromValues(&rr, &[cols], Dtypes.Float64)?
+    let it = Tensors.fromValues(&ri, &[cols], Dtypes.Float64)?
+    let spec = if inverse { Signal.ifft(&rt, &it)? } else { Signal.fft(&rt, &it)? }
+
+    for v in Tensors.values(&spec.real) { rowRe = rowRe.push(v) }
+    for v in Tensors.values(&spec.imag) { rowIm = rowIm.push(v) }
+  }
+
+  var outRe: Array[Float64] = []
+  var outIm: Array[Float64] = []
+
+  for _ in 0..(rows * cols) {
+    outRe = outRe.push(0.0)
+    outIm = outIm.push(0.0)
+  }
+
+  for c in 0..cols {
+    var cr: Array[Float64] = []
+    var ci: Array[Float64] = []
+
+    for r in 0..rows {
+      cr = cr.push(rowRe[r * cols + c])
+      ci = ci.push(rowIm[r * cols + c])
+    }
+
+    let rt = Tensors.fromValues(&cr, &[rows], Dtypes.Float64)?
+    let it = Tensors.fromValues(&ci, &[rows], Dtypes.Float64)?
+    let spec = if inverse { Signal.ifft(&rt, &it)? } else { Signal.fft(&rt, &it)? }
+    let sr = Tensors.values(&spec.real)
+    let si = Tensors.values(&spec.imag)
+
+    for r in 0..rows {
+      outRe[r * cols + c] = sr[r]
+      outIm[r * cols + c] = si[r]
+    }
+  }
+
+  let rT = Tensors.fromValues(&outRe, &[rows, cols], Dtypes.Float64)?
+  let iT = Tensors.fromValues(&outIm, &[rows, cols], Dtypes.Float64)?
+
+  Ok(ComplexPair{real: rT, imag: iT})
+}
+
+/**
+ * Generates a symmetric Blackman window of length `n`.
+ *
+ * @param n window length (`>= 1`)
+ * @returns rank-1 window tensor
+ */
+
+@since("0.1.0")
+export fn blackmanWindow(n: Int) -> Result[Tensor, KitError] {
+  if n < 1 { return Error.fail(Error.InvalidArgument, "window length must be >= 1") }
+  if n == 1 { return Tensors.fromValues(&[1.0], &[1], Dtypes.Float64) }
+
+  let denom = F.fromInt(n - 1)
+  var out: Array[Float64] = []
+
+  for i in 0..n {
+    let x = F.fromInt(i) / denom
+
+    out = out.push(0.42 - 0.5 * F.cos(2.0 * F.pi() * x) + 0.08 * F.cos(4.0 * F.pi() * x))
+  }
+
+  Tensors.fromValues(&out, &[n], Dtypes.Float64)
+}
+
+/**
+ * Generates a symmetric Bartlett (triangular) window of length `n`.
+ *
+ * @param n window length (`>= 1`)
+ * @returns rank-1 window tensor
+ */
+
+@since("0.1.0")
+export fn bartlettWindow(n: Int) -> Result[Tensor, KitError] {
+  if n < 1 { return Error.fail(Error.InvalidArgument, "window length must be >= 1") }
+  if n == 1 { return Tensors.fromValues(&[1.0], &[1], Dtypes.Float64) }
+
+  let half = F.fromInt(n - 1) * 0.5
+  var out: Array[Float64] = []
+
+  for i in 0..n { out = out.push(1.0 - F.abs((F.fromInt(i) - half) / half)) }
+
+  Tensors.fromValues(&out, &[n], Dtypes.Float64)
+}
+
+/**
+ * Generates a symmetric Kaiser-Bessel window of length `n` with shape parameter `beta`.
+ *
+ * @param n window length (`>= 1`)
+ * @param beta non-negative shape parameter
+ * @returns rank-1 window tensor
+ */
+
+@since("0.1.0")
+export fn kaiserWindow(n: Int, beta: Float64) -> Result[Tensor, KitError] {
+  if n < 1 { return Error.fail(Error.InvalidArgument, "window length must be >= 1") }
+  if beta < 0.0 { return Error.fail(Error.InvalidArgument, "kaiserWindow beta must be >= 0") }
+  if n == 1 { return Tensors.fromValues(&[1.0], &[1], Dtypes.Float64) }
+
+  let half = F.fromInt(n - 1) * 0.5
+  var args: Array[Float64] = []
+
+  for i in 0..n {
+    let r = (F.fromInt(i) - half) / half
+    let inside = 1.0 - r * r
+    let root = if inside <= 0.0 { 0.0 } else { Option.unwrapOr(F.sqrt(inside), 0.0) }
+
+    args = args.push(beta * root)
+  }
+
+  let argT = Tensors.fromValues(&args, &[n], Dtypes.Float64)?
+  let numT = Special.specialUnary(Special.I0, &argT)?
+  let denT = Special.specialUnary(Special.I0, &Tensors.fromValues(&[beta], &[1], Dtypes.Float64)?)?
+  let denom = Tensors.values(&denT)[0]
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(&numT) { out = out.push(v / denom) }
+
+  Tensors.fromValues(&out, &[n], Dtypes.Float64)
+}

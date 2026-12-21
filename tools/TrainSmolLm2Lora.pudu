@@ -1,6 +1,7 @@
 /** @Tools.TrainSmolLm2Lora — Project A: Real LoRA fine-tuning of pretrained SmolLM2-135M-Instruct on Apple M1 */
 module TrainSmolLm2Lora
 
+import Std.Env as Env
 import Std.Io as Io
 import Std.Json {Decode, Encode}
 import Std.Json as Json
@@ -10,6 +11,7 @@ import Std.Time as Time
 import Kit.Arch.Language.Transformer as Transformer
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Host as Host
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Config.Parser as ConfigParser
 import Kit.Models.Config.Spec {ModelConfig}
@@ -107,7 +109,8 @@ fn loadFrozenSmol(meta: &SmolMeta) -> Result[Stores.Store, KitError] {
 fn runProjectA() -> Result[Array[Str], KitError] {
   let tTotal = Time.monotonicNanos()
   let metaPath = ".research/fixtures/smollm2_135m_meta.json"
-  let cfgPath = "/Users/chrismperez/Desktop/models/SmolLM2-135M-Instruct/config.json"
+  let modelsRoot = Env.variableOr("KIT_MODELS_DIR", "models")
+  let cfgPath = Host.joinPath(modelsRoot, "SmolLM2-135M-Instruct/config.json")
   let adapterOutPath = ".research/smollm2_lora_adapter.json"
   let Ok(rawMeta) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }
   let Ok(metaVal) = Json.decode(rawMeta) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }

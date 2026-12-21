@@ -1,0 +1,481 @@
+/** @Kit.Tensor.Ops.FinalCompat — tensor fill, indexed reductions, distributions over Stream, complex views, einsum, vmap, and sliceInverse */
+@since("0.1.0")
+module Kit.Tensor.Ops.FinalCompat
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Projection, TryProjection}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.FinalExt as FinalExt
+import Kit.Tensor.Ops.LinalgAdv as LinalgAdv
+import Kit.Tensor.Ops.LinalgComplete as LinalgComplete
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Ops.TensorOps {ReduceMode}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** Returns a tensor matching `tensor`'s shape and dtype filled with `value`. */
+@since("0.1.0")
+export fn fill(tensor: &Tensor, value: Float64) -> Result[Tensor, KitError] { Create.fullLike(tensor, value) }
+
+/** Returns a copy of rank-2 `matrix` with its main diagonal set to `value`. */
+@since("0.1.0")
+export fn fillDiagonal(matrix: &Tensor, value: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "fillDiagonal requires a rank-2 matrix") }
+
+  let cols = matrix.shape[1]
+  let diag = if matrix.shape[0] < cols { matrix.shape[0] } else { cols }
+  var out = Tensors.values(matrix)
+
+  for i in 0..diag { out[i * cols + i] = value }
+
+  Tensors.fromValues(&out, &matrix.shape, matrix.dtype)
+}
+
+/** Reduces elements or rows from `src` into `target` at 0-based `indices` using `mode`.
+ * @param target rank-1 or rank-2 destination tensor
+ * @param indices destination positions
+ * @param src rank-1 or rank-2 source tensor
+ * @param mode reduction mode
+ * @returns reduced tensor */
+
+@since("0.1.0")
+export fn indexReduce(target: &Tensor, indices: &Array[Int], src: &Tensor, mode: ReduceMode) -> Result[Tensor, KitError] {
+  if Tensors.rank(target) == 1 && Tensors.rank(src) == 1 {
+    let t2 = View.reshape(target, &[target.shape[0], 1])?
+    let s2 = View.reshape(src, &[src.shape[0], 1])?
+    let out2 = LinalgComplete.scatterReduce(&t2, indices, &s2, mode)?
+
+    return View.reshape(&out2, &target.shape)
+  }
+
+  LinalgComplete.scatterReduce(target, indices, src, mode)
+}
+
+/** Computes the L2 norm over every axis except `dim`, preserving the extent along `dim`.
+ * @param tensor input tensor with rank >= 1
+ * @param dim preserved axis
+ * @returns rank-1 tensor `[tensor.shape[dim]]` */
+
+@since("0.1.0")
+export fn normExceptDim(tensor: &Tensor, dim: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 { return Error.fail(Error.ShapeMismatch, "normExceptDim requires rank >= 1") }
+
+  let axis = Shape.normalizeAxis(dim, r)?
+  let extent = tensor.shape[axis]
+  var inner = 1
+
+  for i in (axis + 1)..r { inner = inner * tensor.shape[i] }
+
+  var acc: Array[Float64] = []
+
+  for _ in 0..extent { acc = acc.push(0.0) }
+
+  let vals = Tensors.values(tensor)
+
+  for i in 0..vals.length() {
+    let coord = (i / inner) % extent
+
+    acc[coord] = acc[coord] + vals[i] * vals[i]
+  }
+
+  var norms: Array[Float64] = []
+
+  for s in acc { norms = norms.push(Option.unwrapOr(F.sqrt(s), 0.0)) }
+
+  Tensors.fromValues(&norms, &[extent], tensor.dtype)
+}
+
+/** Builds a rank-1 tensor from `start` through inclusive `end` by `step`.
+ * @param start initial value
+ * @param end inclusive bound
+ * @param step non-zero step size
+ * @param dtype target element dtype
+ * @returns rank-1 range tensor */
+
+@since("0.1.0")
+export fn range(start: Float64, end: Float64, step: Float64, dtype: DType) -> Result[Tensor, KitError] {
+  if step == 0.0 { return Error.fail(Error.InvalidArgument, "range step must not be zero") }
+  if (step > 0.0 && start > end) || (step < 0.0 && start < end) {
+    let none: Array[Float64] = []
+
+    return Tensors.fromValues(&none, &[0], dtype)
+  }
+
+  let count = Option.unwrapOr(F.toInt(F.floor((end - start) / step + 1e-12)), -1) + 1
+  var vals: Array[Float64] = []
+
+  for i in 0..count { vals = vals.push(start + F.fromInt(i) * step) }
+
+  Tensors.fromValues(&vals, &[count], dtype)
+}
+
+/** Returns all ordered `r`-combinations without replacement of rank-1 `vec` (`r = 2` or `r = 3`).
+ * @param vec rank-1 input tensor
+ * @param r tuple length (`2` or `3`)
+ * @returns rank-2 tensor `[C(n, r), r]` */
+
+@since("0.1.0")
+export fn combinations(vec: &Tensor, r: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "combinations requires a rank-1 tensor") }
+  if r != 2 && r != 3 { return Error.fail(Error.InvalidArgument, "combinations supports r = 2 or r = 3") }
+
+  let vals = Tensors.values(vec)
+  let n = vals.length()
+  var out: Array[Float64] = []
+  var rows = 0
+
+  if r == 2 {
+    for i in 0..n {
+      for j in (i + 1)..n {
+        out = out.push(vals[i]).push(vals[j])
+        rows = rows + 1
+      }
+    }
+  } else {
+    for i in 0..n {
+      for j in (i + 1)..n {
+        for k in (j + 1)..n {
+          out = out.push(vals[i]).push(vals[j]).push(vals[k])
+          rows = rows + 1
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[rows, r], vec.dtype)
+}
+
+/** Draws independent Bernoulli `{0, 1}` samples for each probability in `probs`.
+ * @param stream seeded PRNG stream
+ * @param probs probabilities in `[0, 1]`
+ * @returns updated stream and sampled tensor */
+
+@since("0.1.0")
+export fn bernoulli(stream: &Stream, probs: &Tensor) -> Result[(Stream, Tensor), KitError] {
+  var cur = *stream
+  var out: Array[Float64] = []
+
+  for p in Tensors.values(probs) {
+    if p < 0.0 || p > 1.0 { return Error.fail(Error.InvalidArgument, "bernoulli probability must be in [0, 1]") }
+
+    let (next, u) = Streams.uniform(&cur)
+
+    cur = next
+    out = out.push(if u < p { 1.0 } else { 0.0 })
+  }
+
+  Ok((cur, Tensors.fromValues(&out, &probs.shape, probs.dtype)?))
+}
+
+/** Draws independent Binomial(`count`, `p`) samples for each probability in `probs`.
+ * @param stream seeded PRNG stream
+ * @param count non-negative trial count
+ * @param probs probabilities in `[0, 1]`
+ * @returns updated stream and sampled count tensor */
+
+@since("0.1.0")
+export fn binomial(stream: &Stream, count: Int, probs: &Tensor) -> Result[(Stream, Tensor), KitError] {
+  if count < 0 { return Error.fail(Error.InvalidArgument, "binomial count must be >= 0") }
+
+  var cur = *stream
+  var out: Array[Float64] = []
+
+  for p in Tensors.values(probs) {
+    if p < 0.0 || p > 1.0 { return Error.fail(Error.InvalidArgument, "binomial probability must be in [0, 1]") }
+
+    var hits = 0
+
+    for _ in 0..count {
+      let (next, u) = Streams.uniform(&cur)
+
+      cur = next
+
+      if u < p { hits = hits + 1 }
+    }
+
+    out = out.push(F.fromInt(hits))
+  }
+
+  Ok((cur, Tensors.fromValues(&out, &probs.shape, probs.dtype)?))
+}
+
+/** Draws independent Poisson(`rate`) samples for each non-negative rate in `rates`.
+ * @param stream seeded PRNG stream
+ * @param rates non-negative rate parameters
+ * @returns updated stream and sampled count tensor */
+
+@since("0.1.0")
+export fn poisson(stream: &Stream, rates: &Tensor) -> Result[(Stream, Tensor), KitError] {
+  var cur = *stream
+  var out: Array[Float64] = []
+
+  for lam in Tensors.values(rates) {
+    if lam < 0.0 { return Error.fail(Error.InvalidArgument, "poisson rate must be >= 0") }
+
+    let (next, draw) = drawPoisson(&cur, lam)
+
+    cur = next
+    out = out.push(draw)
+  }
+
+  Ok((cur, Tensors.fromValues(&out, &rates.shape, rates.dtype)?))
+}
+
+fn drawPoisson(stream: &Stream, lam: Float64) -> (Stream, Float64) {
+  if lam == 0.0 { return (*stream, 0.0) }
+  if lam > 30.0 {
+    let (next, z) = Streams.normal(stream)
+    let raw = F.round(lam + Option.unwrapOr(F.sqrt(lam), 0.0) * z)
+
+    return (next, if raw < 0.0 { 0.0 } else { raw })
+  }
+
+  let limit = F.exp(-lam)
+  var cur = *stream
+  var prod = 1.0
+  var k = 0
+
+  while prod > limit {
+    let (next, u) = Streams.uniform(&cur)
+
+    cur = next
+    prod = prod * u
+    k = k + 1
+  }
+
+  (cur, F.fromInt(k - 1))
+}
+
+fn drawShape(stream: &Stream, shape: &Array[Int], draw: Projection[Stream, (Stream, Float64)]) -> Result[(Stream, Tensor), KitError] {
+  let total = Shape.validate(shape)?
+  let (next, vals) = Streams.many(stream, total, draw)
+
+  Ok((next, Tensors.fromValues(&vals, shape, Dtypes.Float64)?))
+}
+
+/** Draws independent Geometric(`p`) samples (1-based trial count until first success) of `shape`.
+ * @param stream seeded PRNG stream
+ * @param shape output tensor shape
+ * @param p success probability in `(0, 1]`
+ * @returns updated stream and sample tensor */
+
+@since("0.1.0")
+export fn geometric(stream: &Stream, shape: &Array[Int], p: Float64) -> Result[(Stream, Tensor), KitError] {
+  if p <= 0.0 || p > 1.0 { return Error.fail(Error.InvalidArgument, "geometric probability must be in (0, 1]") }
+  if p == 1.0 { return drawShape(stream, shape, |s: &Stream| (*s, 1.0)) }
+
+  let log1mp = Option.unwrapOr(F.ln(1.0 - p), -1.0)
+
+  drawShape(stream, shape, |s: &Stream| {
+      let (next, u) = Streams.uniform(s)
+      let uSafe = if u >= 1.0 - 1e-15 { 1.0 - 1e-15 } else { u }
+
+      (next, F.floor(Option.unwrapOr(F.ln(1.0 - uSafe), 0.0) / log1mp) + 1.0)
+    })
+}
+
+/** Draws independent Cauchy(`median`, `sigma`) samples of `shape`.
+ * @param stream seeded PRNG stream
+ * @param shape output tensor shape
+ * @param median location parameter
+ * @param sigma positive scale parameter
+ * @returns updated stream and sample tensor */
+
+@since("0.1.0")
+export fn cauchy(stream: &Stream, shape: &Array[Int], median: Float64, sigma: Float64) -> Result[(Stream, Tensor), KitError] {
+  if sigma <= 0.0 { return Error.fail(Error.InvalidArgument, "cauchy sigma must be > 0") }
+
+  drawShape(stream, shape, |s: &Stream| {
+      let (next, u) = Streams.uniform(s)
+      let uSafe = if u < 1e-12 { 1e-12 } else if u > 1.0 - 1e-12 { 1.0 - 1e-12 } else { u }
+      let theta = F.pi() * (uSafe - 0.5)
+
+      (next, median + sigma * (F.sin(theta) / F.cos(theta)))
+    })
+}
+
+/** Draws independent Log-Normal(`mean`, `std`) samples `exp(mean + std * Z)` of `shape`.
+ * @param stream seeded PRNG stream
+ * @param shape output tensor shape
+ * @param mean underlying normal mean
+ * @param std positive underlying normal std
+ * @returns updated stream and sample tensor */
+
+@since("0.1.0")
+export fn logNormal(stream: &Stream, shape: &Array[Int], mean: Float64, std: Float64) -> Result[(Stream, Tensor), KitError] {
+  if std <= 0.0 { return Error.fail(Error.InvalidArgument, "logNormal std must be > 0") }
+
+  drawShape(stream, shape, |s: &Stream| {
+      let (next, z) = Streams.normal(s)
+
+      (next, F.exp(mean + std * z))
+    })
+}
+
+/** Interprets a real tensor `[..., 2]` as a `ComplexPair` of shape `[...]`. */
+@since("0.1.0")
+export fn viewAsComplex(tensor: &Tensor) -> Result[ComplexPair, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 || tensor.shape[r - 1] != 2 {
+    return Error.fail(Error.ShapeMismatch, "viewAsComplex requires rank >= 1 with trailing extent 2")
+  }
+
+  var outShape: Array[Int] = []
+
+  for i in 0..(r - 1) { outShape = outShape.push(tensor.shape[i]) }
+
+  let vals = Tensors.values(tensor)
+  var re: Array[Float64] = []
+  var im: Array[Float64] = []
+
+  for i in 0..(vals.length() / 2) {
+    re = re.push(vals[2 * i])
+    im = im.push(vals[2 * i + 1])
+  }
+
+  Ok(ComplexPair{real: Tensors.fromValues(&re, &outShape, tensor.dtype)?, imag: Tensors.fromValues(&im, &outShape, tensor.dtype)?})
+}
+
+/** Packs a `ComplexPair` of shape `[...]` into an interleaved real tensor `[..., 2]`. */
+@since("0.1.0")
+export fn viewAsReal(pair: &ComplexPair) -> Result[Tensor, KitError] {
+  if pair.real.shape != pair.imag.shape {
+    return Error.fail(Error.ShapeMismatch, "viewAsReal requires matching real and imag shapes")
+  }
+
+  let rv = Tensors.values(&pair.real)
+  let iv = Tensors.values(&pair.imag)
+  var out: Array[Float64] = []
+
+  for i in 0..rv.length() { out = out.push(rv[i]).push(iv[i]) }
+
+  let outShape = pair.real.shape.push(2)
+
+  Tensors.fromValues(&out, &outShape, pair.real.dtype)
+}
+
+/** Returns the adjoint (last-two-axis transpose) of a real matrix or batched matrix tensor. */
+@since("0.1.0")
+export fn adjoint(matrix: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) < 2 { return Error.fail(Error.ShapeMismatch, "adjoint requires rank >= 2") }
+
+  View.transpose(matrix, -2, -1)
+}
+
+/** Complex conjugate `(real, -imag)` of a `ComplexPair`. */
+@since("0.1.0")
+export fn conj(pair: &ComplexPair) -> Result[ComplexPair, KitError] { FinalExt.complexConj(pair) }
+
+/** Extracts the real component tensor from a `ComplexPair`. */
+@since("0.1.0")
+export fn real(pair: &ComplexPair) -> Tensor { pair.real }
+
+/** Extracts the imaginary component tensor from a `ComplexPair`. */
+@since("0.1.0")
+export fn imag(pair: &ComplexPair) -> Tensor { pair.imag }
+
+/** Elementwise phase angle `atan2(imag, real)` of a `ComplexPair`. */
+@since("0.1.0")
+export fn angle(pair: &ComplexPair) -> Result[Tensor, KitError] { FinalExt.complexAngle(pair) }
+
+/** Evaluates a two-operand Einstein summation contraction via `LinalgAdv.einsum2`. */
+@since("0.1.0")
+export fn einsum(equation: Str, a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { LinalgAdv.einsum2(equation, a, b) }
+
+/** Maps fallible projection `f` over every row of rank-2 `batch` and stacks results along axis 0.
+ * @param f fallible per-row projection
+ * @param batch rank-2 input batch `[rows, cols]`
+ * @returns stacked result tensor */
+
+@since("0.1.0")
+export fn vmap(f: TryProjection[Tensor, Tensor, KitError], batch: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(batch) != 2 { return Error.fail(Error.ShapeMismatch, "vmap requires a rank-2 batch tensor") }
+
+  let rows = batch.shape[0]
+  let cols = batch.shape[1]
+
+  if rows == 0 { return Error.fail(Error.InvalidArgument, "vmap requires a non-empty batch") }
+
+  let vals = Tensors.values(batch)
+  var out: Array[Float64] = []
+  var rowOutShape: Array[Int] = []
+  var outDtype = batch.dtype
+
+  for r in 0..rows {
+    var rowVals: Array[Float64] = []
+
+    for c in 0..cols { rowVals = rowVals.push(vals[r * cols + c]) }
+
+    let y = f(&Tensors.fromValues(&rowVals, &[cols], batch.dtype)?)?
+
+    if r == 0 {
+      rowOutShape = y.shape
+      outDtype = y.dtype
+    } else if y.shape != rowOutShape {
+      return Error.fail(Error.ShapeMismatch, "vmap row outputs must share identical shapes")
+    }
+
+    for v in Tensors.values(&y) { out = out.push(v) }
+  }
+
+  var fullShape: Array[Int] = [rows]
+
+  for ext in rowOutShape { fullShape = fullShape.push(ext) }
+
+  Tensors.fromValues(&out, &fullShape, outDtype)
+}
+
+/** Inverse of `View.slice`: writes `src` into a copy of `target` along `dim` at `start..stop` by `step`. */
+@since("0.1.0")
+export fn sliceInverse(target: &Tensor, src: &Tensor, dim: Int, start: Int, stop: Int, step: Int) -> Result[Tensor, KitError] {
+  if step <= 0 { return Error.fail(Error.InvalidArgument, "sliceInverse step must be positive") }
+
+  let r = Tensors.rank(target)
+  let resolved = Shape.normalizeAxis(dim, r)?
+  let size = target.shape[resolved]
+  let low = clampBound(start, size)
+  let high = clampBound(stop, size)
+  let length = if high > low { (high - low + step - 1) / step } else { 0 }
+  var expected = target.shape
+
+  expected[resolved] = length
+
+  if src.shape != expected { return Error.fail(Error.ShapeMismatch, "sliceInverse src shape mismatch") }
+
+  var outer = 1
+  var inner = 1
+
+  for i in 0..resolved { outer = outer * target.shape[i] }
+  for i in (resolved + 1)..r { inner = inner * target.shape[i] }
+
+  var out = Tensors.values(target)
+  let sv = Tensors.values(src)
+
+  for o in 0..outer {
+    for k in 0..length {
+      let dstIdx = low + k * step
+
+      for inn in 0..inner { out[(o * size + dstIdx) * inner + inn] = sv[(o * length + k) * inner + inn] }
+    }
+  }
+
+  Tensors.fromValues(&out, &target.shape, target.dtype)
+}
+
+fn clampBound(index: Int, size: Int) -> Int {
+  let resolved = if index < 0 { index + size } else { index }
+
+  if resolved < 0 { 0 } else if resolved > size { size } else { resolved }
+}

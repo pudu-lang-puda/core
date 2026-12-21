@@ -1,0 +1,377 @@
+/** @Kit.Optim.Engine.FunctionalOptim — direct functional optimizer steps, state-dictionary serialization, parameter-group registration, and scheduler facade */
+@since("0.1.0")
+module Kit.Optim.Engine.FunctionalOptim
+
+import Std.Json {Decode, Encode}
+import Std.Map as Map
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Engine.Optimizers {Algorithm, Config, Slot, State}
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters {Group, Hyper}
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Optim.Schedule.Rates as Rates
+
+/** @Kit.Optim.Engine.FunctionalOptim.OptimizerState — alias of `Kit.Optim.Engine.Optimizers.State` */
+@since("0.1.0")
+export type OptimizerState = State
+
+/** @Kit.Optim.Engine.FunctionalOptim.OptimizerStateDict — serializable optimizer snapshot holding step count, group count, learning rate, and moment tensors */
+@since("0.1.0")
+export type OptimizerStateDict = { step: Int, paramGroupCount: Int, lr: Float64, moments: Store }
+
+/** @Kit.Optim.Engine.FunctionalOptim.LRScheduler — stateful learning-rate scheduler facade over a validated `Rates.Plan` */
+@since("0.1.0")
+export type LRScheduler = { schedule: Rates.Plan, lastEpoch: Int, lastLr: Float64 } derives Show, Ord, Encode, Decode
+
+/// Key prefix for first-moment tensors in `OptimizerStateDict.moments`.
+const FIRST_PREFIX: Str = "first:"
+
+/// Key prefix for second-moment tensors in `OptimizerStateDict.moments`.
+const SECOND_PREFIX: Str = "second:"
+
+/// Builds a validated single-group optimizer config and delegates one step to `Optimizers.apply`.
+fn runStep(
+  algorithm: Algorithm,
+  hyper: Hyper,
+  params: &Store,
+  grads: &Store,
+  state: &OptimizerState
+) -> Result[(Store, OptimizerState), KitError] {
+  let config = Optimizers.create(algorithm, hyper, &[])?
+
+  Optimizers.apply(&config, params, grads, state)
+}
+
+/**
+ * Runs one functional SGD step (with momentum when `momentum > 0.0`), delegating to `Optimizers`.
+ *
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer moment state
+ * @param lr learning rate (`> 0`)
+ * @param momentum velocity factor in `[0, 1)`
+ * @param weightDecay coupled L2 weight decay (`>= 0`)
+ * @returns updated parameter store and advanced optimizer state
+ */
+
+@since("0.1.0")
+export fn sgd(
+  params: &Store,
+  grads: &Store,
+  state: &OptimizerState,
+  lr: Float64,
+  momentum: Float64,
+  weightDecay: Float64
+) -> Result[(Store, OptimizerState), KitError] {
+  let algorithm = if momentum > 0.0 { Optimizers.Momentum } else { Optimizers.Sgd }
+  let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, momentum: momentum, weightDecay: weightDecay}
+
+  runStep(algorithm, hyper, params, grads, state)
+}
+
+/**
+ * Runs one functional Adam step with coupled weight decay, delegating to `Optimizers`.
+ *
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer moment state
+ * @param lr learning rate (`> 0`)
+ * @param beta1 first-moment decay in `[0, 1)`
+ * @param beta2 second-moment decay in `[0, 1)`
+ * @param eps positive stability floor
+ * @param weightDecay coupled L2 weight decay (`>= 0`)
+ * @returns updated parameter store and advanced optimizer state
+ */
+
+@since("0.1.0")
+export fn adam(
+  params: &Store,
+  grads: &Store,
+  state: &OptimizerState,
+  lr: Float64,
+  beta1: Float64,
+  beta2: Float64,
+  eps: Float64,
+  weightDecay: Float64
+) -> Result[(Store, OptimizerState), KitError] {
+  let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta1: beta1, beta2: beta2, epsilon: eps, weightDecay: weightDecay}
+
+  runStep(Optimizers.Adam, hyper, params, grads, state)
+}
+
+/**
+ * Runs one functional AdamW step with decoupled weight decay, delegating to `Optimizers`.
+ *
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer moment state
+ * @param lr learning rate (`> 0`)
+ * @param beta1 first-moment decay in `[0, 1)`
+ * @param beta2 second-moment decay in `[0, 1)`
+ * @param eps positive stability floor
+ * @param weightDecay decoupled weight decay (`>= 0`)
+ * @returns updated parameter store and advanced optimizer state
+ */
+
+@since("0.1.0")
+export fn adamw(
+  params: &Store,
+  grads: &Store,
+  state: &OptimizerState,
+  lr: Float64,
+  beta1: Float64,
+  beta2: Float64,
+  eps: Float64,
+  weightDecay: Float64
+) -> Result[(Store, OptimizerState), KitError] {
+  let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta1: beta1, beta2: beta2, epsilon: eps, weightDecay: weightDecay}
+
+  runStep(Optimizers.AdamW, hyper, params, grads, state)
+}
+
+/**
+ * Runs one functional Adagrad step, delegating to `Optimizers`.
+ *
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer moment state
+ * @param lr learning rate (`> 0`)
+ * @param eps positive stability floor
+ * @param weightDecay coupled L2 weight decay (`>= 0`)
+ * @returns updated parameter store and advanced optimizer state
+ */
+
+@since("0.1.0")
+export fn adagrad(
+  params: &Store,
+  grads: &Store,
+  state: &OptimizerState,
+  lr: Float64,
+  eps: Float64,
+  weightDecay: Float64
+) -> Result[(Store, OptimizerState), KitError] {
+  let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, epsilon: eps, weightDecay: weightDecay}
+
+  runStep(Optimizers.Adagrad, hyper, params, grads, state)
+}
+
+/**
+ * Runs one functional Adamax step using the infinity-norm second moment, delegating to `Optimizers`.
+ *
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer moment state
+ * @param lr learning rate (`> 0`)
+ * @param beta1 first-moment decay in `[0, 1)`
+ * @param beta2 infinity-norm decay in `[0, 1)`
+ * @param eps positive stability floor
+ * @param weightDecay coupled L2 weight decay (`>= 0`)
+ * @returns updated parameter store and advanced optimizer state
+ */
+
+@since("0.1.0")
+export fn adamax(
+  params: &Store,
+  grads: &Store,
+  state: &OptimizerState,
+  lr: Float64,
+  beta1: Float64,
+  beta2: Float64,
+  eps: Float64,
+  weightDecay: Float64
+) -> Result[(Store, OptimizerState), KitError] {
+  let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta1: beta1, beta2: beta2, epsilon: eps, weightDecay: weightDecay}
+
+  runStep(Optimizers.Adamax, hyper, params, grads, state)
+}
+
+/**
+ * Runs one functional Rectified Adam (RAdam) step, delegating to `Optimizers`.
+ *
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer moment state
+ * @param lr learning rate (`> 0`)
+ * @param beta1 first-moment decay in `[0, 1)`
+ * @param beta2 second-moment decay in `[0, 1)`
+ * @param eps positive stability floor
+ * @param weightDecay decoupled weight decay (`>= 0`)
+ * @returns updated parameter store and advanced optimizer state
+ */
+
+@since("0.1.0")
+export fn radam(
+  params: &Store,
+  grads: &Store,
+  state: &OptimizerState,
+  lr: Float64,
+  beta1: Float64,
+  beta2: Float64,
+  eps: Float64,
+  weightDecay: Float64
+) -> Result[(Store, OptimizerState), KitError] {
+  let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta1: beta1, beta2: beta2, epsilon: eps, weightDecay: weightDecay}
+
+  runStep(Optimizers.RAdam, hyper, params, grads, state)
+}
+
+/**
+ * Runs one functional RMSProp step, delegating to `Optimizers`.
+ *
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer moment state
+ * @param lr learning rate (`> 0`)
+ * @param alpha smoothing constant in `[0, 1)`
+ * @param eps positive stability floor
+ * @param weightDecay coupled L2 weight decay (`>= 0`)
+ * @returns updated parameter store and advanced optimizer state
+ */
+
+@since("0.1.0")
+export fn rmsprop(
+  params: &Store,
+  grads: &Store,
+  state: &OptimizerState,
+  lr: Float64,
+  alpha: Float64,
+  eps: Float64,
+  weightDecay: Float64
+) -> Result[(Store, OptimizerState), KitError] {
+  let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta2: alpha, epsilon: eps, weightDecay: weightDecay}
+
+  runStep(Optimizers.RmsProp, hyper, params, grads, state)
+}
+
+/**
+ * Serializes optimizer configuration metadata and moment slots into an `OptimizerStateDict`.
+ *
+ * @param config optimizer configuration
+ * @param state current optimizer moment state
+ * @returns snapshot containing step count, group count, base learning rate, and packed moments
+ */
+
+@since("0.1.0")
+export fn stateDict(config: &Config, state: &OptimizerState) -> Result[OptimizerStateDict, KitError] {
+  if state.step < 0 { return Error.fail(Error.InvalidArgument, "optimizer state step must be >= 0") }
+
+  var moments = Stores.empty()
+
+  for name in Map.keys(&state.slots) {
+    if let Some(slot) = state.slots.get(name) {
+      moments = Stores.insert(&moments, FIRST_PREFIX + name, slot.first)?
+      moments = Stores.insert(&moments, SECOND_PREFIX + name, slot.second)?
+    }
+  }
+
+  Ok(OptimizerStateDict{step: state.step, paramGroupCount: config.groups.length(), lr: config.hyper.learningRate, moments: moments})
+}
+
+/**
+ * Restores optimizer learning rate and moment slots from an `OptimizerStateDict`.
+ *
+ * @param config target optimizer configuration
+ * @param dict previously exported `OptimizerStateDict`
+ * @returns updated `(Config, OptimizerState)` pair
+ */
+
+@since("0.1.0")
+export fn loadStateDict(config: &Config, dict: &OptimizerStateDict) -> Result[(Config, OptimizerState), KitError] {
+  if dict.step < 0 || dict.paramGroupCount < 0 {
+    return Error.fail(Error.InvalidArgument, "OptimizerStateDict step and paramGroupCount must be >= 0")
+  }
+  if !F.isFinite(dict.lr) || dict.lr <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "OptimizerStateDict lr must be finite and positive")
+  }
+
+  let nextHyper = Hyper{..config.hyper, learningRate: dict.lr}
+  let nextConfig = Optimizers.create(config.algorithm, nextHyper, &config.groups)?
+  var slots: Map[Str, Slot] = mapOf([])
+
+  for key in Stores.names(&dict.moments) {
+    if key.startsWith(FIRST_PREFIX) {
+      let paramName = key.slice(FIRST_PREFIX.length(), key.length())
+      let first = Stores.get(&dict.moments, key)?
+      let second = Stores.get(&dict.moments, SECOND_PREFIX + paramName)?
+
+      if first.shape != second.shape {
+        return Error.fail(Error.ShapeMismatch, "moment slot shapes must match for `" + paramName + "`")
+      }
+
+      slots = slots.insert(paramName, Slot{first: first, second: second})
+    } else if key.startsWith(SECOND_PREFIX) {
+      let paramName = key.slice(SECOND_PREFIX.length(), key.length())
+
+      if !Stores.has(&dict.moments, FIRST_PREFIX + paramName) {
+        return Error.fail(Error.InvalidArgument, "orphan second-moment entry for `" + paramName + "`")
+      }
+    } else {
+      return Error.fail(Error.InvalidArgument, "unexpected moment key `" + key + "` in OptimizerStateDict")
+    }
+  }
+
+  Ok((nextConfig, State{step: dict.step, slots: slots}))
+}
+
+/**
+ * Appends a validated parameter group override to `config`.
+ *
+ * @param config current optimizer configuration
+ * @param group new named parameter group with prefix selectors and hyperparameters
+ * @returns validated `Config` including `group`
+ */
+
+@since("0.1.0")
+export fn addParamGroup(config: &Config, group: Group) -> Result[Config, KitError] {
+  let nextGroups = config.groups.push(group)
+
+  Optimizers.create(config.algorithm, config.hyper, &nextGroups)
+}
+
+/**
+ * Constructs a stateful `LRScheduler` initialized at epoch 0 from a `Rates.Plan`.
+ *
+ * @param schedule learning-rate schedule plan
+ * @returns validated `LRScheduler` with `lastEpoch == 0` and initial `lastLr`
+ */
+
+@since("0.1.0")
+export fn lrScheduler(schedule: Rates.Plan) -> Result[LRScheduler, KitError] {
+  let accepted = Rates.checked(schedule)?
+  let initialLr = Rates.rate(&accepted, 0)?
+
+  Ok(LRScheduler{schedule: accepted, lastEpoch: 0, lastLr: initialLr})
+}
+
+/**
+ * Advances `scheduler` by one epoch and evaluates its next learning rate.
+ *
+ * @param scheduler current scheduler state
+ * @returns updated `LRScheduler` with incremented `lastEpoch` and refreshed `lastLr`
+ */
+
+@since("0.1.0")
+export fn schedulerStep(scheduler: &LRScheduler) -> Result[LRScheduler, KitError] {
+  if scheduler.lastEpoch < 0 { return Error.fail(Error.InvalidArgument, "LRScheduler lastEpoch must be >= 0") }
+
+  let nextEpoch = scheduler.lastEpoch + 1
+  let nextLr = Rates.rate(&scheduler.schedule, nextEpoch)?
+
+  Ok(LRScheduler{schedule: scheduler.schedule, lastEpoch: nextEpoch, lastLr: nextLr})
+}
+
+/**
+ * Returns the most recently computed learning rate from `scheduler`.
+ *
+ * @param scheduler current scheduler state
+ * @returns last evaluated learning rate
+ */
+
+@since("0.1.0")
+export fn getLastLr(scheduler: &LRScheduler) -> Float64 { scheduler.lastLr }

@@ -1,0 +1,245 @@
+/** @Test.Kit.MetalBackendTest — fact-record tests for Precision contracts, Residency ledger, Dispatch diagnostics, strict Metal mode, and RuntimeForward parity */
+module MetalBackendTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Language.RuntimeForward as RtForward
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Compute.Contracts.Backend {Backend}
+import Kit.Compute.Contracts.Backend as Backends
+import Kit.Compute.Contracts.Precision as Precision
+import Kit.Compute.Dispatch.Diagnostics as Diag
+import Kit.Compute.Dispatch.Runtime as Runtimes
+import Kit.Compute.Memory.Residency as Residency
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Cpu.Backend.Cpu as Cpu
+import Kit.Metal.Backend.Bridge as Bridge
+import Kit.Metal.Backend.Metal as Metal
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Physical as Physical
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type ContractFacts = {
+  fp64Distinct: Bool,
+  fp32TolOk: Bool,
+  fp16TolOk: Bool,
+  pathLabelsOk: Bool,
+  errorMsgOk: Bool
+}
+
+type ResidencyFacts = {
+  budgetEnforced: Bool,
+  peakCorrect: Bool,
+  releaseReclaims: Bool,
+  doubleReleaseRefused: Bool,
+  activeAfterRelease: Int
+}
+
+type PhysicalFacts = {
+  f32Ratio: Float64,
+  bf16Ratio: Float64,
+  f16Ratio: Float64,
+  i8Ratio: Float64,
+  f32RoundTripErr: Float64,
+  i8Exact: Bool
+}
+
+type RuntimeFacts = {
+  strictRefusesCompare: Bool,
+  diagCountsOk: Bool,
+  explainDirectOk: Bool,
+  transformerParity: Float64,
+  transformerGpuOps: Int,
+  matmulTParity: Float64
+}
+
+fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
+  Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float32), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float32))
+}
+
+fn maxDiff(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var worst = 0.0
+
+  for i in 0..av.length() {
+    let d = F.abs(av[i] - bv[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn contractFacts() -> ContractFacts {
+  let c64 = Metal.precisionContract(Metal.AccelerateAmx)
+  let c32 = Metal.precisionContract(Metal.NativeGpu)
+  let c16 = Precision.contractOf(Precision.Fp16Accelerated)
+
+  ContractFacts {
+    fp64Distinct: c64.computeDType == Dtypes.Float64 && c32.computeDType == Dtypes.Float32,
+    fp32TolOk: Precision.withinContract(1e-5, 1e-5, &c32) && !Precision.withinContract(1e-2, 1e-2, &c32),
+    fp16TolOk: Precision.withinContract(1e-3, 1e-3, &c16),
+    pathLabelsOk: Precision.pathLabel(Precision.AccelerateFp64) == "accelerate.cblas.fp64" && Precision.pathLabel(Precision.MetalMpsFp16) == "metal.mps.fp16",
+    errorMsgOk: Bridge.errorMessage(-7) == "resident GPU memory budget exceeded" && Bridge.errorMessage(-6) == "invalid or stale context/buffer handle"
+  }
+}
+
+fn runResidencyScenario() -> Result[ResidencyFacts, KitError] {
+  let l0 = Residency.empty(4096)?
+  let ref1 = Residency.makeRef(1, 1, Metal.METAL_DEVICE, Residency.SharedUnified, Dtypes.Float16, [32, 32], 2048)?
+  let ref2 = Residency.makeRef(2, 1, Metal.METAL_DEVICE, Residency.SharedUnified, Dtypes.Float16, [32, 32], 2048)?
+  let ref3 = Residency.makeRef(3, 1, Metal.METAL_DEVICE, Residency.SharedUnified, Dtypes.Float16, [32, 32], 2048)?
+  let l1 = Residency.register(&l0, ref1)?
+  let l2 = Residency.register(&l1, ref2)?
+  let budgetEnforced = Result.isErr(&Residency.register(&l2, ref3))
+  let l3 = Residency.release(&l2, 1)?
+  let doubleReleaseRefused = Result.isErr(&Residency.release(&l3, 1))
+
+  Ok(ResidencyFacts {
+      budgetEnforced: budgetEnforced,
+      peakCorrect: l3.peakBytes == 4096,
+      releaseReclaims: l3.activeBytes == 2048 && Residency.remainingBytes(&l3) == 2048,
+      doubleReleaseRefused: doubleReleaseRefused,
+      activeAfterRelease: Residency.activeCount(&l3)
+    })
+}
+
+fn runRuntimeScenario() -> Result[RuntimeFacts, KitError] {
+  let cpuDev = Cpu.host()
+  let metalDev = Metal.defaultDevice()
+  let strictMetal = Metal.withStrictGpu()
+  let cpuRt = Runtimes.register(&Runtimes.empty(Runtimes.Refuse), cpuDev)
+  let metalRt = Runtimes.register(&Runtimes.empty(Runtimes.Refuse), metalDev)
+  let a = tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+  let b = tensor([0.5, -1.0, 2.0, 1.5, 0.25, -0.5], [2, 3])
+  let aM = Runtimes.uploadTo(&metalRt, &a, Metal.METAL_DEVICE)?
+  let bM = Runtimes.uploadTo(&metalRt, &b, Metal.METAL_DEVICE)?
+  let strictRefusesCompare = Result.isErr(&strictMetal.compare(Elementwise.Greater, &aM, &bM))
+  let cpuMt = Runtimes.matmulT(&cpuRt, &a, &b)?
+  let metalMt = Runtimes.matmulT(&metalRt, &aM, &bM)?
+  let explain = Runtimes.explainSelection(&metalRt, Backends.MatrixProduct, &aM)
+  let cfg = ModelConfig {
+    family: Spec.Llama,
+    vocabSize: 32,
+    hiddenSize: 16,
+    numLayers: 2,
+    numHeads: 4,
+    numKvHeads: 2,
+    intermediateSize: 32,
+    maxSeqLen: 32,
+    rmsNormEps: 1e-5,
+    ropeTheta: 10000.0,
+    tieWordEmbeddings: true
+  }
+  let weights = Transformer.initWeights(cfg, 42)?
+  let refOut = Transformer.forwardLastLogits(&cfg, &weights, &[1, 3, 5, 7], &[])?
+  let metalWeights = RtForward.uploadStoreToDevice(&metalRt, &weights, Metal.METAL_DEVICE)?
+  let (rtOut, rep) = RtForward.forwardLastLogitsWithRuntime(&metalRt, Metal.METAL_DEVICE, &cfg, &metalWeights, &[1, 3, 5, 7], &[])?
+  var dRep = Diag.emptyReport()
+
+  dRep = Diag.record(&dRep, Diag.DispatchRecord{operation: "matmul", path: Precision.MetalMpsFp32, device: "metal:0", dtype: "float32", fallback: false, reason: "ok"})
+  dRep = Diag.record(&dRep, Diag.DispatchRecord{operation: "gemm", path: Precision.AccelerateFp64, device: "metal:0", dtype: "float64", fallback: false, reason: "ok"})
+
+  Ok(RuntimeFacts {
+      strictRefusesCompare: strictRefusesCompare,
+      diagCountsOk: dRep.gpuOps == 1 && dRep.accelerateOps == 1 && !Diag.hasFallbacks(&dRep),
+      explainDirectOk: explain.contains("direct match"),
+      transformerParity: maxDiff(&refOut.logits, &rtOut.logits),
+      transformerGpuOps: rep.gpuOps,
+      matmulTParity: maxDiff(&cpuMt, &metalMt)
+    })
+}
+
+fn contractSchema() -> Validator.Validator[ContractFacts] {
+  Rules.schema([
+      Rules.check("fp64Distinct", |f: ContractFacts| f.fp64Distinct, Rules.isTrue, "Fp64Distinct", "Accelerate FP64 and Metal MPS FP32 expose distinct precision contracts."),
+      Rules.check("fp32Tol", |f: ContractFacts| f.fp32TolOk, Rules.isTrue, "Fp32Tol", "FP32 precision tolerance accepts 1e-5 and rejects 1e-2."),
+      Rules.check("fp16Tol", |f: ContractFacts| f.fp16TolOk, Rules.isTrue, "Fp16Tol", "FP16 precision tolerance accepts 1e-3."),
+      Rules.check("labels", |f: ContractFacts| f.pathLabelsOk, Rules.isTrue, "Labels", "Execution path labels match canonical names."),
+      Rules.check("errors", |f: ContractFacts| f.errorMsgOk, Rules.isTrue, "Errors", "Native ABI error codes map to explicit diagnostics.")
+    ])
+}
+
+fn residencySchema() -> Validator.Validator[ResidencyFacts] {
+  Rules.schema([
+      Rules.check("budget", |f: ResidencyFacts| f.budgetEnforced, Rules.isTrue, "Budget", "Residency ledger refuses allocations exceeding budget."),
+      Rules.check("peak", |f: ResidencyFacts| f.peakCorrect, Rules.isTrue, "Peak", "Peak resident bytes tracks high-water mark."),
+      Rules.check("release", |f: ResidencyFacts| f.releaseReclaims, Rules.isTrue, "Release", "Release reclaims physical bytes."),
+      Rules.check("doubleFree", |f: ResidencyFacts| f.doubleReleaseRefused, Rules.isTrue, "DoubleFree", "Double release is refused."),
+      Rules.check("active", |f: ResidencyFacts| f.activeAfterRelease, |v: Int| v == 1, "Active", "One resident buffer remains active.")
+    ])
+}
+
+fn runtimeSchema() -> Validator.Validator[RuntimeFacts] {
+  Rules.schema([
+      Rules.check("strict", |f: RuntimeFacts| f.strictRefusesCompare, Rules.isTrue, "Strict", "Strict Metal backend refuses unsupported compare without CPU fallback."),
+      Rules.check("diag", |f: RuntimeFacts| f.diagCountsOk, Rules.isTrue, "Diag", "DispatchReport tracks GPU and Accelerate ops with zero fallbacks."),
+      Rules.check("explain", |f: RuntimeFacts| f.explainDirectOk, Rules.isTrue, "Explain", "explainSelection reports direct backend match."),
+      Rules.check("tfParity", |f: RuntimeFacts| f.transformerParity, |v: Float64| v < 1e-4, "TfParity", "RuntimeForward Transformer matches reference forwardLastLogits."),
+      Rules.check("tfOps", |f: RuntimeFacts| f.transformerGpuOps, |v: Int| v >= 20, "TfOps", "RuntimeForward dispatches all Transformer linear, norm, and SwiGLU ops through Runtime."),
+      Rules.check("mtParity", |f: RuntimeFacts| f.matmulTParity, |v: Float64| v < 1e-5, "MtParity", "Runtime matmulT matches CPU reference.")
+    ])
+}
+
+fn runPhysicalScenario() -> Result[PhysicalFacts, KitError] {
+  let f32T = Tensors.fromValues(&[1.5, -2.25, 0.0, 3.75], &[2, 2], Dtypes.Float32)?
+  let bf16T = Tensors.fromValues(&[1.5, -2.0, 0.5, 4.0], &[2, 2], Dtypes.BFloat16)?
+  let f16T = Tensors.fromValues(&[1.5, -2.0, 0.5, 4.0], &[2, 2], Dtypes.Float16)?
+  let i8T = Tensors.fromValues(&[-128.0, -1.0, 0.0, 127.0], &[4], Dtypes.Int8)?
+  let p32 = Physical.pack(&f32T)?
+  let pBf16 = Physical.pack(&bf16T)?
+  let pF16 = Physical.pack(&f16T)?
+  let pI8 = Physical.pack(&i8T)?
+  let u32 = Physical.unpack(&p32)?
+  let uI8 = Physical.unpack(&pI8)?
+
+  Ok(PhysicalFacts {
+      f32Ratio: Physical.compressionRatio(&p32),
+      bf16Ratio: Physical.compressionRatio(&pBf16),
+      f16Ratio: Physical.compressionRatio(&pF16),
+      i8Ratio: Physical.compressionRatio(&pI8),
+      f32RoundTripErr: maxDiff(&f32T, &u32),
+      i8Exact: maxDiff(&i8T, &uI8) == 0.0
+    })
+}
+
+fn physicalSchema() -> Validator.Validator[PhysicalFacts] {
+  Rules.schema([
+      Rules.check("f32Ratio", |f: PhysicalFacts| f.f32Ratio, |v: Float64| F.abs(v - 2.0) < 1e-9, "F32Ratio", "Float32 physical storage is 2x denser than 64-bit lanes."),
+      Rules.check("bf16Ratio", |f: PhysicalFacts| f.bf16Ratio, |v: Float64| F.abs(v - 4.0) < 1e-9, "Bf16Ratio", "BFloat16 physical storage is 4x denser than 64-bit lanes."),
+      Rules.check("f16Ratio", |f: PhysicalFacts| f.f16Ratio, |v: Float64| F.abs(v - 4.0) < 1e-9, "F16Ratio", "Float16 physical storage is 4x denser than 64-bit lanes."),
+      Rules.check("i8Ratio", |f: PhysicalFacts| f.i8Ratio, |v: Float64| F.abs(v - 8.0) < 1e-9, "I8Ratio", "Int8 physical storage is 8x denser than 64-bit lanes."),
+      Rules.check("f32Rt", |f: PhysicalFacts| f.f32RoundTripErr, |v: Float64| v < 1e-6, "F32Rt", "Float32 pack/unpack round-trips within 1e-6."),
+      Rules.check("i8Exact", |f: PhysicalFacts| f.i8Exact, Rules.isTrue, "I8Exact", "Int8 pack/unpack round-trips exactly.")
+    ])
+}
+
+fn main() -> Int {
+  let resFacts = Result.unwrapOr(runResidencyScenario(), ResidencyFacts{budgetEnforced: false, peakCorrect: false, releaseReclaims: false, doubleReleaseRefused: false, activeAfterRelease: -1})
+  let rtFacts = Result.unwrapOr(runRuntimeScenario(), RuntimeFacts{strictRefusesCompare: false, diagCountsOk: false, explainDirectOk: false, transformerParity: 1e9, transformerGpuOps: 0, matmulTParity: 1e9})
+  let physFacts = Result.unwrapOr(runPhysicalScenario(), PhysicalFacts{f32Ratio: 0.0, bf16Ratio: 0.0, f16Ratio: 0.0, i8Ratio: 0.0, f32RoundTripErr: 1e9, i8Exact: false})
+  let checks = Test.suite("MetalBackend", &[
+      Test.that("precision contracts and ABI error tables distinguish FP64, FP32, and FP16 paths", Rules.holds(&contractSchema(), contractFacts())),
+      Test.that("residency ledger enforces memory budgets and prevents double release", Rules.holds(&residencySchema(), resFacts)),
+      Test.that("strict Metal dispatch and RuntimeForward Transformer deliver full parity", Rules.holds(&runtimeSchema(), rtFacts)),
+      Test.that("compact PhysicalBuffer packs and unpacks native dtype widths", Rules.holds(&physicalSchema(), physFacts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

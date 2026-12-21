@@ -1,0 +1,470 @@
+/** @Kit.Metal.Backend.Context — independent Metal execution contexts, device-resident tensor buffers, and async command batching */
+@since("0.1.0")
+module Kit.Metal.Backend.Context
+
+import Std.Bytes as Bytes
+import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
+import Std.Order {Ord}
+import Std.Show {Show}
+import Std.Sys.Native as Sys
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Metal.Backend.Bridge as Bridge
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+foreign "native/metal/libkit_metal.dylib" {
+  fn ctxCreateRaw symbol "kit_metal_ctx_create" (budgetBytes: UInt64) -> Int32
+  fn ctxDestroyRaw symbol "kit_metal_ctx_destroy" (ctx: Int32) -> Int32
+  fn ctxResidentBytesRaw symbol "kit_metal_ctx_resident_bytes" (ctx: Int32) -> UInt64
+  fn ctxPeakBytesRaw symbol "kit_metal_ctx_peak_bytes" (ctx: Int32) -> UInt64
+  fn ctxGpuOpsRaw symbol "kit_metal_ctx_gpu_ops" (ctx: Int32) -> UInt64
+  fn ctxAmxOpsRaw symbol "kit_metal_ctx_amx_ops" (ctx: Int32) -> UInt64
+  fn ctxBatchCountRaw symbol "kit_metal_ctx_batch_count" (ctx: Int32) -> UInt64
+  fn ctxStageARaw symbol "kit_metal_ctx_stage_a" (ctx: Int32, count: Int32) -> UInt64
+  fn ctxOutputPtrRaw symbol "kit_metal_ctx_output_ptr" (ctx: Int32) -> UInt64
+  fn bufUploadRaw symbol "kit_metal_buf_upload" (ctx: Int32, rows: Int32, cols: Int32, isFp16: Int32) -> Int32
+  fn bufAllocRaw symbol "kit_metal_buf_alloc" (ctx: Int32, rows: Int32, cols: Int32, isFp16: Int32) -> Int32
+  fn bufDownloadRaw symbol "kit_metal_buf_download" (ctx: Int32, handle: Int32) -> Int32
+  fn bufReleaseRaw symbol "kit_metal_buf_release" (ctx: Int32, handle: Int32) -> Int32
+  fn batchBeginRaw symbol "kit_metal_batch_begin" (ctx: Int32) -> Int32
+  fn batchCommitWaitRaw symbol "kit_metal_batch_commit_wait" (ctx: Int32) -> Int32
+  fn devMatmulRaw symbol "kit_metal_dev_matmul" (ctx: Int32, hA: Int32, hB: Int32, hOut: Int32, transposeB: Int32) -> Int32
+  fn devBinaryRaw symbol "kit_metal_dev_binary" (ctx: Int32, op: Int32, hA: Int32, hB: Int32, hOut: Int32) -> Int32
+  fn devUnaryRaw symbol "kit_metal_dev_unary" (ctx: Int32, op: Int32, hA: Int32, hOut: Int32) -> Int32
+  fn devSwigluRaw symbol "kit_metal_dev_swiglu" (ctx: Int32, hGate: Int32, hUp: Int32, hOut: Int32) -> Int32
+  fn devRmsNormRaw symbol "kit_metal_dev_rmsnorm" (ctx: Int32, hX: Int32, hW: Int32, hOut: Int32, eps: Float64) -> Int32
+  fn devSoftmaxRaw symbol "kit_metal_dev_softmax" (ctx: Int32, hX: Int32, hOut: Int32) -> Int32
+  fn bufLoadBf16Raw symbol "kit_metal_buf_load_bf16" (ctx: Int32, pathLen: Int32, byteOffset: UInt64, rows: Int32, cols: Int32, isFp16: Int32) -> Int32
+  fn bufGatherRowRaw symbol "kit_metal_buf_gather_row" (ctx: Int32, handle: Int32, rowIdx: Int32) -> Int32
+  fn ctxMatmulTArgmaxRaw symbol "kit_metal_ctx_matmul_t_argmax" (ctx: Int32, handleB: Int32, m: Int32, k: Int32, n: Int32) -> Int32
+}
+
+/** @Kit.Metal.Backend.Context.MetalContext — opaque handle to an isolated Metal execution context */
+@since("0.1.0")
+export type MetalContext = { handle: Int, budgetBytes: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Metal.Backend.Context.DeviceBuffer — opaque generation-tagged GPU-resident tensor buffer */
+@since("0.1.0")
+export type DeviceBuffer = { handle: Int, ctxHandle: Int, rows: Int, cols: Int, fp16: Bool, dtype: DType } derives Show, Ord, Encode, Decode
+
+/** @Kit.Metal.Backend.Context.ContextStats — live memory and dispatch counters for a `MetalContext` */
+@since("0.1.0")
+export type ContextStats = {
+  residentBytes: Int,
+  peakResidentBytes: Int,
+  gpuOps: Int,
+  amxOps: Int,
+  batchCount: Int
+} derives Show, Ord, Encode, Decode
+
+/**
+ * Creates a new isolated `MetalContext` with its own command queue, staging buffers, and resident byte budget.
+ *
+ * @param budgetBytes maximum resident GPU memory allowed in this context (`> 0`)
+ * @returns initialized `MetalContext` or `KitError`
+ */
+
+@since("0.1.0")
+export fn create(budgetBytes: Int) -> Result[MetalContext, KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+  if budgetBytes <= 0 { return Error.fail(Error.InvalidArgument, "MetalContext budgetBytes must be positive") }
+
+  let budgetU64 = match convertInteger[UInt64](budgetBytes) {
+    case Some(v) => v
+    case None => 0u64
+  }
+  var rawHandle: Int32 = -1i32
+
+  unsafe(foreign) { rawHandle = ctxCreateRaw(budgetU64) }
+
+  let h = Sys.i32ToInt(rawHandle)
+
+  if h <= 0 { return Error.fail(Error.ResourceExhausted, Bridge.errorMessage(h)) }
+
+  Ok(MetalContext{handle: h, budgetBytes: budgetBytes})
+}
+
+/**
+ * Destroys `ctx`, releasing its command queue, staging memory, and all resident GPU buffers.
+ *
+ * @param ctx execution context to destroy
+ * @returns `Ok(())` or `InvalidArgument` if already destroyed
+ */
+
+@since("0.1.0")
+export fn destroy(ctx: &MetalContext) -> Result[(), KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = ctxDestroyRaw(Sys.intToI32(ctx.handle)) }
+
+  checkCode(rc, "ctx_destroy")
+}
+
+/**
+ * Queries live resident memory and operator dispatch counters from `ctx`.
+ *
+ * @param ctx execution context
+ * @returns `ContextStats`
+ */
+
+@since("0.1.0")
+export fn stats(ctx: &MetalContext) -> ContextStats {
+  if !Bridge.isGpuAvailable() {
+    return ContextStats{residentBytes: 0, peakResidentBytes: 0, gpuOps: 0, amxOps: 0, batchCount: 0}
+  }
+
+  let c = Sys.intToI32(ctx.handle)
+  var res: UInt64 = 0u64
+  var peak: UInt64 = 0u64
+  var gOps: UInt64 = 0u64
+  var aOps: UInt64 = 0u64
+  var batches: UInt64 = 0u64
+
+  unsafe(foreign) {
+    res = ctxResidentBytesRaw(c)
+    peak = ctxPeakBytesRaw(c)
+    gOps = ctxGpuOpsRaw(c)
+    aOps = ctxAmxOpsRaw(c)
+    batches = ctxBatchCountRaw(c)
+  }
+
+  ContextStats {
+    residentBytes: u64ToInt(res),
+    peakResidentBytes: u64ToInt(peak),
+    gpuOps: u64ToInt(gOps),
+    amxOps: u64ToInt(aOps),
+    batchCount: u64ToInt(batches)
+  }
+}
+
+/**
+ * Uploads a 2D (or flattened 1D `[1, cols]`) tensor into a persistent GPU-resident buffer owned by `ctx`.
+ *
+ * @param ctx owning execution context
+ * @param tensor source tensor (contiguous or strided view)
+ * @param fp16 store in IEEE-754 float16 when `true`, else float32
+ * @returns `DeviceBuffer` handle
+ */
+
+@since("0.1.0")
+export fn uploadTensor(ctx: &MetalContext, tensor: &Tensor, fp16: Bool) -> Result[DeviceBuffer, KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  let r = Tensors.rank(tensor)
+  let rows = if r == 1 { 1 } else if r == 2 { tensor.shape[0] } else { return Error.fail(Error.ShapeMismatch, "uploadTensor expects rank 1 or 2") }
+  let cols = if r == 1 { tensor.shape[0] } else { tensor.shape[1] }
+  let packed = Tensors.lanes(tensor)
+
+  stageCtxA(ctx.handle, &packed)?
+
+  var h: Int32 = -1i32
+
+  unsafe(foreign) { h = bufUploadRaw(Sys.intToI32(ctx.handle), Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 }) }
+
+  let hi = Sys.i32ToInt(h)
+
+  if hi <= 0 { return Error.fail(errorKindFor(hi), Bridge.errorMessage(hi)) }
+
+  Ok(DeviceBuffer{handle: hi, ctxHandle: ctx.handle, rows: rows, cols: cols, fp16: fp16, dtype: if fp16 { Dtypes.Float16 } else { Dtypes.Float32 }})
+}
+
+/**
+ * Allocates an empty zero-initialized GPU-resident buffer `[rows, cols]` inside `ctx` for intermediate results.
+ *
+ * @param ctx owning execution context
+ * @param rows buffer rows
+ * @param cols buffer columns
+ * @param fp16 allocate float16 when `true`, else float32
+ * @returns `DeviceBuffer` handle
+ */
+
+@since("0.1.0")
+export fn allocBuffer(ctx: &MetalContext, rows: Int, cols: Int, fp16: Bool) -> Result[DeviceBuffer, KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  var h: Int32 = -1i32
+
+  unsafe(foreign) { h = bufAllocRaw(Sys.intToI32(ctx.handle), Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 }) }
+
+  let hi = Sys.i32ToInt(h)
+
+  if hi <= 0 { return Error.fail(errorKindFor(hi), Bridge.errorMessage(hi)) }
+
+  Ok(DeviceBuffer{handle: hi, ctxHandle: ctx.handle, rows: rows, cols: cols, fp16: fp16, dtype: if fp16 { Dtypes.Float16 } else { Dtypes.Float32 }})
+}
+
+/**
+ * Synchronizes any pending batch in `ctx` and downloads `buf` back to a Pudu `Tensor`.
+ *
+ * @param ctx owning execution context
+ * @param buf resident device buffer
+ * @returns downloaded host `Tensor`
+ */
+
+@since("0.1.0")
+export fn downloadTensor(ctx: &MetalContext, buf: &DeviceBuffer) -> Result[Tensor, KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = bufDownloadRaw(Sys.intToI32(ctx.handle), Sys.intToI32(buf.handle)) }
+
+  checkCode(rc, "buf_download")?
+
+  let lanes = readCtxOutput(ctx.handle, buf.rows * buf.cols)?
+  let out = Tensors.wrap(lanes, [buf.rows, buf.cols], buf.dtype)
+
+  Ok(Tensor{..out, device: Devices.CPU})
+}
+
+/**
+ * Releases `buf` from `ctx`, reclaiming its GPU memory and invalidating its generation-tagged handle.
+ *
+ * @param ctx owning execution context
+ * @param buf buffer to release
+ * @returns `Ok(())` or `InvalidArgument` on stale handle
+ */
+
+@since("0.1.0")
+export fn releaseBuffer(ctx: &MetalContext, buf: &DeviceBuffer) -> Result[(), KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = bufReleaseRaw(Sys.intToI32(ctx.handle), Sys.intToI32(buf.handle)) }
+
+  checkCode(rc, "buf_release")
+}
+
+/**
+ * Begins an asynchronous GPU command batch in `ctx`; subsequent `dev*` calls encode into one command buffer.
+ *
+ * @param ctx execution context
+ * @returns `Ok(())` or `KitError`
+ */
+
+@since("0.1.0")
+export fn batchBegin(ctx: &MetalContext) -> Result[(), KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = batchBeginRaw(Sys.intToI32(ctx.handle)) }
+
+  checkCode(rc, "batch_begin")
+}
+
+/**
+ * Commits all queued GPU commands in `ctx` and waits once for completion.
+ *
+ * @param ctx execution context
+ * @returns `Ok(())` or `KitError`
+ */
+
+@since("0.1.0")
+export fn batchCommitWait(ctx: &MetalContext) -> Result[(), KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = batchCommitWaitRaw(Sys.intToI32(ctx.handle)) }
+
+  checkCode(rc, "batch_commit_wait")
+}
+
+/// Encodes GPU-to-GPU matrix multiplication `a @ b` (or `a @ b^T` when `transposeB`) into `out`.
+@since("0.1.0")
+export fn devMatmul(ctx: &MetalContext, a: &DeviceBuffer, b: &DeviceBuffer, out: &DeviceBuffer, transposeB: Bool) -> Result[(), KitError] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = devMatmulRaw(Sys.intToI32(ctx.handle), Sys.intToI32(a.handle), Sys.intToI32(b.handle), Sys.intToI32(out.handle), if transposeB { 1i32 } else { 0i32 }) }
+
+  checkCode(rc, "dev_matmul")
+}
+
+/// Encodes GPU-to-GPU elementwise binary op (`0=add..5=min`) on FP32 buffers.
+@since("0.1.0")
+export fn devBinary(ctx: &MetalContext, opCode: Int, a: &DeviceBuffer, b: &DeviceBuffer, out: &DeviceBuffer) -> Result[(), KitError] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = devBinaryRaw(Sys.intToI32(ctx.handle), Sys.intToI32(opCode), Sys.intToI32(a.handle), Sys.intToI32(b.handle), Sys.intToI32(out.handle)) }
+
+  checkCode(rc, "dev_binary")
+}
+
+/// Encodes GPU-to-GPU elementwise unary op (`0=neg..8=gelu`) on FP32 buffers.
+@since("0.1.0")
+export fn devUnary(ctx: &MetalContext, opCode: Int, a: &DeviceBuffer, out: &DeviceBuffer) -> Result[(), KitError] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = devUnaryRaw(Sys.intToI32(ctx.handle), Sys.intToI32(opCode), Sys.intToI32(a.handle), Sys.intToI32(out.handle)) }
+
+  checkCode(rc, "dev_unary")
+}
+
+/// Encodes GPU-to-GPU fused SwiGLU `silu(gate) * up` on FP32 buffers.
+@since("0.1.0")
+export fn devSwiglu(ctx: &MetalContext, gate: &DeviceBuffer, up: &DeviceBuffer, out: &DeviceBuffer) -> Result[(), KitError] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = devSwigluRaw(Sys.intToI32(ctx.handle), Sys.intToI32(gate.handle), Sys.intToI32(up.handle), Sys.intToI32(out.handle)) }
+
+  checkCode(rc, "dev_swiglu")
+}
+
+/// Encodes GPU-to-GPU fused row-wise RMSNorm on FP32 buffers.
+@since("0.1.0")
+export fn devRmsNorm(ctx: &MetalContext, x: &DeviceBuffer, w: &DeviceBuffer, out: &DeviceBuffer, eps: Float64) -> Result[(), KitError] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = devRmsNormRaw(Sys.intToI32(ctx.handle), Sys.intToI32(x.handle), Sys.intToI32(w.handle), Sys.intToI32(out.handle), eps) }
+
+  checkCode(rc, "dev_rmsnorm")
+}
+
+/// Encodes GPU-to-GPU row-wise softmax on FP32 buffers.
+@since("0.1.0")
+export fn devSoftmax(ctx: &MetalContext, x: &DeviceBuffer, out: &DeviceBuffer) -> Result[(), KitError] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = devSoftmaxRaw(Sys.intToI32(ctx.handle), Sys.intToI32(x.handle), Sys.intToI32(out.handle)) }
+
+  checkCode(rc, "dev_softmax")
+}
+
+/// Streams a raw BF16 tensor directly from a checkpoint file into a resident GPU buffer without host FP64 expansion.
+@since("0.1.0")
+export fn loadBf16File(ctx: &MetalContext, path: Str, byteOffset: Int, rows: Int, cols: Int, fp16: Bool) -> Result[DeviceBuffer, KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  let pathBytes = Bytes.fromText(path)
+  let pLen = Bytes.length(&pathBytes)
+  let f64Slots = (pLen + 7) / 8 + 1
+  var copied: Int64 = 0i64
+
+  unsafe(foreign) {
+    let ptr = ctxStageARaw(Sys.intToI32(ctx.handle), Sys.intToI32(f64Slots))
+
+    if ptr != 0u64 { copied = Sys.ptrCopyFromBytes(ptr, pathBytes, Sys.intToI64(pLen)) }
+  }
+
+  if Sys.i64ToInt(copied) != pLen { return Error.fail(Error.DeviceUnavailable, "path staging failed") }
+
+  let offU64 = match convertInteger[UInt64](byteOffset) {
+    case Some(v) => v
+    case None => 0u64
+  }
+  var h: Int32 = -1i32
+
+  unsafe(foreign) { h = bufLoadBf16Raw(Sys.intToI32(ctx.handle), Sys.intToI32(pLen), offU64, Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 }) }
+
+  let hi = Sys.i32ToInt(h)
+
+  if hi <= 0 { return Error.fail(errorKindFor(hi), Bridge.errorMessage(hi)) }
+
+  Ok(DeviceBuffer{handle: hi, ctxHandle: ctx.handle, rows: rows, cols: cols, fp16: fp16, dtype: if fp16 { Dtypes.Float16 } else { Dtypes.Float32 }})
+}
+
+/// Reads one row from a resident GPU embedding table into a `[1, cols]` tensor.
+@since("0.1.0")
+export fn gatherRow(ctx: &MetalContext, buf: &DeviceBuffer, rowIdx: Int) -> Result[Tensor, KitError] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = bufGatherRowRaw(Sys.intToI32(ctx.handle), Sys.intToI32(buf.handle), Sys.intToI32(rowIdx)) }
+
+  checkCode(rc, "buf_gather_row")?
+
+  let lanes = readCtxOutput(ctx.handle, buf.cols)?
+
+  Ok(Tensors.wrap(lanes, [1, buf.cols], Dtypes.Float32))
+}
+
+/// Executes `left [m, k] @ residentB^T [n, k]` on GPU and returns the last-row argmax column index.
+@since("0.1.0")
+export fn matmulResidentTArgmax(ctx: &MetalContext, left: &Tensor, bufB: &DeviceBuffer) -> Result[Int, KitError] {
+  let m = left.shape[0]
+  let k = left.shape[1]
+  let n = bufB.rows
+
+  stageCtxA(ctx.handle, &Tensors.lanes(left))?
+
+  var best: Int32 = -1i32
+
+  unsafe(foreign) { best = ctxMatmulTArgmaxRaw(Sys.intToI32(ctx.handle), Sys.intToI32(bufB.handle), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n)) }
+
+  let idx = Sys.i32ToInt(best)
+
+  if idx < 0 { return Error.fail(errorKindFor(idx), Bridge.errorMessage(idx)) }
+
+  Ok(idx)
+}
+
+fn u64ToInt(v: UInt64) -> Int {
+  match convertInteger[Int](v) {
+    case Some(n) => n
+    case None => 0
+  }
+}
+
+fn errorKindFor(code: Int) -> Error.ErrorKind {
+  if code == -7 || code == -3 {
+    Error.ResourceExhausted
+  } else if code == -8 {
+    Error.ShapeMismatch
+  } else if code == -1 {
+    Error.DeviceUnavailable
+  } else {
+    Error.InvalidArgument
+  }
+}
+
+fn checkCode(rc: Int32, op: Str) -> Result[(), KitError] {
+  let code = Sys.i32ToInt(rc)
+
+  if code == 0 { return Ok(()) }
+
+  Error.fail(errorKindFor(code), op + ": " + Bridge.errorMessage(code))
+}
+
+fn stageCtxA(ctxHandle: Int, lanes: &Lanes.Lanes) -> Result[(), KitError] {
+  let count = Lanes.count(lanes)
+  let byteCount = count * 8
+  var copied: Int64 = 0i64
+
+  unsafe(foreign) {
+    let ptr = ctxStageARaw(Sys.intToI32(ctxHandle), Sys.intToI32(count))
+
+    if ptr != 0u64 { copied = Sys.ptrCopyFromBytes(ptr, Lanes.toBytes(lanes), Sys.intToI64(byteCount)) }
+  }
+
+  if Sys.i64ToInt(copied) != byteCount { return Error.fail(Error.DeviceUnavailable, "Metal context stageA copy failed") }
+
+  Ok(())
+}
+
+fn readCtxOutput(ctxHandle: Int, count: Int) -> Result[Lanes.Lanes, KitError] {
+  var ptr: UInt64 = 0u64
+
+  unsafe(foreign) { ptr = ctxOutputPtrRaw(Sys.intToI32(ctxHandle)) }
+
+  if ptr == 0u64 { return Error.fail(Error.DeviceUnavailable, "Metal context output buffer is null") }
+
+  var vals: Array[Float64] = []
+  var addr = ptr
+
+  unsafe(foreign) {
+    for _ in 0..count {
+      vals = vals.push(Sys.ptrReadF64(addr))
+      addr = addr + 8u64
+    }
+  }
+
+  Ok(Lanes.fromArray(&vals))
+}

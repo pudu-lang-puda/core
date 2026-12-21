@@ -1,0 +1,235 @@
+/** @Kit.Optim.Schedule.Advanced — multi-step, polynomial, OneCycle, cosine warm restarts, cyclic, linear, and plateau LR schedulers */
+@since("0.1.0")
+module Kit.Optim.Schedule.Advanced
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Optim.Schedule.Advanced.PlateauState — stateful ReduceLROnPlateau tracker */
+@since("0.1.0")
+export type PlateauState = { lr: Float64, factor: Float64, patience: Int, minLr: Float64, threshold: Float64, best: Float64, badEpochs: Int, initialized: Bool } derives Show, Ord, Encode, Decode
+
+/**
+ * MultiStep learning-rate decay: multiplies `base` by `gamma` once for each milestone `<= step`.
+ *
+ * @param base initial learning rate (`> 0`)
+ * @param milestones sorted step thresholds
+ * @param gamma multiplicative decay factor (`> 0`)
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn multiStep(base: Float64, milestones: &Array[Int], gamma: Float64, step: Int) -> Result[Float64, KitError] {
+  if base <= 0.0 || gamma <= 0.0 || step < 0 { return Error.fail(Error.InvalidArgument, "invalid multiStep arguments") }
+
+  var count = 0
+
+  for m in *milestones {
+    if step >= m { count = count + 1 }
+  }
+
+  Ok(base * Option.unwrapOr(F.powf(gamma, F.fromInt(count)), 1.0))
+}
+
+/**
+ * Polynomial learning-rate decay from `base` to `endLr` over `totalSteps` with exponent `power`.
+ *
+ * @param base starting learning rate
+ * @param endLr final learning rate
+ * @param totalSteps positive total steps
+ * @param power positive polynomial exponent
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn polynomial(base: Float64, endLr: Float64, totalSteps: Int, power: Float64, step: Int) -> Result[Float64, KitError] {
+  if totalSteps < 1 || power <= 0.0 || step < 0 { return Error.fail(Error.InvalidArgument, "invalid polynomial schedule arguments") }
+  if step >= totalSteps { return Ok(endLr) }
+
+  let progress = 1.0 - F.fromInt(step) / F.fromInt(totalSteps)
+
+  Ok((base - endLr) * Option.unwrapOr(F.powf(progress, power), 0.0) + endLr)
+}
+
+/**
+ * OneCycle cosine learning-rate policy ramping from `maxLr / divFactor` up to `maxLr` then annealing to `maxLr / (divFactor * finalDivFactor)`.
+ *
+ * @param maxLr peak learning rate (`> 0`)
+ * @param totalSteps positive total steps
+ * @param pctStart fraction of cycle spent rising in `(0, 1)`
+ * @param divFactor initial divisor (`> 0`)
+ * @param finalDivFactor final divisor (`> 0`)
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn oneCycle(
+  maxLr: Float64,
+  totalSteps: Int,
+  pctStart: Float64,
+  divFactor: Float64,
+  finalDivFactor: Float64,
+  step: Int
+) -> Result[Float64, KitError] {
+  if maxLr <= 0.0 || totalSteps < 2 || pctStart <= 0.0 || pctStart >= 1.0 || divFactor <= 0.0 || finalDivFactor <= 0.0 || step < 0 {
+    return Error.fail(Error.InvalidArgument, "invalid oneCycle schedule arguments")
+  }
+
+  let initialLr = maxLr / divFactor
+  let minLr = initialLr / finalDivFactor
+  let upSteps = Option.unwrapOr(F.toInt(F.floor(pctStart * F.fromInt(totalSteps))), 1)
+  let safeUp = if upSteps < 1 { 1 } else if upSteps >= totalSteps { totalSteps - 1 } else { upSteps }
+  let clampedStep = if step >= totalSteps { totalSteps - 1 } else { step }
+
+  if clampedStep <= safeUp {
+    let pct = F.fromInt(clampedStep) / F.fromInt(safeUp)
+    let cosFactor = 0.5 * (1.0 + F.cos(F.pi() * pct))
+
+    return Ok(maxLr + (initialLr - maxLr) * cosFactor)
+  }
+
+  let downSteps = totalSteps - 1 - safeUp
+  let pct = if downSteps > 0 { F.fromInt(clampedStep - safeUp) / F.fromInt(downSteps) } else { 1.0 }
+  let cosFactor = 0.5 * (1.0 + F.cos(F.pi() * pct))
+
+  Ok(minLr + (maxLr - minLr) * cosFactor)
+}
+
+/**
+ * Cosine annealing with warm restarts (SGDR): period starts at `t0` and multiplies by `tMult` after each restart.
+ *
+ * @param base peak learning rate (`> 0`)
+ * @param minLr floor learning rate (`>= 0`)
+ * @param t0 positive initial restart period
+ * @param tMult positive integer period multiplier (`>= 1`)
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn cosineWarmRestarts(base: Float64, minLr: Float64, t0: Int, tMult: Int, step: Int) -> Result[Float64, KitError] {
+  if base <= 0.0 || minLr < 0.0 || t0 < 1 || tMult < 1 || step < 0 {
+    return Error.fail(Error.InvalidArgument, "invalid cosineWarmRestarts arguments")
+  }
+
+  var curPeriod = t0
+  var rem = step
+
+  while rem >= curPeriod {
+    rem = rem - curPeriod
+    curPeriod = curPeriod * tMult
+  }
+
+  let ratio = F.fromInt(rem) / F.fromInt(curPeriod)
+
+  Ok(minLr + 0.5 * (base - minLr) * (1.0 + F.cos(F.pi() * ratio)))
+}
+
+/**
+ * Triangular cyclic learning rate oscillating between `baseLr` and `maxLr` with half-period `stepSizeUp`.
+ *
+ * @param baseLr minimum learning rate
+ * @param maxLr maximum learning rate (`>= baseLr`)
+ * @param stepSizeUp positive half-cycle length
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn cyclic(baseLr: Float64, maxLr: Float64, stepSizeUp: Int, step: Int) -> Result[Float64, KitError] {
+  if maxLr < baseLr || stepSizeUp < 1 || step < 0 { return Error.fail(Error.InvalidArgument, "invalid cyclic schedule arguments") }
+
+  let cycleLen = 2 * stepSizeUp
+  let pos = step % cycleLen
+  let frac = if pos <= stepSizeUp {
+    F.fromInt(pos) / F.fromInt(stepSizeUp)
+  } else {
+    F.fromInt(cycleLen - pos) / F.fromInt(stepSizeUp)
+  }
+
+  Ok(baseLr + (maxLr - baseLr) * frac)
+}
+
+/**
+ * Linearly interpolates the LR multiplier from `startFactor` to `endFactor` over `totalSteps`.
+ *
+ * @param base base learning rate
+ * @param startFactor starting multiplier (`> 0`)
+ * @param endFactor ending multiplier (`>= 0`)
+ * @param totalSteps positive transition steps
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn linearDecay(base: Float64, startFactor: Float64, endFactor: Float64, totalSteps: Int, step: Int) -> Result[Float64, KitError] {
+  if base <= 0.0 || startFactor <= 0.0 || endFactor < 0.0 || totalSteps < 1 || step < 0 {
+    return Error.fail(Error.InvalidArgument, "invalid linearDecay arguments")
+  }
+
+  let t = if step >= totalSteps { 1.0 } else { F.fromInt(step) / F.fromInt(totalSteps) }
+
+  Ok(base * (startFactor + (endFactor - startFactor) * t))
+}
+
+/**
+ * Initializes a `ReduceLROnPlateau` tracker minimizing a validation loss metric.
+ *
+ * @param lr initial learning rate (`> 0`)
+ * @param factor multiplicative reduction factor in `(0, 1)`
+ * @param patience number of non-improving epochs before reducing (`>= 0`)
+ * @param minLr minimum allowed learning rate (`>= 0`)
+ * @param threshold minimum improvement required (`>= 0`)
+ * @returns initial `PlateauState`
+ */
+
+@since("0.1.0")
+export fn plateauCreate(lr: Float64, factor: Float64, patience: Int, minLr: Float64, threshold: Float64) -> Result[PlateauState, KitError] {
+  if lr <= 0.0 || factor <= 0.0 || factor >= 1.0 || patience < 0 || minLr < 0.0 || threshold < 0.0 {
+    return Error.fail(Error.InvalidArgument, "invalid plateau scheduler configuration")
+  }
+
+  Ok(PlateauState {
+      lr: lr,
+      factor: factor,
+      patience: patience,
+      minLr: minLr,
+      threshold: threshold,
+      best: 0.0,
+      badEpochs: 0,
+      initialized: false
+    })
+}
+
+/**
+ * Advances a `PlateauState` with a newly observed validation loss `metric` (lower is better).
+ *
+ * @param state current plateau state
+ * @param metric observed scalar validation loss
+ * @returns updated `PlateauState` with potentially reduced `lr`
+ */
+
+@since("0.1.0")
+export fn plateauStep(state: &PlateauState, metric: Float64) -> PlateauState {
+  if !state.initialized { return PlateauState{..*state, best: metric, badEpochs: 0, initialized: true} }
+  if metric < state.best - state.threshold { return PlateauState{..*state, best: metric, badEpochs: 0} }
+
+  let bad = state.badEpochs + 1
+
+  if bad > state.patience {
+    let nextLr = state.lr * state.factor
+    let clamped = if nextLr < state.minLr { state.minLr } else { nextLr }
+
+    return PlateauState{..*state, lr: clamped, badEpochs: 0}
+  }
+
+  PlateauState{..*state, badEpochs: bad}
+}

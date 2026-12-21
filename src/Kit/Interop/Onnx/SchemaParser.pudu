@@ -1,0 +1,456 @@
+/** @Kit.Interop.Onnx.SchemaParser — portable operator schema, IR text, type-comment, and model-dump parsing */
+@since("0.1.0")
+module Kit.Interop.Onnx.SchemaParser
+
+import Std.Io as Io
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Interop.Onnx.Graph as Graph
+import Kit.Interop.Onnx.Graph {GraphSpec, OpType}
+
+/** @Kit.Interop.Onnx.SchemaParser.ParsedSchema — parsed portable operator schema signature */
+@since("0.1.0")
+export type ParsedSchema = { name: Str, overload: Str, argNames: Array[Str], argTypes: Array[Str], returnTypes: Array[Str] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Interop.Onnx.SchemaParser.IrModule — parsed portable computation-graph IR module */
+@since("0.1.0")
+export type IrModule = { name: Str, inputs: Array[Str], outputs: Array[Str], nodeCount: Int, source: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Interop.Onnx.SchemaParser.TypeComment — parsed type-annotation comment */
+@since("0.1.0")
+export type TypeComment = { argTypes: Array[Str], returnType: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Interop.Onnx.SchemaParser.ModelDumpInfo — structural summary of a portable model graph */
+@since("0.1.0")
+export type ModelDumpInfo = { name: Str, nodeCount: Int, inputNames: Array[Str], outputNames: Array[Str], skeleton: Str } derives Show, Ord, Encode, Decode
+
+/// Stable display labels for every portable graph operator kind.
+const OP_NAMES: Map[OpType, Str] = mapOf([
+    (Graph.MatMul, "MatMul"),
+    (Graph.Add, "Add"),
+    (Graph.Relu, "Relu"),
+    (Graph.Softmax, "Softmax"),
+    (Graph.LayerNormalization, "LayerNormalization"),
+    (Graph.Gemm, "Gemm")
+  ])
+
+/**
+ * Parses a portable operator schema signature such as `"ns::op.overload(Tensor a, int b) -> Tensor"`.
+ * @param signature operator schema signature text
+ * @returns parsed schema or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn parseSchema(signature: Str) -> Result[ParsedSchema, KitError] {
+  let trimmed = signature.trim()
+
+  if trimmed.isEmpty() { return Error.fail(Error.InvalidArgument, "operator schema signature cannot be empty") }
+
+  let Some(openIdx) = findTopLevel(trimmed, "(") else {
+    return Error.fail(Error.InvalidArgument, "operator schema missing parameter list `(`")
+  }
+  let Some(closeIdx) = findMatchingClose(trimmed, openIdx) else {
+    return Error.fail(Error.InvalidArgument, "operator schema missing matching `)`")
+  }
+  let (name, overload) = parseNameAndOverload(trimmed.slice(0, openIdx).trim())?
+  let tail = trimmed.slice(closeIdx + 1, trimmed.length()).trim()
+  let Some(arrowIdx) = findTopLevel(tail, "->") else {
+    return Error.fail(Error.InvalidArgument, "operator schema missing `->` return separator")
+  }
+  let returnTypes = parseReturnList(tail.slice(arrowIdx + 2, tail.length()).trim())?
+  let (argNames, argTypes) = parseArgumentList(trimmed.slice(openIdx + 1, closeIdx).trim())?
+
+  Ok(ParsedSchema{name: name, overload: overload, argNames: argNames, argTypes: argTypes, returnTypes: returnTypes})
+}
+
+/**
+ * Parses text-form portable computation-graph IR into an `IrModule`.
+ * @param source computation-graph IR text
+ * @returns parsed `IrModule` or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn parseIr(source: Str) -> Result[IrModule, KitError] {
+  if source.trim().isEmpty() { return Error.fail(Error.CorruptArtifact, "IR source cannot be empty") }
+
+  let lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+  var foundHeader = false
+  var graphName = "graph"
+  var inputs: Array[Str] = []
+  var outputs: Array[Str] = []
+  var nodeCount = 0
+
+  for rawLine in lines {
+    let line = rawLine.trim()
+
+    if line.isEmpty() || line.startsWith("#") || line.startsWith("//") || line == "\}" { continue }
+
+    if !foundHeader && (line.startsWith("graph(") || line.startsWith("graph ")) {
+      let (parsedName, parsedInputs) = parseGraphHeader(line)?
+
+      graphName = parsedName
+      inputs = parsedInputs
+      foundHeader = true
+      continue
+    }
+
+    if !foundHeader { continue }
+
+    if line == "return" || line.startsWith("return ") || line.startsWith("return(") {
+      outputs = parseReturnValues(line)
+      continue
+    }
+
+    if line.contains("=") { nodeCount = nodeCount + 1 }
+  }
+
+  if !foundHeader { return Error.fail(Error.CorruptArtifact, "IR source missing `graph` header") }
+
+  Ok(IrModule{name: graphName, inputs: inputs, outputs: outputs, nodeCount: nodeCount, source: source})
+}
+
+/**
+ * Loads a computation-graph IR file from disk and parses it into an `IrModule`.
+ * @param path filesystem path to the IR text file
+ * @returns parsed `IrModule`, `InvalidArgument`, `IoFailure`, or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn importIrModule(path: Str) -> Result[IrModule, KitError] {
+  let cleanPath = path.trim()
+
+  if cleanPath.isEmpty() { return Error.fail(Error.InvalidArgument, "IR module path cannot be empty") }
+
+  let text = match Io.read(cleanPath) {
+    case Ok(content) => content
+    case Err(problem) => { return Error.fail(Error.IoFailure, "cannot read IR module `" + cleanPath + "`: " + problem) }
+  }
+
+  parseIr(text)
+}
+
+/**
+ * Parses an in-memory computation-graph IR text buffer into an `IrModule`.
+ * @param buffer IR source text buffer
+ * @returns parsed `IrModule` or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn importIrModuleFromBuffer(buffer: Str) -> Result[IrModule, KitError] {
+  if buffer.trim().isEmpty() { return Error.fail(Error.CorruptArtifact, "IR buffer cannot be empty") }
+
+  parseIr(buffer)
+}
+
+/**
+ * Parses a type-annotation comment such as `"# type: (Tensor, int) -> Tensor"`.
+ * @param comment type-annotation comment text
+ * @returns parsed `TypeComment` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn parseTypeComment(comment: Str) -> Result[TypeComment, KitError] {
+  var body = comment.trim()
+
+  if body.startsWith("#") { body = body.slice(1, body.length()).trim() }
+  if body.startsWith("type:") { body = body.slice(5, body.length()).trim() }
+  if body.isEmpty() { return Error.fail(Error.InvalidArgument, "type comment cannot be empty") }
+
+  let Some(arrowIdx) = findTopLevel(body, "->") else {
+    return Error.fail(Error.InvalidArgument, "type comment missing `->` separator")
+  }
+  let left = body.slice(0, arrowIdx).trim()
+  let right = body.slice(arrowIdx + 2, body.length()).trim()
+
+  if !left.startsWith("(") || !left.endsWith(")") {
+    return Error.fail(Error.InvalidArgument, "type comment argument list must be parenthesized")
+  }
+  if right.isEmpty() { return Error.fail(Error.InvalidArgument, "type comment missing return type") }
+
+  let inner = left.slice(1, left.length() - 1).trim()
+  let argTypes = if inner.isEmpty() { [] } else { splitTopLevel(inner, ',') }
+
+  Ok(TypeComment{argTypes: argTypes, returnType: right})
+}
+
+/**
+ * Merges concrete argument and return type annotations from `comment` into `schema`.
+ * @param schema  parsed operator schema to refine
+ * @param comment parsed type-annotation comment with matching parameter arity
+ * @returns refined `ParsedSchema` or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn mergeTypeFromTypeComment(schema: &ParsedSchema, comment: &TypeComment) -> Result[ParsedSchema, KitError] {
+  if comment.argTypes.length() != schema.argNames.length() {
+    return Error.fail(Error.InvalidArgument, "type comment argument count does not match schema parameter count")
+  }
+
+  var mergedArgs: Array[Str] = []
+
+  for idx in 0..schema.argNames.length() {
+    let candidate = comment.argTypes[idx].trim()
+    let existing = if idx < schema.argTypes.length() { schema.argTypes[idx] } else { "" }
+    let resolved = if candidate.isEmpty() || candidate == "Any" || candidate == "..." { existing } else { candidate }
+
+    mergedArgs = mergedArgs.push(resolved)
+  }
+
+  let retText = comment.returnType.trim()
+  let mergedReturns = if retText.isEmpty() || retText == "Any" || retText == "..." { schema.returnTypes } else { parseReturnList(retText)? }
+
+  Ok(ParsedSchema{name: schema.name, overload: schema.overload, argNames: schema.argNames, argTypes: mergedArgs, returnTypes: mergedReturns})
+}
+
+/**
+ * Renders a compact, deterministic single-line structural skeleton for `graph`.
+ * @param graph portable graph specification
+ * @returns inline skeleton string
+ */
+
+@since("0.1.0")
+export fn getInlineSkeleton(graph: &GraphSpec) -> Str {
+  var ops: Array[Str] = []
+
+  for node in graph.nodes { ops = ops.push(Option.unwrapOr(OP_NAMES.get(node.op), "Unknown")) }
+
+  graph.name + "(" + joinText(&graph.inputs, ", ") + ") -> [" + joinText(&ops, ", ") + "] -> (" + joinText(&graph.outputs, ", ") + ")"
+}
+
+/**
+ * Validates `graph` and produces a `ModelDumpInfo` structural summary.
+ * @param graph portable graph specification
+ * @returns `ModelDumpInfo` or `CorruptArtifact` when graph validation fails
+ */
+
+@since("0.1.0")
+export fn getModelInfo(graph: &GraphSpec) -> Result[ModelDumpInfo, KitError] {
+  Graph.validateGraph(graph)?
+
+  Ok(ModelDumpInfo{name: graph.name, nodeCount: graph.nodes.length(), inputNames: graph.inputs, outputNames: graph.outputs, skeleton: getInlineSkeleton(graph)})
+}
+
+/// Splits `header` into `(name, overload)` around the first `.` separator.
+fn parseNameAndOverload(header: Str) -> Result[(Str, Str), KitError] {
+  if header.isEmpty() { return Error.fail(Error.InvalidArgument, "operator schema missing operator name") }
+
+  let Some(dotIdx) = findTopLevel(header, ".") else { return Ok((header, "")) }
+  let name = header.slice(0, dotIdx).trim()
+  let overload = header.slice(dotIdx + 1, header.length()).trim()
+
+  if name.isEmpty() || overload.isEmpty() {
+    return Error.fail(Error.InvalidArgument, "operator schema has malformed overload in `" + header + "`")
+  }
+
+  Ok((name, overload))
+}
+
+/// Parses a comma-separated parameter list into parallel `(argNames, argTypes)` arrays.
+fn parseArgumentList(argBody: Str) -> Result[(Array[Str], Array[Str]), KitError] {
+  var names: Array[Str] = []
+  var types: Array[Str] = []
+
+  if argBody.isEmpty() { return Ok((names, types)) }
+
+  for rawPart in splitTopLevel(argBody, ',') {
+    let part = rawPart.trim()
+
+    if part == "*" || part == "/" { continue }
+
+    let (argName, argType) = parseOneArg(part)?
+
+    names = names.push(argName)
+    types = types.push(argType)
+  }
+
+  Ok((names, types))
+}
+
+/// Parses one parameter entry such as `"Tensor a"`, `"int b=0"`, or `"Tensor"`.
+fn parseOneArg(raw: Str) -> Result[(Str, Str), KitError] {
+  let clean = match findTopLevel(raw, "=") {
+    case Some(eqIdx) => raw.slice(0, eqIdx).trim()
+    case None => raw.trim()
+  }
+
+  if clean.isEmpty() { return Error.fail(Error.InvalidArgument, "operator schema contains an empty parameter") }
+
+  let Some(spaceIdx) = findLastTopLevelSpace(clean) else { return Ok(("", clean)) }
+  let argType = clean.slice(0, spaceIdx).trim()
+  let argName = clean.slice(spaceIdx + 1, clean.length()).trim()
+
+  if argType.isEmpty() { return Error.fail(Error.InvalidArgument, "operator schema parameter missing type: `" + raw + "`") }
+
+  Ok((argName, argType))
+}
+
+/// Parses a single or parenthesized tuple return type list.
+fn parseReturnList(raw: Str) -> Result[Array[Str], KitError] {
+  let trimmed = raw.trim()
+
+  if trimmed.isEmpty() { return Error.fail(Error.InvalidArgument, "operator schema missing return type") }
+
+  if trimmed.startsWith("(") && trimmed.endsWith(")") {
+    let Some(closeIdx) = findMatchingClose(trimmed, 0) else {
+      return Error.fail(Error.InvalidArgument, "operator schema has unbalanced return parentheses")
+    }
+
+    if closeIdx == trimmed.length() - 1 {
+      let inner = trimmed.slice(1, trimmed.length() - 1).trim()
+
+      return Ok(if inner.isEmpty() { [] } else { splitTopLevel(inner, ',') })
+    }
+  }
+
+  Ok([trimmed])
+}
+
+/// Parses `graph [name](%a : T, %b)` into `(name, inputs)`.
+fn parseGraphHeader(line: Str) -> Result[(Str, Array[Str]), KitError] {
+  let Some(openIdx) = findTopLevel(line, "(") else {
+    return Error.fail(Error.CorruptArtifact, "IR graph header missing `(`")
+  }
+  let Some(closeIdx) = findMatchingClose(line, openIdx) else {
+    return Error.fail(Error.CorruptArtifact, "IR graph header missing matching `)`")
+  }
+  let rawName = line.slice(5, openIdx).trim()
+  let graphName = if rawName.isEmpty() { "graph" } else { rawName }
+  let paramBody = line.slice(openIdx + 1, closeIdx).trim()
+
+  Ok((graphName, extractValueNames(paramBody)))
+}
+
+/// Extracts declared output value names from an IR `return` line.
+fn parseReturnValues(line: Str) -> Array[Str] {
+  var body = line.slice(6, line.length()).trim()
+
+  if body.startsWith("(") && body.endsWith(")") { body = body.slice(1, body.length() - 1).trim() }
+
+  extractValueNames(body)
+}
+
+/// Splits a comma-separated IR binding list and strips trailing `: Type` annotations.
+fn extractValueNames(body: Str) -> Array[Str] {
+  var names: Array[Str] = []
+
+  if body.isEmpty() { return names }
+
+  for part in splitTopLevel(body, ',') {
+    let name = match findTopLevel(part, ":") {
+      case Some(colonIdx) => part.slice(0, colonIdx).trim()
+      case None => part.trim()
+    }
+
+    if !name.isEmpty() { names = names.push(name) }
+  }
+
+  names
+}
+
+/// Finds the first top-level occurrence of `needle` outside nested `()`, `[]`, and `<>`.
+fn findTopLevel(text: Str, needle: Str) -> Option[Int] {
+  let nLen = needle.length()
+  let tLen = text.length()
+  var depth = 0
+  var idx = 0
+
+  for ch in text {
+    if depth == 0 && idx + nLen <= tLen && text.slice(idx, idx + nLen) == needle { return Some(idx) }
+
+    depth = adjustDepth(depth, ch)
+    idx = idx + 1
+  }
+
+  None
+}
+
+/// Finds the matching `)` for the `(` at `openIdx`.
+fn findMatchingClose(text: Str, openIdx: Int) -> Option[Int] {
+  var depth = 0
+  var idx = 0
+
+  for ch in text {
+    if idx >= openIdx {
+      if ch == '(' { depth = depth + 1 }
+      if ch == ')' {
+        depth = depth - 1
+        if depth == 0 { return Some(idx) }
+      }
+    }
+
+    idx = idx + 1
+  }
+
+  None
+}
+
+/// Finds the last top-level ASCII space or tab in `text`.
+fn findLastTopLevelSpace(text: Str) -> Option[Int] {
+  var depth = 0
+  var idx = 0
+  var last: Option[Int] = None
+
+  for ch in text {
+    if depth == 0 && (ch == ' ' || ch == '\t') { last = Some(idx) }
+
+    depth = adjustDepth(depth, ch)
+    idx = idx + 1
+  }
+
+  last
+}
+
+/// Splits `text` on top-level occurrences of `sep`, trimming each segment.
+fn splitTopLevel(text: Str, sep: Char) -> Array[Str] {
+  var parts: Array[Str] = []
+  var depth = 0
+  var start = 0
+  var idx = 0
+
+  for ch in text {
+    if depth == 0 && ch == sep {
+      let segment = text.slice(start, idx).trim()
+
+      if !segment.isEmpty() { parts = parts.push(segment) }
+
+      start = idx + 1
+    } else {
+      depth = adjustDepth(depth, ch)
+    }
+
+    idx = idx + 1
+  }
+
+  let tail = text.slice(start, text.length()).trim()
+
+  if !tail.isEmpty() { parts = parts.push(tail) }
+
+  parts
+}
+
+/// Updates bracket nesting depth for `ch`.
+fn adjustDepth(depth: Int, ch: Char) -> Int {
+  if ch == '(' || ch == '[' || ch == '<' { return depth + 1 }
+  if (ch == ')' || ch == ']' || ch == '>') && depth > 0 { return depth - 1 }
+
+  depth
+}
+
+/// Joins `items` with `sep`.
+fn joinText(items: &Array[Str], sep: Str) -> Str {
+  var out = ""
+  var idx = 0
+
+  for item in *items {
+    if idx > 0 { out = out + sep }
+
+    out = out + item
+    idx = idx + 1
+  }
+
+  out
+}

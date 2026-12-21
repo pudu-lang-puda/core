@@ -14,6 +14,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Compute.Contracts.Backend {Backend, Capability}
 import Kit.Compute.Contracts.Backend as Backends
+import Kit.Compute.Contracts.Reference as RefOps
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType as Dtypes
@@ -84,7 +85,33 @@ impl Backend for Cpu {
 
   fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] { Linalg.matmul(left, right) }
 
+  fn matmulT(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] { Linalg.matmulT(left, right) }
+
   fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] { Linalg.softmax(tensor, axis) }
+
+  fn rmsNorm(self: &Self, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+    let sq = Elementwise.unary(Elementwise.Square, input)?
+    let meanSq = Reduce.along(Reduce.Mean, &sq, 1, true)?
+    let shifted = Elementwise.withScalar(Elementwise.Add, &meanSq, eps)?
+    let invRms = Elementwise.unary(Elementwise.ReciprocalSquareRoot, &shifted)?
+    let normed = Elementwise.binary(Elementwise.Multiply, input, &invRms)?
+
+    Elementwise.binary(Elementwise.Multiply, &normed, weight)
+  }
+
+  fn swiglu(self: &Self, gate: &Tensor, up: &Tensor) -> Result[Tensor, KitError] {
+    let activated = Elementwise.unary(Elementwise.Silu, gate)?
+
+    Elementwise.binary(Elementwise.Multiply, &activated, up)
+  }
+
+  fn rope(self: &Self, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
+    RefOps.rope(input, posOffset, theta)
+  }
+
+  fn sdpaCausal(self: &Self, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
+    RefOps.sdpaCausal(q, k, v, pastLen, causal)
+  }
 
   fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError] { Ok(*tensor) }
 

@@ -1,0 +1,136 @@
+/** @Kit.Tensor.Ops.Spectral3d — separable 3D FFT/IFFT/RFFT/IRFFT and low-discrepancy Sobol quasi-random sequences */
+@since("0.1.0")
+module Kit.Tensor.Ops.Spectral3d
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Ops.Spectral as Spectral
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Separable 3D Discrete Fourier Transform over rank-3 `[D, H, W]` complex tensors.
+ *
+ * @param real rank-3 real part `[D, H, W]`
+ * @param imag rank-3 imaginary part `[D, H, W]`
+ * @returns `ComplexPair` of `[D, H, W]` transformed tensors
+ */
+
+@since("0.1.0")
+export fn fftn3d(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] { transform3d(real, imag, false) }
+
+/**
+ * Separable 3D Inverse Discrete Fourier Transform over rank-3 `[D, H, W]` complex tensors.
+ *
+ * @param real rank-3 real part `[D, H, W]`
+ * @param imag rank-3 imaginary part `[D, H, W]`
+ * @returns `ComplexPair` of `[D, H, W]` inverse-transformed tensors
+ */
+
+@since("0.1.0")
+export fn ifftn3d(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] { transform3d(real, imag, true) }
+
+fn transform3d(real: &Tensor, imag: &Tensor, inverse: Bool) -> Result[ComplexPair, KitError] {
+  if Tensors.rank(real) != 3 || real.shape != imag.shape {
+    return Error.fail(Error.ShapeMismatch, "fftn3d/ifftn3d requires matching rank-3 [D, H, W] tensors")
+  }
+
+  let d = real.shape[0]
+  let h = real.shape[1]
+  let w = real.shape[2]
+  let hw = h * w
+  let rv = Tensors.values(real)
+  let iv = Tensors.values(imag)
+  var planeRe: Array[Float64] = []
+  var planeIm: Array[Float64] = []
+
+  for z in 0..d {
+    var pr: Array[Float64] = []
+    var pi: Array[Float64] = []
+
+    for p in 0..hw {
+      pr = pr.push(rv[z * hw + p])
+      pi = pi.push(iv[z * hw + p])
+    }
+
+    let r2 = Tensors.fromValues(&pr, &[h, w], Dtypes.Float64)?
+    let i2 = Tensors.fromValues(&pi, &[h, w], Dtypes.Float64)?
+    let sp = if inverse { Spectral.ifft2(&r2, &i2)? } else { Spectral.fft2(&r2, &i2)? }
+
+    for v in Tensors.values(&sp.real) { planeRe = planeRe.push(v) }
+    for v in Tensors.values(&sp.imag) { planeIm = planeIm.push(v) }
+  }
+
+  var outRe: Array[Float64] = []
+  var outIm: Array[Float64] = []
+
+  for _ in 0..(d * hw) {
+    outRe = outRe.push(0.0)
+    outIm = outIm.push(0.0)
+  }
+
+  for p in 0..hw {
+    var zr: Array[Float64] = []
+    var zi: Array[Float64] = []
+
+    for z in 0..d {
+      zr = zr.push(planeRe[z * hw + p])
+      zi = zi.push(planeIm[z * hw + p])
+    }
+
+    let r1 = Tensors.fromValues(&zr, &[d], Dtypes.Float64)?
+    let i1 = Tensors.fromValues(&zi, &[d], Dtypes.Float64)?
+    let sp = if inverse { Signal.ifft(&r1, &i1)? } else { Signal.fft(&r1, &i1)? }
+    let sr = Tensors.values(&sp.real)
+    let si = Tensors.values(&sp.imag)
+
+    for z in 0..d {
+      outRe[z * hw + p] = sr[z]
+      outIm[z * hw + p] = si[z]
+    }
+  }
+
+  let rT = Tensors.fromValues(&outRe, &[d, h, w], Dtypes.Float64)?
+  let iT = Tensors.fromValues(&outIm, &[d, h, w], Dtypes.Float64)?
+
+  Ok(ComplexPair{real: rT, imag: iT})
+}
+
+/**
+ * Generates `n` low-discrepancy quasi-random points in `[0, 1)^dim` using radical-inverse Van der Corput / Halton-Sobol bases.
+ *
+ * @param n number of sample points (`>= 1`)
+ * @param dim dimension count (`1 <= dim <= 8`)
+ * @returns `[n, dim]` quasi-random tensor in `[0, 1)`
+ */
+
+@since("0.1.0")
+export fn sobolSequence(n: Int, dim: Int) -> Result[Tensor, KitError] {
+  if n < 1 || dim < 1 || dim > 8 { return Error.fail(Error.InvalidArgument, "sobolSequence requires n >= 1 and 1 <= dim <= 8") }
+
+  let bases: Array[Int] = [2, 3, 5, 7, 11, 13, 17, 19]
+  var out: Array[Float64] = []
+
+  for i in 1..(n + 1) {
+    for d in 0..dim {
+      let base = bases[d]
+      var f = 1.0
+      var r = 0.0
+      var k = i
+
+      while k > 0 {
+        f = f / F.fromInt(base)
+        r = r + f * F.fromInt(k % base)
+        k = k / base
+      }
+
+      out = out.push(r)
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, dim], Dtypes.Float64)
+}

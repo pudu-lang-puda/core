@@ -1,0 +1,466 @@
+/** @Kit.Autograd.Check.Profiler — execution and memory profiling records, aggregation, trace event JSON export, and autograd node pre-hooks */
+@since("0.1.0")
+module Kit.Autograd.Check.Profiler
+
+import Std.Json {Decode, Encode}
+import Std.Json as Json
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Autograd.Check.Profiler.Interval — microsecond execution interval `[startUs, endUs]` */
+@since("0.1.0")
+export type Interval = { startUs: Int, endUs: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.Kernel — profiled device kernel descriptor (`name`, `device`, `durationUs`) */
+@since("0.1.0")
+export type Kernel = { name: Str, device: Str, durationUs: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.FunctionEvent — single recorded operation profiling event
+ *
+ * @field id             unique event identifier within a profile run
+ * @field name           operation or scope name
+ * @field cpuTimeUs      host execution time in microseconds
+ * @field deviceTimeUs   accelerator execution time in microseconds
+ * @field cpuMemoryBytes net host memory delta in bytes
+ * @field count          invocation count represented by this event
+ * @field interval       start and end timestamps in microseconds
+ */
+
+@since("0.1.0")
+export type FunctionEvent = {
+  id: Int,
+  name: Str,
+  cpuTimeUs: Int,
+  deviceTimeUs: Int,
+  cpuMemoryBytes: Int,
+  count: Int,
+  interval: Interval
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.FunctionEventAvg — aggregated profiling totals for an event key
+ *
+ * @field key                 grouped operation name or `"total"`
+ * @field count               summed invocation count
+ * @field cpuTimeTotalUs      summed host execution time in microseconds
+ * @field selfCpuTimeTotalUs  summed self host execution time excluding direct child spans
+ * @field deviceTimeTotalUs   summed accelerator execution time in microseconds
+ * @field cpuMemoryTotalBytes summed net host memory delta in bytes
+ */
+
+@since("0.1.0")
+export type FunctionEventAvg = {
+  key: Str,
+  count: Int,
+  cpuTimeTotalUs: Int,
+  selfCpuTimeTotalUs: Int,
+  deviceTimeTotalUs: Int,
+  cpuMemoryTotalBytes: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.EventList — ordered sequence of recorded profiling events */
+@since("0.1.0")
+export type EventList = { events: Array[FunctionEvent] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.MemRecordsAcc — memory allocation timeline `(timestampUs, deltaBytes)` and running peak tracker */
+@since("0.1.0")
+export type MemRecordsAcc = {
+  records: Array[(Int, Int)],
+  totalAllocatedBytes: Int,
+  peakAllocatedBytes: Int
+}
+
+/** @Kit.Autograd.Check.Profiler.StringTable — interning table mapping unique strings to dense indices */
+@since("0.1.0")
+export type StringTable = { entries: Array[Str] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.EnforceUnique — uniqueness guard tracking previously observed keys */
+@since("0.1.0")
+export type EnforceUnique = { seen: Array[Str] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.BackwardFunction — metadata descriptor for a custom reverse-mode function */
+@since("0.1.0")
+export type BackwardFunction = {
+  name: Str,
+  inputCount: Int,
+  outputCount: Int,
+  materializedGrads: Bool
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.InplaceFunction — metadata descriptor for an in-place custom autograd function */
+@since("0.1.0")
+export type InplaceFunction = {
+  name: Str,
+  dirtyIndices: Array[Int],
+  versionBump: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.NestedIOFunction — metadata descriptor for a custom function with nested tensor IO */
+@since("0.1.0")
+export type NestedIOFunction = {
+  name: Str,
+  inputDepth: Int,
+  outputDepth: Int,
+  flatTensorCount: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.VariableMeta — profiling metadata snapshot for a tracked autograd variable */
+@since("0.1.0")
+export type VariableMeta = {
+  varId: Int,
+  name: Str,
+  requiresGrad: Bool,
+  retainsGrad: Bool,
+  version: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.PrehookEntry — single named pre-hook binding on an autograd node */
+@since("0.1.0")
+export type PrehookEntry = { nodeId: Int, hookName: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Check.Profiler.PrehookTable — ordered table of autograd node pre-hook registrations */
+@since("0.1.0")
+export type PrehookTable = { entries: Array[PrehookEntry] } derives Show, Ord, Encode, Decode
+
+/// Structured payload attached to each serialized trace event entry.
+type TraceEventArgs = {
+  id: Int,
+  cpuTimeUs: Int,
+  deviceTimeUs: Int,
+  cpuMemoryBytes: Int,
+  count: Int
+} derives Encode
+
+/// Single complete duration event formatted for trace event JSON export.
+type TraceEventEntry = {
+  name: Str,
+  ph: Str,
+  ts: Int,
+  dur: Int,
+  pid: Int,
+  tid: Int,
+  args: TraceEventArgs
+} derives Encode
+
+/// Top-level trace event JSON envelope.
+type TraceDocument = { traceEvents: Array[TraceEventEntry] } derives Encode
+
+/// Returns `true` when `outer` encloses `inner` as a parent span.
+fn encloses(outer: &Interval, inner: &Interval, outerIdx: Int, innerIdx: Int) -> Bool {
+  if outerIdx == innerIdx { return false }
+
+  if outer.startUs > inner.startUs || outer.endUs < inner.endUs { return false }
+
+  let outerSpan = outer.endUs - outer.startUs
+  let innerSpan = inner.endUs - inner.startUs
+
+  outerSpan > innerSpan || (outerSpan == innerSpan && outerIdx < innerIdx)
+}
+
+/// Finds the immediate enclosing parent index of `events[childIdx]`, or `-1` when top-level.
+fn immediateParentIndex(events: &Array[FunctionEvent], childIdx: Int) -> Int {
+  let child = events[childIdx]
+  var bestIdx = -1
+  var bestSpan = 0
+
+  for i in 0..events.length() {
+    let cand = events[i]
+
+    if encloses(&cand.interval, &child.interval, i, childIdx) {
+      let span = cand.interval.endUs - cand.interval.startUs
+
+      if bestIdx < 0 || span < bestSpan || (span == bestSpan && i > bestIdx) {
+        bestIdx = i
+        bestSpan = span
+      }
+    }
+  }
+
+  bestIdx
+}
+
+/// Computes per-event self CPU microseconds by subtracting direct child CPU times from each parent.
+fn computeSelfCpuTimes(events: &Array[FunctionEvent]) -> Array[Int] {
+  let n = events.length()
+  var childCpu: Array[Int] = []
+
+  for _ in 0..n { childCpu = childCpu.push(0) }
+
+  for j in 0..n {
+    let parentIdx = immediateParentIndex(events, j)
+
+    if parentIdx >= 0 { childCpu[parentIdx] = childCpu[parentIdx] + events[j].cpuTimeUs }
+  }
+
+  var selfTimes: Array[Int] = []
+
+  for i in 0..n {
+    let raw = events[i].cpuTimeUs - childCpu[i]
+
+    selfTimes = selfTimes.push(if raw > 0 { raw } else { 0 })
+  }
+
+  selfTimes
+}
+
+/// Finds the index of `target` in `items`, or `-1` if absent.
+fn findStringIndex(items: &Array[Str], target: Str) -> Int {
+  for i in 0..items.length() {
+    if items[i] == target { return i }
+  }
+
+  -1
+}
+
+/// Finds the index of `key` in `buckets`, or `-1` if absent.
+fn findAvgIndex(buckets: &Array[FunctionEventAvg], key: Str) -> Int {
+  for i in 0..buckets.length() {
+    if buckets[i].key == key { return i }
+  }
+
+  -1
+}
+
+/**
+ * Validates and appends `event` to `list`.
+ *
+ * @param list  existing event list
+ * @param event profiling event to record
+ * @returns updated `EventList` or `InvalidArgument` when fields violate invariants
+ */
+
+@since("0.1.0")
+export fn recordFunction(list: &EventList, event: FunctionEvent) -> Result[EventList, KitError] {
+  if event.name == "" { return Error.fail(Error.InvalidArgument, "recordFunction requires a non-empty event name") }
+
+  if event.interval.endUs < event.interval.startUs {
+    return Error.fail(Error.InvalidArgument, "recordFunction requires interval endUs >= startUs")
+  }
+
+  if event.cpuTimeUs < 0 || event.deviceTimeUs < 0 {
+    return Error.fail(Error.InvalidArgument, "recordFunction requires non-negative cpuTimeUs and deviceTimeUs")
+  }
+
+  if event.count < 1 { return Error.fail(Error.InvalidArgument, "recordFunction requires count >= 1") }
+
+  Ok(EventList{events: list.events.push(event)})
+}
+
+/**
+ * Returns the total self CPU time in microseconds across all events in `list`.
+ *
+ * @param list recorded event list
+ * @returns summed self CPU microseconds
+ */
+
+@since("0.1.0")
+export fn selfCpuTimeTotal(list: &EventList) -> Int {
+  let selfTimes = computeSelfCpuTimes(&list.events)
+  var total = 0
+
+  for t in selfTimes { total = total + t }
+
+  total
+}
+
+/**
+ * Aggregates `list` by `FunctionEvent.name` in first-seen key order.
+ *
+ * @param list recorded event list
+ * @returns per-key `FunctionEventAvg` summaries
+ */
+
+@since("0.1.0")
+export fn keyAverages(list: &EventList) -> Array[FunctionEventAvg] {
+  let selfTimes = computeSelfCpuTimes(&list.events)
+  var buckets: Array[FunctionEventAvg] = []
+
+  for i in 0..list.events.length() {
+    let ev = list.events[i]
+    let selfUs = selfTimes[i]
+    let idx = findAvgIndex(&buckets, ev.name)
+
+    if idx < 0 {
+      buckets = buckets.push(
+        FunctionEventAvg {
+          key: ev.name,
+          count: ev.count,
+          cpuTimeTotalUs: ev.cpuTimeUs,
+          selfCpuTimeTotalUs: selfUs,
+          deviceTimeTotalUs: ev.deviceTimeUs,
+          cpuMemoryTotalBytes: ev.cpuMemoryBytes
+        }
+      )
+    } else {
+      let cur = buckets[idx]
+
+      buckets[idx] = FunctionEventAvg {
+        key: cur.key,
+        count: cur.count + ev.count,
+        cpuTimeTotalUs: cur.cpuTimeTotalUs + ev.cpuTimeUs,
+        selfCpuTimeTotalUs: cur.selfCpuTimeTotalUs + selfUs,
+        deviceTimeTotalUs: cur.deviceTimeTotalUs + ev.deviceTimeUs,
+        cpuMemoryTotalBytes: cur.cpuMemoryTotalBytes + ev.cpuMemoryBytes
+      }
+    }
+  }
+
+  buckets
+}
+
+/**
+ * Computes a single `FunctionEventAvg` summarizing every event in `list` under key `"total"`.
+ *
+ * @param list recorded event list
+ * @returns overall aggregate `FunctionEventAvg`
+ */
+
+@since("0.1.0")
+export fn totalAverage(list: &EventList) -> FunctionEventAvg {
+  var count = 0
+  var cpuTotal = 0
+  var deviceTotal = 0
+  var memTotal = 0
+
+  for ev in list.events {
+    count = count + ev.count
+    cpuTotal = cpuTotal + ev.cpuTimeUs
+    deviceTotal = deviceTotal + ev.deviceTimeUs
+    memTotal = memTotal + ev.cpuMemoryBytes
+  }
+
+  FunctionEventAvg {
+    key: "total",
+    count: count,
+    cpuTimeTotalUs: cpuTotal,
+    selfCpuTimeTotalUs: selfCpuTimeTotal(list),
+    deviceTimeTotalUs: deviceTotal,
+    cpuMemoryTotalBytes: memTotal
+  }
+}
+
+/**
+ * Serializes `list` into standard trace event JSON (`{"traceEvents":[...]}`).
+ *
+ * @param list recorded event list
+ * @returns trace event JSON string
+ */
+
+@since("0.1.0")
+export fn exportChromeTrace(list: &EventList) -> Str {
+  var entries: Array[TraceEventEntry] = []
+
+  for ev in list.events {
+    let rawDur = ev.interval.endUs - ev.interval.startUs
+    let dur = if rawDur > 0 { rawDur } else { 0 }
+    let entry = TraceEventEntry {
+      name: ev.name,
+      ph: "X",
+      ts: ev.interval.startUs,
+      dur: dur,
+      pid: 0,
+      tid: 0,
+      args: TraceEventArgs {
+        id: ev.id,
+        cpuTimeUs: ev.cpuTimeUs,
+        deviceTimeUs: ev.deviceTimeUs,
+        cpuMemoryBytes: ev.cpuMemoryBytes,
+        count: ev.count
+      }
+    }
+
+    entries = entries.push(entry)
+  }
+
+  let encoded = TraceDocument{traceEvents: entries}.encode()
+
+  Json.encode(&encoded)
+}
+
+/**
+ * Registers a named pre-hook on autograd node `nodeId`, returning the updated `PrehookTable`.
+ *
+ * @param table    existing pre-hook table
+ * @param nodeId   non-negative autograd node identifier
+ * @param hookName non-empty unique hook name for this node
+ * @returns updated `PrehookTable` or `OutOfBounds` / `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn registerPrehook(table: &PrehookTable, nodeId: Int, hookName: Str) -> Result[PrehookTable, KitError] {
+  if nodeId < 0 { return Error.fail(Error.OutOfBounds, "registerPrehook requires a non-negative nodeId") }
+
+  if hookName == "" { return Error.fail(Error.InvalidArgument, "registerPrehook requires a non-empty hookName") }
+
+  for existing in table.entries {
+    if existing.nodeId == nodeId && existing.hookName == hookName {
+      return Error.fail(Error.InvalidArgument, "registerPrehook duplicate hook name for node")
+    }
+  }
+
+  Ok(PrehookTable{entries: table.entries.push(PrehookEntry{nodeId: nodeId, hookName: hookName})})
+}
+
+/**
+ * Appends a `(timestampUs, deltaBytes)` allocation sample to `acc` and updates live and peak byte totals.
+ *
+ * @param acc         existing memory accumulator
+ * @param timestampUs non-negative sample timestamp in microseconds
+ * @param deltaBytes  signed allocation delta in bytes
+ * @returns updated `MemRecordsAcc` or `InvalidArgument` on negative timestamp
+ */
+
+@since("0.1.0")
+export fn recordMemory(acc: &MemRecordsAcc, timestampUs: Int, deltaBytes: Int) -> Result[MemRecordsAcc, KitError] {
+  if timestampUs < 0 { return Error.fail(Error.InvalidArgument, "recordMemory requires a non-negative timestampUs") }
+
+  let nextTotal = acc.totalAllocatedBytes + deltaBytes
+  let nextPeak = if nextTotal > acc.peakAllocatedBytes { nextTotal } else { acc.peakAllocatedBytes }
+
+  Ok(
+    MemRecordsAcc {
+      records: acc.records.push((timestampUs, deltaBytes)),
+      totalAllocatedBytes: nextTotal,
+      peakAllocatedBytes: nextPeak
+    }
+  )
+}
+
+/**
+ * Interns `value` in `table`, returning the updated `StringTable` and its stable index.
+ *
+ * @param table string interning table
+ * @param value string to intern
+ * @returns pair `(updatedTable, index)`
+ */
+
+@since("0.1.0")
+export fn internString(table: &StringTable, value: Str) -> (StringTable, Int) {
+  let idx = findStringIndex(&table.entries, value)
+
+  if idx >= 0 { return (*table, idx) }
+
+  let nextIdx = table.entries.length()
+
+  (StringTable{entries: table.entries.push(value)}, nextIdx)
+}
+
+/**
+ * Records `key` in `guard`, refusing empty or previously seen keys.
+ *
+ * @param guard uniqueness guard
+ * @param key   non-empty unique key
+ * @returns updated `EnforceUnique` or `InvalidArgument` on empty or duplicate key
+ */
+
+@since("0.1.0")
+export fn checkUnique(guard: &EnforceUnique, key: Str) -> Result[EnforceUnique, KitError] {
+  if key == "" { return Error.fail(Error.InvalidArgument, "checkUnique requires a non-empty key") }
+
+  if findStringIndex(&guard.seen, key) >= 0 {
+    return Error.fail(Error.InvalidArgument, "checkUnique rejected duplicate key")
+  }
+
+  Ok(EnforceUnique{seen: guard.seen.push(key)})
+}

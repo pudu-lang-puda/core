@@ -1,0 +1,338 @@
+/** @Kit.Tensor.Sparse.Formats — CSC sparse format, dense-to-sparse converters, validated sparse constructors, invariant checks, and index accessors */
+@since("0.1.0")
+module Kit.Tensor.Sparse.Formats
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Result as Result
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Sparse.Csr as Csr
+import Kit.Tensor.Sparse.Csr {CsrMatrix}
+import Kit.Tensor.Sparse.SparseOps {CooMatrix}
+import Kit.Tensor.Sparse.SparseOps as SparseOps
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Sparse.Formats.CscMatrix — Compressed Sparse Column matrix
+ *
+ * @field rows       number of rows
+ * @field cols       number of columns
+ * @field values     non-zero values in column-major order
+ * @field rowIndices row index of each non-zero value
+ * @field colPtrs    offsets into `values`/`rowIndices` of length `cols + 1`
+ * @field dtype      element dtype of stored values
+ */
+
+@since("0.1.0")
+export type CscMatrix = { rows: Int, cols: Int, values: Array[Float64], rowIndices: Array[Int], colPtrs: Array[Int], dtype: DType } derives Show, Ord, Encode, Decode
+
+/**
+ * Compresses a rank-2 dense tensor into CSC format, keeping entries with `|v| > tolerance`.
+ *
+ * @param tensor rank-2 dense tensor `[rows, cols]`
+ * @param tolerance non-negative magnitude threshold
+ * @returns compressed sparse column matrix
+ */
+
+@since("0.1.0")
+export fn cscFromDense(tensor: &Tensor, tolerance: Float64) -> Result[CscMatrix, KitError] {
+  if Tensors.rank(tensor) != 2 {
+    return Error.fail(Error.ShapeMismatch, "CSC cscFromDense requires a rank-2 tensor, got " + Shape.render(&tensor.shape))
+  }
+  if !F.isFinite(tolerance) || tolerance < 0.0 {
+    return Error.fail(Error.InvalidArgument, "CSC tolerance must be finite and non-negative")
+  }
+
+  let rows = tensor.shape[0]
+  let cols = tensor.shape[1]
+  let raw = Tensors.values(tensor)
+  var values: Array[Float64] = []
+  var rowIdxs: Array[Int] = []
+  var colPtrs: Array[Int] = [0]
+
+  for c in 0..cols {
+    for r in 0..rows {
+      let v = raw[r * cols + c]
+
+      if F.abs(v) > tolerance {
+        values = values.push(v)
+        rowIdxs = rowIdxs.push(r)
+      }
+    }
+
+    colPtrs = colPtrs.push(values.length())
+  }
+
+  Ok(CscMatrix{rows: rows, cols: cols, values: values, rowIndices: rowIdxs, colPtrs: colPtrs, dtype: tensor.dtype})
+}
+
+/**
+ * Materializes a `CscMatrix` back into a dense rank-2 tensor `[rows, cols]`.
+ *
+ * @param matrix CSC sparse matrix
+ * @returns dense rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn cscToDense(matrix: &CscMatrix) -> Result[Tensor, KitError] {
+  let _ = validateCsc(matrix)?
+  let total = matrix.rows * matrix.cols
+  var out: Array[Float64] = []
+
+  for _ in 0..total { out = out.push(0.0) }
+
+  for c in 0..matrix.cols {
+    let start = matrix.colPtrs[c]
+    let stop = matrix.colPtrs[c + 1]
+
+    for idx in start..stop { out[matrix.rowIndices[idx] * matrix.cols + c] = matrix.values[idx] }
+  }
+
+  Tensors.fromValues(&out, &[matrix.rows, matrix.cols], matrix.dtype)
+}
+
+/**
+ * Converts a rank-2 dense tensor to CSC format, dropping exact zeros.
+ *
+ * @param tensor rank-2 dense tensor
+ * @returns `CscMatrix`
+ */
+
+@since("0.1.0")
+export fn toSparseCsc(tensor: &Tensor) -> Result[CscMatrix, KitError] { cscFromDense(tensor, 0.0) }
+
+/**
+ * Converts a rank-2 dense tensor to CSR format, dropping exact zeros.
+ *
+ * @param tensor rank-2 dense tensor
+ * @returns `CsrMatrix`
+ */
+
+@since("0.1.0")
+export fn toSparseCsr(tensor: &Tensor) -> Result[CsrMatrix, KitError] { Csr.fromDense(tensor, 0.0) }
+
+/**
+ * Converts a rank-2 dense tensor to COO format, dropping exact zeros.
+ *
+ * @param tensor rank-2 dense tensor
+ * @returns `CooMatrix`
+ */
+
+@since("0.1.0")
+export fn toSparseCoo(tensor: &Tensor) -> Result[CooMatrix, KitError] { SparseOps.cooFromDense(tensor, 0.0) }
+
+/**
+ * Constructs a validated `CooMatrix` from explicit coordinate arrays and values.
+ *
+ * @param rowIdxs row indices of each entry
+ * @param colIdxs column indices of each entry
+ * @param values entry values (rounded onto `dtype`)
+ * @param rows number of matrix rows (`>= 0`)
+ * @param cols number of matrix columns (`>= 0`)
+ * @param dtype element dtype
+ * @returns validated `CooMatrix`
+ */
+
+@since("0.1.0")
+export fn sparseCooTensor(rowIdxs: &Array[Int], colIdxs: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Result[CooMatrix, KitError] {
+  if rows < 0 || cols < 0 { return Error.fail(Error.InvalidArgument, "sparseCooTensor dimensions must be non-negative") }
+
+  let nnz = values.length()
+
+  if rowIdxs.length() != nnz || colIdxs.length() != nnz {
+    return Error.fail(Error.InvalidArgument, "sparseCooTensor index and value lengths must match")
+  }
+
+  for i in 0..nnz {
+    let r = rowIdxs[i]
+    let c = colIdxs[i]
+
+    if r < 0 || r >= rows || c < 0 || c >= cols {
+      return Error.fail(Error.OutOfBounds, "sparseCooTensor coordinate out of bounds")
+    }
+  }
+
+  Ok(CooMatrix{rows: rows, cols: cols, rowIndices: *rowIdxs, colIndices: *colIdxs, values: Tensors.rounded(values, dtype), dtype: dtype})
+}
+
+/**
+ * Constructs a validated `CsrMatrix` from compressed row pointers, column indices, and values.
+ *
+ * @param crowIdx compressed row pointer offsets of length `rows + 1`
+ * @param colIdx column indices of each stored entry
+ * @param values entry values (rounded onto `dtype`)
+ * @param rows number of matrix rows (`>= 0`)
+ * @param cols number of matrix columns (`>= 0`)
+ * @param dtype element dtype
+ * @returns validated `CsrMatrix`
+ */
+
+@since("0.1.0")
+export fn sparseCsrTensor(crowIdx: &Array[Int], colIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Result[CsrMatrix, KitError] {
+  let candidate = CsrMatrix {
+    rows: rows,
+    cols: cols,
+    values: Tensors.rounded(values, dtype),
+    colIndices: *colIdx,
+    rowPtrs: *crowIdx,
+    dtype: dtype
+  }
+  let _ = checkSparseInvariants(&candidate)?
+
+  Ok(candidate)
+}
+
+/**
+ * Constructs a validated `CscMatrix` from compressed column pointers, row indices, and values.
+ *
+ * @param ccolIdx compressed column pointer offsets of length `cols + 1`
+ * @param rowIdx row indices of each stored entry
+ * @param values entry values (rounded onto `dtype`)
+ * @param rows number of matrix rows (`>= 0`)
+ * @param cols number of matrix columns (`>= 0`)
+ * @param dtype element dtype
+ * @returns validated `CscMatrix`
+ */
+
+@since("0.1.0")
+export fn sparseCscTensor(ccolIdx: &Array[Int], rowIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Result[CscMatrix, KitError] {
+  let candidate = CscMatrix {
+    rows: rows,
+    cols: cols,
+    values: Tensors.rounded(values, dtype),
+    rowIndices: *rowIdx,
+    colPtrs: *ccolIdx,
+    dtype: dtype
+  }
+  let _ = validateCsc(&candidate)?
+
+  Ok(candidate)
+}
+
+/**
+ * Returns `true` when `matrix` satisfies all CSR structural invariants.
+ *
+ * @param matrix CSR matrix to inspect
+ * @returns whether `matrix` is a structurally valid CSR matrix
+ */
+
+@since("0.1.0")
+export fn isSparseCsr(matrix: &CsrMatrix) -> Bool { Result.isOk(&checkSparseInvariants(matrix)) }
+
+/**
+ * Verifies all CSR structural invariants: non-negative dimensions, `rowPtrs.length() == rows + 1`,
+ * `rowPtrs[0] == 0`, monotonic pointers ending at `values.length()`, matching `colIndices.length()`,
+ * and in-bounds column indices.
+ *
+ * @param matrix CSR matrix to validate
+ * @returns `Ok(true)` when valid, or an error describing the violated invariant
+ */
+
+@since("0.1.0")
+export fn checkSparseInvariants(matrix: &CsrMatrix) -> Result[Bool, KitError] {
+  if matrix.rows < 0 || matrix.cols < 0 {
+    return Error.fail(Error.InvalidArgument, "CSR matrix dimensions must be non-negative")
+  }
+  if matrix.rowPtrs.length() != matrix.rows + 1 {
+    return Error.fail(Error.InvalidArgument, "CSR rowPtrs length must equal rows + 1")
+  }
+
+  let nnz = matrix.values.length()
+
+  if matrix.colIndices.length() != nnz {
+    return Error.fail(Error.InvalidArgument, "CSR colIndices and values lengths must match")
+  }
+  if matrix.rowPtrs[0] != 0 { return Error.fail(Error.InvalidArgument, "CSR rowPtrs must start at 0") }
+  if matrix.rowPtrs[matrix.rows] != nnz {
+    return Error.fail(Error.InvalidArgument, "CSR rowPtrs final offset must equal nnz")
+  }
+
+  for r in 0..matrix.rows {
+    if matrix.rowPtrs[r] > matrix.rowPtrs[r + 1] {
+      return Error.fail(Error.InvalidArgument, "CSR rowPtrs must be non-decreasing")
+    }
+  }
+
+  for c in matrix.colIndices {
+    if c < 0 || c >= matrix.cols { return Error.fail(Error.OutOfBounds, "CSR column index out of bounds") }
+  }
+
+  Ok(true)
+}
+
+/**
+ * Returns the compressed row pointer array of `matrix`.
+ *
+ * @param matrix CSR sparse matrix
+ * @returns compressed row pointers of length `rows + 1`
+ */
+
+@since("0.1.0")
+export fn crowIndices(matrix: &CsrMatrix) -> Array[Int] { matrix.rowPtrs }
+
+/**
+ * Returns the column index array of `matrix`.
+ *
+ * @param matrix CSR sparse matrix
+ * @returns column indices of length `nnz`
+ */
+
+@since("0.1.0")
+export fn colIndices(matrix: &CsrMatrix) -> Array[Int] { matrix.colIndices }
+
+/**
+ * Returns the row index array of `matrix`.
+ *
+ * @param matrix CSC sparse matrix
+ * @returns row indices of length `nnz`
+ */
+
+@since("0.1.0")
+export fn rowIndices(matrix: &CscMatrix) -> Array[Int] { matrix.rowIndices }
+
+/**
+ * Returns the compressed column pointer array of `matrix`.
+ *
+ * @param matrix CSC sparse matrix
+ * @returns compressed column pointers of length `cols + 1`
+ */
+
+@since("0.1.0")
+export fn ccolIndices(matrix: &CscMatrix) -> Array[Int] { matrix.colPtrs }
+
+/// Verifies all CSC structural invariants before construction or materialization.
+fn validateCsc(matrix: &CscMatrix) -> Result[Bool, KitError] {
+  if matrix.rows < 0 || matrix.cols < 0 {
+    return Error.fail(Error.InvalidArgument, "CSC matrix dimensions must be non-negative")
+  }
+  if matrix.colPtrs.length() != matrix.cols + 1 {
+    return Error.fail(Error.InvalidArgument, "CSC colPtrs length must equal cols + 1")
+  }
+
+  let nnz = matrix.values.length()
+
+  if matrix.rowIndices.length() != nnz {
+    return Error.fail(Error.InvalidArgument, "CSC rowIndices and values lengths must match")
+  }
+  if matrix.colPtrs[0] != 0 { return Error.fail(Error.InvalidArgument, "CSC colPtrs must start at 0") }
+  if matrix.colPtrs[matrix.cols] != nnz {
+    return Error.fail(Error.InvalidArgument, "CSC colPtrs final offset must equal nnz")
+  }
+
+  for c in 0..matrix.cols {
+    if matrix.colPtrs[c] > matrix.colPtrs[c + 1] {
+      return Error.fail(Error.InvalidArgument, "CSC colPtrs must be non-decreasing")
+    }
+  }
+
+  for r in matrix.rowIndices {
+    if r < 0 || r >= matrix.rows { return Error.fail(Error.OutOfBounds, "CSC row index out of bounds") }
+  }
+
+  Ok(true)
+}

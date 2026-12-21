@@ -1,0 +1,252 @@
+/** @Kit.Tensor.Ops.Bitwise — bitwise integer ops, frexp/ldexp, rsub, trueDivide, floatPower, and row renormalization */
+@since("0.1.0")
+module Kit.Tensor.Ops.Bitwise
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Combine}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.Bitwise.BitwiseOp — closed set of binary bitwise integer operations */
+@since("0.1.0")
+export type BitwiseOp =
+  | BitAnd
+  | BitOr
+  | BitXor
+  | LeftShift
+  | RightShift
+
+/** @Kit.Tensor.Ops.Bitwise.FrexpResult — mantissa and base-2 exponent tensors such that `x == mantissa * 2^exponent` */
+@since("0.1.0")
+export type FrexpResult = { mantissa: Tensor, exponent: Tensor }
+
+const BITWISE_TABLE: Map[BitwiseOp, Combine[Int]] = mapOf([
+    (BitAnd, bitAnd),
+    (BitOr, bitOr),
+    (BitXor, bitXor),
+    (LeftShift, leftShift),
+    (RightShift, rightShift)
+  ])
+
+fn bitAnd(a: Int, b: Int) -> Int { a & b }
+
+fn bitOr(a: Int, b: Int) -> Int { a | b }
+
+fn bitXor(a: Int, b: Int) -> Int { a ^ b }
+
+fn leftShift(a: Int, b: Int) -> Int { if b < 0 || b >= 63 { 0 } else { a << b } }
+
+fn rightShift(a: Int, b: Int) -> Int { if b < 0 || b >= 63 { 0 } else { a >> b } }
+
+/**
+ * Applies a binary bitwise integer operation with broadcasting.
+ *
+ * @param op bitwise operation
+ * @param left left integer-valued tensor
+ * @param right right integer-valued tensor
+ * @returns `Int64` result tensor
+ */
+
+@since("0.1.0")
+export fn bitwise(op: BitwiseOp, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  let Some(kernel) = BITWISE_TABLE.get(op) else { return Error.fail(Error.UnsupportedOperation, "unknown bitwise op") }
+  let target = Shape.broadcast(&left.shape, &right.shape)?
+  let av = Tensors.values(&View.expand(left, &target)?)
+  let bv = Tensors.values(&View.expand(right, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..av.length() {
+    let ia = Option.unwrapOr(F.toInt(F.trunc(av[i])), 0)
+    let ib = Option.unwrapOr(F.toInt(F.trunc(bv[i])), 0)
+
+    out = out.push(F.fromInt(kernel(ia, ib)))
+  }
+
+  Tensors.fromValues(&out, &target, Dtypes.Int64)
+}
+
+/**
+ * Bitwise NOT (`-x - 1` in two's complement) for integer-valued tensors.
+ *
+ * @param tensor input integer-valued tensor
+ * @returns `Int64` inverted tensor
+ */
+
+@since("0.1.0")
+export fn bitwiseNot(tensor: &Tensor) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(tensor) {
+    let iv = Option.unwrapOr(F.toInt(F.trunc(v)), 0)
+
+    out = out.push(F.fromInt(-iv - 1))
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, Dtypes.Int64)
+}
+
+/**
+ * Computes `input * 2^other` elementwise with broadcasting.
+ *
+ * @param input mantissa tensor
+ * @param other exponent tensor
+ * @returns scaled float64 tensor
+ */
+
+@since("0.1.0")
+export fn ldexp(input: &Tensor, other: &Tensor) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&input.shape, &other.shape)?
+  let iv = Tensors.values(&View.expand(input, &target)?)
+  let ov = Tensors.values(&View.expand(other, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..iv.length() { out = out.push(iv[i] * Option.unwrapOr(F.powf(2.0, ov[i]), 0.0)) }
+
+  Tensors.fromValues(&out, &target, Dtypes.Float64)
+}
+
+/**
+ * Decomposes each finite element `x` into `mantissa` in `(-1, -0.5] U [0.5, 1)` and integer `exponent` with `x == mantissa * 2^exponent`.
+ *
+ * @param input input tensor
+ * @returns `FrexpResult` containing `mantissa` and `exponent`
+ */
+
+@since("0.1.0")
+export fn frexp(input: &Tensor) -> Result[FrexpResult, KitError] {
+  let ln2 = 0.6931471805599453
+  var mants: Array[Float64] = []
+  var exps: Array[Float64] = []
+
+  for v in Tensors.values(input) {
+    if v == 0.0 || !F.isFinite(v) {
+      mants = mants.push(v)
+      exps = exps.push(0.0)
+    } else {
+      let ax = F.abs(v)
+      var e = Option.unwrapOr(F.toInt(F.floor(Option.unwrapOr(F.ln(ax), 0.0) / ln2)), 0) + 1
+      var m = v / Option.unwrapOr(F.powf(2.0, F.fromInt(e)), 1.0)
+
+      while F.abs(m) >= 1.0 {
+        m = m * 0.5
+        e = e + 1
+      }
+      while F.abs(m) < 0.5 {
+        m = m * 2.0
+        e = e - 1
+      }
+
+      mants = mants.push(m)
+      exps = exps.push(F.fromInt(e))
+    }
+  }
+
+  let mT = Tensors.fromValues(&mants, &input.shape, Dtypes.Float64)?
+  let eT = Tensors.fromValues(&exps, &input.shape, Dtypes.Int64)?
+
+  Ok(FrexpResult{mantissa: mT, exponent: eT})
+}
+
+/**
+ * Reverse subtraction `other - alpha * input` with broadcasting.
+ *
+ * @param input subtrahend tensor
+ * @param other minuend tensor
+ * @param alpha scalar multiplier on `input`
+ * @returns result tensor
+ */
+
+@since("0.1.0")
+export fn rsub(input: &Tensor, other: &Tensor, alpha: Float64) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&input.shape, &other.shape)?
+  let iv = Tensors.values(&View.expand(input, &target)?)
+  let ov = Tensors.values(&View.expand(other, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..iv.length() { out = out.push(ov[i] - alpha * iv[i]) }
+
+  Tensors.fromValues(&out, &target, Dtypes.promote(input.dtype, other.dtype))
+}
+
+/**
+ * Floating-point true division `left / right` with broadcasting, always returning `Float64`.
+ *
+ * @param left numerator tensor
+ * @param right denominator tensor
+ * @returns `Float64` quotient tensor
+ */
+
+@since("0.1.0")
+export fn trueDivide(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&left.shape, &right.shape)?
+  let av = Tensors.values(&View.expand(left, &target)?)
+  let bv = Tensors.values(&View.expand(right, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..av.length() { out = out.push(av[i] / bv[i]) }
+
+  Tensors.fromValues(&out, &target, Dtypes.Float64)
+}
+
+/**
+ * Elementwise `base ** exponent` promoted to `Float64` with broadcasting.
+ *
+ * @param base base tensor
+ * @param exponent exponent tensor
+ * @returns `Float64` power tensor
+ */
+
+@since("0.1.0")
+export fn floatPower(base: &Tensor, exponent: &Tensor) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&base.shape, &exponent.shape)?
+  let av = Tensors.values(&View.expand(base, &target)?)
+  let bv = Tensors.values(&View.expand(exponent, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..av.length() { out = out.push(Option.unwrapOr(F.powf(av[i], bv[i]), 0.0 / 0.0)) }
+
+  Tensors.fromValues(&out, &target, Dtypes.Float64)
+}
+
+/**
+ * Renormalizes each row of rank-2 `matrix` so its `p`-norm does not exceed `maxNorm`.
+ *
+ * @param matrix rank-2 tensor `[rows, cols]`
+ * @param p norm order (`>= 1.0`)
+ * @param maxNorm positive norm ceiling
+ * @returns renormalized matrix
+ */
+
+@since("0.1.0")
+export fn renorm(matrix: &Tensor, p: Float64, maxNorm: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "renorm requires a rank-2 matrix") }
+  if p < 1.0 || maxNorm <= 0.0 { return Error.fail(Error.InvalidArgument, "renorm requires p >= 1.0 and maxNorm > 0") }
+
+  let rows = matrix.shape[0]
+  let cols = matrix.shape[1]
+  let vals = Tensors.values(matrix)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    var acc = 0.0
+
+    for c in 0..cols {
+      let a = F.abs(vals[r * cols + c])
+
+      acc = acc + if p == 2.0 { a * a } else if p == 1.0 { a } else { Option.unwrapOr(F.powf(a, p), 0.0) }
+    }
+
+    let nrm = if p == 2.0 { Option.unwrapOr(F.sqrt(acc), 0.0) } else if p == 1.0 { acc } else { Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0) }
+    let scale = if nrm > maxNorm { maxNorm / (nrm + 1e-12) } else { 1.0 }
+
+    for c in 0..cols { out = out.push(vals[r * cols + c] * scale) }
+  }
+
+  Tensors.fromValues(&out, &matrix.shape, matrix.dtype)
+}

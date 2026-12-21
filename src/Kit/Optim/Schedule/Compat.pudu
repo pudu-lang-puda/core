@@ -1,0 +1,327 @@
+/** @Kit.Optim.Schedule.Compat — record-configured learning-rate schedulers delegating to `Rates` and `Advanced` */
+@since("0.1.0")
+module Kit.Optim.Schedule.Compat
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryBiMapper}
+import Kit.Optim.Schedule.Advanced as Advanced
+import Kit.Optim.Schedule.Rates as Rates
+
+/** @Kit.Optim.Schedule.Compat.StepSchedule — fallible schedule mapping `(baseLr, step)` to a learning rate */
+@since("0.1.0")
+export type StepSchedule = TryBiMapper[Float64, Int, Float64, KitError]
+
+/** @Kit.Optim.Schedule.Compat.ChainedScheduler — composes multiple schedules sequentially at the same step */
+@since("0.1.0")
+export type ChainedScheduler = { base: Float64, schedulers: Array[StepSchedule] }
+
+/** @Kit.Optim.Schedule.Compat.SequentialLR — switches between schedules across sorted step milestones */
+@since("0.1.0")
+export type SequentialLR = { base: Float64, schedulers: Array[StepSchedule], milestones: Array[Int] }
+
+/** @Kit.Optim.Schedule.Compat.ConstantLR — multiplies `base` by `factor` for `totalIters` steps, then restores `base` */
+@since("0.1.0")
+export type ConstantLR = { base: Float64, factor: Float64, totalIters: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.LinearLR — linearly interpolates the multiplier from `startFactor` to `endFactor` */
+@since("0.1.0")
+export type LinearLR = { base: Float64, startFactor: Float64, endFactor: Float64, totalIters: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.StepLR — multiplies `base` by `gamma` every `stepSize` steps */
+@since("0.1.0")
+export type StepLR = { base: Float64, stepSize: Int, gamma: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.MultiStepLR — multiplies `base` by `gamma` at each reached milestone */
+@since("0.1.0")
+export type MultiStepLR = { base: Float64, milestones: Array[Int], gamma: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.ExponentialLR — multiplies `base` by `gamma` at every step */
+@since("0.1.0")
+export type ExponentialLR = { base: Float64, gamma: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.CosineAnnealingLR — cosine decay from `base` to `etaMin` over `tMax` steps */
+@since("0.1.0")
+export type CosineAnnealingLR = { base: Float64, tMax: Int, etaMin: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.CosineAnnealingWarmRestarts — cosine annealing with geometric period restarts */
+@since("0.1.0")
+export type CosineAnnealingWarmRestarts = { base: Float64, t0: Int, tMult: Int, etaMin: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.CyclicLR — triangular oscillation between `baseLr` and `maxLr` */
+@since("0.1.0")
+export type CyclicLR = { baseLr: Float64, maxLr: Float64, stepSizeUp: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.OneCycleLR — single-cycle warmup and cosine annealing policy */
+@since("0.1.0")
+export type OneCycleLR = { maxLr: Float64, totalSteps: Int, pctStart: Float64, divFactor: Float64, finalDivFactor: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.PolynomialLR — polynomial decay from `base` to `endLr` over `totalIters` */
+@since("0.1.0")
+export type PolynomialLR = { base: Float64, endLr: Float64, totalIters: Int, power: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Schedule.Compat.ReduceLROnPlateau — stateful metric-driven learning-rate reducer */
+@since("0.1.0")
+export type ReduceLROnPlateau = Advanced.PlateauState
+
+/** @Kit.Optim.Schedule.Compat.SWALR — Stochastic Weight Averaging annealing from `base` to `swaLr` */
+@since("0.1.0")
+export type SWALR = { base: Float64, swaLr: Float64, annealEpochs: Int, cosine: Bool } derives Show, Ord, Encode, Decode
+
+/**
+ * Evaluates a `ChainedScheduler` by threading the learning rate through each child schedule at `step`.
+ *
+ * @param cfg chained scheduler configuration
+ * @param step non-negative step index
+ * @returns composed learning rate
+ */
+
+@since("0.1.0")
+export fn chainedLr(cfg: &ChainedScheduler, step: Int) -> Result[Float64, KitError] {
+  if cfg.base <= 0.0 || !F.isFinite(cfg.base) || step < 0 || cfg.schedulers.length() == 0 {
+    return Error.fail(Error.InvalidArgument, "invalid ChainedScheduler arguments")
+  }
+
+  var lr = cfg.base
+
+  for sched in cfg.schedulers { lr = sched(lr, step)? }
+
+  Ok(lr)
+}
+
+/**
+ * Evaluates a `SequentialLR` by selecting the active schedule for `step` according to `milestones`.
+ *
+ * @param cfg sequential scheduler configuration
+ * @param step non-negative step index
+ * @returns active schedule learning rate
+ */
+
+@since("0.1.0")
+export fn sequentialLr(cfg: &SequentialLR, step: Int) -> Result[Float64, KitError] {
+  if cfg.base <= 0.0 || !F.isFinite(cfg.base) || step < 0 || cfg.schedulers.length() == 0 {
+    return Error.fail(Error.InvalidArgument, "invalid SequentialLR arguments")
+  }
+  if cfg.milestones.length() + 1 != cfg.schedulers.length() {
+    return Error.fail(Error.InvalidArgument, "SequentialLR requires milestones.length + 1 == schedulers.length")
+  }
+
+  var idx = 0
+
+  while idx < cfg.milestones.length() && step >= cfg.milestones[idx] { idx = idx + 1 }
+
+  let localStep = if idx == 0 { step } else { step - cfg.milestones[idx - 1] }
+  let active = cfg.schedulers[idx]
+
+  active(cfg.base, localStep)
+}
+
+/**
+ * Evaluates a `ConstantLR` schedule, delegating to `Rates.constant` and `Rates.rate`.
+ *
+ * @param cfg constant schedule configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn constantLr(cfg: &ConstantLR, step: Int) -> Result[Float64, KitError] {
+  if cfg.factor <= 0.0 || !F.isFinite(cfg.factor) || cfg.totalIters < 0 || step < 0 {
+    return Error.fail(Error.InvalidArgument, "invalid ConstantLR arguments")
+  }
+
+  let effectiveBase = if step < cfg.totalIters { cfg.base * cfg.factor } else { cfg.base }
+  let plan = Rates.constant(effectiveBase)
+
+  Rates.rate(&plan, step)
+}
+
+/**
+ * Evaluates a `LinearLR` schedule, delegating to `Advanced.linearDecay`.
+ *
+ * @param cfg linear schedule configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn linearLr(cfg: &LinearLR, step: Int) -> Result[Float64, KitError] {
+  Advanced.linearDecay(cfg.base, cfg.startFactor, cfg.endFactor, cfg.totalIters, step)
+}
+
+/**
+ * Evaluates a `StepLR` schedule, delegating to `Rates.step` and `Rates.rate`.
+ *
+ * @param cfg step-decay schedule configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn stepLr(cfg: &StepLR, step: Int) -> Result[Float64, KitError] {
+  if step < 0 { return Error.fail(Error.InvalidArgument, "step must be non-negative") }
+
+  let plan = Rates.step(cfg.base, cfg.stepSize, cfg.gamma, 0.0)
+
+  Rates.rate(&plan, step)
+}
+
+/**
+ * Evaluates a `MultiStepLR` schedule, delegating to `Advanced.multiStep`.
+ *
+ * @param cfg multi-step schedule configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn multiStepLr(cfg: &MultiStepLR, step: Int) -> Result[Float64, KitError] {
+  Advanced.multiStep(cfg.base, &cfg.milestones, cfg.gamma, step)
+}
+
+/**
+ * Evaluates an `ExponentialLR` schedule, delegating to `Rates.exponential` and `Rates.rate`.
+ *
+ * @param cfg exponential schedule configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn exponentialLr(cfg: &ExponentialLR, step: Int) -> Result[Float64, KitError] {
+  if step < 0 { return Error.fail(Error.InvalidArgument, "step must be non-negative") }
+
+  let plan = Rates.exponential(cfg.base, cfg.gamma, 0.0)
+
+  Rates.rate(&plan, step)
+}
+
+/**
+ * Evaluates a `CosineAnnealingLR` schedule, delegating to `Rates.cosine` and `Rates.rate`.
+ *
+ * @param cfg cosine annealing configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn cosineAnnealingLr(cfg: &CosineAnnealingLR, step: Int) -> Result[Float64, KitError] {
+  if step < 0 { return Error.fail(Error.InvalidArgument, "step must be non-negative") }
+
+  let plan = Rates.cosine(cfg.base, cfg.tMax, cfg.etaMin)
+
+  Rates.rate(&plan, step)
+}
+
+/**
+ * Evaluates a `CosineAnnealingWarmRestarts` schedule, delegating to `Advanced.cosineWarmRestarts`.
+ *
+ * @param cfg cosine warm restarts configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn cosineAnnealingWarmRestarts(cfg: &CosineAnnealingWarmRestarts, step: Int) -> Result[Float64, KitError] {
+  Advanced.cosineWarmRestarts(cfg.base, cfg.etaMin, cfg.t0, cfg.tMult, step)
+}
+
+/**
+ * Evaluates a `CyclicLR` schedule, delegating to `Advanced.cyclic`.
+ *
+ * @param cfg cyclic schedule configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn cyclicLr(cfg: &CyclicLR, step: Int) -> Result[Float64, KitError] {
+  Advanced.cyclic(cfg.baseLr, cfg.maxLr, cfg.stepSizeUp, step)
+}
+
+/**
+ * Evaluates a `OneCycleLR` schedule, delegating to `Advanced.oneCycle`.
+ *
+ * @param cfg one-cycle schedule configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn oneCycleLr(cfg: &OneCycleLR, step: Int) -> Result[Float64, KitError] {
+  Advanced.oneCycle(cfg.maxLr, cfg.totalSteps, cfg.pctStart, cfg.divFactor, cfg.finalDivFactor, step)
+}
+
+/**
+ * Evaluates a `PolynomialLR` schedule, delegating to `Advanced.polynomial`.
+ *
+ * @param cfg polynomial schedule configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn polynomialLr(cfg: &PolynomialLR, step: Int) -> Result[Float64, KitError] {
+  Advanced.polynomial(cfg.base, cfg.endLr, cfg.totalIters, cfg.power, step)
+}
+
+/**
+ * Initializes a `ReduceLROnPlateau` tracker, delegating to `Advanced.plateauCreate`.
+ *
+ * @param lr initial learning rate (`> 0`)
+ * @param factor multiplicative reduction factor in `(0, 1)`
+ * @param patience non-improving epochs before reduction (`>= 0`)
+ * @param minLr minimum allowed learning rate (`>= 0`)
+ * @param threshold minimum improvement required (`>= 0`)
+ * @returns initialized `ReduceLROnPlateau` state
+ */
+
+@since("0.1.0")
+export fn reduceLrOnPlateauInit(
+  lr: Float64,
+  factor: Float64,
+  patience: Int,
+  minLr: Float64,
+  threshold: Float64
+) -> Result[ReduceLROnPlateau, KitError] {
+  Advanced.plateauCreate(lr, factor, patience, minLr, threshold)
+}
+
+/**
+ * Advances a `ReduceLROnPlateau` tracker with an observed validation metric, delegating to `Advanced.plateauStep`.
+ *
+ * @param state current plateau tracker state
+ * @param metric observed scalar validation loss
+ * @returns updated `ReduceLROnPlateau` state
+ */
+
+@since("0.1.0")
+export fn reduceLrOnPlateau(state: &ReduceLROnPlateau, metric: Float64) -> ReduceLROnPlateau {
+  Advanced.plateauStep(state, metric)
+}
+
+/**
+ * Evaluates an `SWALR` schedule annealing from `cfg.base` to `cfg.swaLr` over `cfg.annealEpochs`.
+ *
+ * @param cfg SWA schedule configuration
+ * @param step non-negative step index
+ * @returns scheduled learning rate
+ */
+
+@since("0.1.0")
+export fn swaLr(cfg: &SWALR, step: Int) -> Result[Float64, KitError] {
+  if cfg.base <= 0.0 || !F.isFinite(cfg.base) || cfg.swaLr <= 0.0 || !F.isFinite(cfg.swaLr) || cfg.annealEpochs < 1 || step < 0 {
+    return Error.fail(Error.InvalidArgument, "invalid SWALR arguments")
+  }
+  if step >= cfg.annealEpochs { return Ok(cfg.swaLr) }
+  if !cfg.cosine { return Advanced.linearDecay(cfg.base, 1.0, cfg.swaLr / cfg.base, cfg.annealEpochs, step) }
+
+  let progress = F.fromInt(step) / F.fromInt(cfg.annealEpochs)
+  let blend = 0.5 * (1.0 - F.cos(F.pi() * progress))
+
+  Ok(cfg.base + (cfg.swaLr - cfg.base) * blend)
+}

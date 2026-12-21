@@ -7,7 +7,7 @@
 @since("0.1.0")
 module Kit.Core.Functions.Combinators
 
-import Kit.Core.Functions.Callback {Callback, CallbackOf, Mapper, Predicate, Reducer, Thunk, Transform, TryBiMapper, TryMapper, TryTransform}
+import Kit.Core.Functions.Callback {BiMapper, Callback, CallbackOf, Mapper, Predicate, Reducer, Thunk, Transform, TryBiMapper, TryMapper, TryTransform}
 
 /**
  * Returns a canonical no-op callback.
@@ -373,4 +373,60 @@ export fn anyMatch[T](items: &Array[T], pred: Predicate[T]) -> Bool {
   }
 
   false
+}
+
+/**
+ * Combines corresponding elements of `left` and `right` up to the shorter length using `combine`.
+ *
+ * @param left first input array
+ * @param right second input array
+ * @param combine binary element combiner
+ * @returns combined array of length `min(left.length(), right.length())`
+ */
+
+@since("0.1.0")
+export fn zipWith[A, B, O](left: &Array[A], right: &Array[B], combine: BiMapper[A, B, O]) -> Array[O] {
+  let limit = if left.length() < right.length() { left.length() } else { right.length() }
+  var out: Array[O] = []
+
+  for i in 0..limit { out = out.push(combine(left[i], right[i])) }
+
+  out
+}
+
+/**
+ * Composes two fallible mappers left-to-right `x -> first(x).andThen(second)`.
+ *
+ * @param first first fallible stage
+ * @param second second fallible stage
+ * @returns composed `TryMapper[A, C, E]`
+ */
+
+@since("0.1.0")
+export fn tryCompose[A, B, C, E](first: TryMapper[A, B, E], second: TryMapper[B, C, E]) -> TryMapper[A, C, E] {
+  fn(input: A) -> Result[C, E] {
+    let mid = first(input)?
+
+    second(mid)
+  }
+}
+
+/**
+ * Splits `items` into `(matching, nonMatching)` according to `pred`, preserving order in both halves.
+ *
+ * @param items input elements
+ * @param pred partition predicate
+ * @returns tuple of matching and non-matching elements
+ */
+
+@since("0.1.0")
+export fn partitionBy[T](items: &Array[T], pred: Predicate[T]) -> (Array[T], Array[T]) {
+  var yes: Array[T] = []
+  var no: Array[T] = []
+
+  for item in *items {
+    if pred(&item) { yes = yes.push(item) } else { no = no.push(item) }
+  }
+
+  (yes, no)
 }

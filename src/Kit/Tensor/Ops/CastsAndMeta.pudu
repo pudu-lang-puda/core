@@ -1,0 +1,403 @@
+/** @Kit.Tensor.Ops.CastsAndMeta — dtype cast shorthands, metadata predicates, casting rules, random helpers, and strided/scatter operations */
+@since("0.1.0")
+module Kit.Tensor.Ops.CastsAndMeta
+
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Kind hierarchy for safe casting: logical below integers below floats below complex.
+const FAMILY_TIER: Map[Dtypes.Family, Int] = mapOf([
+    (Dtypes.Logical, 0),
+    (Dtypes.Unsigned, 1),
+    (Dtypes.Signed, 1),
+    (Dtypes.Floating, 2),
+    (Dtypes.Complex, 3)
+  ])
+
+/** Casts `x` to `Float16`. */
+@since("0.1.0")
+export fn half(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Float16) }
+
+/** Casts `x` to `Float32`. */
+@since("0.1.0")
+export fn float32(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Float32) }
+
+/** Casts `x` to `Float64`. */
+@since("0.1.0")
+export fn double(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Float64) }
+
+/** Casts `x` to `Int32`. */
+@since("0.1.0")
+export fn int32(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Int32) }
+
+/** Casts `x` to `Int64`. */
+@since("0.1.0")
+export fn long(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Int64) }
+
+/** Casts `x` to `Int16`. */
+@since("0.1.0")
+export fn short(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Int16) }
+
+/** Casts `x` to `UInt8`. */
+@since("0.1.0")
+export fn byte(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.UInt8) }
+
+/** Casts `x` to `Int8`. */
+@since("0.1.0")
+export fn char(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Int8) }
+
+/** Casts `x` to `dtype`. */
+@since("0.1.0")
+export fn to(x: &Tensor, dtype: DType) -> Tensor { Tensors.cast(x, dtype) }
+
+/** Returns the logical byte width of one element of `x`. */
+@since("0.1.0")
+export fn itemsize(x: &Tensor) -> Int { Dtypes.bytes(x.dtype) }
+
+/** Returns the total number of elements in `x`. */
+@since("0.1.0")
+export fn nelement(x: &Tensor) -> Int { Tensors.count(x) }
+
+/** Returns the number of dimensions (rank) of `x`. */
+@since("0.1.0")
+export fn ndimension(x: &Tensor) -> Int { Tensors.rank(x) }
+
+/** Returns `true` when `x.dtype` represents signed values (signed integer, floating-point, or complex). */
+@since("0.1.0")
+export fn isSigned(x: &Tensor) -> Bool {
+  let family = Dtypes.info(x.dtype).family
+
+  family != Dtypes.Logical && family != Dtypes.Unsigned
+}
+
+/** Returns `true` when `x.dtype` is a complex dtype. */
+@since("0.1.0")
+export fn isComplex(x: &Tensor) -> Bool { Dtypes.info(x.dtype).family == Dtypes.Complex }
+
+/** Returns `true` when `x.dtype` is not a complex dtype. */
+@since("0.1.0")
+export fn isReal(x: &Tensor) -> Bool { !isComplex(x) }
+
+/** Returns `true` when `fromDtype` can be cast to `toDtype` without narrowing across dtype families. */
+@since("0.1.0")
+export fn canCast(fromDtype: DType, toDtype: DType) -> Bool {
+  let fromTier = Option.unwrapOr(FAMILY_TIER.get(Dtypes.info(fromDtype).family), 0)
+  let toTier = Option.unwrapOr(FAMILY_TIER.get(Dtypes.info(toDtype).family), 0)
+
+  fromTier <= toTier
+}
+
+/** Returns the promoted result dtype for operations combining `a` and `b`. */
+@since("0.1.0")
+export fn resultType(a: &Tensor, b: &Tensor) -> DType { Dtypes.promote(a.dtype, b.dtype) }
+
+/** Returns the shape extents of `x`. */
+@since("0.1.0")
+export fn shapeOf(x: &Tensor) -> Array[Int] { x.shape }
+
+/** Returns the element strides of `x`. */
+@since("0.1.0")
+export fn strideOf(x: &Tensor) -> Array[Int] { x.strides }
+
+/** Builds a rank-0 scalar tensor holding `value` rounded onto `dtype`. */
+@since("0.1.0")
+export fn scalarTensor(value: Float64, dtype: DType) -> Tensor { Create.scalar(value, dtype) }
+
+/** Allocates a zero-initialized tensor with the same shape and dtype as `like`. */
+@since("0.1.0")
+export fn emptyLike(like: &Tensor) -> Result[Tensor, KitError] { Create.zeros(&like.shape, like.dtype) }
+
+/** Unary positive identity of `x`. */
+@since("0.1.0")
+export fn positive(x: &Tensor) -> Tensor { *x }
+
+/** Elementwise negation `-x`. */
+@since("0.1.0")
+export fn negative(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Negate, x) }
+
+/** Elementwise sign of `x`: `-1.0` for negative, `0.0` for zero, `1.0` for positive, preserving NaN. */
+@since("0.1.0")
+export fn sgn(x: &Tensor) -> Result[Tensor, KitError] {
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for v in vals {
+    let s = if F.isNan(v) { v } else if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+
+    out = out.push(s)
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/** Draws independent uniform samples in `[0, 1)` of `shape` and `dtype`, returning the updated stream. */
+@since("0.1.0")
+export fn rand(stream: &Stream, shape: &Array[Int], dtype: DType) -> Result[(Stream, Tensor), KitError] {
+  Create.uniform(stream, shape, 0.0, 1.0, dtype)
+}
+
+/** Draws independent standard normal `N(0, 1)` samples of `shape` and `dtype`, returning the updated stream. */
+@since("0.1.0")
+export fn randn(stream: &Stream, shape: &Array[Int], dtype: DType) -> Result[(Stream, Tensor), KitError] {
+  Create.normal(stream, shape, 0.0, 1.0, dtype)
+}
+
+/** Draws uniform integer samples in `[low, high)` with the same shape and dtype as `like`. */
+@since("0.1.0")
+export fn randintLike(stream: &Stream, like: &Tensor, low: Int, high: Int) -> Result[(Stream, Tensor), KitError] {
+  if low >= high { return Error.fail(Error.InvalidArgument, "randintLike requires low < high") }
+
+  let span = high - low
+  let total = Tensors.count(like)
+  var current = *stream
+  var out: Array[Float64] = []
+
+  for _ in 0..total {
+    let (next, draw) = Streams.below(&current, span)
+
+    out = out.push(F.fromInt(low + draw))
+    current = next
+  }
+
+  let tensor = Tensors.fromValues(&out, &like.shape, like.dtype)?
+
+  Ok((current, tensor))
+}
+
+/** Gathers elements from `x` along `dim` at the positions specified by `indices`. */
+@since("0.1.0")
+export fn takeAlongDim(x: &Tensor, indices: &Tensor, dim: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(x)
+
+  if r == 0 { return Error.fail(Error.ShapeMismatch, "takeAlongDim requires rank >= 1") }
+
+  let axis = Shape.normalizeAxis(dim, r)?
+
+  if Tensors.rank(indices) != r {
+    return Error.fail(Error.ShapeMismatch, "takeAlongDim requires indices rank to match source rank")
+  }
+
+  for a in 0..r {
+    if a != axis && indices.shape[a] != x.shape[a] {
+      return Error.fail(Error.ShapeMismatch, "takeAlongDim non-gather extents must match")
+    }
+  }
+
+  let xVals = Tensors.values(x)
+  let idxVals = Tensors.values(indices)
+  let xStrides = Shape.rowMajor(&x.shape)
+  let idxStrides = Shape.rowMajor(&indices.shape)
+  let axisSize = x.shape[axis]
+  var out: Array[Float64] = []
+
+  for flat in 0..idxVals.length() {
+    let rawIdx = Option.unwrapOr(F.toInt(F.trunc(idxVals[flat])), -1)
+    let resolvedIdx = if rawIdx < 0 { rawIdx + axisSize } else { rawIdx }
+
+    if resolvedIdx < 0 || resolvedIdx >= axisSize {
+      return Error.fail(Error.OutOfBounds, "takeAlongDim index " + rawIdx.toText() + " out of bounds for extent " + axisSize.toText())
+    }
+
+    var rem = flat
+    var srcFlat = 0
+
+    for a in 0..r {
+      let coord = rem / idxStrides[a]
+
+      rem = rem % idxStrides[a]
+
+      let srcCoord = if a == axis { resolvedIdx } else { coord }
+
+      srcFlat = srcFlat + srcCoord * xStrides[a]
+    }
+
+    out = out.push(xVals[srcFlat])
+  }
+
+  Tensors.fromValues(&out, &indices.shape, x.dtype)
+}
+
+/** Returns a copy of `x` with the sub-tensor at `index` along `dim` replaced by `src`. */
+@since("0.1.0")
+export fn selectScatter(x: &Tensor, src: &Tensor, dim: Int, index: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(x)
+  let axis = Shape.normalizeAxis(dim, r)?
+  let size = x.shape[axis]
+  let pos = if index < 0 { index + size } else { index }
+
+  if pos < 0 || pos >= size {
+    return Error.fail(Error.OutOfBounds, "selectScatter index " + index.toText() + " outside extent " + size.toText())
+  }
+
+  let expected = x.shape.remove(axis)
+
+  if src.shape != expected {
+    return Error.fail(Error.ShapeMismatch, "selectScatter expects src shape " + Shape.render(&expected) + ", got " + Shape.render(&src.shape))
+  }
+
+  var out = Tensors.values(x)
+  let srcVals = Tensors.values(src)
+  let xStrides = Shape.rowMajor(&x.shape)
+  let srcStrides = Shape.rowMajor(&src.shape)
+
+  for sFlat in 0..srcVals.length() {
+    var rem = sFlat
+    var dstFlat = 0
+    var sAxis = 0
+
+    for a in 0..r {
+      if a == axis {
+        dstFlat = dstFlat + pos * xStrides[a]
+      } else {
+        let coord = rem / srcStrides[sAxis]
+
+        rem = rem % srcStrides[sAxis]
+        dstFlat = dstFlat + coord * xStrides[a]
+        sAxis = sAxis + 1
+      }
+    }
+
+    out[dstFlat] = srcVals[sFlat]
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/** Returns a copy of `x` with the slice `start..end` (step `step`) along `dim` replaced by `src`. */
+@since("0.1.0")
+export fn sliceScatter(x: &Tensor, src: &Tensor, dim: Int, start: Int, end: Int, step: Int) -> Result[Tensor, KitError] {
+  if step <= 0 { return Error.fail(Error.InvalidArgument, "sliceScatter step must be positive") }
+
+  let r = Tensors.rank(x)
+  let axis = Shape.normalizeAxis(dim, r)?
+  let size = x.shape[axis]
+  let low = clampBound(start, size)
+  let high = clampBound(end, size)
+  let sliceLen = if high > low { (high - low + step - 1) / step } else { 0 }
+  var expected = x.shape
+
+  expected[axis] = sliceLen
+
+  if src.shape != expected {
+    return Error.fail(Error.ShapeMismatch, "sliceScatter expects src shape " + Shape.render(&expected) + ", got " + Shape.render(&src.shape))
+  }
+
+  var out = Tensors.values(x)
+  let srcVals = Tensors.values(src)
+  let xStrides = Shape.rowMajor(&x.shape)
+  let srcStrides = Shape.rowMajor(&src.shape)
+
+  for sFlat in 0..srcVals.length() {
+    var rem = sFlat
+    var dstFlat = 0
+
+    for a in 0..r {
+      let coord = rem / srcStrides[a]
+
+      rem = rem % srcStrides[a]
+
+      let dstCoord = if a == axis { low + coord * step } else { coord }
+
+      dstFlat = dstFlat + dstCoord * xStrides[a]
+    }
+
+    out[dstFlat] = srcVals[sFlat]
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/** Embeds the last dimension of `x` as the `offset`-th diagonal of `[..., side, side]` matrices. */
+@since("0.1.0")
+export fn diagEmbed(x: &Tensor, offset: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(x)
+
+  if r < 1 { return Error.fail(Error.ShapeMismatch, "diagEmbed requires rank >= 1") }
+
+  let n = x.shape[r - 1]
+  let absOff = if offset < 0 { -offset } else { offset }
+  let side = n + absOff
+  var outShape: Array[Int] = []
+  var batch = 1
+
+  for a in 0..(r - 1) {
+    outShape = outShape.push(x.shape[a])
+    batch = batch * x.shape[a]
+  }
+
+  outShape = outShape.push(side)
+  outShape = outShape.push(side)
+
+  let total = Shape.validate(&outShape)?
+  let xVals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for _ in 0..total { out = out.push(0.0) }
+
+  let matSize = side * side
+
+  for b in 0..batch {
+    let baseOut = b * matSize
+    let baseIn = b * n
+
+    for i in 0..n {
+      let row = if offset >= 0 { i } else { i - offset }
+      let col = if offset >= 0 { i + offset } else { i }
+
+      out[baseOut + row * side + col] = xVals[baseIn + i]
+    }
+  }
+
+  Tensors.fromValues(&out, &outShape, x.dtype)
+}
+
+/** Creates a bounds-checked strided view over `x`'s backing storage with explicit `size`, `stride`, and `storageOffset`. */
+@since("0.1.0")
+export fn asStrided(x: &Tensor, size: &Array[Int], stride: &Array[Int], storageOffset: Int) -> Result[Tensor, KitError] {
+  let total = Shape.validate(size)?
+
+  if size.length() != stride.length() {
+    return Error.fail(Error.InvalidArgument, "asStrided size and stride must have identical rank")
+  }
+  if storageOffset < 0 { return Error.fail(Error.OutOfBounds, "asStrided storageOffset must be non-negative") }
+
+  let capacity = Lanes.count(&x.data)
+
+  if total > 0 {
+    var minPos = storageOffset
+    var maxPos = storageOffset
+
+    for i in 0..size.length() {
+      let span = (size[i] - 1) * stride[i]
+
+      if span < 0 { minPos = minPos + span } else { maxPos = maxPos + span }
+    }
+
+    if minPos < 0 || maxPos >= capacity {
+      return Error.fail(Error.OutOfBounds, "asStrided view exceeds backing storage bounds")
+    }
+  } else if storageOffset > capacity {
+    return Error.fail(Error.OutOfBounds, "asStrided storageOffset exceeds backing storage")
+  }
+
+  Ok(Tensor{..*x, shape: *size, strides: *stride, offset: storageOffset})
+}
+
+/// Clamps a possibly negative slice boundary into `[0, size]`.
+fn clampBound(index: Int, size: Int) -> Int {
+  let resolved = if index < 0 { index + size } else { index }
+
+  if resolved < 0 { 0 } else if resolved > size { size } else { resolved }
+}

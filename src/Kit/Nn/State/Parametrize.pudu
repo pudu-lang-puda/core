@@ -1,0 +1,427 @@
+/** @Kit.Nn.State.Parametrize — parameter/buffer wrappers, lazy descriptors, spectral/weight normalization materialization, composable parametrizations, pruning containers, and skipInit */
+@since("0.1.0")
+module Kit.Nn.State.Parametrize
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryTransform}
+import Kit.Core.Functions.Combinators as Combinators
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.State.Pruning as Pruning
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Nn.State.Utils as Utils
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Trainable parameter wrapper pairing a tensor with its gradient-tracking flag.
+ *
+ * @field data          parameter tensor value
+ * @field requiresGrad  whether gradients are accumulated for this parameter
+ */
+
+@since("0.1.0")
+export type Parameter = { data: Tensor, requiresGrad: Bool }
+
+/**
+ * Non-trainable buffer wrapper pairing a tensor with its state-persistence flag.
+ *
+ * @field data        buffer tensor value
+ * @field persistent  whether the buffer is included in serialized state
+ */
+
+@since("0.1.0")
+export type Buffer = { data: Tensor, persistent: Bool }
+
+/**
+ * Lazily materialized parameter descriptor whose shape is deferred until first use.
+ *
+ * @field dtype         target floating dtype when materialized
+ * @field requiresGrad  whether the materialized parameter tracks gradients
+ * @field materialized  concrete tensor once initialized, or `None` while lazy
+ */
+
+@since("0.1.0")
+export type UninitializedParameter = { dtype: DType, requiresGrad: Bool, materialized: Option[Tensor] }
+
+/**
+ * Lazily materialized buffer descriptor whose shape is deferred until first use.
+ *
+ * @field dtype         target dtype when materialized
+ * @field persistent    whether the materialized buffer is persistent
+ * @field materialized  concrete tensor once initialized, or `None` while lazy
+ */
+
+@since("0.1.0")
+export type UninitializedBuffer = { dtype: DType, persistent: Bool, materialized: Option[Tensor] }
+
+/**
+ * Ordered list of composable tensor parametrizations applied sequentially to a base tensor.
+ *
+ * @field original    unparametrized base tensor
+ * @field transforms  ordered sequence of fallible tensor transforms
+ */
+
+@since("0.1.0")
+export type ParametrizationList = { original: Tensor, transforms: Array[TryTransform[Tensor, KitError]] }
+
+/**
+ * Ordered sequence of binary pruning masks composed sequentially over a parameter.
+ *
+ * @field masks  binary `{0, 1}` mask tensors applied in registration order
+ */
+
+@since("0.1.0")
+export type PruningContainer = { masks: Array[Tensor] }
+
+/// Key under which a parametrized entry's original tensor is stored in a `Store`.
+fn originalKey(name: Str) -> Str { "parametrizations." + name + ".original" }
+
+/// Rebuilds `store` omitting any key equal to `dropA` or `dropB`.
+fn stripKeys(store: &Store, dropA: Str, dropB: Str) -> Result[Store, KitError] {
+  var next = Stores.empty()
+
+  for key in store.order {
+    if key != dropA && key != dropB {
+      let tensor = Stores.get(store, key)?
+
+      next = Stores.insert(&next, key, tensor)?
+      if Stores.isFrozen(store, key) { next = Stores.freeze(&next, key)? }
+    }
+  }
+
+  Ok(next)
+}
+
+/// Applies every transform in `transforms` sequentially starting from `base`.
+fn applyChain(base: &Tensor, transforms: &Array[TryTransform[Tensor, KitError]]) -> Result[Tensor, KitError] {
+  Combinators.tryPipe(*base, transforms)
+}
+
+/// Normalizes a vector by its L2 norm with denominator floor `eps`.
+fn normalizeVec(values: &Array[Float64], eps: Float64) -> Array[Float64] {
+  var sq = 0.0
+
+  for v in *values { sq = sq + v * v }
+
+  let denom = Option.unwrapOr(F.sqrt(sq), 0.0)
+  let safe = if denom > eps { denom } else { eps }
+  var out: Array[Float64] = []
+
+  for v in *values { out = out.push(v / safe) }
+
+  out
+}
+
+/**
+ * Returns `true` when `param` has not yet been materialized.
+ *
+ * @param param lazy parameter descriptor
+ * @returns `true` if `param.materialized` is `None`
+ */
+
+@since("0.1.0")
+export fn isLazy(param: &UninitializedParameter) -> Bool {
+  match param.materialized {
+    case None => true
+    case Some(_) => false
+  }
+}
+
+/**
+ * Power-iteration spectral normalization on a rank `>= 2` weight tensor reshaped as `[out, in]`.
+ *
+ * @param weight            rank `>= 2` weight tensor
+ * @param u                 rank-1 `[out]` left singular vector estimate
+ * @param nPowerIterations  number of power-iteration steps (`>= 1`)
+ * @param eps               positive denominator floor
+ * @returns `(normalizedWeight, updatedU, sigma)`
+ */
+
+@since("0.1.0")
+export fn spectralNorm(weight: &Tensor, u: &Tensor, nPowerIterations: Int, eps: Float64) -> Result[(Tensor, Tensor, Float64), KitError] {
+  if Tensors.rank(weight) < 2 || Tensors.rank(u) != 1 || u.shape[0] != weight.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "spectralNorm requires rank >= 2 weight and u [weight.shape[0]]")
+  }
+  if nPowerIterations < 1 || !F.isFinite(eps) || eps <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "spectralNorm requires nPowerIterations >= 1 and finite eps > 0")
+  }
+
+  let rows = weight.shape[0]
+  let cols = Tensors.count(weight) / rows
+  let wv = Tensors.values(weight)
+  var uVec = normalizeVec(&Tensors.values(u), eps)
+  var vVec: Array[Float64] = []
+
+  for _ in 0..nPowerIterations {
+    var rawV: Array[Float64] = []
+
+    for c in 0..cols {
+      var acc = 0.0
+
+      for r in 0..rows { acc = acc + wv[r * cols + c] * uVec[r] }
+
+      rawV = rawV.push(acc)
+    }
+
+    vVec = normalizeVec(&rawV, eps)
+
+    var rawU: Array[Float64] = []
+
+    for r in 0..rows {
+      var acc = 0.0
+
+      for c in 0..cols { acc = acc + wv[r * cols + c] * vVec[c] }
+
+      rawU = rawU.push(acc)
+    }
+
+    uVec = normalizeVec(&rawU, eps)
+  }
+
+  var sigma = 0.0
+
+  for r in 0..rows {
+    var rowDot = 0.0
+
+    for c in 0..cols { rowDot = rowDot + wv[r * cols + c] * vVec[c] }
+
+    sigma = sigma + uVec[r] * rowDot
+  }
+
+  let denom = if F.abs(sigma) > eps { F.abs(sigma) } else { eps }
+  var scaled: Array[Float64] = []
+
+  for x in wv { scaled = scaled.push(x / denom) }
+
+  let wNorm = Tensors.fromValues(&scaled, &weight.shape, weight.dtype)?
+  let uNext = Tensors.fromValues(&uVec, &[rows], u.dtype)?
+
+  Ok((wNorm, uNext, sigma))
+}
+
+/**
+ * Materializes a spectrally normalized weight tensor from `(weight, u, v, eps)` by dividing by `|u^T W v|`.
+ *
+ * @param weight  rank `>= 2` weight tensor
+ * @param u       rank-1 `[out]` left singular vector
+ * @param v       rank-1 `[in]` right singular vector
+ * @param eps     positive denominator floor
+ * @returns materialized normalized weight tensor
+ */
+
+@since("0.1.0")
+export fn removeSpectralNorm(weight: &Tensor, u: &Tensor, v: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(weight) < 2 || Tensors.rank(u) != 1 || Tensors.rank(v) != 1 {
+    return Error.fail(Error.ShapeMismatch, "removeSpectralNorm requires rank >= 2 weight and rank-1 u, v")
+  }
+  if !F.isFinite(eps) || eps <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "removeSpectralNorm requires finite eps > 0")
+  }
+
+  let rows = weight.shape[0]
+  let cols = Tensors.count(weight) / rows
+
+  if u.shape[0] != rows || v.shape[0] != cols {
+    return Error.fail(Error.ShapeMismatch, "removeSpectralNorm u/v lengths do not match flattened weight dimensions")
+  }
+
+  let wv = Tensors.values(weight)
+  let uv = Tensors.values(u)
+  let vv = Tensors.values(v)
+  var sigma = 0.0
+
+  for r in 0..rows {
+    var rowDot = 0.0
+
+    for c in 0..cols { rowDot = rowDot + wv[r * cols + c] * vv[c] }
+
+    sigma = sigma + uv[r] * rowDot
+  }
+
+  let denom = if F.abs(sigma) > eps { F.abs(sigma) } else { eps }
+  var out: Array[Float64] = []
+
+  for x in wv { out = out.push(x / denom) }
+
+  Tensors.fromValues(&out, &weight.shape, weight.dtype)
+}
+
+/**
+ * Materializes a weight-normalized `(v, g)` pair into a single dense weight tensor `g * v / ||v||_2`.
+ *
+ * @param v  `[out, in]` direction matrix
+ * @param g  `[out]` magnitude vector
+ * @returns materialized `[out, in]` weight matrix
+ */
+
+@since("0.1.0")
+export fn removeWeightNorm(v: &Tensor, g: &Tensor) -> Result[Tensor, KitError] {
+  Utils.weightNorm(v, g)
+}
+
+/**
+ * Registers a parametrization `transform` on parameter `name` in `store`, storing the frozen original tensor
+ * and updating `name` to the transformed value.
+ *
+ * @param store      parameter store containing `name`
+ * @param name       parameter key to parametrize
+ * @param list       existing parametrization list for `name`
+ * @param transform  new fallible tensor transform appended to `list`
+ * @returns updated `(store, list)` pair
+ */
+
+@since("0.1.0")
+export fn registerParametrization(
+  store: &Store,
+  name: Str,
+  list: &ParametrizationList,
+  transform: TryTransform[Tensor, KitError]
+) -> Result[(Store, ParametrizationList), KitError] {
+  let current = Stores.get(store, name)?
+  let origKey = originalKey(name)
+  let base = if Stores.has(store, origKey) { list.original } else { current }
+  let nextTransforms = list.transforms.push(transform)
+  let parametrized = applyChain(&base, &nextTransforms)?
+  var nextStore = Stores.replace(store, name, parametrized)?
+
+  nextStore = Stores.upsert(&nextStore, origKey, base)?
+  nextStore = Stores.freeze(&nextStore, origKey)?
+
+  Ok((nextStore, ParametrizationList{original: base, transforms: nextTransforms}))
+}
+
+/**
+ * Removes parametrizations on `name`, either committing the parametrized value or restoring `list.original`.
+ *
+ * @param store              parameter store
+ * @param name               parametrized parameter key
+ * @param list               parametrization list for `name`
+ * @param leaveParametrized  keeps the transformed tensor when `true`, restores `list.original` when `false`
+ * @returns updated `Store` with parametrization metadata removed
+ */
+
+@since("0.1.0")
+export fn removeParametrizations(
+  store: &Store,
+  name: Str,
+  list: &ParametrizationList,
+  leaveParametrized: Bool
+) -> Result[Store, KitError] {
+  let origKey = originalKey(name)
+
+  if !Stores.has(store, origKey) {
+    return Error.fail(Error.InvalidArgument, "parameter `" + name + "` is not parametrized")
+  }
+
+  let finalTensor = if leaveParametrized { applyChain(&list.original, &list.transforms)? } else { list.original }
+  let replaced = Stores.replace(store, name, finalTensor)?
+
+  stripKeys(&replaced, origKey, "")
+}
+
+/**
+ * Returns `true` when `name` has an active parametrization recorded in `store`.
+ *
+ * @param store  parameter store
+ * @param name   parameter key
+ * @returns `true` if `name` is parametrized
+ */
+
+@since("0.1.0")
+export fn isParametrized(store: &Store, name: Str) -> Bool {
+  Stores.has(store, originalKey(name))
+}
+
+/**
+ * Transfers the original parameter and parametrization chain for `name` from `fromStore` onto `toStore`.
+ *
+ * @param fromStore  source store holding the parametrized entry
+ * @param toStore    destination store receiving `name` and its original tensor
+ * @param name       parameter key to transfer
+ * @param list       parametrization list for `name`
+ * @returns updated `(toStore, list)` pair
+ */
+
+@since("0.1.0")
+export fn transferParametrizationsAndParams(
+  fromStore: &Store,
+  toStore: &Store,
+  name: Str,
+  list: &ParametrizationList
+) -> Result[(Store, ParametrizationList), KitError] {
+  let origKey = originalKey(name)
+
+  if !Stores.has(fromStore, origKey) {
+    return Error.fail(Error.InvalidArgument, "source parameter `" + name + "` is not parametrized")
+  }
+
+  let orig = Stores.get(fromStore, origKey)?
+  let parametrized = applyChain(&orig, &list.transforms)?
+  var next = Stores.upsert(toStore, name, parametrized)?
+
+  next = Stores.upsert(&next, origKey, orig)?
+  next = Stores.freeze(&next, origKey)?
+
+  Ok((next, ParametrizationList{original: orig, transforms: list.transforms}))
+}
+
+/**
+ * Returns `true` when `name` has active pruning state (`name + "_orig"` and `name + "_mask"`) in `store`.
+ *
+ * @param store  parameter store
+ * @param name   parameter key
+ * @returns `true` if `name` is pruned
+ */
+
+@since("0.1.0")
+export fn isPruned(store: &Store, name: Str) -> Bool {
+  Stores.has(store, name + "_orig") && Stores.has(store, name + "_mask")
+}
+
+/**
+ * Permanently applies the pruning mask for `name` and removes the `_orig` and `_mask` entries from `store`.
+ *
+ * @param store  parameter store containing `name + "_orig"` and `name + "_mask"`
+ * @param name   pruned parameter key
+ * @returns updated `Store` with permanently pruned weights
+ */
+
+@since("0.1.0")
+export fn removePruning(store: &Store, name: Str) -> Result[Store, KitError] {
+  let origKey = name + "_orig"
+  let maskKey = name + "_mask"
+
+  if !isPruned(store, name) {
+    return Error.fail(Error.InvalidArgument, "parameter `" + name + "` is not pruned")
+  }
+
+  let orig = Stores.get(store, origKey)?
+  let mask = Stores.get(store, maskKey)?
+  let res = Pruning.customFromMask(&orig, &mask)?
+  let updated = Stores.upsert(store, name, res.pruned)?
+
+  stripKeys(&updated, origKey, maskKey)
+}
+
+/**
+ * Allocates a zero-filled placeholder tensor of `shape` and floating `dtype` without drawing random numbers.
+ *
+ * @param shape  target tensor shape
+ * @param dtype  floating parameter dtype
+ * @returns placeholder tensor
+ */
+
+@since("0.1.0")
+export fn skipInit(shape: &Array[Int], dtype: DType) -> Result[Tensor, KitError] {
+  if !Dtypes.isFloating(dtype) {
+    return Error.fail(Error.UnsupportedDType, "skipInit requires a floating dtype, got " + Dtypes.name(dtype))
+  }
+
+  Create.zeros(shape, dtype)
+}

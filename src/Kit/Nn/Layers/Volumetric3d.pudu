@@ -1,0 +1,262 @@
+/** @Kit.Nn.Layers.Volumetric3d — 5D NCDHW adaptive avg/max pooling, LpPool3d, ConvTranspose3d, and 4D MaxUnpool2d */
+@since("0.1.0")
+module Kit.Nn.Layers.Volumetric3d
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * 3D adaptive average pooling over a 5D NCDHW tensor `[N, C, D, H, W]` to `[N, C, outD, outH, outW]`.
+ *
+ * @param x rank-5 NCDHW tensor
+ * @param outD target depth (`>= 1`)
+ * @param outH target height (`>= 1`)
+ * @param outW target width (`>= 1`)
+ * @returns pooled 5D tensor
+ */
+
+@since("0.1.0")
+export fn adaptiveAvgPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 5 || outD < 1 || outH < 1 || outW < 1 {
+    return Error.fail(Error.InvalidArgument, "adaptiveAvgPool3d requires 5D NCDHW tensor and positive output dims")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inD = x.shape[2]
+  let inH = x.shape[3]
+  let inW = x.shape[4]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let volOff = (bi * c + ci) * inD * inH * inW
+
+      for od in 0..outD {
+        let d0 = (od * inD) / outD
+        let d1 = ((od + 1) * inD + outD - 1) / outD
+
+        for oh in 0..outH {
+          let h0 = (oh * inH) / outH
+          let h1 = ((oh + 1) * inH + outH - 1) / outH
+
+          for ow in 0..outW {
+            let w0 = (ow * inW) / outW
+            let w1 = ((ow + 1) * inW + outW - 1) / outW
+            var sum = 0.0
+            var cnt = 0
+
+            for id in d0..d1 {
+              for ih in h0..h1 {
+                for iw in w0..w1 {
+                  sum = sum + vals[volOff + (id * inH + ih) * inW + iw]
+                  cnt = cnt + 1
+                }
+              }
+            }
+
+            out = out.push(sum / F.fromInt(cnt))
+          }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outD, outH, outW], x.dtype)
+}
+
+/**
+ * 3D adaptive max pooling over a 5D NCDHW tensor `[N, C, D, H, W]` to `[N, C, outD, outH, outW]`.
+ *
+ * @param x rank-5 NCDHW tensor
+ * @param outD target depth (`>= 1`)
+ * @param outH target height (`>= 1`)
+ * @param outW target width (`>= 1`)
+ * @returns pooled 5D tensor
+ */
+
+@since("0.1.0")
+export fn adaptiveMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 5 || outD < 1 || outH < 1 || outW < 1 {
+    return Error.fail(Error.InvalidArgument, "adaptiveMaxPool3d requires 5D NCDHW tensor and positive output dims")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inD = x.shape[2]
+  let inH = x.shape[3]
+  let inW = x.shape[4]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let volOff = (bi * c + ci) * inD * inH * inW
+
+      for od in 0..outD {
+        let d0 = (od * inD) / outD
+        let d1 = ((od + 1) * inD + outD - 1) / outD
+
+        for oh in 0..outH {
+          let h0 = (oh * inH) / outH
+          let h1 = ((oh + 1) * inH + outH - 1) / outH
+
+          for ow in 0..outW {
+            let w0 = (ow * inW) / outW
+            let w1 = ((ow + 1) * inW + outW - 1) / outW
+            var best = vals[volOff + (d0 * inH + h0) * inW + w0]
+
+            for id in d0..d1 {
+              for ih in h0..h1 {
+                for iw in w0..w1 {
+                  let v = vals[volOff + (id * inH + ih) * inW + iw]
+
+                  if v > best { best = v }
+                }
+              }
+            }
+
+            out = out.push(best)
+          }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outD, outH, outW], x.dtype)
+}
+
+/**
+ * 3D transposed convolution over `[N, C_in, D, H, W]` with kernel `[C_in, C_out, kD, kH, kW]`.
+ *
+ * @param x rank-5 NCDHW input
+ * @param weight rank-5 kernel
+ * @param bias rank-1 `[C_out]` bias
+ * @param stride positive cubic stride
+ * @param padding non-negative cubic padding
+ * @returns rank-5 `[N, C_out, outD, outH, outW]` tensor
+ */
+
+@since("0.1.0")
+export fn convTranspose3d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: Int, padding: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 5 || Tensors.rank(weight) != 5 || Tensors.rank(bias) != 1 || stride < 1 || padding < 0 {
+    return Error.fail(Error.InvalidArgument, "invalid convTranspose3d arguments")
+  }
+
+  let n = x.shape[0]
+  let cIn = x.shape[1]
+  let inD = x.shape[2]
+  let inH = x.shape[3]
+  let inW = x.shape[4]
+  let cOut = weight.shape[1]
+  let kD = weight.shape[2]
+  let kH = weight.shape[3]
+  let kW = weight.shape[4]
+
+  if weight.shape[0] != cIn || bias.shape[0] != cOut { return Error.fail(Error.ShapeMismatch, "convTranspose3d channel mismatch") }
+
+  let outD = (inD - 1) * stride - 2 * padding + kD
+  let outH = (inH - 1) * stride - 2 * padding + kH
+  let outW = (inW - 1) * stride - 2 * padding + kW
+
+  if outD < 1 || outH < 1 || outW < 1 { return Error.fail(Error.ShapeMismatch, "convTranspose3d output dim < 1") }
+
+  let xv = Tensors.values(x)
+  let wv = Tensors.values(weight)
+  let bv = Tensors.values(bias)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for co in 0..cOut {
+      for _ in 0..(outD * outH * outW) { out = out.push(bv[co]) }
+    }
+  }
+
+  for bi in 0..n {
+    for ci in 0..cIn {
+      for id in 0..inD {
+        for ih in 0..inH {
+          for iw in 0..inW {
+            let xVal = xv[(((bi * cIn + ci) * inD + id) * inH + ih) * inW + iw]
+
+            for co in 0..cOut {
+              for kd in 0..kD {
+                let od = id * stride - padding + kd
+
+                if od >= 0 && od < outD {
+                  for kh in 0..kH {
+                    let oh = ih * stride - padding + kh
+
+                    if oh >= 0 && oh < outH {
+                      for kw in 0..kW {
+                        let ow = iw * stride - padding + kw
+
+                        if ow >= 0 && ow < outW {
+                          let oIdx = (((bi * cOut + co) * outD + od) * outH + oh) * outW + ow
+                          let wIdx = (((ci * cOut + co) * kD + kd) * kH + kh) * kW + kw
+
+                          out[oIdx] = out[oIdx] + xVal * wv[wIdx]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, cOut, outD, outH, outW], x.dtype)
+}
+
+/**
+ * 2D max unpooling: scatters `[N, C, H, W]` into a zero-filled `[N, C, outH, outW]` tensor using flat spatial `indices`.
+ *
+ * @param x pooled `[N, C, H, W]` tensor
+ * @param indices `[N, C, H, W]` flat positions in `[0, outH * outW)`
+ * @param outH target height (`>= 1`)
+ * @param outW target width (`>= 1`)
+ * @returns `[N, C, outH, outW]` unpooled tensor
+ */
+
+@since("0.1.0")
+export fn maxUnpool2d(x: &Tensor, indices: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 || x.shape != indices.shape || outH < 1 || outW < 1 {
+    return Error.fail(Error.InvalidArgument, "maxUnpool2d requires matching 4D x and indices and positive outH, outW")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inHW = x.shape[2] * x.shape[3]
+  let outHW = outH * outW
+  let xv = Tensors.values(x)
+  let iv = Tensors.values(indices)
+  var out: Array[Float64] = []
+
+  for _ in 0..(n * c * outHW) { out = out.push(0.0) }
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let inOff = (bi * c + ci) * inHW
+      let outOff = (bi * c + ci) * outHW
+
+      for i in 0..inHW {
+        let dst = Option.unwrapOr(F.toInt(F.trunc(iv[inOff + i])), -1)
+
+        if dst < 0 || dst >= outHW { return Error.fail(Error.OutOfBounds, "maxUnpool2d index out of bounds") }
+
+        out[outOff + dst] = xv[inOff + i]
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outH, outW], x.dtype)
+}

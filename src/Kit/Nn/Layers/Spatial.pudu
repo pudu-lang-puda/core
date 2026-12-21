@@ -1,0 +1,302 @@
+/** @Kit.Nn.Layers.Spatial — 4D NCHW spatial operators: pixel shuffle/unshuffle, adaptive pooling, and 2D interpolation */
+@since("0.1.0")
+module Kit.Nn.Layers.Spatial
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Rearranges elements in `[N, C * r^2, H, W]` to `[N, C, H * r, W * r]`.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param upscaleFactor positive integer scale `r`
+ * @returns upscaled rank-4 tensor
+ */
+
+@since("0.1.0")
+export fn pixelShuffle(x: &Tensor, upscaleFactor: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "pixelShuffle requires a 4D NCHW tensor") }
+  if upscaleFactor < 1 { return Error.fail(Error.InvalidArgument, "upscaleFactor must be >= 1") }
+
+  let n = x.shape[0]
+  let cIn = x.shape[1]
+  let h = x.shape[2]
+  let w = x.shape[3]
+  let r2 = upscaleFactor * upscaleFactor
+
+  if cIn % r2 != 0 { return Error.fail(Error.ShapeMismatch, "pixelShuffle channels must be divisible by r^2") }
+
+  let cOut = cIn / r2
+  let hOut = h * upscaleFactor
+  let wOut = w * upscaleFactor
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for co in 0..cOut {
+      for ho in 0..hOut {
+        let hi = ho / upscaleFactor
+        let rh = ho % upscaleFactor
+
+        for wo in 0..wOut {
+          let wi = wo / upscaleFactor
+          let rw = wo % upscaleFactor
+          let ci = co * r2 + rh * upscaleFactor + rw
+
+          out = out.push(vals[((bi * cIn + ci) * h + hi) * w + wi])
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, cOut, hOut, wOut], x.dtype)
+}
+
+/**
+ * Inverse of `pixelShuffle`: rearranges `[N, C, H * r, W * r]` to `[N, C * r^2, H, W]`.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param downscaleFactor positive integer factor `r`
+ * @returns channel-expanded rank-4 tensor
+ */
+
+@since("0.1.0")
+export fn pixelUnshuffle(x: &Tensor, downscaleFactor: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "pixelUnshuffle requires a 4D NCHW tensor") }
+  if downscaleFactor < 1 { return Error.fail(Error.InvalidArgument, "downscaleFactor must be >= 1") }
+
+  let n = x.shape[0]
+  let cIn = x.shape[1]
+  let hIn = x.shape[2]
+  let wIn = x.shape[3]
+
+  if hIn % downscaleFactor != 0 || wIn % downscaleFactor != 0 {
+    return Error.fail(Error.ShapeMismatch, "pixelUnshuffle spatial dims must be divisible by downscaleFactor")
+  }
+
+  let r2 = downscaleFactor * downscaleFactor
+  let cOut = cIn * r2
+  let hOut = hIn / downscaleFactor
+  let wOut = wIn / downscaleFactor
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for co in 0..cOut {
+      let ci = co / r2
+      let rem = co % r2
+      let rh = rem / downscaleFactor
+      let rw = rem % downscaleFactor
+
+      for ho in 0..hOut {
+        let hi = ho * downscaleFactor + rh
+
+        for wo in 0..wOut {
+          let wi = wo * downscaleFactor + rw
+
+          out = out.push(vals[((bi * cIn + ci) * hIn + hi) * wIn + wi])
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, cOut, hOut, wOut], x.dtype)
+}
+
+/**
+ * 2D adaptive average pooling over a 4D NCHW tensor to `[outH, outW]`.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param outH target output height (`>= 1`)
+ * @param outW target output width (`>= 1`)
+ * @returns pooled `[N, C, outH, outW]` tensor
+ */
+
+@since("0.1.0")
+export fn adaptiveAvgPool2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "adaptiveAvgPool2d requires a 4D NCHW tensor") }
+  if outH < 1 || outW < 1 { return Error.fail(Error.InvalidArgument, "adaptiveAvgPool2d output dims must be >= 1") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inH = x.shape[2]
+  let inW = x.shape[3]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let planeOff = (bi * c + ci) * inH * inW
+
+      for oh in 0..outH {
+        let hStart = (oh * inH) / outH
+        let hEnd = ((oh + 1) * inH + outH - 1) / outH
+
+        for ow in 0..outW {
+          let wStart = (ow * inW) / outW
+          let wEnd = ((ow + 1) * inW + outW - 1) / outW
+          var sum = 0.0
+          var cnt = 0
+
+          for ih in hStart..hEnd {
+            for iw in wStart..wEnd {
+              sum = sum + vals[planeOff + ih * inW + iw]
+              cnt = cnt + 1
+            }
+          }
+
+          out = out.push(sum / F.fromInt(cnt))
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outH, outW], x.dtype)
+}
+
+/**
+ * 2D adaptive max pooling over a 4D NCHW tensor to `[outH, outW]`.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param outH target output height (`>= 1`)
+ * @param outW target output width (`>= 1`)
+ * @returns pooled `[N, C, outH, outW]` tensor
+ */
+
+@since("0.1.0")
+export fn adaptiveMaxPool2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "adaptiveMaxPool2d requires a 4D NCHW tensor") }
+  if outH < 1 || outW < 1 { return Error.fail(Error.InvalidArgument, "adaptiveMaxPool2d output dims must be >= 1") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inH = x.shape[2]
+  let inW = x.shape[3]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let planeOff = (bi * c + ci) * inH * inW
+
+      for oh in 0..outH {
+        let hStart = (oh * inH) / outH
+        let hEnd = ((oh + 1) * inH + outH - 1) / outH
+
+        for ow in 0..outW {
+          let wStart = (ow * inW) / outW
+          let wEnd = ((ow + 1) * inW + outW - 1) / outW
+          var best = vals[planeOff + hStart * inW + wStart]
+
+          for ih in hStart..hEnd {
+            for iw in wStart..wEnd {
+              let v = vals[planeOff + ih * inW + iw]
+
+              if v > best { best = v }
+            }
+          }
+
+          out = out.push(best)
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outH, outW], x.dtype)
+}
+
+/**
+ * 2D nearest-neighbor spatial interpolation of a 4D NCHW tensor to `[outH, outW]`.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param outH target height (`>= 1`)
+ * @param outW target width (`>= 1`)
+ * @returns resized `[N, C, outH, outW]` tensor
+ */
+
+@since("0.1.0")
+export fn interpolateNearest2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "interpolateNearest2d requires a 4D NCHW tensor") }
+  if outH < 1 || outW < 1 { return Error.fail(Error.InvalidArgument, "interpolateNearest2d output dims must be >= 1") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inH = x.shape[2]
+  let inW = x.shape[3]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let planeOff = (bi * c + ci) * inH * inW
+
+      for oh in 0..outH {
+        let ih = (oh * inH) / outH
+
+        for ow in 0..outW {
+          let iw = (ow * inW) / outW
+
+          out = out.push(vals[planeOff + ih * inW + iw])
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outH, outW], x.dtype)
+}
+
+/**
+ * 2D bilinear spatial interpolation of a 4D NCHW tensor to `[outH, outW]` (align-corners = `true`).
+ *
+ * @param x rank-4 NCHW tensor
+ * @param outH target height (`>= 1`)
+ * @param outW target width (`>= 1`)
+ * @returns bilinearly resized `[N, C, outH, outW]` tensor
+ */
+
+@since("0.1.0")
+export fn interpolateBilinear2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "interpolateBilinear2d requires a 4D NCHW tensor") }
+  if outH < 1 || outW < 1 { return Error.fail(Error.InvalidArgument, "interpolateBilinear2d output dims must be >= 1") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inH = x.shape[2]
+  let inW = x.shape[3]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let planeOff = (bi * c + ci) * inH * inW
+
+      for oh in 0..outH {
+        let fy = if outH == 1 { 0.0 } else { F.fromInt(oh) * F.fromInt(inH - 1) / F.fromInt(outH - 1) }
+        let y0 = Option.unwrapOr(F.toInt(F.floor(fy)), 0)
+        let y1 = if y0 + 1 < inH { y0 + 1 } else { y0 }
+        let wy = fy - F.fromInt(y0)
+
+        for ow in 0..outW {
+          let fx = if outW == 1 { 0.0 } else { F.fromInt(ow) * F.fromInt(inW - 1) / F.fromInt(outW - 1) }
+          let x0 = Option.unwrapOr(F.toInt(F.floor(fx)), 0)
+          let x1 = if x0 + 1 < inW { x0 + 1 } else { x0 }
+          let wx = fx - F.fromInt(x0)
+          let v00 = vals[planeOff + y0 * inW + x0]
+          let v01 = vals[planeOff + y0 * inW + x1]
+          let v10 = vals[planeOff + y1 * inW + x0]
+          let v11 = vals[planeOff + y1 * inW + x1]
+          let top = v00 * (1.0 - wx) + v01 * wx
+          let bot = v10 * (1.0 - wx) + v11 * wx
+
+          out = out.push(top * (1.0 - wy) + bot * wy)
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outH, outW], x.dtype)
+}

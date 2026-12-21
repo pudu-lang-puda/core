@@ -16,8 +16,8 @@ $$
 
 | Tier | Module | Scope |
 |---|---|---|
-| `Contracts` | `Backend` | Backend trait, device capabilities, upload/download, kernel contract |
+| `Contracts` | `Backend`, `Precision`, `Reference` | Backend trait (`matmulT`, `rmsNorm`, `swiglu`, `rope`, `sdpaCausal`), formal precision contracts, shared CPU reference |
 | `Graph` | `Plan` | Vertical elementwise fusion and peak buffer lifetime estimation |
-| `Memory` | `Pool` | Page-aligned bucketed buffer cache, fragmentation ratio, sync events |
+| `Memory` | `Pool`, `Residency` | Page-aligned bucketed buffer cache, sync events, device-resident buffer ledger and budget enforcement |
 | `Schemas` | `Pool` | Boundary validation schemas for `PoolConfig` |
-| `Dispatch` | `Runtime` | Backend registry, capability negotiation, refusing fallback dispatch |
+| `Dispatch` | `Runtime`, `Diagnostics` | Backend registry, capability negotiation, `explainSelection`, dispatch telemetry and fallback auditing |

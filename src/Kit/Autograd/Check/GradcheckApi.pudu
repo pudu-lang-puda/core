@@ -1,0 +1,112 @@
+/** @Kit.Autograd.Check.GradcheckApi — structured gradcheck error record, arbitrary-shape numerical Jacobian, and single-backward guard */
+@since("0.1.0")
+module Kit.Autograd.Check.GradcheckApi
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Autograd.Engine.ForwardAdApi as ForwardAdApi
+import Kit.Autograd.Engine.ForwardAdApi {FunctionCtx}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryBiMapper, TryProjection}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Autograd.Check.GradcheckApi.GradcheckError — structured diagnostic for a failed gradient check
+ *
+ * @field message    human-readable failure description
+ * @field maxAbsDiff largest observed absolute difference
+ * @field maxRelDiff largest observed relative difference
+ * @field index      flat element index where the worst disagreement occurred
+ */
+
+@since("0.1.0")
+export type GradcheckError = {
+  message: Str,
+  maxAbsDiff: Float64,
+  maxRelDiff: Float64,
+  index: Int
+} derives Show, Ord, Encode, Decode
+
+/// Perturbs a single flat element `index` of `base` by `delta` while preserving `shape` and `dtype`.
+fn perturbElement(base: &Array[Float64], shape: &Array[Int], dtype: Dtypes.DType, index: Int, delta: Float64) -> Result[Tensor, KitError] {
+  var copy = *base
+
+  copy[index] = copy[index] + delta
+
+  Tensors.fromValues(&copy, shape, dtype)
+}
+
+/**
+ * Computes the `[outNumel, inNumel]` central-difference numerical Jacobian of `f` with respect to `input`.
+ *
+ * @param f fallible tensor function `TryProjection[Tensor, Tensor, KitError]`
+ * @param input evaluation tensor of arbitrary shape
+ * @param eps positive finite-difference step
+ * @returns `[outNumel, inNumel]` `Float64` Jacobian matrix
+ */
+
+@since("0.1.0")
+export fn getNumericalJacobianWrtSpecificInput(
+  f: TryProjection[Tensor, Tensor, KitError],
+  input: &Tensor,
+  eps: Float64
+) -> Result[Tensor, KitError] {
+  if !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "getNumericalJacobianWrtSpecificInput requires eps > 0") }
+
+  let inNumel = Tensors.count(input)
+
+  if inNumel < 1 { return Error.fail(Error.InvalidArgument, "getNumericalJacobianWrtSpecificInput requires a non-empty input tensor") }
+
+  let y0 = f(input)?
+  let outNumel = Tensors.count(&y0)
+
+  if outNumel < 1 { return Error.fail(Error.InvalidArgument, "getNumericalJacobianWrtSpecificInput requires a non-empty output tensor") }
+
+  let base = Tensors.values(input)
+  let inv2Eps = 1.0 / (2.0 * eps)
+  var jac: Array[Float64] = []
+
+  for _ in 0..(outNumel * inNumel) { jac = jac.push(0.0) }
+
+  for j in 0..inNumel {
+    let xp = perturbElement(&base, &input.shape, input.dtype, j, eps)?
+    let xm = perturbElement(&base, &input.shape, input.dtype, j, -eps)?
+    let yp = Tensors.values(&f(&xp)?)
+    let ym = Tensors.values(&f(&xm)?)
+
+    if yp.length() != outNumel || ym.length() != outNumel {
+      return Error.fail(Error.ShapeMismatch, "getNumericalJacobianWrtSpecificInput output element count changed across perturbations")
+    }
+
+    for i in 0..outNumel { jac[i * inNumel + j] = (yp[i] - ym[i]) * inv2Eps }
+  }
+
+  Tensors.fromValues(&jac, &[outNumel, inNumel], Dtypes.Float64)
+}
+
+/**
+ * Executes a custom backward pass at most once for a `FunctionCtx`, returning a structured `KitError` if invoked again.
+ *
+ * @param ctx custom-function context (must have `version == 0` on first backward)
+ * @param gradOutput incoming output gradient tensor
+ * @param backward custom backward callback `(ctx, gradOutput) -> Result[Tensor, KitError]`
+ * @returns updated `FunctionCtx` with incremented version and computed input gradient
+ */
+
+@since("0.1.0")
+export fn onceDifferentiable(
+  ctx: &FunctionCtx,
+  gradOutput: &Tensor,
+  backward: TryBiMapper[FunctionCtx, Tensor, Tensor, KitError]
+) -> Result[(FunctionCtx, Tensor), KitError] {
+  if ctx.version > 0 {
+    return Error.fail(Error.UnsupportedOperation, "function marked onceDifferentiable cannot be differentiated more than once")
+  }
+
+  let gradInput = backward(*ctx, *gradOutput)?
+
+  Ok((ForwardAdApi.incrementVersion(ctx), gradInput))
+}

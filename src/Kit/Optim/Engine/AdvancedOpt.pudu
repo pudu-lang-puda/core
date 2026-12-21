@@ -1,0 +1,328 @@
+/** @Kit.Optim.Engine.AdvancedOpt — Adadelta, NAdam, Rprop, factored Adafactor, and SWA/EMA parameter averaging */
+@since("0.1.0")
+module Kit.Optim.Engine.AdvancedOpt
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Optim.Engine.AdvancedOpt.AdadeltaState — running squared gradient and update accumulators */
+@since("0.1.0")
+export type AdadeltaState = { sqGrad: Tensor, sqDelta: Tensor }
+
+/** @Kit.Optim.Engine.AdvancedOpt.NAdamState — Nesterov-accelerated Adam moments and step counter */
+@since("0.1.0")
+export type NAdamState = { m: Tensor, v: Tensor, step: Int }
+
+/** @Kit.Optim.Engine.AdvancedOpt.RpropState — resilient backpropagation previous gradient and step sizes */
+@since("0.1.0")
+export type RpropState = { prevGrad: Tensor, stepSizes: Tensor }
+
+/** @Kit.Optim.Engine.AdvancedOpt.AdafactorState — factored row/column second-moment accumulators for 2D parameters */
+@since("0.1.0")
+export type AdafactorState = { rowVar: Tensor, colVar: Tensor, step: Int }
+
+fn sqrtSafe(x: Float64) -> Float64 { Option.unwrapOr(F.sqrt(if x > 0.0 { x } else { 0.0 }), 0.0) }
+
+/**
+ * Single Adadelta optimization step.
+ *
+ * @param param parameter tensor
+ * @param grad gradient tensor matching `param.shape`
+ * @param state previous `AdadeltaState`
+ * @param lr scaling factor (`> 0`)
+ * @param rho decay factor in `[0, 1)`
+ * @param eps positive denominator floor
+ * @returns `(updatedParam, nextState)`
+ */
+
+@since("0.1.0")
+export fn adadeltaStep(
+  param: &Tensor,
+  grad: &Tensor,
+  state: &AdadeltaState,
+  lr: Float64,
+  rho: Float64,
+  eps: Float64
+) -> Result[(Tensor, AdadeltaState), KitError] {
+  if param.shape != grad.shape || param.shape != state.sqGrad.shape || param.shape != state.sqDelta.shape {
+    return Error.fail(Error.ShapeMismatch, "adadeltaStep tensor shapes must match")
+  }
+
+  let pv = Tensors.values(param)
+  let gv = Tensors.values(grad)
+  let sgv = Tensors.values(&state.sqGrad)
+  let sdv = Tensors.values(&state.sqDelta)
+  var nextP: Array[Float64] = []
+  var nextSg: Array[Float64] = []
+  var nextSd: Array[Float64] = []
+
+  for i in 0..pv.length() {
+    let g = gv[i]
+    let sg = rho * sgv[i] + (1.0 - rho) * g * g
+    let delta = sqrtSafe((sdv[i] + eps) / (sg + eps)) * g
+    let sd = rho * sdv[i] + (1.0 - rho) * delta * delta
+
+    nextP = nextP.push(pv[i] - lr * delta)
+    nextSg = nextSg.push(sg)
+    nextSd = nextSd.push(sd)
+  }
+
+  let pT = Tensors.fromValues(&nextP, &param.shape, param.dtype)?
+  let sgT = Tensors.fromValues(&nextSg, &param.shape, param.dtype)?
+  let sdT = Tensors.fromValues(&nextSd, &param.shape, param.dtype)?
+
+  Ok((pT, AdadeltaState{sqGrad: sgT, sqDelta: sdT}))
+}
+
+/**
+ * Single NAdam (Nesterov-accelerated Adam) optimization step with optional weight decay.
+ *
+ * @param param parameter tensor
+ * @param grad gradient tensor
+ * @param state previous `NAdamState`
+ * @param lr learning rate (`> 0`)
+ * @param beta1 first-moment decay in `[0, 1)`
+ * @param beta2 second-moment decay in `[0, 1)`
+ * @param eps positive stability floor
+ * @param weightDecay L2 weight decay coefficient
+ * @returns `(updatedParam, nextState)`
+ */
+
+@since("0.1.0")
+export fn nadamStep(
+  param: &Tensor,
+  grad: &Tensor,
+  state: &NAdamState,
+  lr: Float64,
+  beta1: Float64,
+  beta2: Float64,
+  eps: Float64,
+  weightDecay: Float64
+) -> Result[(Tensor, NAdamState), KitError] {
+  if param.shape != grad.shape || param.shape != state.m.shape || param.shape != state.v.shape {
+    return Error.fail(Error.ShapeMismatch, "nadamStep tensor shapes must match")
+  }
+
+  let t = state.step + 1
+  let b1Pow = Option.unwrapOr(F.powf(beta1, F.fromInt(t)), 0.0)
+  let b2Pow = Option.unwrapOr(F.powf(beta2, F.fromInt(t)), 0.0)
+  let b1Next = b1Pow * beta1
+  let pv = Tensors.values(param)
+  let gv = Tensors.values(grad)
+  let mv = Tensors.values(&state.m)
+  let vv = Tensors.values(&state.v)
+  var nextP: Array[Float64] = []
+  var nextM: Array[Float64] = []
+  var nextV: Array[Float64] = []
+
+  for i in 0..pv.length() {
+    let g = gv[i] + weightDecay * pv[i]
+    let m = beta1 * mv[i] + (1.0 - beta1) * g
+    let v = beta2 * vv[i] + (1.0 - beta2) * g * g
+    let mHat = (beta1 * m) / (1.0 - b1Next) + ((1.0 - beta1) * g) / (1.0 - b1Pow)
+    let vHat = v / (1.0 - b2Pow)
+
+    nextP = nextP.push(pv[i] - lr * mHat / (sqrtSafe(vHat) + eps))
+    nextM = nextM.push(m)
+    nextV = nextV.push(v)
+  }
+
+  let pT = Tensors.fromValues(&nextP, &param.shape, param.dtype)?
+  let mT = Tensors.fromValues(&nextM, &param.shape, param.dtype)?
+  let vT = Tensors.fromValues(&nextV, &param.shape, param.dtype)?
+
+  Ok((pT, NAdamState{m: mT, v: vT, step: t}))
+}
+
+/**
+ * Single Resilient Backpropagation (Rprop) step using gradient sign agreement.
+ *
+ * @param param parameter tensor
+ * @param grad gradient tensor
+ * @param state previous `RpropState`
+ * @param etaMinus shrink factor in `(0, 1)` on sign reversal
+ * @param etaPlus growth factor (`> 1`) on sign agreement
+ * @param minStep minimum allowed step size
+ * @param maxStep maximum allowed step size
+ * @returns `(updatedParam, nextState)`
+ */
+
+@since("0.1.0")
+export fn rpropStep(
+  param: &Tensor,
+  grad: &Tensor,
+  state: &RpropState,
+  etaMinus: Float64,
+  etaPlus: Float64,
+  minStep: Float64,
+  maxStep: Float64
+) -> Result[(Tensor, RpropState), KitError] {
+  if param.shape != grad.shape || param.shape != state.prevGrad.shape || param.shape != state.stepSizes.shape {
+    return Error.fail(Error.ShapeMismatch, "rpropStep tensor shapes must match")
+  }
+
+  let pv = Tensors.values(param)
+  let gv = Tensors.values(grad)
+  let pgv = Tensors.values(&state.prevGrad)
+  let sv = Tensors.values(&state.stepSizes)
+  var nextP: Array[Float64] = []
+  var nextPg: Array[Float64] = []
+  var nextS: Array[Float64] = []
+
+  for i in 0..pv.length() {
+    let g = gv[i]
+    let prod = g * pgv[i]
+    let rawStep = if prod > 0.0 { sv[i] * etaPlus } else if prod < 0.0 { sv[i] * etaMinus } else { sv[i] }
+    let stepSz = if rawStep < minStep { minStep } else if rawStep > maxStep { maxStep } else { rawStep }
+    let effGrad = if prod < 0.0 { 0.0 } else { g }
+    let sgn = if effGrad > 0.0 { 1.0 } else if effGrad < 0.0 { -1.0 } else { 0.0 }
+
+    nextP = nextP.push(pv[i] - sgn * stepSz)
+    nextPg = nextPg.push(effGrad)
+    nextS = nextS.push(stepSz)
+  }
+
+  let pT = Tensors.fromValues(&nextP, &param.shape, param.dtype)?
+  let pgT = Tensors.fromValues(&nextPg, &param.shape, param.dtype)?
+  let sT = Tensors.fromValues(&nextS, &param.shape, param.dtype)?
+
+  Ok((pT, RpropState{prevGrad: pgT, stepSizes: sT}))
+}
+
+/**
+ * Single memory-efficient Adafactor step for a rank-2 weight matrix `[rows, cols]`, maintaining factored row and column second moments.
+ *
+ * @param param rank-2 parameter matrix `[rows, cols]`
+ * @param grad rank-2 gradient matrix `[rows, cols]`
+ * @param state previous `AdafactorState` (`rowVar [rows]`, `colVar [cols]`)
+ * @param lr learning rate (`> 0`)
+ * @param beta2 second-moment decay in `(0, 1)`
+ * @param eps positive stability floor
+ * @returns `(updatedParam, nextState)`
+ */
+
+@since("0.1.0")
+export fn adafactorStep(
+  param: &Tensor,
+  grad: &Tensor,
+  state: &AdafactorState,
+  lr: Float64,
+  beta2: Float64,
+  eps: Float64
+) -> Result[(Tensor, AdafactorState), KitError] {
+  if Tensors.rank(param) != 2 || param.shape != grad.shape {
+    return Error.fail(Error.ShapeMismatch, "adafactorStep requires matching rank-2 param and grad")
+  }
+
+  let rows = param.shape[0]
+  let cols = param.shape[1]
+
+  if state.rowVar.shape != [rows] || state.colVar.shape != [cols] {
+    return Error.fail(Error.ShapeMismatch, "adafactorStep state shapes must match [rows] and [cols]")
+  }
+
+  let pv = Tensors.values(param)
+  let gv = Tensors.values(grad)
+  let rv = Tensors.values(&state.rowVar)
+  let cv = Tensors.values(&state.colVar)
+  var nextRv: Array[Float64] = []
+  var rowMeanSum = 0.0
+
+  for r in 0..rows {
+    var acc = 0.0
+
+    for c in 0..cols {
+      let g = gv[r * cols + c]
+
+      acc = acc + g * g + eps
+    }
+
+    let rVal = beta2 * rv[r] + (1.0 - beta2) * (acc / F.fromInt(cols))
+
+    nextRv = nextRv.push(rVal)
+    rowMeanSum = rowMeanSum + rVal
+  }
+
+  let rowMean = rowMeanSum / F.fromInt(rows)
+  var nextCv: Array[Float64] = []
+
+  for c in 0..cols {
+    var acc = 0.0
+
+    for r in 0..rows {
+      let g = gv[r * cols + c]
+
+      acc = acc + g * g + eps
+    }
+
+    nextCv = nextCv.push(beta2 * cv[c] + (1.0 - beta2) * (acc / F.fromInt(rows)))
+  }
+
+  var nextP: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols {
+      let vHat = (nextRv[r] * nextCv[c]) / (if rowMean > eps { rowMean } else { eps })
+
+      nextP = nextP.push(pv[r * cols + c] - lr * gv[r * cols + c] / sqrtSafe(vHat + eps))
+    }
+  }
+
+  let pT = Tensors.fromValues(&nextP, &[rows, cols], param.dtype)?
+  let rT = Tensors.fromValues(&nextRv, &[rows], param.dtype)?
+  let cT = Tensors.fromValues(&nextCv, &[cols], param.dtype)?
+
+  Ok((pT, AdafactorState{rowVar: rT, colVar: cT, step: state.step + 1}))
+}
+
+/**
+ * Stochastic Weight Averaging (SWA) running mean update: `(n * avg + model) / (n + 1)`.
+ *
+ * @param averaged running averaged parameter tensor
+ * @param model current model parameter tensor
+ * @param nAveraged number of models already folded into `averaged` (`>= 0`)
+ * @returns updated averaged parameter tensor
+ */
+
+@since("0.1.0")
+export fn swaUpdate(averaged: &Tensor, model: &Tensor, nAveraged: Int) -> Result[Tensor, KitError] {
+  if averaged.shape != model.shape { return Error.fail(Error.ShapeMismatch, "swaUpdate shapes must match") }
+  if nAveraged < 0 { return Error.fail(Error.InvalidArgument, "swaUpdate nAveraged must be >= 0") }
+
+  let av = Tensors.values(averaged)
+  let mv = Tensors.values(model)
+  let nf = F.fromInt(nAveraged)
+  let denom = F.fromInt(nAveraged + 1)
+  var out: Array[Float64] = []
+
+  for i in 0..av.length() { out = out.push((nf * av[i] + mv[i]) / denom) }
+
+  Tensors.fromValues(&out, &averaged.shape, averaged.dtype)
+}
+
+/**
+ * Exponential Moving Average (EMA) parameter update: `decay * averaged + (1 - decay) * model`.
+ *
+ * @param averaged running EMA parameter tensor
+ * @param model current model parameter tensor
+ * @param decay decay weight in `[0, 1]`
+ * @returns updated EMA parameter tensor
+ */
+
+@since("0.1.0")
+export fn emaUpdate(averaged: &Tensor, model: &Tensor, decay: Float64) -> Result[Tensor, KitError] {
+  if averaged.shape != model.shape { return Error.fail(Error.ShapeMismatch, "emaUpdate shapes must match") }
+  if decay < 0.0 || decay > 1.0 { return Error.fail(Error.InvalidArgument, "emaUpdate decay must be in [0, 1]") }
+
+  let av = Tensors.values(averaged)
+  let mv = Tensors.values(model)
+  var out: Array[Float64] = []
+
+  for i in 0..av.length() { out = out.push(decay * av[i] + (1.0 - decay) * mv[i]) }
+
+  Tensors.fromValues(&out, &averaged.shape, averaged.dtype)
+}

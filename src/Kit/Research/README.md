@@ -18,7 +18,7 @@ guaranteeing $f(R\mathbf{x} + \mathbf{t}) = R f(\mathbf{x}) + \mathbf{t}$ for al
 
 | Tier | Module | Scope |
 |---|---|---|
-| `Probabilistic` | `Bayes` | Gaussian log-density, closed-form KL, reparameterization, beta-VAE ELBO, Bayesian linear |
+| `Probabilistic` | `Bayes`, `Distributions`, `Transforms`, `TransformApi`, `IdentityTransform` | Gaussian/Uniform/Bernoulli/Categorical/Exponential/Laplace/Beta/Gamma/Poisson log-prob, entropy, CDF, KL, sampling, bijective & identity transforms, and beta-VAE ELBO |
 | `Graph` | `Gnn` | `Graph`, `gcnLayer`, `gatLayer`, $E(n)$-equivariant `egnnLayer` |
 | `Learning` | `Paradigms` | InfoNCE, MAE, DQN Bellman, SAC soft-Q, MAML inner step, EWC penalty, Causal SCM `do(T)` ATE |
 | `Operators` | `Fno` | 1D Fourier Neural Operator (`fno1dLayer`) truncated spectral convolution |

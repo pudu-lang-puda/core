@@ -1,0 +1,355 @@
+/** @Kit.Tensor.Ops.MatrixOps — BLAS-style fused matrix ops, Cholesky/LU solvers, matrix exponential, nuclear norm, and triangular vector packing */
+@since("0.1.0")
+module Kit.Tensor.Ops.MatrixOps
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.LinalgExt as LinalgExt
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+fn scaleAdd(base: &Tensor, prod: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+  if base.shape != prod.shape { return Error.fail(Error.ShapeMismatch, "fused matrix add requires matching output shape") }
+
+  let bv = Tensors.values(base)
+  let pv = Tensors.values(prod)
+  var out: Array[Float64] = []
+
+  for i in 0..bv.length() { out = out.push(beta * bv[i] + alpha * pv[i]) }
+
+  Tensors.fromValues(&out, &prod.shape, prod.dtype)
+}
+
+/**
+ * Matrix-matrix product of two rank-2 matrices.
+ *
+ * @param a left matrix `[m, k]`
+ * @param b right matrix `[k, n]`
+ * @returns `[m, n]` product matrix
+ */
+
+@since("0.1.0")
+export fn mm(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(a) != 2 || Tensors.rank(b) != 2 { return Error.fail(Error.ShapeMismatch, "mm requires rank-2 matrices") }
+
+  Linalg.matmul(a, b)
+}
+
+/**
+ * Matrix-vector product `[m, n] @ [n] -> [m]`.
+ *
+ * @param mat rank-2 matrix `[m, n]`
+ * @param vec rank-1 vector `[n]`
+ * @returns rank-1 vector `[m]`
+ */
+
+@since("0.1.0")
+export fn mv(mat: &Tensor, vec: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(mat) != 2 || Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "mv requires rank-2 matrix and rank-1 vector") }
+
+  Linalg.matmul(mat, vec)
+}
+
+/**
+ * Batched 3D matrix multiplication `[b, m, k] @ [b, k, n] -> [b, m, n]`.
+ *
+ * @param batch1 rank-3 tensor `[b, m, k]`
+ * @param batch2 rank-3 tensor `[b, k, n]`
+ * @returns rank-3 batched product `[b, m, n]`
+ */
+
+@since("0.1.0")
+export fn bmm(batch1: &Tensor, batch2: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(batch1) != 3 || Tensors.rank(batch2) != 3 || batch1.shape[0] != batch2.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "bmm requires rank-3 tensors with matching batch dimension")
+  }
+
+  Linalg.matmul(batch1, batch2)
+}
+
+/**
+ * Fused matrix multiply-add: `beta * input + alpha * (mat1 @ mat2)`.
+ *
+ * @param input `[m, n]` accumulator matrix
+ * @param mat1 `[m, k]` left factor
+ * @param mat2 `[k, n]` right factor
+ * @param beta scale for `input`
+ * @param alpha scale for `mat1 @ mat2`
+ * @returns fused result matrix
+ */
+
+@since("0.1.0")
+export fn addmm(input: &Tensor, mat1: &Tensor, mat2: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+  let prod = mm(mat1, mat2)?
+
+  scaleAdd(input, &prod, beta, alpha)
+}
+
+/**
+ * Fused matrix-vector multiply-add: `beta * input + alpha * (mat @ vec)`.
+ *
+ * @param input `[m]` accumulator vector
+ * @param mat `[m, n]` matrix
+ * @param vec `[n]` vector
+ * @param beta scale for `input`
+ * @param alpha scale for `mat @ vec`
+ * @returns fused vector result
+ */
+
+@since("0.1.0")
+export fn addmv(input: &Tensor, mat: &Tensor, vec: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+  let prod = mv(mat, vec)?
+
+  scaleAdd(input, &prod, beta, alpha)
+}
+
+/**
+ * Fused outer product: `beta * input + alpha * outer(vec1, vec2)`.
+ *
+ * @param input `[m, n]` accumulator matrix
+ * @param vec1 `[m]` column vector
+ * @param vec2 `[n]` row vector
+ * @param beta scale for `input`
+ * @param alpha scale for outer product
+ * @returns fused matrix result
+ */
+
+@since("0.1.0")
+export fn addr(input: &Tensor, vec1: &Tensor, vec2: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+  let prod = Decomp.outer(vec1, vec2)?
+
+  scaleAdd(input, &prod, beta, alpha)
+}
+
+/**
+ * Batched fused matrix multiply-add: `beta * input + alpha * bmm(batch1, batch2)`.
+ *
+ * @param input `[b, m, n]` accumulator tensor
+ * @param batch1 `[b, m, k]` left batch
+ * @param batch2 `[b, k, n]` right batch
+ * @param beta scale for `input`
+ * @param alpha scale for batched product
+ * @returns fused rank-3 tensor
+ */
+
+@since("0.1.0")
+export fn baddbmm(input: &Tensor, batch1: &Tensor, batch2: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+  let prod = bmm(batch1, batch2)?
+
+  scaleAdd(input, &prod, beta, alpha)
+}
+
+/**
+ * Inner product of two tensors over their last dimensions (`a @ b^T` for rank 2, dot product for rank 1).
+ *
+ * @param a left tensor (rank 1 or 2)
+ * @param b right tensor (rank 1 or 2)
+ * @returns inner product tensor
+ */
+
+@since("0.1.0")
+export fn inner(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  let ra = Tensors.rank(a)
+  let rb = Tensors.rank(b)
+
+  if ra == 1 && rb == 1 {
+    if a.shape[0] != b.shape[0] { return Error.fail(Error.ShapeMismatch, "inner vector lengths must match") }
+
+    let av = Tensors.values(a)
+    let bv = Tensors.values(b)
+    var acc = 0.0
+
+    for i in 0..av.length() { acc = acc + av[i] * bv[i] }
+
+    return Ok(Create.scalar(acc, a.dtype))
+  }
+
+  if ra == 2 && rb == 2 { return Linalg.matmul(a, &View.t(b)?) }
+
+  Error.fail(Error.ShapeMismatch, "inner supports matching rank-1 or rank-2 tensors")
+}
+
+/**
+ * Computes the matrix exponential `exp(A)` for a square matrix via scaling-and-squaring Taylor series.
+ *
+ * @param matrix square matrix `[n, n]`
+ * @returns matrix exponential `[n, n]`
+ */
+
+@since("0.1.0")
+export fn matrixExp(matrix: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] {
+    return Error.fail(Error.ShapeMismatch, "matrixExp requires a square rank-2 matrix")
+  }
+
+  let n = matrix.shape[0]
+  let normInf = LinalgExt.vectorNorm(matrix, 1.0 / 0.0)?
+  var squarings = 0
+  var scale = 1.0
+
+  while normInf / scale > 0.5 && squarings < 30 {
+    scale = scale * 2.0
+    squarings = squarings + 1
+  }
+
+  var scaledVals: Array[Float64] = []
+
+  for v in Tensors.values(matrix) { scaledVals = scaledVals.push(v / scale) }
+
+  let aScaled = Tensors.fromValues(&scaledVals, &[n, n], Dtypes.Float64)?
+  var result = Create.eye(n, Dtypes.Float64)?
+  var term = Create.eye(n, Dtypes.Float64)?
+
+  for k in 1..19 {
+    let prod = Linalg.matmul(&term, &aScaled)?
+    var nextTerm: Array[Float64] = []
+    let kf = F.fromInt(k)
+
+    for v in Tensors.values(&prod) { nextTerm = nextTerm.push(v / kf) }
+
+    term = Tensors.fromValues(&nextTerm, &[n, n], Dtypes.Float64)?
+    result = scaleAdd(&result, &term, 1.0, 1.0)?
+  }
+
+  for _ in 0..squarings { result = Linalg.matmul(&result, &result)? }
+
+  Ok(result)
+}
+
+/**
+ * Solves `L L^T X = B` for symmetric positive-definite system given lower Cholesky factor `l`.
+ *
+ * @param b right-hand side `[n, k]`
+ * @param l lower-triangular Cholesky factor `[n, n]`
+ * @returns solution matrix `X [n, k]`
+ */
+
+@since("0.1.0")
+export fn choleskySolve(b: &Tensor, l: &Tensor) -> Result[Tensor, KitError] {
+  let y = LinalgExt.solveTriangular(l, b, false)?
+  let lT = View.t(l)?
+
+  LinalgExt.solveTriangular(&lT, &y, true)
+}
+
+/**
+ * Computes the inverse `(L L^T)^{-1}` of a symmetric positive-definite matrix from its lower Cholesky factor `l`.
+ *
+ * @param l lower-triangular Cholesky factor `[n, n]`
+ * @returns inverse matrix `[n, n]`
+ */
+
+@since("0.1.0")
+export fn choleskyInverse(l: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(l) != 2 || l.shape[0] != l.shape[1] {
+    return Error.fail(Error.ShapeMismatch, "choleskyInverse requires a square Cholesky factor")
+  }
+
+  let eye = Create.eye(l.shape[0], l.dtype)?
+
+  choleskySolve(&eye, l)
+}
+
+/**
+ * Computes the nuclear (trace) norm `sum(svdvals(matrix))`.
+ *
+ * @param matrix rank-2 matrix
+ * @returns scalar nuclear norm
+ */
+
+@since("0.1.0")
+export fn nuclearNorm(matrix: &Tensor) -> Result[Float64, KitError] {
+  let s = LinalgExt.svdvals(matrix)?
+  var acc = 0.0
+
+  for v in Tensors.values(&s) { acc = acc + v }
+
+  Ok(acc)
+}
+
+/**
+ * Computes `log(det(matrix))` for a square matrix (`NaN` if determinant is negative, `-Inf` if zero).
+ *
+ * @param matrix square matrix
+ * @returns natural log of determinant
+ */
+
+@since("0.1.0")
+export fn logdet(matrix: &Tensor) -> Result[Float64, KitError] {
+  let d = Decomp.det(matrix)?
+
+  if d == 0.0 { return Ok(-1.0 / 0.0) }
+  if d < 0.0 { return Ok(0.0 / 0.0) }
+
+  Ok(Option.unwrapOr(F.ln(d), 0.0 / 0.0))
+}
+
+/**
+ * Packs the lower-triangular elements of square matrix `matrix` (at and below `diagonal`) into a rank-1 vector.
+ *
+ * @param matrix square matrix `[n, n]`
+ * @param diagonal diagonal offset (`0` = main)
+ * @returns packed rank-1 vector
+ */
+
+@since("0.1.0")
+export fn trilMatrixToVec(matrix: &Tensor, diagonal: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] {
+    return Error.fail(Error.ShapeMismatch, "trilMatrixToVec requires a square matrix")
+  }
+
+  let n = matrix.shape[0]
+  let vals = Tensors.values(matrix)
+  var out: Array[Float64] = []
+
+  for r in 0..n {
+    for c in 0..n {
+      if c - r <= diagonal { out = out.push(vals[r * n + c]) }
+    }
+  }
+
+  Tensors.fromValues(&out, &[out.length()], matrix.dtype)
+}
+
+/**
+ * Unpacks a rank-1 vector of length `n * (n + 1) / 2` into a lower-triangular `[n, n]` matrix.
+ *
+ * @param vec packed lower-triangular vector
+ * @returns square lower-triangular `[n, n]` matrix
+ */
+
+@since("0.1.0")
+export fn vecToTrilMatrix(vec: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "vecToTrilMatrix requires a rank-1 vector") }
+
+  let m = vec.shape[0]
+  var n = 0
+
+  while n * (n + 1) / 2 < m { n = n + 1 }
+
+  if n * (n + 1) / 2 != m { return Error.fail(Error.ShapeMismatch, "vector length is not triangular n*(n+1)/2") }
+
+  let vv = Tensors.values(vec)
+  var out: Array[Float64] = []
+  var idx = 0
+
+  for r in 0..n {
+    for c in 0..n {
+      if c <= r {
+        out = out.push(vv[idx])
+        idx = idx + 1
+      } else {
+        out = out.push(0.0)
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, n], vec.dtype)
+}

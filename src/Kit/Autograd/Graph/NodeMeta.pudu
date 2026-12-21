@@ -1,0 +1,171 @@
+/** @Kit.Autograd.Graph.NodeMeta — autograd node metadata inspection, producer edges, input gradient buffers, and layout/threading policies */
+@since("0.1.0")
+module Kit.Autograd.Graph.NodeMeta
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Autograd.Graph.Op as Ops
+import Kit.Autograd.Graph.Tape {Node, Tape}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Autograd.Graph.NodeMeta.NodeMetadata — summary metadata for a recorded autograd node
+ *
+ * @field nodeId       tape identifier of the node's output variable
+ * @field opName       canonical name of the recorded operation
+ * @field inputCount   number of input variables consumed by the node
+ * @field requiresGrad whether gradients flow through this node
+ */
+
+@since("0.1.0")
+export type NodeMetadata = { nodeId: Int, opName: Str, inputCount: Int, requiresGrad: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Graph.NodeMeta.NextFunction — upstream producer edge for one input slot of a recorded node
+ *
+ * @field inputIndex        positional index of the input on the inspected node
+ * @field varId             tape variable identifier of that input
+ * @field producerNodeIndex index into `tape.nodes` of the producing node, or `-1` for a leaf/constant
+ * @field opName            canonical name of the producing operation, or `"leaf"` / `"constant"`
+ */
+
+@since("0.1.0")
+export type NextFunction = { inputIndex: Int, varId: Int, producerNodeIndex: Int, opName: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Graph.NodeMeta.ThreadingPolicy — value-semantic multithreading configuration for backward execution
+ *
+ * @field multithreadingEnabled whether parallel backward task scheduling is enabled
+ */
+
+@since("0.1.0")
+export type ThreadingPolicy = { multithreadingEnabled: Bool } derives Show, Ord, Encode, Decode
+
+/// Finds the index in `tape.nodes` of the node whose output matches `varId`, or `-1` when absent.
+fn findProducerIndex(tape: &Tape, varId: Int) -> Int {
+  for i in 0..tape.nodes.length() {
+    if tape.nodes[i].output.id == varId { return i }
+  }
+
+  -1
+}
+
+/**
+ * Extracts a `NodeMetadata` summary from a recorded tape `node`.
+ *
+ * @param node recorded autograd node
+ * @returns `NodeMetadata` containing output variable ID, op name, input arity, and tracking flag
+ */
+
+@since("0.1.0")
+export fn metadata(node: &Node) -> NodeMetadata {
+  NodeMetadata {
+    nodeId: node.output.id,
+    opName: Ops.info(node.op).name,
+    inputCount: node.inputs.length(),
+    requiresGrad: node.output.tracked
+  }
+}
+
+/**
+ * Resolves the upstream producer edges for each input slot of `node` within `tape`.
+ *
+ * @param tape recording tape containing upstream nodes
+ * @param node target node to inspect
+ * @returns array of `NextFunction` entries aligned 1:1 with `node.inputs`
+ */
+
+@since("0.1.0")
+export fn nextFunctions(tape: &Tape, node: &Node) -> Array[NextFunction] {
+  var edges: Array[NextFunction] = []
+
+  for i in 0..node.inputs.length() {
+    let inp = node.inputs[i]
+    let prodIdx = findProducerIndex(tape, inp.id)
+    let label = if prodIdx >= 0 {
+      Ops.info(tape.nodes[prodIdx].op).name
+    } else if inp.tracked {
+      "leaf"
+    } else {
+      "constant"
+    }
+
+    edges = edges.push(NextFunction{inputIndex: i, varId: inp.id, producerNodeIndex: prodIdx, opName: label})
+  }
+
+  edges
+}
+
+/**
+ * Returns `true` when gradients are tracked through `node`.
+ *
+ * @param node recorded autograd node
+ * @returns gradient-tracking flag of the node's output
+ */
+
+@since("0.1.0")
+export fn requiresGrad(node: &Node) -> Bool { node.output.tracked }
+
+/**
+ * Allocates zero-initialized gradient accumulator buffers for each tracked input of `node`,
+ * returning `None` for untracked constant inputs.
+ *
+ * @param node recorded autograd node
+ * @returns per-input array of optional zero gradient tensors matching each tracked input's shape, dtype, and device
+ */
+
+@since("0.1.0")
+export fn inputGradBuffers(node: &Node) -> Result[Array[Option[Tensor]], KitError] {
+  var buffers: Array[Option[Tensor]] = []
+
+  for inp in node.inputs {
+    if inp.tracked {
+      let zero = Create.zeros(&inp.value.shape, inp.value.dtype)?
+
+      buffers = buffers.push(Some(Tensor{..zero, device: inp.value.device}))
+    } else {
+      buffers = buffers.push(None)
+    }
+  }
+
+  Ok(buffers)
+}
+
+/**
+ * Enforces the gradient layout policy of `grad` against `reference`: refuses mismatched shapes
+ * or devices, casts to `reference.dtype`, and returns contiguous row-major storage on `reference.device`.
+ *
+ * @param grad      incoming gradient tensor
+ * @param reference primal tensor defining required shape, dtype, and device
+ * @returns layout-compliant gradient tensor or `ShapeMismatch` / `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn enforceGradLayoutPolicy(grad: &Tensor, reference: &Tensor) -> Result[Tensor, KitError] {
+  if grad.shape != reference.shape {
+    return Error.fail(Error.ShapeMismatch, "enforceGradLayoutPolicy requires gradient shape to match reference shape")
+  }
+
+  if grad.device != reference.device {
+    return Error.fail(Error.InvalidArgument, "enforceGradLayoutPolicy requires gradient device to match reference device")
+  }
+
+  let casted = Tensors.cast(grad, reference.dtype)
+  let dense = Tensors.contiguous(&casted)
+
+  Ok(Tensor{..dense, device: reference.device})
+}
+
+/**
+ * Builds a value-semantic `ThreadingPolicy` controlling multithreaded backward execution.
+ *
+ * @param enabled whether multithreaded backward scheduling is enabled
+ * @returns `ThreadingPolicy` with `multithreadingEnabled = enabled`
+ */
+
+@since("0.1.0")
+export fn setMultithreadingEnabled(enabled: Bool) -> ThreadingPolicy {
+  ThreadingPolicy{multithreadingEnabled: enabled}
+}

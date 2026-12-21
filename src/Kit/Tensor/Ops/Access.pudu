@@ -1,0 +1,233 @@
+/** @Kit.Tensor.Ops.Access — maskedScatter, expandAs, invertPermutation, broadcastShapes, dot, ger, dist, corrcoef, and cov */
+@since("0.1.0")
+module Kit.Tensor.Ops.Access
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Copies elements from rank-1 `source` into positions of `tensor` where `mask` is non-zero.
+ *
+ * @param tensor target tensor
+ * @param mask boolean/numeric mask of identical shape
+ * @param source rank-1 replacement values
+ * @returns updated tensor
+ */
+
+@since("0.1.0")
+export fn maskedScatter(tensor: &Tensor, mask: &Tensor, source: &Tensor) -> Result[Tensor, KitError] {
+  if tensor.shape != mask.shape { return Error.fail(Error.ShapeMismatch, "maskedScatter requires matching tensor and mask shapes") }
+
+  var out = Tensors.values(tensor)
+  let mv = Tensors.values(mask)
+  let sv = Tensors.values(source)
+  var sIdx = 0
+
+  for i in 0..out.length() {
+    if mv[i] != 0.0 {
+      if sIdx >= sv.length() { return Error.fail(Error.ShapeMismatch, "maskedScatter source has too few elements") }
+
+      out[i] = sv[sIdx]
+      sIdx = sIdx + 1
+    }
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Expands `tensor` to match the shape of `other`.
+ *
+ * @param tensor input tensor
+ * @param other template tensor whose shape is targeted
+ * @returns broadcast-expanded view
+ */
+
+@since("0.1.0")
+export fn expandAs(tensor: &Tensor, other: &Tensor) -> Result[Tensor, KitError] { View.expand(tensor, &other.shape) }
+
+/**
+ * Inverts a 0-based permutation vector `perm` of `0 .. n - 1` so `inv[perm[i]] == i`.
+ *
+ * @param perm rank-1 permutation tensor
+ * @returns rank-1 `Int64` inverse permutation
+ */
+
+@since("0.1.0")
+export fn invertPermutation(perm: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(perm) != 1 { return Error.fail(Error.ShapeMismatch, "invertPermutation requires a rank-1 tensor") }
+
+  let pv = Tensors.values(perm)
+  let n = pv.length()
+  var inv: Array[Float64] = []
+
+  for _ in 0..n { inv = inv.push(-1.0) }
+
+  for i in 0..n {
+    let dst = Option.unwrapOr(F.toInt(F.trunc(pv[i])), -1)
+
+    if dst < 0 || dst >= n { return Error.fail(Error.OutOfBounds, "invertPermutation value out of range") }
+
+    inv[dst] = F.fromInt(i)
+  }
+
+  Tensors.fromValues(&inv, &[n], Dtypes.Int64)
+}
+
+/**
+ * Computes the common broadcast shape of an array of shapes.
+ *
+ * @param shapes non-empty array of tensor shapes
+ * @returns broadcast shape
+ */
+
+@since("0.1.0")
+export fn broadcastShapes(shapes: &Array[Array[Int]]) -> Result[Array[Int], KitError] {
+  if shapes.isEmpty() { return Error.fail(Error.InvalidArgument, "broadcastShapes requires at least one shape") }
+
+  var acc = shapes[0]
+
+  for i in 1..shapes.length() { acc = Shape.broadcast(&acc, &shapes[i])? }
+
+  Ok(acc)
+}
+
+/**
+ * Dot product of two equal-length rank-1 vectors.
+ *
+ * @param a first rank-1 vector
+ * @param b second rank-1 vector
+ * @returns scalar dot product
+ */
+
+@since("0.1.0")
+export fn dot(a: &Tensor, b: &Tensor) -> Result[Float64, KitError] {
+  if Tensors.rank(a) != 1 || Tensors.rank(b) != 1 || a.shape[0] != b.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "dot requires equal-length rank-1 vectors")
+  }
+
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var acc = 0.0
+
+  for i in 0..av.length() { acc = acc + av[i] * bv[i] }
+
+  Ok(acc)
+}
+
+/**
+ * Outer product of two rank-1 vectors (`Decomp.outer`).
+ *
+ * @param a first rank-1 vector
+ * @param b second rank-1 vector
+ * @returns `[len(a), len(b)]` outer product matrix
+ */
+
+@since("0.1.0")
+export fn ger(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Decomp.outer(a, b) }
+
+/**
+ * Minkowski `p`-norm distance `||a - b||_p` between two matching-shape tensors.
+ *
+ * @param a first tensor
+ * @param b second tensor
+ * @param p norm exponent (`>= 1.0`)
+ * @returns scalar distance
+ */
+
+@since("0.1.0")
+export fn dist(a: &Tensor, b: &Tensor, p: Float64) -> Result[Float64, KitError] {
+  if a.shape != b.shape || p < 1.0 { return Error.fail(Error.InvalidArgument, "dist requires matching shapes and p >= 1.0") }
+
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var acc = 0.0
+
+  for i in 0..av.length() {
+    let d = F.abs(av[i] - bv[i])
+
+    acc = acc + if p == 2.0 { d * d } else if p == 1.0 { d } else { Option.unwrapOr(F.powf(d, p), 0.0) }
+  }
+
+  if p == 2.0 { return Ok(Option.unwrapOr(F.sqrt(acc), 0.0)) }
+  if p == 1.0 { return Ok(acc) }
+
+  Ok(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+}
+
+/**
+ * Sample covariance matrix `[vars, vars]` of rank-2 `matrix [vars, obs]` (`obs >= 2`).
+ *
+ * @param matrix rank-2 tensor `[vars, obs]`
+ * @returns `[vars, vars]` covariance matrix
+ */
+
+@since("0.1.0")
+export fn cov(matrix: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[1] < 2 { return Error.fail(Error.ShapeMismatch, "cov requires rank-2 [vars, obs] with obs >= 2") }
+
+  let vars = matrix.shape[0]
+  let obs = matrix.shape[1]
+  let vals = Tensors.values(matrix)
+  var means: Array[Float64] = []
+
+  for r in 0..vars {
+    var s = 0.0
+
+    for c in 0..obs { s = s + vals[r * obs + c] }
+
+    means = means.push(s / F.fromInt(obs))
+  }
+
+  let denom = F.fromInt(obs - 1)
+  var out: Array[Float64] = []
+
+  for i in 0..vars {
+    for j in 0..vars {
+      var acc = 0.0
+
+      for k in 0..obs { acc = acc + (vals[i * obs + k] - means[i]) * (vals[j * obs + k] - means[j]) }
+
+      out = out.push(acc / denom)
+    }
+  }
+
+  Tensors.fromValues(&out, &[vars, vars], Dtypes.Float64)
+}
+
+/**
+ * Pearson correlation coefficient matrix `[vars, vars]` of rank-2 `matrix [vars, obs]` (`obs >= 2`).
+ *
+ * @param matrix rank-2 tensor `[vars, obs]`
+ * @returns `[vars, vars]` correlation matrix
+ */
+
+@since("0.1.0")
+export fn corrcoef(matrix: &Tensor) -> Result[Tensor, KitError] {
+  let cMat = cov(matrix)?
+  let n = cMat.shape[0]
+  let cv = Tensors.values(&cMat)
+  var stds: Array[Float64] = []
+
+  for i in 0..n { stds = stds.push(Option.unwrapOr(F.sqrt(cv[i * n + i]), 0.0)) }
+
+  var out: Array[Float64] = []
+
+  for i in 0..n {
+    for j in 0..n {
+      let denom = stds[i] * stds[j]
+
+      out = out.push(if denom > 0.0 { cv[i * n + j] / denom } else { 0.0 })
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, n], Dtypes.Float64)
+}

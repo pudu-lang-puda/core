@@ -1,0 +1,93 @@
+/** @Kit.Compute.Dispatch.Diagnostics — structured backend dispatch telemetry, fallback auditing, and strict policies */
+@since("0.1.0")
+module Kit.Compute.Dispatch.Diagnostics
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Compute.Contracts.Precision {ExecutionPath}
+import Kit.Compute.Contracts.Precision as Precision
+
+/** @Kit.Compute.Dispatch.Diagnostics.DispatchPolicy — whether backends may fall back to CPU on unsupported ops */
+@since("0.1.0")
+export type DispatchPolicy =
+  | AllowFallback
+  | StrictHardware
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Dispatch.Diagnostics.DispatchRecord — one recorded operator dispatch decision */
+@since("0.1.0")
+export type DispatchRecord = {
+  operation: Str,
+  path: ExecutionPath,
+  device: Str,
+  dtype: Str,
+  fallback: Bool,
+  reason: Str
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Dispatch.Diagnostics.DispatchReport — aggregate execution path counts and event log */
+@since("0.1.0")
+export type DispatchReport = {
+  gpuOps: Int,
+  accelerateOps: Int,
+  cpuOps: Int,
+  fallbackOps: Int,
+  records: Array[DispatchRecord]
+} derives Show, Ord, Encode, Decode
+
+/**
+ * Returns an empty `DispatchReport`.
+ *
+ * @returns zeroed dispatch report
+ */
+
+@since("0.1.0")
+export fn emptyReport() -> DispatchReport {
+  DispatchReport{gpuOps: 0, accelerateOps: 0, cpuOps: 0, fallbackOps: 0, records: []}
+}
+
+/**
+ * Appends `rec` to `report`, incrementing the corresponding hardware or fallback counter.
+ *
+ * @param report current report
+ * @param rec dispatch record
+ * @returns updated report
+ */
+
+@since("0.1.0")
+export fn record(report: &DispatchReport, rec: DispatchRecord) -> DispatchReport {
+  let isGpu = rec.path == Precision.MetalMpsFp32 || rec.path == Precision.MetalMpsFp16 || rec.path == Precision.MetalMslFp32
+  let isAccel = rec.path == Precision.AccelerateFp64
+  let isCpu = rec.path == Precision.CpuLanes || rec.path == Precision.ReferenceFallback
+
+  DispatchReport {
+    gpuOps: report.gpuOps + (if isGpu { 1 } else { 0 }),
+    accelerateOps: report.accelerateOps + (if isAccel { 1 } else { 0 }),
+    cpuOps: report.cpuOps + (if isCpu { 1 } else { 0 }),
+    fallbackOps: report.fallbackOps + (if rec.fallback { 1 } else { 0 }),
+    records: report.records.push(rec)
+  }
+}
+
+/**
+ * Reports whether any recorded operation fell back from its requested hardware target.
+ *
+ * @param report dispatch report
+ * @returns `true` if `fallbackOps > 0`
+ */
+
+@since("0.1.0")
+export fn hasFallbacks(report: &DispatchReport) -> Bool { report.fallbackOps > 0 }
+
+/**
+ * Formats a concise single-line summary of operator counts across execution paths.
+ *
+ * @param report dispatch report
+ * @returns formatted summary string
+ */
+
+@since("0.1.0")
+export fn formatSummary(report: &DispatchReport) -> Str {
+  "gpuOps=" + report.gpuOps.toText() + " accelerateOps=" + report.accelerateOps.toText() + " cpuOps=" + report.cpuOps.toText() + " fallbackOps=" + report.fallbackOps.toText()
+}

@@ -1,0 +1,186 @@
+/** @Kit.Tensor.Ops.SpectralExt — inverse real FFT, 2D real FFT/IFFT, Hermitian FFT/IFFT, and Hann/Hamming window constructors */
+@since("0.1.0")
+module Kit.Tensor.Ops.SpectralExt
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Ops.Spectral as Spectral
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Inverse one-sided real FFT reconstructing a real rank-1 signal of length `n` from `n / 2 + 1` Hermitian-symmetric bins.
+ *
+ * @param real rank-1 real spectrum `[n / 2 + 1]`
+ * @param imag rank-1 imaginary spectrum `[n / 2 + 1]`
+ * @param n target output signal length (`>= 2`)
+ * @returns reconstructed real rank-1 signal `[n]`
+ */
+
+@since("0.1.0")
+export fn irfft(real: &Tensor, imag: &Tensor, n: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(real) != 1 || real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "irfft requires matching rank-1 real and imag") }
+
+  let half = n / 2 + 1
+  let specLen = real.shape[0]
+
+  if n < 2 || (specLen != half && specLen != n) {
+    return Error.fail(Error.ShapeMismatch, "irfft spectrum length must equal n / 2 + 1 or n")
+  }
+  if specLen == n {
+    let inv = Signal.ifft(real, imag)?
+
+    return Ok(inv.real)
+  }
+
+  let rv = Tensors.values(real)
+  let iv = Tensors.values(imag)
+  var fullRe: Array[Float64] = []
+  var fullIm: Array[Float64] = []
+
+  for k in 0..half {
+    fullRe = fullRe.push(rv[k])
+    fullIm = fullIm.push(iv[k])
+  }
+
+  for k in half..n {
+    let mirror = n - k
+
+    fullRe = fullRe.push(rv[mirror])
+    fullIm = fullIm.push(-iv[mirror])
+  }
+
+  let rT = Tensors.fromValues(&fullRe, &[n], Dtypes.Float64)?
+  let iT = Tensors.fromValues(&fullIm, &[n], Dtypes.Float64)?
+  let inv = Signal.ifft(&rT, &iT)?
+
+  Ok(inv.real)
+}
+
+/**
+ * Computes the 2D real-input FFT returning the one-sided last-axis spectrum `[rows, cols / 2 + 1]`.
+ *
+ * @param real rank-2 real matrix `[rows, cols]`
+ * @returns `ComplexPair` with shape `[rows, cols / 2 + 1]`
+ */
+
+@since("0.1.0")
+export fn rfft2(real: &Tensor) -> Result[ComplexPair, KitError] {
+  if Tensors.rank(real) != 2 { return Error.fail(Error.ShapeMismatch, "rfft2 requires a rank-2 matrix") }
+
+  let rows = real.shape[0]
+  let cols = real.shape[1]
+  var zeros: Array[Float64] = []
+
+  for _ in 0..(rows * cols) { zeros = zeros.push(0.0) }
+
+  let zT = Tensors.fromValues(&zeros, &[rows, cols], Dtypes.Float64)?
+  let full = Spectral.fft2(real, &zT)?
+  let half = cols / 2 + 1
+  let fr = Tensors.values(&full.real)
+  let fi = Tensors.values(&full.imag)
+  var outRe: Array[Float64] = []
+  var outIm: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..half {
+      outRe = outRe.push(fr[r * cols + c])
+      outIm = outIm.push(fi[r * cols + c])
+    }
+  }
+
+  let rT = Tensors.fromValues(&outRe, &[rows, half], Dtypes.Float64)?
+  let iT = Tensors.fromValues(&outIm, &[rows, half], Dtypes.Float64)?
+
+  Ok(ComplexPair{real: rT, imag: iT})
+}
+
+/**
+ * Inverse 2D real FFT reconstructing a `[rows, outCols]` real matrix from `[rows, outCols / 2 + 1]`.
+ *
+ * @param real rank-2 real spectrum
+ * @param imag rank-2 imaginary spectrum
+ * @param outCols target column count (`>= 2`)
+ * @returns reconstructed `[rows, outCols]` real matrix
+ */
+
+@since("0.1.0")
+export fn irfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(real) != 2 || real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "irfft2 requires matching rank-2 real and imag") }
+
+  let rows = real.shape[0]
+  let half = outCols / 2 + 1
+
+  if outCols < 2 || real.shape[1] != half { return Error.fail(Error.ShapeMismatch, "irfft2 columns must equal outCols / 2 + 1") }
+
+  let rv = Tensors.values(real)
+  let iv = Tensors.values(imag)
+  var fullRe: Array[Float64] = []
+  var fullIm: Array[Float64] = []
+
+  for r in 0..rows {
+    let rMirror = (rows - r) % rows
+
+    for c in 0..outCols {
+      if c < half {
+        fullRe = fullRe.push(rv[r * half + c])
+        fullIm = fullIm.push(iv[r * half + c])
+      } else {
+        let cMirror = outCols - c
+
+        fullRe = fullRe.push(rv[rMirror * half + cMirror])
+        fullIm = fullIm.push(-iv[rMirror * half + cMirror])
+      }
+    }
+  }
+
+  let rT = Tensors.fromValues(&fullRe, &[rows, outCols], Dtypes.Float64)?
+  let iT = Tensors.fromValues(&fullIm, &[rows, outCols], Dtypes.Float64)?
+  let inv = Spectral.ifft2(&rT, &iT)?
+
+  Ok(inv.real)
+}
+
+/**
+ * Hermitian FFT of a one-sided Hermitian-symmetric signal returning a real spectrum of length `n`.
+ *
+ * @param real rank-1 real half-spectrum `[n / 2 + 1]`
+ * @param imag rank-1 imaginary half-spectrum `[n / 2 + 1]`
+ * @param n target output length (`>= 2`)
+ * @returns real rank-1 spectrum `[n]`
+ */
+
+@since("0.1.0")
+export fn hfft(real: &Tensor, imag: &Tensor, n: Int) -> Result[Tensor, KitError] {
+  let inv = irfft(real, imag, n)?
+  let scale = F.fromInt(n)
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(&inv) { out = out.push(v * scale) }
+
+  Tensors.fromValues(&out, &[n], Dtypes.Float64)
+}
+
+/**
+ * Direct Hann window of length `n`.
+ *
+ * @param n window length (`>= 1`)
+ * @returns rank-1 Hann window tensor
+ */
+
+@since("0.1.0")
+export fn hannWindow(n: Int) -> Result[Tensor, KitError] { Signal.window(Signal.Hann, n) }
+
+/**
+ * Direct Hamming window of length `n`.
+ *
+ * @param n window length (`>= 1`)
+ * @returns rank-1 Hamming window tensor
+ */
+
+@since("0.1.0")
+export fn hammingWindow(n: Int) -> Result[Tensor, KitError] { Signal.window(Signal.Hamming, n) }

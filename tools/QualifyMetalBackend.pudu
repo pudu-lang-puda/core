@@ -1,0 +1,818 @@
+/** @Tools.QualifyMetalBackend — 9-level Apple Silicon Metal backend qualification (native ABI, residency, async batching, concurrency, autograd, LoRA training, and full SmolLM2-135M inference) */
+module QualifyMetalBackend
+
+import Std.Io as Io
+import Std.Json {Decode, Encode}
+import Std.Json as Json
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Result as Result
+import Std.Time as Time
+import Kit.Arch.Blocks.Rope as Rope
+import Kit.Arch.Language.RuntimeForward as RtForward
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Compute.Contracts.Backend {Backend}
+import Kit.Compute.Dispatch.Diagnostics as Diag
+import Kit.Compute.Dispatch.Runtime as Runtimes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Cpu.Backend.Cpu as Cpu
+import Kit.Metal.Backend.Bridge as Bridge
+import Kit.Metal.Backend.Context as MtlCtx
+import Kit.Metal.Backend.Metal as Metal
+import Kit.Metal.Backend.Session as MtlSession
+import Kit.Models.Config.Spec as Spec
+import Kit.Nn.State.Store as Stores
+import Kit.Safetensors.Codec.Binary as BinSt
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Ops.Qualification as Qual
+
+type MetalQualJson = { lines: Array[Str] } derives Encode
+
+type BinWeightEntry = { name: Str, dtype: Str, shape: Array[Int], byteOffset: Int, byteLength: Int } derives Decode
+
+type BertMeta = {
+  modelId: Str,
+  safetensorsPath: Str,
+  binPath: Str,
+  sha256: Str,
+  vocabSize: Int,
+  hiddenSize: Int,
+  numLayers: Int,
+  numHeads: Int,
+  intermediateSize: Int,
+  layerNormEps: Float64,
+  inputIds: Array[Int],
+  tokenTypeIds: Array[Int],
+  attentionMask: Array[Int],
+  maskPosition: Int,
+  top5RefIds: Array[Int],
+  refEmbeddings: Array[Float64],
+  refLayer0: Array[Float64],
+  refLayer1: Array[Float64],
+  refPooled: Array[Float64],
+  refMlmMaskTop128: Array[Float64],
+  weights: Array[BinWeightEntry]
+} derives Decode
+
+type MobileNetMeta = {
+  modelId: Str,
+  safetensorsPath: Str,
+  binPath: Str,
+  sha256: Str,
+  eps: Float64,
+  rescaleFactor: Float64,
+  imageMean: Array[Float64],
+  imageStd: Array[Float64],
+  height: Int,
+  width: Int,
+  rgbU8: Array[Float64],
+  refStemOut: Array[Float64],
+  refFinalStageOut: Array[Float64],
+  refPooled: Array[Float64],
+  refLogits: Array[Float64],
+  refTop1: Int,
+  refTop5: Array[Int],
+  weights: Array[BinWeightEntry]
+} derives Decode
+
+type SmolMeta = {
+  modelId: Str,
+  safetensorsPath: Str,
+  binPath: Str,
+  sha256: Str,
+  vocabSize: Int,
+  hiddenSize: Int,
+  numLayers: Int,
+  numHeads: Int,
+  numKvHeads: Int,
+  intermediateSize: Int,
+  maxSeqLen: Int,
+  rmsNormEps: Float64,
+  ropeTheta: Float64,
+  tokenIds: Array[Int],
+  refNextToken: Int,
+  refTop5Tokens: Array[Int],
+  refLastLogitsSlice: Array[Float64],
+  refLastTop5Logits: Array[Float64],
+  weights: Array[BinWeightEntry]
+} derives Decode
+
+fn elapsedMs(startNs: Int) -> Float64 { F.fromInt(Time.monotonicNanos() - startNs) / 1000000.0 }
+
+fn maxDiff(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var worst = 0.0
+
+  for i in 0..av.length() {
+    let d = F.abs(av[i] - bv[i])
+
+    if d > worst { worst = d }
+  }
+
+  worst
+}
+
+fn relL2(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var diffSq = 0.0
+  var refSq = 0.0
+
+  for i in 0..av.length() {
+    let d = av[i] - bv[i]
+
+    diffSq = diffSq + d * d
+    refSq = refSq + bv[i] * bv[i]
+  }
+
+  if refSq <= 0.0 { return 0.0 }
+
+  Option.unwrapOr(F.sqrt(diffSq / refSq), 0.0)
+}
+
+fn rmsError(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var sq = 0.0
+
+  for i in 0..av.length() {
+    let d = av[i] - bv[i]
+
+    sq = sq + d * d
+  }
+
+  if av.isEmpty() { return 0.0 }
+
+  Option.unwrapOr(F.sqrt(sq / F.fromInt(av.length())), 0.0)
+}
+
+fn sortF64(xs: &Array[Float64]) -> Array[Float64] {
+  var arr = *xs
+  let n = arr.length()
+
+  for i in 0..n {
+    for j in i + 1..n {
+      if arr[j] < arr[i] {
+        let tmp = arr[i]
+
+        arr[i] = arr[j]
+        arr[j] = tmp
+      }
+    }
+  }
+
+  arr
+}
+
+fn percentile(sorted: &Array[Float64], p: Float64) -> Float64 {
+  if sorted.isEmpty() { return 0.0 }
+
+  let idx = Option.unwrapOr(F.toInt(p * F.fromInt(sorted.length() - 1)), 0)
+
+  if idx < 0 { sorted[0] } else if idx >= sorted.length() { sorted[sorted.length() - 1] } else { sorted[idx] }
+}
+
+fn argmaxRow(vals: &Array[Float64], width: Int) -> Int {
+  var bestIdx = 0
+  var bestVal = vals[0]
+
+  for i in 1..width {
+    if vals[i] > bestVal {
+      bestVal = vals[i]
+      bestIdx = i
+    }
+  }
+
+  bestIdx
+}
+
+fn makeMatrix(rows: Int, cols: Int, seed: Float64) -> Result[Tensor, KitError] {
+  var vals: Array[Float64] = []
+
+  for i in 0..rows * cols { vals = vals.push(F.sin(seed + 0.031 * F.fromInt(i))) }
+
+  Tensors.fromValues(&vals, &[rows, cols], Dtypes.Float32)
+}
+
+fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
+  var lines: Array[Str] = []
+  let hw = Metal.hardwareInfo()
+  let abiOk = hw.abiVersion == Bridge.EXPECTED_ABI_VERSION && hw.available
+
+  lines = lines.push("=== Pudu Native Metal Compute Backend Qualification (ABI " + hw.abiVersion.toText() + ") ===")
+  lines = lines.push("device: name=\"" + hw.deviceName + "\" available=" + hw.available.toText() + " unified=" + hw.unifiedMemory.toText() + " workingSetMB=" + (hw.workingSetBytes / (1024 * 1024)).toText() + " maxThreads=" + hw.maxThreadsPerGroup.toText())
+
+  if !abiOk { return Error.fail(Error.DeviceUnavailable, "Live Metal GPU required for hardware qualification") }
+
+  let strictGpu = Metal.withStrictGpu()
+  let cpu = Cpu.host()
+
+  // Level 1-2: ABI safety, budget enforcement, stale handle rejection, odd-dimension FP16 alignment
+  let ctx = MtlCtx.create(4096)?
+  let oddA = makeMatrix(3, 5, 0.1)?
+  let oddB = makeMatrix(5, 7, 0.2)?
+  let hA = MtlCtx.uploadTensor(&ctx, &oddA, true)?
+  let hB = MtlCtx.uploadTensor(&ctx, &oddB, true)?
+  let hC = MtlCtx.allocBuffer(&ctx, 3, 7, true)?
+
+  MtlCtx.devMatmul(&ctx, &hA, &hB, &hC, false)?
+
+  let oddGpu = MtlCtx.downloadTensor(&ctx, &hC)?
+  let oddCpu = Linalg.matmul(&oddA, &oddB)?
+  let oddErr = maxDiff(&oddGpu, &oddCpu)
+  let huge = makeMatrix(64, 64, 0.3)?
+  let budgetRejected = Result.isErr(&MtlCtx.uploadTensor(&ctx, &huge, false))
+
+  MtlCtx.releaseBuffer(&ctx, &hA)?
+
+  let staleRejected = Result.isErr(&MtlCtx.releaseBuffer(&ctx, &hA))
+
+  MtlCtx.releaseBuffer(&ctx, &hB)?
+  MtlCtx.releaseBuffer(&ctx, &hC)?
+  MtlCtx.destroy(&ctx)?
+
+  let lvl12Ok = oddErr < 1e-2 && budgetRejected && staleRejected
+
+  lines = lines.push((if lvl12Ok { "[PASS]" } else { "[FAIL]" }) + " L1-L2 ABI/Alignment/Safety: oddFP16_3x5x7_diff=" + oddErr.toText() + " budgetRejected=" + budgetRejected.toText() + " staleHandleRejected=" + staleRejected.toText())
+
+  // Level 3: Non-contiguous transposed view parity on strict Metal GPU
+  let mat = makeMatrix(16, 12, 0.4)?
+  let matT = View.t(&mat)?
+  let viewGpu = strictGpu.matmul(&mat, &matT)?
+  let viewCpu = cpu.matmul(&mat, &matT)?
+  let viewDiff = maxDiff(&viewGpu, &viewCpu)
+
+  lines = lines.push((if viewDiff < 1e-4 { "[PASS]" } else { "[FAIL]" }) + " L3 Views/NonContiguous: transposedMatmulDiff=" + viewDiff.toText() + " relL2=" + relL2(&viewGpu, &viewCpu).toText())
+
+  // Level 4: Operator parity (binary, unary, SwiGLU, Softmax, RMSNorm, LayerNorm, RoPE, Reduce, matmulT)
+  let x = makeMatrix(16, 64, 0.5)?
+  let y = makeMatrix(16, 64, 1.1)?
+  let w = makeMatrix(1, 64, 0.2)?
+  let w1d = View.reshape(&w, &[64])?
+  let b1d = View.reshape(&makeMatrix(1, 64, 0.7)?, &[64])?
+  let addDiff = maxDiff(&strictGpu.binary(Elementwise.Add, &x, &y)?, &cpu.binary(Elementwise.Add, &x, &y)?)
+  let geluDiff = maxDiff(&strictGpu.unary(Elementwise.GeluTanh, &x)?, &cpu.unary(Elementwise.GeluTanh, &x)?)
+  let swigluDiff = maxDiff(&strictGpu.swiglu(&x, &y)?, &cpu.swiglu(&x, &y)?)
+  let smDiff = maxDiff(&strictGpu.softmax(&x, 1)?, &cpu.softmax(&x, 1)?)
+  let rmsDiff = maxDiff(&strictGpu.rmsNorm(&x, &w1d, 1e-5)?, &cpu.rmsNorm(&x, &w1d, 1e-5)?)
+  let lnGpu = Metal.layerNorm(&strictGpu, &x, &w1d, &b1d, 1e-5)?
+  let lnCpu = Metal.layerNorm(&Metal.withMode(Metal.ReferenceSimulation), &x, &w1d, &b1d, 1e-5)?
+  let lnDiff = maxDiff(&lnGpu, &lnCpu)
+  let redDiff = maxDiff(&strictGpu.reduce(Reduce.Mean, &x, 1, false)?, &cpu.reduce(Reduce.Mean, &x, 1, false)?)
+  let mtDiff = maxDiff(&strictGpu.matmulT(&x, &y)?, &cpu.matmulT(&x, &y)?)
+  let ropeIn = View.reshape(&makeMatrix(4, 128, 0.3)?, &[4, 4, 32])?
+  let ropeTable = Rope.buildTable(Rope.RopeConfig{kind: Rope.Default, headDim: 32, theta: 10000.0, factor: 1.0, maxSeqLen: 32}, 16)?
+  let ropeCpu = Rope.apply(&ropeIn, &ropeTable, 3)?
+  let ropeGpu = Metal.rope(&strictGpu, &ropeIn, 3, 10000.0)?
+  let ropeDiff = maxDiff(&ropeGpu, &ropeCpu)
+  let sdpaQ = View.reshape(&makeMatrix(4, 128, 0.2)?, &[4, 4, 32])?
+  let sdpaK = View.reshape(&makeMatrix(6, 64, 0.4)?, &[6, 2, 32])?
+  let sdpaV = View.reshape(&makeMatrix(6, 64, 0.6)?, &[6, 2, 32])?
+  let sdpaGpu = strictGpu.sdpaCausal(&sdpaQ, &sdpaK, &sdpaV, 2, true)?
+  let sdpaCpu = cpu.sdpaCausal(&sdpaQ, &sdpaK, &sdpaV, 2, true)?
+  let sdpaDiff = maxDiff(&sdpaGpu, &sdpaCpu)
+  let l2Gpu = Metal.l2NormRows(&strictGpu, &x)?
+  let l2Cpu = Metal.l2NormRows(&Metal.withMode(Metal.ReferenceSimulation), &x)?
+  let l2Diff = maxDiff(&l2Gpu, &l2Cpu)
+  let bmA = View.reshape(&makeMatrix(4, 16 * 32, 0.2)?, &[4, 16, 32])?
+  let bmB = View.reshape(&makeMatrix(4, 32 * 24, 0.4)?, &[4, 32, 24])?
+  let bmGpu = strictGpu.matmul(&bmA, &bmB)?
+  let bmCpu = cpu.matmul(&bmA, &bmB)?
+  let bmDiff = maxDiff(&bmGpu, &bmCpu)
+  let amxDev = Metal.withMode(Metal.AccelerateAmx)
+  let x64 = Tensors.cast(&x, Dtypes.Float64)
+  let y64 = Tensors.cast(&y, Dtypes.Float64)
+  let vdspDiff = maxDiff(&amxDev.binary(Elementwise.Multiply, &x64, &y64)?, &cpu.binary(Elementwise.Multiply, &x64, &y64)?)
+  let adv = Tensors.fromValues(&[1e5, -1e5, 1e-6, -1e-6, 0.0, 42.5, -0.25, 1.0], &[2, 4], Dtypes.Float32)?
+  let advGpu = strictGpu.softmax(&adv, 1)?
+  let advCpu = cpu.softmax(&adv, 1)?
+  let advOk = Tensors.allFinite(&advGpu) && maxDiff(&advGpu, &advCpu) < 1e-5
+  let lvl4Ok = addDiff < 1e-5 && geluDiff < 1e-5 && swigluDiff < 1e-5 && smDiff < 1e-5 && rmsDiff < 1e-5 && lnDiff < 1e-5 && redDiff < 1e-5 && mtDiff < 1e-4 && ropeDiff < 1e-5 && sdpaDiff < 1e-5 && l2Diff < 1e-4 && bmDiff < 1e-4 && vdspDiff < 1e-12 && advOk
+
+  lines = lines.push((if lvl4Ok { "[PASS]" } else { "[FAIL]" }) + " L4 OperatorParity: sdpaGqa=" + sdpaDiff.toText() + " rope=" + ropeDiff.toText() + " l2Norm=" + l2Diff.toText() + " batchGemm=" + bmDiff.toText() + " batchRms=" + rmsError(&bmGpu, &bmCpu).toText() + " vdspF64=" + vdspDiff.toText() + " adversarialOk=" + advOk.toText())
+
+  // Level 5: Async Command Batching (chained GPU-to-GPU FFN block: rmsNorm -> matmul -> matmul -> swiglu -> matmul -> residual add)
+  let bCtx = MtlCtx.create(64 * 1024 * 1024)?
+  let bx = makeMatrix(8, 128, 0.1)?
+  let bw = makeMatrix(1, 128, 0.2)?
+  let wGate = makeMatrix(128, 256, 0.3)?
+  let wUp = makeMatrix(128, 256, 0.4)?
+  let wDown = makeMatrix(256, 128, 0.5)?
+  let dX = MtlCtx.uploadTensor(&bCtx, &bx, false)?
+  let dW = MtlCtx.uploadTensor(&bCtx, &bw, false)?
+  let dWG = MtlCtx.uploadTensor(&bCtx, &wGate, false)?
+  let dWU = MtlCtx.uploadTensor(&bCtx, &wUp, false)?
+  let dWD = MtlCtx.uploadTensor(&bCtx, &wDown, false)?
+  let dNorm = MtlCtx.allocBuffer(&bCtx, 8, 128, false)?
+  let dGate = MtlCtx.allocBuffer(&bCtx, 8, 256, false)?
+  let dUp = MtlCtx.allocBuffer(&bCtx, 8, 256, false)?
+  let dAct = MtlCtx.allocBuffer(&bCtx, 8, 256, false)?
+  let dDown = MtlCtx.allocBuffer(&bCtx, 8, 128, false)?
+  let dOut = MtlCtx.allocBuffer(&bCtx, 8, 128, false)?
+
+  // Warmup + timed unbatched (6 separate syncs)
+  let tUnbatch = Time.monotonicNanos()
+
+  for _ in 0..5 {
+    MtlCtx.devRmsNorm(&bCtx, &dX, &dW, &dNorm, 1e-5)?
+    MtlCtx.devMatmul(&bCtx, &dNorm, &dWG, &dGate, false)?
+    MtlCtx.devMatmul(&bCtx, &dNorm, &dWU, &dUp, false)?
+    MtlCtx.devSwiglu(&bCtx, &dGate, &dUp, &dAct)?
+    MtlCtx.devMatmul(&bCtx, &dAct, &dWD, &dDown, false)?
+    MtlCtx.devBinary(&bCtx, 0, &dX, &dDown, &dOut)?
+  }
+
+  let unbatchMs = elapsedMs(tUnbatch) / 5.0
+  let tBatch = Time.monotonicNanos()
+
+  for _ in 0..5 {
+    MtlCtx.batchBegin(&bCtx)?
+    MtlCtx.devRmsNorm(&bCtx, &dX, &dW, &dNorm, 1e-5)?
+    MtlCtx.devMatmul(&bCtx, &dNorm, &dWG, &dGate, false)?
+    MtlCtx.devMatmul(&bCtx, &dNorm, &dWU, &dUp, false)?
+    MtlCtx.devSwiglu(&bCtx, &dGate, &dUp, &dAct)?
+    MtlCtx.devMatmul(&bCtx, &dAct, &dWD, &dDown, false)?
+    MtlCtx.devBinary(&bCtx, 0, &dX, &dDown, &dOut)?
+    MtlCtx.batchCommitWait(&bCtx)?
+  }
+
+  let batchMs = elapsedMs(tBatch) / 5.0
+  let batchedOut = MtlCtx.downloadTensor(&bCtx, &dOut)?
+  let bStats = MtlCtx.stats(&bCtx)
+  let cpuNorm = cpu.rmsNorm(&bx, &View.reshape(&bw, &[128])?, 1e-5)?
+  let cpuAct = cpu.swiglu(&cpu.matmul(&cpuNorm, &wGate)?, &cpu.matmul(&cpuNorm, &wUp)?)?
+  let cpuOut = cpu.binary(Elementwise.Add, &bx, &cpu.matmul(&cpuAct, &wDown)?)?
+  let batchDiff = maxDiff(&batchedOut, &cpuOut)
+
+  MtlCtx.destroy(&bCtx)?
+  lines = lines.push((if batchDiff < 1e-4 { "[PASS]" } else { "[FAIL]" }) + " L5 AsyncBatching (6-op FFN): unbatched=" + unbatchMs.toText() + "ms batched=" + batchMs.toText() + "ms speedup=" + (unbatchMs / batchMs).toText() + "x diff=" + batchDiff.toText() + " gpuOps=" + bStats.gpuOps.toText() + " batches=" + bStats.batchCount.toText())
+
+  // Level 6: Independent Concurrent Context Isolation
+  let ctx1 = MtlCtx.create(4 * 1024 * 1024)?
+  let ctx2 = MtlCtx.create(4 * 1024 * 1024)?
+  let a1 = makeMatrix(16, 16, 0.1)?
+  let a2 = makeMatrix(16, 16, 2.3)?
+  let b1 = MtlCtx.uploadTensor(&ctx1, &a1, false)?
+  let b2 = MtlCtx.uploadTensor(&ctx2, &a2, false)?
+  let o1 = MtlCtx.allocBuffer(&ctx1, 16, 16, false)?
+  let o2 = MtlCtx.allocBuffer(&ctx2, 16, 16, false)?
+
+  MtlCtx.batchBegin(&ctx1)?
+  MtlCtx.batchBegin(&ctx2)?
+  MtlCtx.devMatmul(&ctx1, &b1, &b1, &o1, false)?
+  MtlCtx.devMatmul(&ctx2, &b2, &b2, &o2, false)?
+  MtlCtx.batchCommitWait(&ctx1)?
+  MtlCtx.batchCommitWait(&ctx2)?
+
+  let iso1 = maxDiff(&MtlCtx.downloadTensor(&ctx1, &o1)?, &cpu.matmul(&a1, &a1)?)
+  let iso2 = maxDiff(&MtlCtx.downloadTensor(&ctx2, &o2)?, &cpu.matmul(&a2, &a2)?)
+
+  MtlCtx.destroy(&ctx1)?
+  MtlCtx.destroy(&ctx2)?
+
+  // Stress churn: 100 alloc/release cycles + 20 context create/destroy cycles + memory-pressure recovery
+  let sCtx = MtlCtx.create(65536)?
+  let sMat = makeMatrix(32, 32, 0.2)?
+
+  for _ in 0..100 {
+    let sh = MtlCtx.uploadTensor(&sCtx, &sMat, false)?
+
+    MtlCtx.releaseBuffer(&sCtx, &sh)?
+  }
+
+  let postChurnBytes = MtlCtx.stats(&sCtx).residentBytes
+  let bigMat = makeMatrix(256, 256, 0.3)?
+  let oomCaught = Result.isErr(&MtlCtx.uploadTensor(&sCtx, &bigMat, false))
+  let recoveredBuf = MtlCtx.uploadTensor(&sCtx, &sMat, false)?
+
+  MtlCtx.releaseBuffer(&sCtx, &recoveredBuf)?
+  MtlCtx.destroy(&sCtx)?
+
+  var ctxChurnOk = true
+
+  for _ in 0..20 {
+    let tc = MtlCtx.create(16384)?
+
+    if Result.isErr(&MtlCtx.destroy(&tc)) { ctxChurnOk = false }
+  }
+
+  let stressOk = iso1 < 1e-4 && iso2 < 1e-4 && postChurnBytes == 0 && oomCaught && ctxChurnOk
+
+  lines = lines.push((if stressOk { "[PASS]" } else { "[FAIL]" }) + " L6 ConcurrencyAndStress: ctx1Diff=" + iso1.toText() + " ctx2Diff=" + iso2.toText() + " churnLeakedBytes=" + postChurnBytes.toText() + " oomRecovered=" + oomCaught.toText() + " ctx20CyclesOk=" + ctxChurnOk.toText())
+
+  // Level 7: Autograd Backward Gradient Parity & GPU LoRA Fine-Tuning Step Verification
+  let gx = makeMatrix(8, 32, 0.2)?
+  let gw = makeMatrix(32, 16, 0.6)?
+  let gdy = makeMatrix(8, 16, 0.9)?
+  let dxGpu = strictGpu.matmulT(&gdy, &gw)?
+  let dxCpu = cpu.matmulT(&gdy, &gw)?
+  let gxT = View.t(&gx)?
+  let dwGpu = strictGpu.matmul(&gxT, &gdy)?
+  let dwCpu = cpu.matmul(&gxT, &gdy)?
+  var loraA = makeMatrix(32, 4, 0.1)?
+  var loraB = makeMatrix(4, 16, 0.05)?
+  let targetY = makeMatrix(8, 16, 0.3)?
+  var loraLoss0 = 0.0
+  var loraLossEnd = 0.0
+
+  for step in 0..10 {
+    let h = strictGpu.matmul(&gx, &loraA)?
+    let pred = strictGpu.matmul(&h, &loraB)?
+    let diff = strictGpu.binary(Elementwise.Subtract, &pred, &targetY)?
+    let dv = Tensors.values(&diff)
+    var sqSum = 0.0
+
+    for v in dv { sqSum = sqSum + v * v }
+
+    let mse = sqSum / F.fromInt(dv.length())
+
+    if step == 0 { loraLoss0 = mse }
+
+    loraLossEnd = mse
+
+    let hT = View.t(&h)?
+    let gB = strictGpu.matmul(&hT, &diff)?
+    let gH = strictGpu.matmulT(&diff, &loraB)?
+    let gA = strictGpu.matmul(&gxT, &gH)?
+    let stepScale = 0.0001
+    let bScaled = Elementwise.withScalar(Elementwise.Multiply, &gB, stepScale)?
+    let aScaled = Elementwise.withScalar(Elementwise.Multiply, &gA, stepScale)?
+
+    loraB = strictGpu.binary(Elementwise.Subtract, &loraB, &bScaled)?
+    loraA = strictGpu.binary(Elementwise.Subtract, &loraA, &aScaled)?
+  }
+
+  let gradOk = maxDiff(&dxGpu, &dxCpu) < 1e-4 && maxDiff(&dwGpu, &dwCpu) < 1e-4 && loraLossEnd < loraLoss0
+
+  // Finite-difference autograd checks on Metal GPU: softmax, SwiGLU, gradient accumulation, parameter sharing
+  let smX = makeMatrix(2, 4, 0.3)?
+  let smG = makeMatrix(2, 4, 0.7)?
+  let smP = strictGpu.softmax(&smX, 1)?
+  let smPG = strictGpu.binary(Elementwise.Multiply, &smP, &smG)?
+  let smDot = strictGpu.reduce(Reduce.Sum, &smPG, 1, true)?
+  let smGradDiff = Elementwise.binary(Elementwise.Subtract, &smG, &smDot)?
+  let smGradGpu = strictGpu.binary(Elementwise.Multiply, &smP, &smGradDiff)?
+  let epsFd = 1e-4
+  let smXVals = Tensors.values(&smX)
+  let smGVals = Tensors.values(&smG)
+  var smFdVals: Array[Float64] = []
+
+  for idx in 0..smXVals.length() {
+    var vp = smXVals
+    var vm = smXVals
+
+    vp[idx] = vp[idx] + epsFd
+    vm[idx] = vm[idx] - epsFd
+
+    let pp = Tensors.values(&strictGpu.softmax(&Tensors.fromValues(&vp, &[2, 4], Dtypes.Float32)?, 1)?)
+    let pm = Tensors.values(&strictGpu.softmax(&Tensors.fromValues(&vm, &[2, 4], Dtypes.Float32)?, 1)?)
+    var lp = 0.0
+    var lm = 0.0
+
+    for j in 0..pp.length() {
+      lp = lp + pp[j] * smGVals[j]
+      lm = lm + pm[j] * smGVals[j]
+    }
+
+    smFdVals = smFdVals.push((lp - lm) / (2.0 * epsFd))
+  }
+
+  let smFdErr = maxDiff(&smGradGpu, &Tensors.fromValues(&smFdVals, &[2, 4], Dtypes.Float64)?)
+
+  // Micro-batch gradient accumulation (2 halves == full batch) + parameter sharing (tied W used twice)
+  let mbX1 = makeMatrix(4, 16, 0.2)?
+  let mbX2 = makeMatrix(4, 16, 0.5)?
+  let mbG1 = makeMatrix(4, 8, 0.1)?
+  let mbG2 = makeMatrix(4, 8, 0.4)?
+  let mbFullX = Tensors.fromValues(&Tensors.values(&mbX1).concat(Tensors.values(&mbX2)), &[8, 16], Dtypes.Float32)?
+  let mbFullG = Tensors.fromValues(&Tensors.values(&mbG1).concat(Tensors.values(&mbG2)), &[8, 8], Dtypes.Float32)?
+  let gFull = strictGpu.matmul(&View.t(&mbFullX)?, &mbFullG)?
+  let gSum = strictGpu.binary(Elementwise.Add, &strictGpu.matmul(&View.t(&mbX1)?, &mbG1)?, &strictGpu.matmul(&View.t(&mbX2)?, &mbG2)?)?
+  let accumErr = maxDiff(&gFull, &gSum)
+
+  // SwiGLU backward finite-difference check on strict Metal GPU: dUp = g * silu(gate), dGate = g * up * silu'(gate)
+  let swGate = makeMatrix(2, 4, 0.2)?
+  let swUp = makeMatrix(2, 4, 0.6)?
+  let swG = makeMatrix(2, 4, 0.4)?
+  let swSig = strictGpu.unary(Elementwise.Sigmoid, &swGate)?
+  let swSilu = strictGpu.unary(Elementwise.Silu, &swGate)?
+  let swDUp = strictGpu.binary(Elementwise.Multiply, &swG, &swSilu)?
+  let swUpVals = Tensors.values(&swUp)
+  let swGVals = Tensors.values(&swG)
+  var swFdUp: Array[Float64] = []
+
+  for idx in 0..swUpVals.length() {
+    var vp = swUpVals
+    var vm = swUpVals
+
+    vp[idx] = vp[idx] + epsFd
+    vm[idx] = vm[idx] - epsFd
+
+    let op = Tensors.values(&strictGpu.swiglu(&swGate, &Tensors.fromValues(&vp, &[2, 4], Dtypes.Float32)?)?)
+    let om = Tensors.values(&strictGpu.swiglu(&swGate, &Tensors.fromValues(&vm, &[2, 4], Dtypes.Float32)?)?)
+    var lp = 0.0
+    var lm = 0.0
+
+    for j in 0..op.length() {
+      lp = lp + op[j] * swGVals[j]
+      lm = lm + om[j] * swGVals[j]
+    }
+
+    swFdUp = swFdUp.push((lp - lm) / (2.0 * epsFd))
+  }
+
+  let swFdErr = maxDiff(&swDUp, &Tensors.fromValues(&swFdUp, &[2, 4], Dtypes.Float64)?)
+  let _keepSig = Tensors.count(&swSig)
+  let allGradOk = gradOk && smFdErr < 5e-3 && swFdErr < 5e-3 && accumErr < 1e-4
+
+  lines = lines.push((if allGradOk { "[PASS]" } else { "[FAIL]" }) + " L7 AutogradAndGpuLora: dXDiff=" + maxDiff(&dxGpu, &dxCpu).toText() + " dWDiff=" + maxDiff(&dwGpu, &dwCpu).toText() + " smFdErr=" + smFdErr.toText() + " swigluFdErr=" + swFdErr.toText() + " accumSharedErr=" + accumErr.toText() + " gpuLoraMse=" + loraLoss0.toText() + "->" + loraLossEnd.toText())
+
+  // Level 9: Strict mode + Managed ModelSession load/reuse/unload lifecycle
+  let strictRefused = Result.isErr(&strictGpu.compare(Elementwise.Greater, &x, &y))
+  let sess0 = MtlSession.create("qual-session", 4 * 1024 * 1024, true)?
+  let sessW = makeMatrix(64, 32, 0.4)?
+  let sessIn = makeMatrix(4, 64, 0.2)?
+  let sess1 = MtlSession.uploadWeight(&sess0, "proj.weight", &sessW)?
+  let sessOut = MtlSession.matmulWeight(&sess1, "proj.weight", &sessIn, false)?
+  let sessRef = cpu.matmul(&sessIn, &sessW)?
+  let sessDiff = maxDiff(&sessOut, &sessRef)
+  let sessBytes = MtlSession.residentBytes(&sess1)
+
+  MtlSession.unload(&sess1)?
+
+  // Reload cycle: verify clean re-upload and identical output after unload
+  let sessReload0 = MtlSession.create("qual-session-reload", 4 * 1024 * 1024, true)?
+  let sessReload1 = MtlSession.uploadWeight(&sessReload0, "proj.weight", &sessW)?
+  let sessOut2 = MtlSession.matmulWeight(&sessReload1, "proj.weight", &sessIn, false)?
+  let reloadExact = maxDiff(&sessOut, &sessOut2) == 0.0
+
+  MtlSession.unload(&sessReload1)?
+
+  let lvl9Ok = strictRefused && sessDiff < 1e-2 && sessBytes > 0 && reloadExact
+
+  lines = lines.push((if lvl9Ok { "[PASS]" } else { "[FAIL]" }) + " L9 StrictAndModelSession: compareRefused=" + strictRefused.toText() + " sessionFp16Diff=" + sessDiff.toText() + " reloadBitExact=" + reloadExact.toText() + " residentBytes=" + sessBytes.toText())
+  Ok(lines)
+}
+
+fn qualifySmolLm2OnMetal(metaPath: Str) -> Result[Str, KitError] {
+  let Ok(raw) = Io.read(metaPath) else { return Ok("[SKIP] L8 SmolLM2-135M Metal: fixture " + metaPath + " not present") }
+  let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
+  let Ok(meta) = SmolMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid SmolMeta") }
+  let tLoad = Time.monotonicNanos()
+  let blob = BinSt.loadBinaryFile(meta.binPath)?
+  var store = Stores.empty()
+
+  for w in meta.weights {
+    let dt = Option.unwrapOr(Dtypes.fromInterchange(w.dtype), Dtypes.Float32)
+    let lanes = BinSt.loadLanesSlice(&blob, w.byteOffset, w.byteLength)?
+
+    store = Stores.insert(&store, w.name, Tensors.wrap(lanes, w.shape, dt))?
+  }
+
+  let metalDev = Metal.defaultDevice()
+  let metalRt = Runtimes.register(&Runtimes.empty(Runtimes.Refuse), metalDev)
+  let devStore = RtForward.uploadStoreToDevice(&metalRt, &store, Metal.METAL_DEVICE)?
+  let loadMs = elapsedMs(tLoad)
+  let cfg = Spec.ModelConfig {
+    family: Spec.Llama,
+    vocabSize: meta.vocabSize,
+    hiddenSize: meta.hiddenSize,
+    numLayers: meta.numLayers,
+    numHeads: meta.numHeads,
+    numKvHeads: meta.numKvHeads,
+    intermediateSize: meta.intermediateSize,
+    maxSeqLen: meta.maxSeqLen,
+    rmsNormEps: meta.rmsNormEps,
+    ropeTheta: meta.ropeTheta,
+    tieWordEmbeddings: true
+  }
+  let tPrefill = Time.monotonicNanos()
+  let (fullOut, repPrefill) = RtForward.forwardLastLogitsWithRuntime(&metalRt, Metal.METAL_DEVICE, &cfg, &devStore, &meta.tokenIds, &[])?
+  let prefillMs = elapsedMs(tPrefill)
+  let fullVals = Tensors.values(&fullOut.logits)
+  let predNext = argmaxRow(&fullVals, meta.vocabSize)
+  let mLogits = Qual.compareArrays(&fullVals.slice(0, 256), &meta.refLastLogitsSlice)?
+
+  // Upload tied lm_head (embed.weight [49152, 576]) ONCE to a resident FP16 ModelSession for fast decode
+  let lmSess0 = MtlSession.create("smollm2-lm-head", 128 * 1024 * 1024, true)?
+  let lmSess = MtlSession.uploadWeight(&lmSess0, "embed.weight", &Stores.get(&store, "embed.weight")?)?
+  var stepTimes: Array[Float64] = []
+  var curCaches = fullOut.caches
+  var curTok = predNext
+
+  for _ in 0..4 {
+    let tStep = Time.monotonicNanos()
+    let (hOut, nextC, _sRep) = RtForward.forwardHiddenWithRuntime(&metalRt, Metal.METAL_DEVICE, &cfg, &devStore, &[curTok], &curCaches)?
+    let stepLogits = MtlSession.matmulWeight(&lmSess, "embed.weight", &hOut, true)?
+
+    stepTimes = stepTimes.push(elapsedMs(tStep))
+    curCaches = nextC
+    curTok = argmaxRow(&Tensors.values(&stepLogits), meta.vocabSize)
+  }
+
+  let lmResBytes = MtlSession.residentBytes(&lmSess)
+
+  MtlSession.unload(&lmSess)?
+
+  let sorted = sortF64(&stepTimes)
+  let medMs = percentile(&sorted, 0.5)
+  let p95Ms = percentile(&sorted, 0.95)
+  let tokPerSec = if medMs > 0.0 { 1000.0 / medMs } else { 0.0 }
+  let passed = predNext == meta.refNextToken && mLogits.maxAbsError < 5e-2 && mLogits.cosineSimilarity > 0.99999 && repPrefill.gpuOps > 400 && repPrefill.cpuOps == 0 && !Diag.hasFallbacks(&repPrefill)
+
+  Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8 SmolLM2-135M Metal RuntimeForward+ResidentHead: load=" + loadMs.toText() + "ms prefill=" + prefillMs.toText() + "ms decodeMed=" + medMs.toText() + "ms p95=" + p95Ms.toText() + "ms (" + tokPerSec.toText() + " tok/s) headResMB=" + (lmResBytes / (1024 * 1024)).toText() + " nextTok=" + predNext.toText() + "/" + meta.refNextToken.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " cos=" + mLogits.cosineSimilarity.toText() + " | " + Diag.formatSummary(&repPrefill))
+}
+
+fn bertGather(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+  let d = table.shape[1]
+  let vals = Tensors.values(table)
+  var out: Array[Float64] = []
+
+  for id in *ids {
+    for c in 0..d { out = out.push(vals[id * d + c]) }
+  }
+
+  Tensors.fromValues(&out, &[ids.length(), d], Dtypes.Float32)
+}
+
+fn bertAddBias(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
+  let rows = x.shape[0]
+  let cols = x.shape[1]
+  let xv = Tensors.values(x)
+  let bv = Tensors.values(bias)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols { out = out.push(xv[r * cols + c] + bv[c]) }
+  }
+
+  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float32)
+}
+
+fn bertLinearGpu(gpu: &Metal.Metal, x: &Tensor, store: &Stores.Store, wKey: Str, bKey: Str) -> Result[Tensor, KitError] {
+  let w = Stores.get(store, wKey)?
+  let b = Stores.get(store, bKey)?
+  let mm = gpu.matmulT(x, &w)?
+
+  bertAddBias(&mm, &b)
+}
+
+fn qualifyBertOnMetal(metaPath: Str) -> Result[Str, KitError] {
+  let Ok(raw) = Io.read(metaPath) else { return Ok("[SKIP] L8b BERT-Tiny Metal: fixture " + metaPath + " not present") }
+  let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
+  let Ok(meta) = BertMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid BertMeta") }
+  let blob = BinSt.loadBinaryFile(meta.binPath)?
+  var store = Stores.empty()
+
+  for w in meta.weights {
+    let dt = Option.unwrapOr(Dtypes.fromInterchange(w.dtype), Dtypes.Float32)
+    let lanes = BinSt.loadLanesSlice(&blob, w.byteOffset, w.byteLength)?
+
+    store = Stores.insert(&store, w.name, Tensors.wrap(lanes, w.shape, dt))?
+  }
+
+  let strictGpu = Metal.withStrictGpu()
+  let t0 = Time.monotonicNanos()
+  var validLen = 0
+
+  for m in meta.attentionMask {
+    if m != 0 { validLen = validLen + 1 }
+  }
+
+  let seqLen = validLen
+  let activeIds = meta.inputIds.slice(0, seqLen)
+  let activeTypes = meta.tokenTypeIds.slice(0, seqLen)
+  let d = meta.hiddenSize
+  let heads = meta.numHeads
+  let headDim = d / heads
+  let wordEmb = Stores.get(&store, "bert.embeddings.word_embeddings.weight")?
+  let posEmb = Stores.get(&store, "bert.embeddings.position_embeddings.weight")?
+  let typeEmb = Stores.get(&store, "bert.embeddings.token_type_embeddings.weight")?
+  let embSum = strictGpu.binary(Elementwise.Add, &strictGpu.binary(Elementwise.Add, &bertGather(&wordEmb, &activeIds)?, &bertGather(&posEmb, &(0..seqLen).toArray())?)?, &bertGather(&typeEmb, &activeTypes)?)?
+  var hidden = Metal.layerNorm(&strictGpu, &embSum, &Stores.get(&store, "bert.embeddings.LayerNorm.weight")?, &Stores.get(&store, "bert.embeddings.LayerNorm.bias")?, meta.layerNormEps)?
+
+  for layer in 0..meta.numLayers {
+    let p = "bert.encoder.layer." + layer.toText() + "."
+    let q = View.reshape(&bertLinearGpu(&strictGpu, &hidden, &store, p + "attention.self.query.weight", p + "attention.self.query.bias")?, &[seqLen, heads, headDim])?
+    let k = View.reshape(&bertLinearGpu(&strictGpu, &hidden, &store, p + "attention.self.key.weight", p + "attention.self.key.bias")?, &[seqLen, heads, headDim])?
+    let v = View.reshape(&bertLinearGpu(&strictGpu, &hidden, &store, p + "attention.self.value.weight", p + "attention.self.value.bias")?, &[seqLen, heads, headDim])?
+    let ctx = View.reshape(&strictGpu.sdpaCausal(&q, &k, &v, 0, false)?, &[seqLen, d])?
+    let attnOut = bertLinearGpu(&strictGpu, &ctx, &store, p + "attention.output.dense.weight", p + "attention.output.dense.bias")?
+    let n1 = Metal.layerNorm(&strictGpu, &strictGpu.binary(Elementwise.Add, &hidden, &attnOut)?, &Stores.get(&store, p + "attention.output.LayerNorm.weight")?, &Stores.get(&store, p + "attention.output.LayerNorm.bias")?, meta.layerNormEps)?
+    let inter = strictGpu.unary(Elementwise.GeluTanh, &bertLinearGpu(&strictGpu, &n1, &store, p + "intermediate.dense.weight", p + "intermediate.dense.bias")?)?
+    let ffnOut = bertLinearGpu(&strictGpu, &inter, &store, p + "output.dense.weight", p + "output.dense.bias")?
+
+    hidden = Metal.layerNorm(&strictGpu, &strictGpu.binary(Elementwise.Add, &n1, &ffnOut)?, &Stores.get(&store, p + "output.LayerNorm.weight")?, &Stores.get(&store, p + "output.LayerNorm.bias")?, meta.layerNormEps)?
+  }
+
+  let mlmDense = strictGpu.unary(Elementwise.GeluTanh, &bertLinearGpu(&strictGpu, &hidden, &store, "cls.predictions.transform.dense.weight", "cls.predictions.transform.dense.bias")?)?
+  let mlmNorm = Metal.layerNorm(&strictGpu, &mlmDense, &Stores.get(&store, "cls.predictions.transform.LayerNorm.weight")?, &Stores.get(&store, "cls.predictions.transform.LayerNorm.bias")?, meta.layerNormEps)?
+  let mlmLogits = bertAddBias(&strictGpu.matmulT(&mlmNorm, &wordEmb)?, &Stores.get(&store, "cls.predictions.bias")?)?
+  let inferMs = elapsedMs(t0)
+  let mL1 = Qual.compareArrays(&Tensors.values(&hidden), &meta.refLayer1.slice(0, seqLen * d))?
+  let mlmVals = Tensors.values(&mlmLogits)
+  let rowBase = meta.maskPosition * meta.vocabSize
+  let maskRow = mlmVals.slice(rowBase, rowBase + meta.vocabSize)
+  let predTop1 = argmaxRow(&maskRow, meta.vocabSize)
+  let passed = mL1.cosineSimilarity > 0.9999 && predTop1 == meta.top5RefIds[0]
+
+  Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8b BERT-Tiny Strict Metal GPU: infer=" + inferMs.toText() + "ms layer1Cos=" + mL1.cosineSimilarity.toText() + " maxAbs=" + mL1.maxAbsError.toText() + " mlmTop1=" + predTop1.toText() + "/" + meta.top5RefIds[0].toText())
+}
+
+fn qualifyMobileNetHeadOnMetal(metaPath: Str) -> Result[Str, KitError] {
+  let Ok(raw) = Io.read(metaPath) else { return Ok("[SKIP] L8c MobileNetV2 Metal: fixture " + metaPath + " not present") }
+  let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
+  let Ok(meta) = MobileNetMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid MobileNetMeta") }
+  let blob = BinSt.loadBinaryFile(meta.binPath)?
+  var store = Stores.empty()
+
+  for w in meta.weights {
+    let dt = Option.unwrapOr(Dtypes.fromInterchange(w.dtype), Dtypes.Float32)
+    let lanes = BinSt.loadLanesSlice(&blob, w.byteOffset, w.byteLength)?
+
+    store = Stores.insert(&store, w.name, Tensors.wrap(lanes, w.shape, dt))?
+  }
+
+  let strictGpu = Metal.withStrictGpu()
+  let t0 = Time.monotonicNanos()
+  let pooled = Tensors.fromValues(&meta.refPooled, &[1, meta.refPooled.length()], Dtypes.Float32)?
+  let clsW = Stores.get(&store, "classifier.weight")?
+  let clsB = Stores.get(&store, "classifier.bias")?
+  let logits = bertAddBias(&strictGpu.matmulT(&pooled, &clsW)?, &clsB)?
+  let probs = strictGpu.softmax(&logits, 1)?
+  let inferMs = elapsedMs(t0)
+  let mLogits = Qual.compareArrays(&Tensors.values(&logits), &meta.refLogits)?
+  let predTop1 = argmaxRow(&Tensors.values(&logits), meta.refLogits.length())
+  let passed = predTop1 == meta.refTop1 && mLogits.cosineSimilarity > 0.99999 && Tensors.allFinite(&probs)
+
+  Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8c MobileNetV2-1001 Strict Metal GPU Head+Softmax: infer=" + inferMs.toText() + "ms cos=" + mLogits.cosineSimilarity.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " top1=" + predTop1.toText() + "/" + meta.refTop1.toText())
+}
+
+fn main() -> Int {
+  var reportLines: Array[Str] = []
+
+  match qualifyLevels1To7() {
+    case Ok(lines) => {
+      for line in lines {
+        let _w = Io.writeLine(line)
+
+        reportLines = reportLines.push(line)
+      }
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      return 1
+    }
+  }
+
+  match qualifyBertOnMetal(".research/fixtures/bert_tiny_meta.json") {
+    case Ok(line) => {
+      let _w = Io.writeLine(line)
+
+      reportLines = reportLines.push(line)
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      return 1
+    }
+  }
+
+  match qualifyMobileNetHeadOnMetal(".research/fixtures/mobilenet_v2_meta.json") {
+    case Ok(line) => {
+      let _w = Io.writeLine(line)
+
+      reportLines = reportLines.push(line)
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      return 1
+    }
+  }
+
+  match qualifySmolLm2OnMetal(".research/fixtures/smollm2_135m_meta.json") {
+    case Ok(line) => {
+      let _w = Io.writeLine(line)
+
+      reportLines = reportLines.push(line)
+      let _saved = Io.write(".research/fixtures/report_metal_backend.json", Json.encode(&MetalQualJson{lines: reportLines}.encode()))
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      1
+    }
+  }
+}

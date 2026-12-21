@@ -1,0 +1,192 @@
+/** @Kit.Tensor.Ops.BufferInterop — portable strided buffer exchange, nominal tensor tagging, shape-checked parameter loading, and deterministic storage address digests */
+@since("0.1.0")
+module Kit.Tensor.Ops.BufferInterop
+
+import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.BufferInterop.DlpackCapsule — portable strided tensor descriptor for buffer exchange
+ *
+ * @field values     packed element storage in binary64 lanes
+ * @field shape      extent of each logical axis
+ * @field strides    elements skipped in `values` per step along each axis
+ * @field dtype      declared logical element type
+ * @field byteOffset non-negative byte offset aligned to `Dtypes.bytes(dtype)`
+ */
+
+@since("0.1.0")
+export type DlpackCapsule = { values: Array[Float64], shape: Array[Int], strides: Array[Int], dtype: DType, byteOffset: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Tensor.Ops.BufferInterop.TaggedTensor — tensor paired with a non-empty nominal classification tag
+ *
+ * @field tag    non-empty caller-defined subclass or domain tag
+ * @field tensor wrapped tensor value
+ */
+
+@since("0.1.0")
+export type TaggedTensor = { tag: Str, tensor: Tensor }
+
+/// FNV-1a 64-bit offset basis for deterministic storage digests.
+const FNV_OFFSET_BASIS: UInt64 = 0xCBF29CE484222325u64
+
+/// FNV-1a 64-bit prime multiplier for deterministic storage digests.
+const FNV_PRIME: UInt64 = 0x00000100000001B3u64
+
+/**
+ * Validates a portable `DlpackCapsule` descriptor and constructs a strided `Tensor` over its rounded storage lanes.
+ *
+ * @param capsule portable strided tensor descriptor
+ * @returns validated `Tensor` view or a `KitError` on invalid shape, strides, alignment, or bounds
+ */
+
+@since("0.1.0")
+export fn fromDlpack(capsule: &DlpackCapsule) -> Result[Tensor, KitError] {
+  let total = Shape.validate(&capsule.shape)?
+  let axes = capsule.shape.length()
+
+  if capsule.strides.length() != axes {
+    return Error.fail(Error.InvalidArgument, "fromDlpack shape and strides must have identical rank")
+  }
+
+  let elemBytes = Dtypes.bytes(capsule.dtype)
+
+  if capsule.byteOffset < 0 {
+    return Error.fail(Error.InvalidArgument, "fromDlpack byteOffset must be non-negative")
+  }
+
+  if elemBytes <= 0 || capsule.byteOffset % elemBytes != 0 {
+    return Error.fail(Error.InvalidArgument, "fromDlpack byteOffset must be aligned to element byte width")
+  }
+
+  let elemOffset = capsule.byteOffset / elemBytes
+  var maxPos = elemOffset
+
+  for i in 0..axes {
+    if capsule.strides[i] < 0 {
+      return Error.fail(Error.InvalidArgument, "fromDlpack strides must be non-negative")
+    }
+    if capsule.shape[i] > 1 {
+      maxPos = maxPos + (capsule.shape[i] - 1) * capsule.strides[i]
+    }
+  }
+
+  let bufLen = capsule.values.length()
+
+  if total == 0 {
+    if elemOffset > bufLen {
+      return Error.fail(Error.OutOfBounds, "fromDlpack offset exceeds backing buffer length")
+    }
+  } else if maxPos >= bufLen {
+    return Error.fail(Error.OutOfBounds, "fromDlpack strided view exceeds backing buffer length")
+  }
+
+  let roundedValues = Tensors.rounded(&capsule.values, capsule.dtype)
+
+  Ok(Tensor {
+      data: Lanes.fromArray(&roundedValues),
+      dtype: capsule.dtype,
+      shape: capsule.shape,
+      strides: capsule.strides,
+      offset: elemOffset,
+      device: Devices.CPU
+    })
+}
+
+/**
+ * Wraps `tensor` in a `TaggedTensor` with a non-empty nominal `tag`.
+ *
+ * @param tensor target tensor with well-formed shape and stride metadata
+ * @param tag    non-empty subclass or domain tag
+ * @returns `TaggedTensor` or `InvalidArgument` when `tag` is empty or metadata is malformed
+ */
+
+@since("0.1.0")
+export fn asSubclass(tensor: &Tensor, tag: Str) -> Result[TaggedTensor, KitError] {
+  if tag.length() == 0 {
+    return Error.fail(Error.InvalidArgument, "asSubclass tag must be non-empty")
+  }
+
+  if tensor.shape.length() != tensor.strides.length() {
+    return Error.fail(Error.InvalidArgument, "asSubclass requires well-formed tensor metadata")
+  }
+
+  Ok(TaggedTensor{tag: tag, tensor: *tensor})
+}
+
+/**
+ * Validates that `source` matches `destination.shape` and returns `source` cast to `destination.dtype`.
+ *
+ * @param destination template tensor providing required shape and target dtype
+ * @param source      incoming tensor to validate and cast
+ * @returns `source` cast to `destination.dtype` or `ShapeMismatch`
+ */
+
+@since("0.1.0")
+export fn moduleLoad(destination: &Tensor, source: &Tensor) -> Result[Tensor, KitError] {
+  if destination.shape != source.shape {
+    return Error.fail(
+      Error.ShapeMismatch,
+      "moduleLoad requires matching shapes: destination " + Shape.render(&destination.shape) + " vs source " + Shape.render(&source.shape)
+    )
+  }
+
+  Ok(Tensors.cast(source, destination.dtype))
+}
+
+/**
+ * Returns a deterministic 64-bit storage address digest over `tensor`'s backing lanes and offset.
+ *
+ * @param tensor target tensor
+ * @returns deterministic 64-bit digest identifying storage contents and view offset
+ */
+
+@since("0.1.0")
+export fn dataPtr(tensor: &Tensor) -> UInt64 { storageDigest(tensor) }
+
+/**
+ * Returns a deterministic read-only 64-bit storage address digest over `tensor`'s backing lanes and offset.
+ *
+ * @param tensor target tensor
+ * @returns deterministic 64-bit digest identifying storage contents and view offset
+ */
+
+@since("0.1.0")
+export fn constDataPtr(tensor: &Tensor) -> UInt64 { storageDigest(tensor) }
+
+/// Mixes a 64-bit word into an FNV-1a accumulator.
+fn mixWord(acc: UInt64, word: UInt64) -> UInt64 { (acc ^ word) &* FNV_PRIME }
+
+/// Converts a signed integer to a deterministic 64-bit bit pattern.
+fn intToU64(n: Int) -> UInt64 {
+  match convertInteger[UInt64](n) {
+    case Some(bits) => bits
+    case None => F.toBits(F.fromInt(n))
+  }
+}
+
+/// Computes a deterministic 64-bit FNV-1a digest over storage offset, lane count, dtype width, and lane bits.
+fn storageDigest(tensor: &Tensor) -> UInt64 {
+  let raw = Lanes.toArray(&tensor.data)
+  var acc = FNV_OFFSET_BASIS
+
+  acc = mixWord(acc, intToU64(tensor.offset))
+  acc = mixWord(acc, intToU64(raw.length()))
+  acc = mixWord(acc, intToU64(Dtypes.bytes(tensor.dtype)))
+
+  for value in raw {
+    acc = mixWord(acc, F.toBits(value))
+  }
+
+  acc
+}

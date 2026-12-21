@@ -46,6 +46,9 @@ export fn findBy[T](items: &Array[T], pred: Predicate[T]) -> Option[T]
 export fn countBy[T](items: &Array[T], pred: Predicate[T]) -> Int
 export fn allMatch[T](items: &Array[T], pred: Predicate[T]) -> Bool
 export fn anyMatch[T](items: &Array[T], pred: Predicate[T]) -> Bool
+export fn zipWith[A, B, O](left: &Array[A], right: &Array[B], combine: BiMapper[A, B, O]) -> Array[O]
+export fn tryCompose[A, B, C, E](first: TryMapper[A, B, E], second: TryMapper[B, C, E]) -> TryMapper[A, C, E]
+export fn partitionBy[T](items: &Array[T], pred: Predicate[T]) -> (Array[T], Array[T])
 ```
 
 ### Governance

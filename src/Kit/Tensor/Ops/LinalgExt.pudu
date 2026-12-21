@@ -1,0 +1,315 @@
+/** @Kit.Tensor.Ops.LinalgExt — extended linear algebra: pseudoinverse, least squares, matrix powers, rank, condition number, and triangular solvers */
+@since("0.1.0")
+module Kit.Tensor.Ops.LinalgExt
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.LinalgExt.SlogdetResult — sign and log-absolute-determinant of a square matrix */
+@since("0.1.0")
+export type SlogdetResult = { sign: Float64, logabsdet: Float64 }
+
+/**
+ * Computes the singular values of rank-2 matrix `matrix` in descending order.
+ *
+ * @param matrix rank-2 matrix `[m, n]`
+ * @returns rank-1 tensor of singular values
+ */
+
+@since("0.1.0")
+export fn svdvals(matrix: &Tensor) -> Result[Tensor, KitError] {
+  let factor = Eigen.svd(matrix)?
+
+  Ok(factor.s)
+}
+
+/**
+ * Computes the eigenvalues of symmetric rank-2 matrix `matrix` in ascending order.
+ *
+ * @param matrix symmetric square matrix `[n, n]`
+ * @returns rank-1 tensor of real eigenvalues
+ */
+
+@since("0.1.0")
+export fn eigvalsh(matrix: &Tensor) -> Result[Tensor, KitError] {
+  let factor = Eigen.eigh(matrix)?
+
+  Ok(factor.values)
+}
+
+/**
+ * Computes the numerical rank of `matrix` as the count of singular values strictly greater than `tol`.
+ *
+ * @param matrix rank-2 matrix
+ * @param tol threshold below which singular values are treated as zero (`>= 0.0`)
+ * @returns integer numerical rank
+ */
+
+@since("0.1.0")
+export fn matrixRank(matrix: &Tensor, tol: Float64) -> Result[Int, KitError] {
+  if tol < 0.0 { return Error.fail(Error.InvalidArgument, "matrixRank tolerance must be non-negative") }
+
+  let s = svdvals(matrix)?
+  var rank = 0
+
+  for v in Tensors.values(&s) {
+    if v > tol { rank = rank + 1 }
+  }
+
+  Ok(rank)
+}
+
+/**
+ * Computes the 2-norm condition number `sigma_max / sigma_min` of `matrix`.
+ *
+ * @param matrix rank-2 matrix
+ * @returns condition number (or `+Inf` when singular)
+ */
+
+@since("0.1.0")
+export fn cond(matrix: &Tensor) -> Result[Float64, KitError] {
+  let s = svdvals(matrix)?
+  let sv = Tensors.values(&s)
+
+  if sv.isEmpty() { return Error.fail(Error.InvalidArgument, "cond requires a non-empty matrix") }
+
+  let sMax = sv[0]
+  let sMin = sv[sv.length() - 1]
+
+  if sMin == 0.0 { return Ok(1.0 / 0.0) }
+
+  Ok(sMax / sMin)
+}
+
+/**
+ * Computes the Moore-Penrose pseudoinverse of `matrix` via thin SVD with relative cutoff `rcond`.
+ *
+ * @param matrix rank-2 matrix `[m, n]`
+ * @param rcond relative cutoff for small singular values (`>= 0.0`)
+ * @returns `[n, m]` pseudoinverse matrix
+ */
+
+@since("0.1.0")
+export fn pinv(matrix: &Tensor, rcond: Float64) -> Result[Tensor, KitError] {
+  if rcond < 0.0 { return Error.fail(Error.InvalidArgument, "pinv rcond must be non-negative") }
+
+  let factor = Eigen.svd(matrix)?
+  let sv = Tensors.values(&factor.s)
+  let k = sv.length()
+  let cutoff = if k > 0 { sv[0] * rcond } else { 0.0 }
+  let uT = View.t(&factor.u)?
+  let v = View.t(&factor.vt)?
+  let n = v.shape[0]
+  let m = uT.shape[1]
+  let vv = Tensors.values(&v)
+  let uv = Tensors.values(&uT)
+  var out: Array[Float64] = []
+
+  for r in 0..n {
+    for c in 0..m {
+      var acc = 0.0
+
+      for i in 0..k {
+        if sv[i] > cutoff { acc = acc + vv[r * k + i] * (1.0 / sv[i]) * uv[i * m + c] }
+      }
+
+      out = out.push(acc)
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, m], matrix.dtype)
+}
+
+/**
+ * Solves the linear least-squares problem `min_X ||A X - B||_F` using the Moore-Penrose pseudoinverse.
+ *
+ * @param a design matrix `[m, n]`
+ * @param b right-hand side `[m, k]` or `[m]`
+ * @param rcond relative singular-value cutoff
+ * @returns minimum-norm least-squares solution
+ */
+
+@since("0.1.0")
+export fn lstsq(a: &Tensor, b: &Tensor, rcond: Float64) -> Result[Tensor, KitError] {
+  let aPinv = pinv(a, rcond)?
+
+  Linalg.matmul(&aPinv, b)
+}
+
+/**
+ * Raises a square rank-2 matrix `matrix` to integer power `n` via binary exponentiation.
+ *
+ * @param matrix square matrix `[d, d]`
+ * @param n integer exponent (negative powers invert `matrix` first)
+ * @returns `matrix ** n`
+ */
+
+@since("0.1.0")
+export fn matrixPower(matrix: &Tensor, n: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] {
+    return Error.fail(Error.ShapeMismatch, "matrixPower requires a square rank-2 matrix")
+  }
+
+  let d = matrix.shape[0]
+
+  if n == 0 { return Create.eye(d, matrix.dtype) }
+
+  var base = if n < 0 { Decomp.inv(matrix)? } else { *matrix }
+  var exp = if n < 0 { -n } else { n }
+  var acc = Create.eye(d, matrix.dtype)?
+
+  while exp > 0 {
+    if exp % 2 == 1 { acc = Linalg.matmul(&acc, &base)? }
+
+    exp = exp / 2
+
+    if exp > 0 { base = Linalg.matmul(&base, &base)? }
+  }
+
+  Ok(acc)
+}
+
+/**
+ * Computes the sign and natural logarithm of the absolute determinant of a square matrix.
+ *
+ * @param matrix square matrix `[d, d]`
+ * @returns `SlogdetResult` with `sign` in `{-1, 0, 1}` and `logabsdet`
+ */
+
+@since("0.1.0")
+export fn slogdet(matrix: &Tensor) -> Result[SlogdetResult, KitError] {
+  let d = Decomp.det(matrix)?
+
+  if d == 0.0 { return Ok(SlogdetResult{sign: 0.0, logabsdet: -1.0 / 0.0}) }
+
+  let s = if d > 0.0 { 1.0 } else { -1.0 }
+  let lad = Option.unwrapOr(F.ln(F.abs(d)), 0.0 / 0.0)
+
+  Ok(SlogdetResult{sign: s, logabsdet: lad})
+}
+
+/**
+ * Solves a triangular linear system `A X = B` by forward (lower) or backward (upper) substitution.
+ *
+ * @param a triangular square matrix `[n, n]`
+ * @param b right-hand side `[n, k]`
+ * @param upper `true` if `a` is upper triangular, `false` if lower triangular
+ * @returns solution matrix `X [n, k]`
+ */
+
+@since("0.1.0")
+export fn solveTriangular(a: &Tensor, b: &Tensor, upper: Bool) -> Result[Tensor, KitError] {
+  if Tensors.rank(a) != 2 || a.shape[0] != a.shape[1] {
+    return Error.fail(Error.ShapeMismatch, "solveTriangular requires a square matrix A")
+  }
+  if Tensors.rank(b) != 2 || b.shape[0] != a.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "solveTriangular requires B [n, k] matching A")
+  }
+
+  let n = a.shape[0]
+  let k = b.shape[1]
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var x: Array[Float64] = []
+
+  for _ in 0..(n * k) { x = x.push(0.0) }
+
+  for col in 0..k {
+    for step in 0..n {
+      let i = if upper { n - 1 - step } else { step }
+      let diag = av[i * n + i]
+
+      if F.abs(diag) < 1e-15 { return Error.fail(Error.InvalidArgument, "singular triangular matrix") }
+
+      var sum = bv[i * k + col]
+
+      if upper {
+        for j in (i + 1)..n { sum = sum - av[i * n + j] * x[j * k + col] }
+      } else {
+        for j in 0..i { sum = sum - av[i * n + j] * x[j * k + col] }
+      }
+
+      x[i * k + col] = sum / diag
+    }
+  }
+
+  Tensors.fromValues(&x, &[n, k], a.dtype)
+}
+
+/**
+ * Computes the chained matrix product `matrices[0] @ matrices[1] @ ... @ matrices[m-1]`.
+ *
+ * @param matrices non-empty array of rank-2 matrices
+ * @returns chained product matrix
+ */
+
+@since("0.1.0")
+export fn multiDot(matrices: &Array[Tensor]) -> Result[Tensor, KitError] {
+  if matrices.isEmpty() { return Error.fail(Error.InvalidArgument, "multiDot requires at least one matrix") }
+
+  var acc = matrices[0]
+
+  for i in 1..matrices.length() { acc = Linalg.matmul(&acc, &matrices[i])? }
+
+  Ok(acc)
+}
+
+/**
+ * Computes the `p`-norm of all elements in `tensor` (`p == 0.0` counts non-zeros, `p > 0.0` computes Minkowski norm).
+ *
+ * @param tensor input tensor
+ * @param ord norm order (`>= 0.0`)
+ * @returns scalar norm value
+ */
+
+@since("0.1.0")
+export fn vectorNorm(tensor: &Tensor, ord: Float64) -> Result[Float64, KitError] {
+  if ord < 0.0 { return Error.fail(Error.InvalidArgument, "vectorNorm ord must be >= 0.0") }
+
+  let vals = Tensors.values(tensor)
+
+  if ord == 0.0 {
+    var nz = 0.0
+
+    for v in vals {
+      if v != 0.0 { nz = nz + 1.0 }
+    }
+
+    return Ok(nz)
+  }
+
+  if F.isInfinite(ord) {
+    var mx = 0.0
+
+    for v in vals {
+      let a = F.abs(v)
+
+      if a > mx { mx = a }
+    }
+
+    return Ok(mx)
+  }
+
+  var acc = 0.0
+
+  for v in vals {
+    let a = F.abs(v)
+
+    acc = acc + if ord == 2.0 { a * a } else if ord == 1.0 { a } else { Option.unwrapOr(F.powf(a, ord), 0.0) }
+  }
+
+  if ord == 2.0 { return Ok(Option.unwrapOr(F.sqrt(acc), 0.0)) }
+  if ord == 1.0 { return Ok(acc) }
+
+  Ok(Option.unwrapOr(F.powf(acc, 1.0 / ord), 0.0))
+}

@@ -1,0 +1,354 @@
+/** @Kit.Tensor.Ops.NumericExt — angle conversions, half-sided clamps, floor division, integration, numerical gradients, GCD/LCM, and combinations */
+@since("0.1.0")
+module Kit.Tensor.Ops.NumericExt
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Indexing as Indexing
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Converts angles from degrees to radians elementwise.
+ *
+ * @param tensor input tensor in degrees
+ * @returns tensor in radians
+ */
+
+@since("0.1.0")
+export fn deg2rad(tensor: &Tensor) -> Result[Tensor, KitError] {
+  let factor = F.pi() / 180.0
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(tensor) { out = out.push(v * factor) }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Converts angles from radians to degrees elementwise.
+ *
+ * @param tensor input tensor in radians
+ * @returns tensor in degrees
+ */
+
+@since("0.1.0")
+export fn rad2deg(tensor: &Tensor) -> Result[Tensor, KitError] {
+  let factor = 180.0 / F.pi()
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(tensor) { out = out.push(v * factor) }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Clamps all elements from below at `minVal`.
+ *
+ * @param tensor input tensor
+ * @param minVal lower bound
+ * @returns clamped tensor
+ */
+
+@since("0.1.0")
+export fn clampMin(tensor: &Tensor, minVal: Float64) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(tensor) { out = out.push(if v < minVal { minVal } else { v }) }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Clamps all elements from above at `maxVal`.
+ *
+ * @param tensor input tensor
+ * @param maxVal upper bound
+ * @returns clamped tensor
+ */
+
+@since("0.1.0")
+export fn clampMax(tensor: &Tensor, maxVal: Float64) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(tensor) { out = out.push(if v > maxVal { maxVal } else { v }) }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Elementwise floor division `floor(left / right)` with broadcasting.
+ *
+ * @param left dividend tensor
+ * @param right divisor tensor
+ * @returns floor-divided tensor
+ */
+
+@since("0.1.0")
+export fn floorDivide(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&left.shape, &right.shape)?
+  let a = Tensors.values(&View.expand(left, &target)?)
+  let b = Tensors.values(&View.expand(right, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..a.length() { out = out.push(F.floor(a[i] / b[i])) }
+
+  Tensors.fromValues(&out, &target, Dtypes.promote(left.dtype, right.dtype))
+}
+
+/**
+ * Numerically stable running log-sum-exp along the last axis of a rank-1 or rank-2 tensor.
+ *
+ * @param tensor rank-1 or rank-2 input tensor
+ * @returns cumulative log-sum-exp tensor of identical shape
+ */
+
+@since("0.1.0")
+export fn logcumsumexp(tensor: &Tensor) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "logcumsumexp requires rank 1 or 2") }
+
+  let rows = if r == 1 { 1 } else { tensor.shape[0] }
+  let cols = if r == 1 { tensor.shape[0] } else { tensor.shape[1] }
+  let vals = Tensors.values(tensor)
+  var out: Array[Float64] = []
+
+  for row in 0..rows {
+    let base = row * cols
+    var acc = 0.0
+
+    for c in 0..cols {
+      let x = vals[base + c]
+
+      if c == 0 {
+        acc = x
+      } else {
+        let m = if acc > x { acc } else { x }
+        let d = if acc > x { x - acc } else { acc - x }
+
+        acc = m + Option.unwrapOr(F.ln(1.0 + F.exp(d)), 0.0)
+      }
+
+      out = out.push(acc)
+    }
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Definite numerical integral of rank-1 `y` using the composite trapezoidal rule with uniform spacing `dx`.
+ *
+ * @param y rank-1 sampled function values
+ * @param dx sample spacing
+ * @returns scalar integral
+ */
+
+@since("0.1.0")
+export fn trapezoid(y: &Tensor, dx: Float64) -> Result[Float64, KitError] {
+  if Tensors.rank(y) != 1 { return Error.fail(Error.ShapeMismatch, "trapezoid requires a rank-1 tensor") }
+
+  let vals = Tensors.values(y)
+
+  if vals.length() < 2 { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..(vals.length() - 1) { sum = sum + 0.5 * (vals[i] + vals[i + 1]) * dx }
+
+  Ok(sum)
+}
+
+/**
+ * Cumulative trapezoidal integral of rank-1 `y` with uniform spacing `dx` (length `n - 1`).
+ *
+ * @param y rank-1 sampled values (length >= 2)
+ * @param dx sample spacing
+ * @returns rank-1 cumulative integral tensor
+ */
+
+@since("0.1.0")
+export fn cumulativeTrapezoid(y: &Tensor, dx: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(y) != 1 || y.shape[0] < 2 { return Error.fail(Error.ShapeMismatch, "cumulativeTrapezoid requires rank-1 tensor of length >= 2") }
+
+  let vals = Tensors.values(y)
+  var out: Array[Float64] = []
+  var acc = 0.0
+
+  for i in 0..(vals.length() - 1) {
+    acc = acc + 0.5 * (vals[i] + vals[i + 1]) * dx
+    out = out.push(acc)
+  }
+
+  Tensors.fromValues(&out, &[out.length()], y.dtype)
+}
+
+/**
+ * Numerical gradient of rank-1 `y` with uniform spacing `dx` using 2nd-order central differences in the interior.
+ *
+ * @param y rank-1 sampled values (length >= 2)
+ * @param dx positive sample spacing
+ * @returns rank-1 gradient tensor of same length
+ */
+
+@since("0.1.0")
+export fn gradient1d(y: &Tensor, dx: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(y) != 1 || y.shape[0] < 2 { return Error.fail(Error.ShapeMismatch, "gradient1d requires rank-1 tensor of length >= 2") }
+  if dx == 0.0 { return Error.fail(Error.InvalidArgument, "gradient1d spacing dx must be non-zero") }
+
+  let vals = Tensors.values(y)
+  let n = vals.length()
+  var out: Array[Float64] = []
+
+  out = out.push((vals[1] - vals[0]) / dx)
+
+  for i in 1..(n - 1) { out = out.push((vals[i + 1] - vals[i - 1]) / (2.0 * dx)) }
+
+  out = out.push((vals[n - 1] - vals[n - 2]) / dx)
+
+  Tensors.fromValues(&out, &[n], y.dtype)
+}
+
+fn gcdInt(aIn: Int, bIn: Int) -> Int {
+  var a = if aIn < 0 { -aIn } else { aIn }
+  var b = if bIn < 0 { -bIn } else { bIn }
+
+  while b != 0 {
+    let tmp = a % b
+
+    a = b
+    b = tmp
+  }
+
+  a
+}
+
+/**
+ * Elementwise integer greatest common divisor with broadcasting.
+ *
+ * @param a first integer-valued tensor
+ * @param b second integer-valued tensor
+ * @returns `Int64` tensor of GCD values
+ */
+
+@since("0.1.0")
+export fn gcd(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&a.shape, &b.shape)?
+  let av = Tensors.values(&View.expand(a, &target)?)
+  let bv = Tensors.values(&View.expand(b, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..av.length() {
+    let ia = Option.unwrapOr(F.toInt(F.trunc(av[i])), 0)
+    let ib = Option.unwrapOr(F.toInt(F.trunc(bv[i])), 0)
+
+    out = out.push(F.fromInt(gcdInt(ia, ib)))
+  }
+
+  Tensors.fromValues(&out, &target, Dtypes.Int64)
+}
+
+/**
+ * Elementwise integer least common multiple with broadcasting.
+ *
+ * @param a first integer-valued tensor
+ * @param b second integer-valued tensor
+ * @returns `Int64` tensor of LCM values
+ */
+
+@since("0.1.0")
+export fn lcm(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&a.shape, &b.shape)?
+  let av = Tensors.values(&View.expand(a, &target)?)
+  let bv = Tensors.values(&View.expand(b, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..av.length() {
+    let ia = Option.unwrapOr(F.toInt(F.trunc(av[i])), 0)
+    let ib = Option.unwrapOr(F.toInt(F.trunc(bv[i])), 0)
+    let g = gcdInt(ia, ib)
+    let prod = if ia * ib < 0 { -(ia * ib) } else { ia * ib }
+    let res = if g == 0 { 0 } else { prod / g }
+
+    out = out.push(F.fromInt(res))
+  }
+
+  Tensors.fromValues(&out, &target, Dtypes.Int64)
+}
+
+/**
+ * Returns a `Bool` tensor marking `+Inf` elements.
+ *
+ * @param tensor input tensor
+ * @returns boolean mask
+ */
+
+@since("0.1.0")
+export fn isposinf(tensor: &Tensor) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(tensor) { out = out.push(if F.isInfinite(v) && v > 0.0 { 1.0 } else { 0.0 }) }
+
+  Tensors.fromValues(&out, &tensor.shape, Dtypes.Bool)
+}
+
+/**
+ * Returns a `Bool` tensor marking `-Inf` elements.
+ *
+ * @param tensor input tensor
+ * @returns boolean mask
+ */
+
+@since("0.1.0")
+export fn isneginf(tensor: &Tensor) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(tensor) { out = out.push(if F.isInfinite(v) && v < 0.0 { 1.0 } else { 0.0 }) }
+
+  Tensors.fromValues(&out, &tensor.shape, Dtypes.Bool)
+}
+
+/**
+ * Maps each element of `values` to its bucket index in ascending rank-1 `boundaries`.
+ *
+ * @param values query tensor
+ * @param boundaries ascending rank-1 bucket edges
+ * @param right right-side tie breaking when `true`
+ * @returns `Int64` bucket indices matching `values.shape`
+ */
+
+@since("0.1.0")
+export fn bucketize(values: &Tensor, boundaries: &Tensor, right: Bool) -> Result[Tensor, KitError] {
+  Indexing.searchsorted(boundaries, values, right)
+}
+
+/**
+ * Generates all 2-element combinations (without replacement) of rank-1 tensor `vec` as `[n*(n-1)/2, 2]`.
+ *
+ * @param vec rank-1 tensor
+ * @returns pair combination matrix
+ */
+
+@since("0.1.0")
+export fn combinations2(vec: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "combinations2 requires a rank-1 tensor") }
+
+  let vals = Tensors.values(vec)
+  let n = vals.length()
+  var out: Array[Float64] = []
+
+  for i in 0..n {
+    for j in (i + 1)..n {
+      out = out.push(vals[i])
+      out = out.push(vals[j])
+    }
+  }
+
+  Tensors.fromValues(&out, &[out.length() / 2, 2], vec.dtype)
+}

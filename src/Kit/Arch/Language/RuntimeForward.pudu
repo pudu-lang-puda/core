@@ -1,0 +1,256 @@
+/** @Kit.Arch.Language.RuntimeForward — hardware-independent Transformer execution through Kit.Compute.Dispatch.Runtime */
+@since("0.1.0")
+module Kit.Arch.Language.RuntimeForward
+
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Arch.Language.Transformer {ForwardOutput, LayerCache}
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Compute.Contracts.Precision as Precision
+import Kit.Compute.Dispatch.Diagnostics as Diag
+import Kit.Compute.Dispatch.Diagnostics {DispatchRecord, DispatchReport}
+import Kit.Compute.Dispatch.Runtime {Runtime}
+import Kit.Compute.Dispatch.Runtime as Runtimes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device {Device}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType as Dtypes
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Models.Schemas.Config as ModelSchemas
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Transfers every tensor in `weights` onto `target` device using `runtime`.
+ *
+ * @param runtime active compute runtime
+ * @param weights source parameter store
+ * @param target destination device
+ * @returns parameter store with tensors residing on `target`
+ */
+
+@since("0.1.0")
+export fn uploadStoreToDevice(runtime: &Runtime, weights: &Store, target: Device) -> Result[Store, KitError] {
+  var out = Stores.empty()
+
+  for name in Stores.names(weights) {
+    let t = Stores.get(weights, name)?
+    let uploaded = Runtimes.uploadTo(runtime, &t, target)?
+
+    out = Stores.insert(&out, name, uploaded)?
+  }
+
+  Ok(out)
+}
+
+/**
+ * Runs a full or incremental cached Transformer forward pass through `runtime`, projecting only the
+ * final token's hidden state through `lm_head` and returning a `DispatchReport` of executed ops.
+ *
+ * @param runtime compute runtime holding the target backend
+ * @param device execution device (weights must already be on `device` via `uploadStoreToDevice`)
+ * @param config model configuration
+ * @param weights parameter store on `device`
+ * @param tokenIds input token IDs
+ * @param pastCaches prior per-layer KV caches
+ * @returns `(ForwardOutput, DispatchReport)`
+ */
+
+@since("0.1.0")
+export fn forwardLastLogitsWithRuntime(
+  runtime: &Runtime,
+  device: Device,
+  config: &ModelConfig,
+  weights: &Store,
+  tokenIds: &Array[Int],
+  pastCaches: &Array[LayerCache]
+) -> Result[(ForwardOutput, DispatchReport), KitError] {
+  let (finalHidden, nextCaches, rep0) = forwardHiddenWithRuntime(runtime, device, config, weights, tokenIds, pastCaches)?
+  let seqLen = finalHidden.shape[0]
+  let d = finalHidden.shape[1]
+  let hLanes = Tensors.lanes(&finalHidden)
+  let Some(lastRow) = Lanes.slice(&hLanes, (seqLen - 1) * d, d) else {
+    return Error.fail(Error.OutOfBounds, "forwardLastLogitsWithRuntime final row slice out of bounds")
+  }
+  let lastHost = Tensors.wrap(lastRow, [1, d], finalHidden.dtype)
+  let lastDev = Runtimes.uploadTo(runtime, &lastHost, device)?
+  let headW = if config.tieWordEmbeddings { Stores.get(weights, "embed.weight")? } else { Stores.get(weights, "lm_head.weight")? }
+  let logits = Runtimes.matmulT(runtime, &lastDev, &headW)?
+  let rep1 = logOp(&rep0, "lm_head.matmulT", &device, &logits)
+
+  Ok((ForwardOutput{logits: logits, caches: nextCaches}, rep1))
+}
+
+/**
+ * Executes all Transformer layers and final normalization through `runtime`, returning the final
+ * hidden states, updated KV caches, and a `DispatchReport`.
+ *
+ * @param runtime compute runtime
+ * @param device execution device
+ * @param config model configuration
+ * @param weights parameter store on `device`
+ * @param tokenIds input token IDs
+ * @param pastCaches prior KV caches
+ * @returns `(finalHidden, nextCaches, DispatchReport)`
+ */
+
+@since("0.1.0")
+export fn forwardHiddenWithRuntime(
+  runtime: &Runtime,
+  device: Device,
+  config: &ModelConfig,
+  weights: &Store,
+  tokenIds: &Array[Int],
+  pastCaches: &Array[LayerCache]
+) -> Result[(Tensor, Array[LayerCache], DispatchReport), KitError] {
+  let cfg = ModelSchemas.enforceConfig(*config)?
+  let fSpec = Transformer.familySpec(cfg.family)
+  let seqLen = tokenIds.length()
+
+  if seqLen == 0 { return Error.fail(Error.InvalidArgument, "RuntimeForward requires at least one token") }
+
+  let pastLen = if pastCaches.isEmpty() { 0 } else { pastCaches[0].seqLen }
+  let d = cfg.hiddenSize
+  let hDim = Spec.headDim(&cfg)
+  let embedW = Stores.get(weights, "embed.weight")?
+  var hidden = Runtimes.uploadTo(runtime, &gatherRows(&embedW, tokenIds)?, device)?
+
+  if fSpec.scaleEmbeddings {
+    let scale = Option.unwrapOr(F.sqrt(F.fromInt(d)), 1.0)
+
+    hidden = Runtimes.uploadTo(runtime, &Elementwise.withScalar(Elementwise.Multiply, &hidden, scale)?, device)?
+  }
+
+  var nextCaches: Array[LayerCache] = []
+  var rep = Diag.emptyReport()
+
+  for layer in 0..cfg.numLayers {
+    let prefix = "layers." + layer.toText() + "."
+    let norm1W = Stores.get(weights, prefix + "norm1.weight")?
+    let norm2W = Stores.get(weights, prefix + "norm2.weight")?
+    let wq = Stores.get(weights, prefix + "attn.wq")?
+    let wk = Stores.get(weights, prefix + "attn.wk")?
+    let wv = Stores.get(weights, prefix + "attn.wv")?
+    let wo = Stores.get(weights, prefix + "attn.wo")?
+    let normed1 = Runtimes.rmsNorm(runtime, &hidden, &norm1W, cfg.rmsNormEps)?
+
+    rep = logOp(&rep, "rmsNorm", &device, &normed1)
+
+    var qFlat = Runtimes.matmul(runtime, &normed1, &wq)?
+    var kFlat = Runtimes.matmul(runtime, &normed1, &wk)?
+    var vFlat = Runtimes.matmul(runtime, &normed1, &wv)?
+
+    if fSpec.qkvBias {
+      qFlat = addOptionalBias(runtime, &qFlat, weights, prefix + "attn.bq")?
+      kFlat = addOptionalBias(runtime, &kFlat, weights, prefix + "attn.bk")?
+      vFlat = addOptionalBias(runtime, &vFlat, weights, prefix + "attn.bv")?
+    }
+
+    rep = logOp(&rep, "attn.wq", &device, &qFlat)
+    rep = logOp(&rep, "attn.wk", &device, &kFlat)
+    rep = logOp(&rep, "attn.wv", &device, &vFlat)
+
+    var q = Runtimes.uploadTo(runtime, &View.reshape(&qFlat, &[seqLen, cfg.numHeads, hDim])?, device)?
+    var k = Runtimes.uploadTo(runtime, &View.reshape(&kFlat, &[seqLen, cfg.numKvHeads, hDim])?, device)?
+    let v = Runtimes.uploadTo(runtime, &View.reshape(&vFlat, &[seqLen, cfg.numKvHeads, hDim])?, device)?
+
+    if fSpec.useRope {
+      q = Runtimes.rope(runtime, &q, pastLen, cfg.ropeTheta)?
+      k = Runtimes.rope(runtime, &k, pastLen, cfg.ropeTheta)?
+      rep = logOp(&rep, "attn.rope.q", &device, &q)
+      rep = logOp(&rep, "attn.rope.k", &device, &k)
+    }
+
+    let (fullK, fullV) = if layer < pastCaches.length() {
+      let prev = pastCaches[layer]
+
+      (Runtimes.uploadTo(runtime, &concatSeq(&prev.keys, &k)?, device)?, Runtimes.uploadTo(runtime, &concatSeq(&prev.values, &v)?, device)?)
+    } else {
+      (k, v)
+    }
+
+    nextCaches = nextCaches.push(LayerCache{keys: fullK, values: fullV, seqLen: fullK.shape[0]})
+
+    let attnOut = Runtimes.sdpaCausal(runtime, &q, &fullK, &fullV, pastLen, fSpec.causal)?
+
+    rep = logOp(&rep, "attn.sdpa", &device, &attnOut)
+
+    let attnFlat = Runtimes.uploadTo(runtime, &View.reshape(&attnOut, &[seqLen, d])?, device)?
+    let attnProj = Runtimes.matmul(runtime, &attnFlat, &wo)?
+
+    rep = logOp(&rep, "attn.wo", &device, &attnProj)
+    hidden = Runtimes.binary(runtime, Elementwise.Add, &hidden, &attnProj)?
+    rep = logOp(&rep, "residual.add", &device, &hidden)
+
+    let normed2 = Runtimes.rmsNorm(runtime, &hidden, &norm2W, cfg.rmsNormEps)?
+
+    rep = logOp(&rep, "rmsNorm", &device, &normed2)
+
+    let wGate = Stores.get(weights, prefix + "mlp.gate")?
+    let wUp = Stores.get(weights, prefix + "mlp.up")?
+    let wDown = Stores.get(weights, prefix + "mlp.down")?
+    let gateLin = Runtimes.matmul(runtime, &normed2, &wGate)?
+    let upLin = Runtimes.matmul(runtime, &normed2, &wUp)?
+    let act = Runtimes.swiglu(runtime, &gateLin, &upLin)?
+    let mlpOut = Runtimes.matmul(runtime, &act, &wDown)?
+
+    rep = logOp(&rep, "mlp.gate", &device, &gateLin)
+    rep = logOp(&rep, "mlp.up", &device, &upLin)
+    rep = logOp(&rep, "mlp.swiglu", &device, &act)
+    rep = logOp(&rep, "mlp.down", &device, &mlpOut)
+
+    hidden = Runtimes.binary(runtime, Elementwise.Add, &hidden, &mlpOut)?
+    rep = logOp(&rep, "residual.add", &device, &hidden)
+  }
+
+  let finalNormW = Stores.get(weights, "norm.weight")?
+  let finalHidden = Runtimes.rmsNorm(runtime, &hidden, &finalNormW, cfg.rmsNormEps)?
+
+  rep = logOp(&rep, "final.rmsNorm", &device, &finalHidden)
+  Ok((finalHidden, nextCaches, rep))
+}
+
+fn addOptionalBias(runtime: &Runtime, x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitError] {
+  let Ok(bias) = Stores.get(weights, key) else { return Ok(*x) }
+
+  Runtimes.binary(runtime, Elementwise.Add, x, &bias)
+}
+
+fn logOp(rep: &DispatchReport, op: Str, device: &Device, out: &Tensor) -> DispatchReport {
+  let path = if device.kind == Devices.Metal { Precision.MetalMslFp32 } else { Precision.CpuLanes }
+
+  Diag.record(rep, DispatchRecord{operation: op, path: path, device: Devices.render(device), dtype: Dtypes.name(out.dtype), fallback: false, reason: "runtime dispatch"})
+}
+
+fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+  let vocab = table.shape[0]
+  let dim = table.shape[1]
+  let tLanes = Tensors.lanes(table)
+  var pieces: Array[Lanes.Lanes] = []
+
+  for id in *ids {
+    if id < 0 || id >= vocab { return Error.fail(Error.OutOfBounds, "token id " + id.toText() + " outside vocab " + vocab.toText()) }
+
+    let Some(row) = Lanes.slice(&tLanes, id * dim, dim) else {
+      return Error.fail(Error.OutOfBounds, "gatherRows slice out of bounds")
+    }
+
+    pieces = pieces.push(row)
+  }
+
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [ids.length(), dim], Dtypes.Float32))
+}
+
+fn concatSeq(prev: &Tensor, cur: &Tensor) -> Result[Tensor, KitError] {
+  let combined = Tensors.values(prev).concat(Tensors.values(cur))
+
+  Tensors.fromValues(&combined, &[prev.shape[0] + cur.shape[0], prev.shape[1], prev.shape[2]], Dtypes.Float64)
+}

@@ -1,0 +1,297 @@
+/** @Kit.Autograd.Engine.ForwardAdApi — forward-mode dual level state, grad-mode controls, custom-function context, and variable wrappers */
+@since("0.1.0")
+module Kit.Autograd.Engine.ForwardAdApi
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Autograd.Engine.ForwardAdApi.UnpackedDualTensor — unpacked primal and tangent tensors of a forward-mode dual value
+ *
+ * @field primal  value tensor
+ * @field tangent directional derivative tensor
+ */
+
+@since("0.1.0")
+export type UnpackedDualTensor = { primal: Tensor, tangent: Tensor }
+
+/** @Kit.Autograd.Engine.ForwardAdApi.DualLevelState — nesting depth tracker for forward-mode dual levels
+ *
+ * @field depth active nesting depth (0 when outside any dual level)
+ */
+
+@since("0.1.0")
+export type DualLevelState = { depth: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Engine.ForwardAdApi.GradModeState — gradient recording and inference mode flags
+ *
+ * @field gradEnabled   whether gradient recording is enabled
+ * @field inferenceMode whether strict inference mode is active
+ */
+
+@since("0.1.0")
+export type GradModeState = { gradEnabled: Bool, inferenceMode: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Autograd.Engine.ForwardAdApi.FunctionCtx — context record carried between custom forward and backward passes
+ *
+ * @field savedTensors     tensors saved during forward for backward use
+ * @field dirtyIndices     input indices mutated in place
+ * @field nonDiffIndices   output indices marked non-differentiable
+ * @field materializeGrads whether absent output gradients are materialized as zeros
+ * @field version          monotonic version counter incremented on mutation or backward consumption
+ */
+
+@since("0.1.0")
+export type FunctionCtx = {
+  savedTensors: Array[Tensor],
+  dirtyIndices: Array[Int],
+  nonDiffIndices: Array[Int],
+  materializeGrads: Bool,
+  version: Int
+}
+
+/** @Kit.Autograd.Engine.ForwardAdApi.Variable — tracked tensor wrapper with gradient retention and version metadata
+ *
+ * @field data         underlying tensor payload
+ * @field requiresGrad whether gradients are tracked for this variable
+ * @field retainsGrad  whether non-leaf gradients are retained after backward
+ * @field version      mutation version counter
+ */
+
+@since("0.1.0")
+export type Variable = { data: Tensor, requiresGrad: Bool, retainsGrad: Bool, version: Int }
+
+/// Returns true when `target` is already present in `items`.
+fn containsInt(items: &Array[Int], target: Int) -> Bool {
+  for value in *items {
+    if value == target { return true }
+  }
+
+  false
+}
+
+/// Validates that all `indices` are non-negative and appends unique entries to `existing`.
+fn appendUniqueIndices(existing: &Array[Int], indices: &Array[Int], label: Str) -> Result[Array[Int], KitError] {
+  var next = *existing
+
+  for idx in *indices {
+    if idx < 0 { return Error.fail(Error.OutOfBounds, label + " requires non-negative indices") }
+
+    if !containsInt(&next, idx) { next = next.push(idx) }
+  }
+
+  Ok(next)
+}
+
+/**
+ * Enters a nested forward-mode dual level by incrementing `state.depth`.
+ *
+ * @param state current dual-level state
+ * @returns updated `DualLevelState` with incremented depth
+ */
+
+@since("0.1.0")
+export fn enterDualLevel(state: &DualLevelState) -> DualLevelState { DualLevelState{depth: state.depth + 1} }
+
+/**
+ * Exits the innermost forward-mode dual level, failing if `state.depth <= 0`.
+ *
+ * @param state current dual-level state
+ * @returns updated `DualLevelState` with decremented depth
+ */
+
+@since("0.1.0")
+export fn exitDualLevel(state: &DualLevelState) -> Result[DualLevelState, KitError] {
+  if state.depth <= 0 { return Error.fail(Error.InvalidArgument, "cannot exit dual level when depth is 0") }
+
+  Ok(DualLevelState{depth: state.depth - 1})
+}
+
+/**
+ * Returns the active forward-mode dual nesting depth.
+ *
+ * @param state current dual-level state
+ * @returns current nesting depth
+ */
+
+@since("0.1.0")
+export fn dualLevel(state: &DualLevelState) -> Int { state.depth }
+
+/**
+ * Updates gradient recording state while respecting active inference mode.
+ *
+ * @param state current grad-mode state
+ * @param enabled desired gradient recording flag
+ * @returns updated `GradModeState`
+ */
+
+@since("0.1.0")
+export fn setGradEnabled(state: &GradModeState, enabled: Bool) -> GradModeState {
+  GradModeState{gradEnabled: enabled && !state.inferenceMode, inferenceMode: state.inferenceMode}
+}
+
+/**
+ * Enables gradient recording when inference mode is inactive.
+ *
+ * @param state current grad-mode state
+ * @returns updated `GradModeState`
+ */
+
+@since("0.1.0")
+export fn enableGrad(state: &GradModeState) -> GradModeState { setGradEnabled(state, true) }
+
+/**
+ * Sets inference mode; enabling inference mode also disables gradient recording.
+ *
+ * @param state current grad-mode state
+ * @param enabled whether inference mode is active
+ * @returns updated `GradModeState`
+ */
+
+@since("0.1.0")
+export fn inferenceMode(state: &GradModeState, enabled: Bool) -> GradModeState {
+  GradModeState{gradEnabled: if enabled { false } else { state.gradEnabled }, inferenceMode: enabled}
+}
+
+/**
+ * Returns `true` when gradient recording is active and inference mode is disabled.
+ *
+ * @param state current grad-mode state
+ * @returns effective gradient-recording flag
+ */
+
+@since("0.1.0")
+export fn isGradEnabled(state: &GradModeState) -> Bool { state.gradEnabled && !state.inferenceMode }
+
+/**
+ * Returns `true` when inference mode is active.
+ *
+ * @param state current grad-mode state
+ * @returns inference-mode flag
+ */
+
+@since("0.1.0")
+export fn isInferenceModeEnabled(state: &GradModeState) -> Bool { state.inferenceMode }
+
+/**
+ * Creates a fresh `FunctionCtx` with empty saved state, `materializeGrads = true`, and `version = 0`.
+ *
+ * @returns initialized `FunctionCtx`
+ */
+
+@since("0.1.0")
+export fn newFunctionCtx() -> FunctionCtx {
+  FunctionCtx{savedTensors: [], dirtyIndices: [], nonDiffIndices: [], materializeGrads: true, version: 0}
+}
+
+/**
+ * Appends `tensors` to `ctx.savedTensors` for retrieval during backward execution.
+ *
+ * @param ctx active function context
+ * @param tensors tensors to save
+ * @returns updated `FunctionCtx`
+ */
+
+@since("0.1.0")
+export fn saveForBackward(ctx: &FunctionCtx, tensors: &Array[Tensor]) -> FunctionCtx {
+  var saved = ctx.savedTensors
+
+  for tensor in *tensors { saved = saved.push(tensor) }
+
+  FunctionCtx{..*ctx, savedTensors: saved}
+}
+
+/**
+ * Marks input tensor indices as modified in place, refusing negative indices.
+ *
+ * @param ctx active function context
+ * @param indices non-negative input indices
+ * @returns updated `FunctionCtx`
+ */
+
+@since("0.1.0")
+export fn markDirty(ctx: &FunctionCtx, indices: &Array[Int]) -> Result[FunctionCtx, KitError] {
+  let dirty = appendUniqueIndices(&ctx.dirtyIndices, indices, "markDirty")?
+
+  Ok(FunctionCtx{..*ctx, dirtyIndices: dirty})
+}
+
+/**
+ * Marks output tensor indices as non-differentiable, refusing negative indices.
+ *
+ * @param ctx active function context
+ * @param indices non-negative output indices
+ * @returns updated `FunctionCtx`
+ */
+
+@since("0.1.0")
+export fn markNonDifferentiable(ctx: &FunctionCtx, indices: &Array[Int]) -> Result[FunctionCtx, KitError] {
+  let nonDiff = appendUniqueIndices(&ctx.nonDiffIndices, indices, "markNonDifferentiable")?
+
+  Ok(FunctionCtx{..*ctx, nonDiffIndices: nonDiff})
+}
+
+/**
+ * Controls whether absent output gradients should be materialized as zero tensors.
+ *
+ * @param ctx active function context
+ * @param materialize whether to materialize absent gradients
+ * @returns updated `FunctionCtx`
+ */
+
+@since("0.1.0")
+export fn setMaterializeGrads(ctx: &FunctionCtx, materialize: Bool) -> FunctionCtx {
+  FunctionCtx{..*ctx, materializeGrads: materialize}
+}
+
+/**
+ * Increments `ctx.version` by one.
+ *
+ * @param ctx active function context
+ * @returns updated `FunctionCtx` with incremented version
+ */
+
+@since("0.1.0")
+export fn incrementVersion(ctx: &FunctionCtx) -> FunctionCtx { FunctionCtx{..*ctx, version: ctx.version + 1} }
+
+/**
+ * Wraps `data` in a `Variable` with `retainsGrad = false` and `version = 0`.
+ *
+ * @param data underlying tensor
+ * @param requiresGrad whether gradients are tracked
+ * @returns initialized `Variable`
+ */
+
+@since("0.1.0")
+export fn makeVariable(data: Tensor, requiresGrad: Bool) -> Variable {
+  Variable{data: data, requiresGrad: requiresGrad, retainsGrad: false, version: 0}
+}
+
+/**
+ * Enables gradient retention on `variable`, refusing variables with `requiresGrad == false`.
+ *
+ * @param variable target variable
+ * @returns updated `Variable` with `retainsGrad = true`
+ */
+
+@since("0.1.0")
+export fn retainGrad(variable: &Variable) -> Result[Variable, KitError] {
+  if !variable.requiresGrad {
+    return Error.fail(Error.InvalidArgument, "cannot retain gradient on a variable that does not require gradients")
+  }
+
+  Ok(Variable{..*variable, retainsGrad: true})
+}
+
+/**
+ * Returns `true` when `variable` retains its gradient after backward execution.
+ *
+ * @param variable target variable
+ * @returns gradient retention flag
+ */
+
+@since("0.1.0")
+export fn retainsGrad(variable: &Variable) -> Bool { variable.retainsGrad }

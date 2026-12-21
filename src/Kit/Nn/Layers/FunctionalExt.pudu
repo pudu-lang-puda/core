@@ -1,0 +1,400 @@
+/** @Kit.Nn.Layers.FunctionalExt — bilinear, channel shuffle, instance norm, LRN, Gumbel-Softmax, PReLU, threshold, pairwise distance, unfold2d, and 1D adaptive pooling */
+@since("0.1.0")
+module Kit.Nn.Layers.FunctionalExt
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Bilinear transformation `y[b, k] = x1[b]^T W[k] x2[b] + bias[k]`.
+ *
+ * @param x1 `[batch, in1]` first input matrix
+ * @param x2 `[batch, in2]` second input matrix
+ * @param weight `[outFeatures, in1, in2]` bilinear weight tensor
+ * @param bias `[outFeatures]` bias vector
+ * @returns `[batch, outFeatures]` output matrix
+ */
+
+@since("0.1.0")
+export fn bilinear(x1: &Tensor, x2: &Tensor, weight: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(x1) != 2 || Tensors.rank(x2) != 2 || Tensors.rank(weight) != 3 || Tensors.rank(bias) != 1 {
+    return Error.fail(Error.ShapeMismatch, "bilinear requires x1 [b,d1], x2 [b,d2], weight [o,d1,d2], bias [o]")
+  }
+
+  let batch = x1.shape[0]
+  let d1 = x1.shape[1]
+  let d2 = x2.shape[1]
+  let outF = weight.shape[0]
+
+  if x2.shape[0] != batch || weight.shape[1] != d1 || weight.shape[2] != d2 || bias.shape[0] != outF {
+    return Error.fail(Error.ShapeMismatch, "bilinear tensor dimensions disagree")
+  }
+
+  let v1 = Tensors.values(x1)
+  let v2 = Tensors.values(x2)
+  let wv = Tensors.values(weight)
+  let bv = Tensors.values(bias)
+  var out: Array[Float64] = []
+
+  for b in 0..batch {
+    for k in 0..outF {
+      var acc = bv[k]
+      let wOff = k * d1 * d2
+
+      for i in 0..d1 {
+        let a = v1[b * d1 + i]
+
+        for j in 0..d2 { acc = acc + a * wv[wOff + i * d2 + j] * v2[b * d2 + j] }
+      }
+
+      out = out.push(acc)
+    }
+  }
+
+  Tensors.fromValues(&out, &[batch, outF], x1.dtype)
+}
+
+/**
+ * Permutes channels of a 4D NCHW tensor `[N, C, H, W]` by splitting `C` into `groups` and transposing `(groups, C/groups)`.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param groups positive divisor of `C`
+ * @returns channel-shuffled tensor
+ */
+
+@since("0.1.0")
+export fn channelShuffle(x: &Tensor, groups: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "channelShuffle requires a 4D NCHW tensor") }
+  if groups < 1 || x.shape[1] % groups != 0 { return Error.fail(Error.InvalidArgument, "groups must divide channel count") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let h = x.shape[2]
+  let w = x.shape[3]
+  let cPerGroup = c / groups
+  let hw = h * w
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for co in 0..c {
+      let g = co % groups
+      let k = co / groups
+      let ci = g * cPerGroup + k
+      let srcOff = (bi * c + ci) * hw
+
+      for p in 0..hw { out = out.push(vals[srcOff + p]) }
+    }
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/**
+ * 2D Instance Normalization over each `(n, c)` spatial plane of a 4D NCHW tensor.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param eps positive variance stability term
+ * @returns normalized 4D tensor
+ */
+
+@since("0.1.0")
+export fn instanceNorm2d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "instanceNorm2d requires a 4D NCHW tensor") }
+  if eps <= 0.0 { return Error.fail(Error.InvalidArgument, "instanceNorm2d eps must be > 0") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let hw = x.shape[2] * x.shape[3]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * hw
+      var sum = 0.0
+
+      for p in 0..hw { sum = sum + vals[off + p] }
+
+      let mean = sum / F.fromInt(hw)
+      var vSum = 0.0
+
+      for p in 0..hw {
+        let d = vals[off + p] - mean
+
+        vSum = vSum + d * d
+      }
+
+      let invStd = 1.0 / Option.unwrapOr(F.sqrt(vSum / F.fromInt(hw) + eps), 1.0)
+
+      for p in 0..hw { out = out.push((vals[off + p] - mean) * invStd) }
+    }
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/**
+ * Local Response Normalization across neighboring channels of a 4D NCHW tensor.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param size positive neighborhood channel width
+ * @param alpha multiplicative scaling factor
+ * @param beta exponent
+ * @param k additive offset
+ * @returns LRN-normalized 4D tensor
+ */
+
+@since("0.1.0")
+export fn localResponseNorm(x: &Tensor, size: Int, alpha: Float64, beta: Float64, k: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "localResponseNorm requires a 4D NCHW tensor") }
+  if size < 1 { return Error.fail(Error.InvalidArgument, "localResponseNorm size must be >= 1") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let hw = x.shape[2] * x.shape[3]
+  let half = size / 2
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let lo = if ci - half < 0 { 0 } else { ci - half }
+      let hi = if ci + half >= c { c - 1 } else { ci + half }
+
+      for p in 0..hw {
+        var sqSum = 0.0
+
+        for cj in lo..(hi + 1) {
+          let v = vals[(bi * c + cj) * hw + p]
+
+          sqSum = sqSum + v * v
+        }
+
+        let scale = Option.unwrapOr(F.powf(k + (alpha / F.fromInt(size)) * sqSum, beta), 1.0)
+
+        out = out.push(vals[(bi * c + ci) * hw + p] / scale)
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/**
+ * Samples from the Gumbel-Softmax distribution over rank-2 `[n, classes]` logits (hard one-hot when `hard == true`).
+ *
+ * @param stream random stream
+ * @param logits rank-2 unnormalized log-probabilities `[n, classes]`
+ * @param tau positive temperature
+ * @param hard when `true`, returns discrete one-hot rows at the argmax
+ * @returns updated stream and sampled `[n, classes]` tensor
+ */
+
+@since("0.1.0")
+export fn gumbelSoftmax(stream: &Stream, logits: &Tensor, tau: Float64, hard: Bool) -> Result[(Stream, Tensor), KitError] {
+  if Tensors.rank(logits) != 2 { return Error.fail(Error.ShapeMismatch, "gumbelSoftmax requires rank-2 logits") }
+  if tau <= 0.0 { return Error.fail(Error.InvalidArgument, "gumbelSoftmax tau must be > 0") }
+
+  let rows = logits.shape[0]
+  let cols = logits.shape[1]
+  let lv = Tensors.values(logits)
+  let (next, draws) = Streams.many(stream, lv.length(), |s: &Stream| Streams.between(s, 1e-12, 1.0 - 1e-12))
+  var noisy: Array[Float64] = []
+
+  for i in 0..lv.length() {
+    let g = -Option.unwrapOr(F.ln(-Option.unwrapOr(F.ln(draws[i]), -1.0)), 0.0)
+
+    noisy = noisy.push((lv[i] + g) / tau)
+  }
+
+  let noisyT = Tensors.fromValues(&noisy, &logits.shape, logits.dtype)?
+  let soft = Linalg.softmax(&noisyT, 1)?
+
+  if !hard { return Ok((next, soft)) }
+
+  let sv = Tensors.values(&soft)
+  var hardOut: Array[Float64] = []
+
+  for r in 0..rows {
+    var bestIdx = 0
+    var bestVal = sv[r * cols]
+
+    for c in 1..cols {
+      if sv[r * cols + c] > bestVal {
+        bestVal = sv[r * cols + c]
+        bestIdx = c
+      }
+    }
+
+    for c in 0..cols { hardOut = hardOut.push(if c == bestIdx { 1.0 } else { 0.0 }) }
+  }
+
+  let hardT = Tensors.fromValues(&hardOut, &logits.shape, logits.dtype)?
+
+  Ok((next, hardT))
+}
+
+/**
+ * Parametric ReLU: `x` for `x >= 0`, `weight * x` otherwise.
+ *
+ * @param x input tensor
+ * @param weight scalar negative-slope parameter
+ * @returns activated tensor
+ */
+
+@since("0.1.0")
+export fn prelu(x: &Tensor, weight: Float64) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) { out = out.push(if v >= 0.0 { v } else { weight * v }) }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/**
+ * Threshold activation: `x` when `x > thresh`, `value` otherwise.
+ *
+ * @param x input tensor
+ * @param thresh decision threshold
+ * @param value replacement for elements `<= thresh`
+ * @returns thresholded tensor
+ */
+
+@since("0.1.0")
+export fn threshold(x: &Tensor, thresh: Float64, value: Float64) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) { out = out.push(if v > thresh { v } else { value }) }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/**
+ * Row-wise Minkowski `p`-norm distance between matching rank-2 tensors `x1 [n, d]` and `x2 [n, d]`.
+ *
+ * @param x1 first rank-2 tensor
+ * @param x2 second rank-2 tensor
+ * @param p norm order (`>= 1.0`)
+ * @param eps small positive term added to differences before taking the norm
+ * @returns rank-1 distance tensor `[n]`
+ */
+
+@since("0.1.0")
+export fn pairwiseDistance(x1: &Tensor, x2: &Tensor, p: Float64, eps: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x1) != 2 || x1.shape != x2.shape { return Error.fail(Error.ShapeMismatch, "pairwiseDistance requires matching rank-2 tensors") }
+  if p < 1.0 { return Error.fail(Error.InvalidArgument, "pairwiseDistance p must be >= 1.0") }
+
+  let n = x1.shape[0]
+  let d = x1.shape[1]
+  let v1 = Tensors.values(x1)
+  let v2 = Tensors.values(x2)
+  var out: Array[Float64] = []
+
+  for r in 0..n {
+    var acc = 0.0
+
+    for c in 0..d {
+      let diff = F.abs(v1[r * d + c] - v2[r * d + c] + eps)
+
+      acc = acc + if p == 2.0 { diff * diff } else if p == 1.0 { diff } else { Option.unwrapOr(F.powf(diff, p), 0.0) }
+    }
+
+    let dist = if p == 2.0 { Option.unwrapOr(F.sqrt(acc), 0.0) } else if p == 1.0 { acc } else { Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0) }
+
+    out = out.push(dist)
+  }
+
+  Tensors.fromValues(&out, &[n], x1.dtype)
+}
+
+/**
+ * Extracts sliding local 2D blocks (im2col) from `[N, C, H, W]` into `[N, C * kH * kW, outH * outW]`.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param kH kernel height (`>= 1`)
+ * @param kW kernel width (`>= 1`)
+ * @param sH vertical stride (`>= 1`)
+ * @param sW horizontal stride (`>= 1`)
+ * @returns unfolded rank-3 patch matrix
+ */
+
+@since("0.1.0")
+export fn unfold2d(x: &Tensor, kH: Int, kW: Int, sH: Int, sW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "unfold2d requires a 4D NCHW tensor") }
+  if kH < 1 || kW < 1 || sH < 1 || sW < 1 { return Error.fail(Error.InvalidArgument, "unfold2d kernel and stride must be >= 1") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let h = x.shape[2]
+  let w = x.shape[3]
+
+  if kH > h || kW > w { return Error.fail(Error.ShapeMismatch, "unfold2d kernel exceeds spatial dimensions") }
+
+  let outH = (h - kH) / sH + 1
+  let outW = (w - kW) / sW + 1
+  let blocks = outH * outW
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let planeOff = (bi * c + ci) * h * w
+
+      for kh in 0..kH {
+        for kw in 0..kW {
+          for oh in 0..outH {
+            for ow in 0..outW { out = out.push(vals[planeOff + (oh * sH + kh) * w + (ow * sW + kw)]) }
+          }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c * kH * kW, blocks], x.dtype)
+}
+
+/**
+ * 1D adaptive average pooling over a 3D NCL tensor `[N, C, L]` to `[N, C, outLen]`.
+ *
+ * @param x rank-3 NCL tensor
+ * @param outLen target output length (`>= 1`)
+ * @returns pooled `[N, C, outLen]` tensor
+ */
+
+@since("0.1.0")
+export fn adaptiveAvgPool1d(x: &Tensor, outLen: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 3 { return Error.fail(Error.ShapeMismatch, "adaptiveAvgPool1d requires a 3D NCL tensor") }
+  if outLen < 1 { return Error.fail(Error.InvalidArgument, "adaptiveAvgPool1d outLen must be >= 1") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inLen = x.shape[2]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * inLen
+
+      for o in 0..outLen {
+        let s = (o * inLen) / outLen
+        let e = ((o + 1) * inLen + outLen - 1) / outLen
+        var sum = 0.0
+
+        for i in s..e { sum = sum + vals[off + i] }
+
+        out = out.push(sum / F.fromInt(e - s))
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outLen], x.dtype)
+}

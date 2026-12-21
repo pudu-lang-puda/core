@@ -131,10 +131,95 @@ export fn matmul(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Result[Ten
   backend.matmul(left, right)
 }
 
+/// The transposed matrix product `left @ right^T`, on the backend selected for `left` and `right`.
+@since("0.1.0")
+export fn matmulT(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+  let backend = validateBinaryOperands(runtime, Backends.MatrixProduct, left, right)?
+
+  backend.matmulT(left, right)
+}
+
 /// The normalized exponential along `axis`, on the backend selected for `tensor`.
 @since("0.1.0")
 export fn softmax(runtime: &Runtime, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
   let backend = select(runtime, Backends.Normalization, tensor)?
 
   backend.softmax(tensor, axis)
+}
+
+/// Row-wise RMSNorm on `[rows, cols]`, on the backend selected for `input` and `weight`.
+@since("0.1.0")
+export fn rmsNorm(runtime: &Runtime, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  let backend = validateBinaryOperands(runtime, Backends.Normalization, input, weight)?
+
+  backend.rmsNorm(input, weight, eps)
+}
+
+/// Fused SwiGLU `silu(gate) * up`, on the backend selected for `gate` and `up`.
+@since("0.1.0")
+export fn swiglu(runtime: &Runtime, gate: &Tensor, up: &Tensor) -> Result[Tensor, KitError] {
+  let backend = validateBinaryOperands(runtime, Backends.Elementwise, gate, up)?
+
+  backend.swiglu(gate, up)
+}
+
+/// Split-half rotary position embedding on `[seqLen, heads, headDim]`.
+@since("0.1.0")
+export fn rope(runtime: &Runtime, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
+  let backend = select(runtime, Backends.Elementwise, input)?
+
+  backend.rope(input, posOffset, theta)
+}
+
+/// Online-softmax causal Grouped-Query Attention on `q [qLen, heads, headDim]`, `k/v [kvLen, kvHeads, headDim]`.
+@since("0.1.0")
+export fn sdpaCausal(runtime: &Runtime, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
+  let backend = validateBinaryOperands(runtime, Backends.MatrixProduct, q, k)?
+
+  if v.device != q.device {
+    return Error.fail(Error.InvalidArgument, "cross-device sdpaCausal value tensor")
+  }
+
+  backend.sdpaCausal(q, k, v, pastLen, causal)
+}
+
+/// Transfers `tensor` onto the first registered backend whose device matches `target`.
+@since("0.1.0")
+export fn uploadTo(runtime: &Runtime, tensor: &Tensor, target: Devices.Device) -> Result[Tensor, KitError] {
+  for backend in runtime.backends {
+    let cap = backend.capability()
+
+    if cap.device == target && Backends.supports(&cap, Backends.Transfer, tensor.dtype) {
+      return backend.upload(tensor)
+    }
+  }
+
+  Error.fail(Error.DeviceUnavailable, "no available backend can upload to " + Devices.render(&target))
+}
+
+/// Explains why `runtime` selects a specific backend or refuses `operation` on `tensor`.
+@since("0.1.0")
+export fn explainSelection(runtime: &Runtime, operation: Operation, tensor: &Tensor) -> Str {
+  for backend in runtime.backends {
+    let cap = backend.capability()
+
+    if cap.device == tensor.device && Backends.supports(&cap, operation, tensor.dtype) {
+      return "selected " + cap.name + " on " + Devices.render(&cap.device) + " (direct match)"
+    }
+  }
+
+  match runtime.fallback {
+    case Refuse => "refused: " + refusal(operation, tensor.dtype, Devices.render(&tensor.device))
+    case AnyCapable => {
+      for backend in runtime.backends {
+        let cap = backend.capability()
+
+        if Backends.supports(&cap, operation, tensor.dtype) {
+          return "fallback to " + cap.name + " on " + Devices.render(&cap.device) + " (requested " + Devices.render(&tensor.device) + ")"
+        }
+      }
+
+      "refused: " + refusal(operation, tensor.dtype, "any device")
+    }
+  }
 }
