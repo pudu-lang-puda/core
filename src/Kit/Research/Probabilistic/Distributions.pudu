@@ -1,0 +1,425 @@
+/** @Kit.Research.Probabilistic.Distributions — probability distributions: log-prob, entropy, CDF, KL divergence, and sampling */
+@since("0.1.0")
+module Kit.Research.Probabilistic.Distributions
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Special as Special
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+const HALF_LOG_2PI: Float64 = 0.9189385332046727
+const SQRT2: Float64 = 1.4142135623730951
+
+fn lnOpt(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
+
+fn lgammaScalar(x: Float64) -> Result[Float64, KitError] {
+  let t = Tensors.fromValues(&[x], &[1], Dtypes.Float64)?
+  let r = Special.specialUnary(Special.Lgamma, &t)?
+
+  Ok(Tensors.values(&r)[0])
+}
+
+/**
+ * Normal distribution log-density `log N(x | loc, scale^2)`.
+ *
+ * @param x evaluation points
+ * @param loc mean
+ * @param scale positive standard deviation
+ * @returns tensor of log-probabilities
+ */
+
+@since("0.1.0")
+export fn normalLogProb(x: &Tensor, loc: Float64, scale: Float64) -> Result[Tensor, KitError] {
+  if scale <= 0.0 { return Error.fail(Error.InvalidArgument, "normal scale must be > 0") }
+
+  let logScale = lnOpt(scale)
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) {
+    let z = (v - loc) / scale
+
+    out = out.push(-0.5 * z * z - logScale - HALF_LOG_2PI)
+  }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Differential entropy of `Normal(loc, scale)`: `0.5 + 0.5 * log(2 * pi) + log(scale)`.
+ *
+ * @param scale positive standard deviation
+ * @returns entropy in nats
+ */
+
+@since("0.1.0")
+export fn normalEntropy(scale: Float64) -> Result[Float64, KitError] {
+  if scale <= 0.0 { return Error.fail(Error.InvalidArgument, "normal scale must be > 0") }
+
+  Ok(0.5 + HALF_LOG_2PI + lnOpt(scale))
+}
+
+/**
+ * Normal cumulative distribution function `Phi((x - loc) / scale)`.
+ *
+ * @param x evaluation points
+ * @param loc mean
+ * @param scale positive standard deviation
+ * @returns tensor of CDF values in `[0, 1]`
+ */
+
+@since("0.1.0")
+export fn normalCdf(x: &Tensor, loc: Float64, scale: Float64) -> Result[Tensor, KitError] {
+  if scale <= 0.0 { return Error.fail(Error.InvalidArgument, "normal scale must be > 0") }
+
+  var zVals: Array[Float64] = []
+
+  for v in Tensors.values(x) { zVals = zVals.push((v - loc) / (scale * SQRT2)) }
+
+  let zT = Tensors.fromValues(&zVals, &x.shape, Dtypes.Float64)?
+  let erfT = Special.specialUnary(Special.Erf, &zT)?
+  var out: Array[Float64] = []
+
+  for e in Tensors.values(&erfT) { out = out.push(0.5 * (1.0 + e)) }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Closed-form KL divergence `KL(N(loc1, scale1^2) || N(loc2, scale2^2))`.
+ *
+ * @param loc1 mean of P
+ * @param scale1 positive std of P
+ * @param loc2 mean of Q
+ * @param scale2 positive std of Q
+ * @returns KL divergence in nats (`>= 0`)
+ */
+
+@since("0.1.0")
+export fn normalKl(loc1: Float64, scale1: Float64, loc2: Float64, scale2: Float64) -> Result[Float64, KitError] {
+  if scale1 <= 0.0 || scale2 <= 0.0 { return Error.fail(Error.InvalidArgument, "normalKl scales must be > 0") }
+
+  let varRatio = (scale1 / scale2) * (scale1 / scale2)
+  let meanDiff = (loc1 - loc2) / scale2
+
+  Ok(lnOpt(scale2 / scale1) + 0.5 * (varRatio + meanDiff * meanDiff - 1.0))
+}
+
+/**
+ * Uniform distribution log-density on `[low, high)`.
+ *
+ * @param x evaluation points
+ * @param low lower bound
+ * @param high upper bound (`> low`)
+ * @returns log-density tensor (`-Inf` outside support)
+ */
+
+@since("0.1.0")
+export fn uniformLogProb(x: &Tensor, low: Float64, high: Float64) -> Result[Tensor, KitError] {
+  if low >= high { return Error.fail(Error.InvalidArgument, "uniform requires low < high") }
+
+  let inSupport = -lnOpt(high - low)
+  let negInf = -1.0 / 0.0
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) { out = out.push(if v >= low && v < high { inSupport } else { negInf }) }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Bernoulli log-probability for binary outcomes `x` in `{0, 1}` with success probability `p`.
+ *
+ * @param x binary outcome tensor
+ * @param p probability in `(0, 1)`
+ * @returns log-probability tensor
+ */
+
+@since("0.1.0")
+export fn bernoulliLogProb(x: &Tensor, p: Float64) -> Result[Tensor, KitError] {
+  if p <= 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "bernoulli p must be in (0, 1)") }
+
+  let lp = lnOpt(p)
+  let l1p = lnOpt(1.0 - p)
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) { out = out.push(v * lp + (1.0 - v) * l1p) }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Draws independent Bernoulli samples matching the shape of `probs`.
+ *
+ * @param stream random stream
+ * @param probs probability tensor with entries in `[0, 1]`
+ * @returns updated stream and binary sample tensor
+ */
+
+@since("0.1.0")
+export fn bernoulliSample(stream: &Stream, probs: &Tensor) -> Result[(Stream, Tensor), KitError] {
+  let pv = Tensors.values(probs)
+  let (next, draws) = Streams.many(stream, pv.length(), |s: &Stream| Streams.between(s, 0.0, 1.0))
+  var out: Array[Float64] = []
+
+  for i in 0..pv.length() {
+    if pv[i] < 0.0 || pv[i] > 1.0 { return Error.fail(Error.InvalidArgument, "bernoulli probabilities must be in [0, 1]") }
+
+    out = out.push(if draws[i] < pv[i] { 1.0 } else { 0.0 })
+  }
+
+  let sample = Tensors.fromValues(&out, &probs.shape, Dtypes.Float64)?
+
+  Ok((next, sample))
+}
+
+/**
+ * Shannon entropy of a discrete categorical distribution over `probs` (rank-1, positive entries summing to 1).
+ *
+ * @param probs rank-1 probability simplex vector
+ * @returns entropy in nats
+ */
+
+@since("0.1.0")
+export fn categoricalEntropy(probs: &Tensor) -> Result[Float64, KitError] {
+  if Tensors.rank(probs) != 1 { return Error.fail(Error.ShapeMismatch, "categoricalEntropy requires a rank-1 probability vector") }
+
+  var h = 0.0
+
+  for p in Tensors.values(probs) {
+    if p < 0.0 { return Error.fail(Error.InvalidArgument, "categorical probabilities must be >= 0") }
+    if p > 0.0 { h = h - p * lnOpt(p) }
+  }
+
+  Ok(h)
+}
+
+/**
+ * Draws `n` independent categorical samples from rank-1 probability vector `probs`.
+ *
+ * @param stream random stream
+ * @param probs rank-1 probability vector (automatically normalized)
+ * @param n number of draws (`>= 1`)
+ * @returns updated stream and rank-1 `Int64` sample tensor
+ */
+
+@since("0.1.0")
+export fn categoricalSample(stream: &Stream, probs: &Tensor, n: Int) -> Result[(Stream, Tensor), KitError] {
+  if Tensors.rank(probs) != 1 || probs.shape[0] < 1 { return Error.fail(Error.ShapeMismatch, "categoricalSample requires non-empty rank-1 probs") }
+  if n < 1 { return Error.fail(Error.InvalidArgument, "categoricalSample n must be >= 1") }
+
+  let pv = Tensors.values(probs)
+  var total = 0.0
+
+  for p in pv {
+    if p < 0.0 { return Error.fail(Error.InvalidArgument, "categorical probabilities must be >= 0") }
+
+    total = total + p
+  }
+
+  if total <= 0.0 { return Error.fail(Error.InvalidArgument, "categorical probabilities must sum to > 0") }
+
+  let (next, draws) = Streams.many(stream, n, |s: &Stream| Streams.between(s, 0.0, total))
+  var out: Array[Float64] = []
+
+  for u in draws {
+    var cum = 0.0
+    var chosen = pv.length() - 1
+
+    for idx in 0..pv.length() {
+      cum = cum + pv[idx]
+
+      if u <= cum {
+        chosen = idx
+        break
+      }
+    }
+
+    out = out.push(F.fromInt(chosen))
+  }
+
+  let sample = Tensors.fromValues(&out, &[n], Dtypes.Int64)?
+
+  Ok((next, sample))
+}
+
+/**
+ * Exponential distribution log-density `log(rate) - rate * x` for `x >= 0`.
+ *
+ * @param x non-negative evaluation points
+ * @param rate positive rate parameter
+ * @returns log-density tensor
+ */
+
+@since("0.1.0")
+export fn exponentialLogProb(x: &Tensor, rate: Float64) -> Result[Tensor, KitError] {
+  if rate <= 0.0 { return Error.fail(Error.InvalidArgument, "exponential rate must be > 0") }
+
+  let lr = lnOpt(rate)
+  let negInf = -1.0 / 0.0
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) { out = out.push(if v >= 0.0 { lr - rate * v } else { negInf }) }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Laplace distribution log-density `-log(2 * scale) - |x - loc| / scale`.
+ *
+ * @param x evaluation points
+ * @param loc location parameter
+ * @param scale positive scale parameter
+ * @returns log-density tensor
+ */
+
+@since("0.1.0")
+export fn laplaceLogProb(x: &Tensor, loc: Float64, scale: Float64) -> Result[Tensor, KitError] {
+  if scale <= 0.0 { return Error.fail(Error.InvalidArgument, "laplace scale must be > 0") }
+
+  let norm = lnOpt(2.0 * scale)
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) { out = out.push(-norm - F.abs(v - loc) / scale) }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Beta distribution log-density on `(0, 1)`.
+ *
+ * @param x evaluation points in `(0, 1)`
+ * @param alpha positive shape parameter
+ * @param beta positive shape parameter
+ * @returns log-density tensor
+ */
+
+@since("0.1.0")
+export fn betaLogProb(x: &Tensor, alpha: Float64, beta: Float64) -> Result[Tensor, KitError] {
+  if alpha <= 0.0 || beta <= 0.0 { return Error.fail(Error.InvalidArgument, "beta parameters must be > 0") }
+
+  let logB = lgammaScalar(alpha)? + lgammaScalar(beta)? - lgammaScalar(alpha + beta)?
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) {
+    if v <= 0.0 || v >= 1.0 { return Error.fail(Error.InvalidArgument, "beta evaluation points must be in (0, 1)") }
+
+    out = out.push((alpha - 1.0) * lnOpt(v) + (beta - 1.0) * lnOpt(1.0 - v) - logB)
+  }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Gamma distribution log-density on `(0, +Inf)` with `concentration > 0` and `rate > 0`.
+ *
+ * @param x positive evaluation points
+ * @param concentration shape parameter (`> 0`)
+ * @param rate inverse-scale parameter (`> 0`)
+ * @returns log-density tensor
+ */
+
+@since("0.1.0")
+export fn gammaLogProb(x: &Tensor, concentration: Float64, rate: Float64) -> Result[Tensor, KitError] {
+  if concentration <= 0.0 || rate <= 0.0 { return Error.fail(Error.InvalidArgument, "gamma parameters must be > 0") }
+
+  let c = concentration * lnOpt(rate) - lgammaScalar(concentration)?
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) {
+    if v <= 0.0 { return Error.fail(Error.InvalidArgument, "gamma evaluation points must be > 0") }
+
+    out = out.push(c + (concentration - 1.0) * lnOpt(v) - rate * v)
+  }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Poisson log-probability mass function `k * log(rate) - rate - lgamma(k + 1)`.
+ *
+ * @param counts non-negative integer count tensor
+ * @param rate positive Poisson rate
+ * @returns log-PMF tensor
+ */
+
+@since("0.1.0")
+export fn poissonLogProb(counts: &Tensor, rate: Float64) -> Result[Tensor, KitError] {
+  if rate <= 0.0 { return Error.fail(Error.InvalidArgument, "poisson rate must be > 0") }
+
+  let lr = lnOpt(rate)
+  var out: Array[Float64] = []
+
+  for k in Tensors.values(counts) {
+    if k < 0.0 { return Error.fail(Error.InvalidArgument, "poisson counts must be >= 0") }
+
+    out = out.push(k * lr - rate - lgammaScalar(k + 1.0)?)
+  }
+
+  Tensors.fromValues(&out, &counts.shape, Dtypes.Float64)
+}
+
+/**
+ * Clamps probabilities away from `{0, 1}` into `[eps, 1 - eps]` for numerical stability.
+ *
+ * @param probs probability tensor
+ * @param eps small positive margin (`< 0.5`)
+ * @returns clamped probability tensor
+ */
+
+@since("0.1.0")
+export fn clampProbs(probs: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  if eps <= 0.0 || eps >= 0.5 { return Error.fail(Error.InvalidArgument, "clampProbs eps must be in (0, 0.5)") }
+
+  var out: Array[Float64] = []
+
+  for p in Tensors.values(probs) { out = out.push(if p < eps { eps } else if p > 1.0 - eps { 1.0 - eps } else { p }) }
+
+  Tensors.fromValues(&out, &probs.shape, Dtypes.Float64)
+}
+
+/**
+ * Converts binary probabilities `p` in `(0, 1)` to log-odds `log(p / (1 - p))`.
+ *
+ * @param probs probability tensor
+ * @returns logit tensor
+ */
+
+@since("0.1.0")
+export fn probsToLogits(probs: &Tensor) -> Result[Tensor, KitError] {
+  let clamped = clampProbs(probs, 1e-12)?
+  var out: Array[Float64] = []
+
+  for p in Tensors.values(&clamped) { out = out.push(lnOpt(p / (1.0 - p))) }
+
+  Tensors.fromValues(&out, &probs.shape, Dtypes.Float64)
+}
+
+/**
+ * Converts binary log-odds `logits` to probabilities `sigmoid(logits)`.
+ *
+ * @param logits logit tensor
+ * @returns probability tensor in `(0, 1)`
+ */
+
+@since("0.1.0")
+export fn logitsToProbs(logits: &Tensor) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for x in Tensors.values(logits) {
+    let p = if x >= 0.0 { 1.0 / (1.0 + F.exp(-x)) } else {
+      let e = F.exp(x)
+
+      e / (1.0 + e)
+    }
+
+    out = out.push(p)
+  }
+
+  Tensors.fromValues(&out, &logits.shape, Dtypes.Float64)
+}

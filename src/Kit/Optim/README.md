@@ -16,7 +16,7 @@ $$
 
 | Tier | Module | Scope |
 |---|---|---|
-| `Schedule` | `Rates` | Constant, step, cosine annealing, linear warmup-decay LR schedules |
+| `Schedule` | `Rates`, `Advanced` | Constant, step, multi-step, polynomial, OneCycle, cosine warm restarts, cyclic, linear decay, and `ReduceLROnPlateau` |
 | `Clipping` | `Gradients` | Global-norm, per-tensor-norm, and element-value gradient clipping |
 | `Groups` | `Parameters` | Per-group hyperparameter overrides and validation |
 | `Engine` | `Optimizers`, `Muon` | SGD, Momentum, Adagrad, RMSprop, Adam, AdamW, Adamax, RAdam, Lion, LAMB, and Muon |

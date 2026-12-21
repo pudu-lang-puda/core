@@ -1,0 +1,275 @@
+/** @Kit.Nn.Losses.Functional — stateless scalar loss functions for regression, classification, ranking, and density estimation */
+@since("0.1.0")
+module Kit.Nn.Losses.Functional
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
+
+/**
+ * Smooth L1 loss (Huber-like transition at `beta > 0`): `0.5 * d^2 / beta` for `|d| < beta`, `|d| - 0.5 * beta` otherwise.
+ *
+ * @param prediction predicted tensor
+ * @param target reference tensor of identical shape
+ * @param beta positive quadratic-to-linear threshold
+ * @returns mean scalar loss
+ */
+
+@since("0.1.0")
+export fn smoothL1Loss(prediction: &Tensor, target: &Tensor, beta: Float64) -> Result[Float64, KitError] {
+  if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "smoothL1Loss shapes must match") }
+  if beta <= 0.0 { return Error.fail(Error.InvalidArgument, "smoothL1Loss beta must be > 0") }
+
+  let pv = Tensors.values(prediction)
+  let tv = Tensors.values(target)
+
+  if pv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..pv.length() {
+    let d = F.abs(pv[i] - tv[i])
+
+    sum = sum + if d < beta { 0.5 * d * d / beta } else { d - 0.5 * beta }
+  }
+
+  Ok(sum / F.fromInt(pv.length()))
+}
+
+/**
+ * Negative log-likelihood loss over rank-2 log-probabilities `[n, classes]` and rank-1 integer class targets `[n]`.
+ *
+ * @param logProbs rank-2 log-probabilities `[n, classes]`
+ * @param targets rank-1 class index tensor `[n]`
+ * @returns mean NLL scalar loss
+ */
+
+@since("0.1.0")
+export fn nllLoss(logProbs: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+  if Tensors.rank(logProbs) != 2 || Tensors.rank(targets) != 1 || logProbs.shape[0] != targets.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "nllLoss requires logProbs [n, c] and targets [n]")
+  }
+
+  let n = logProbs.shape[0]
+  let c = logProbs.shape[1]
+  let lv = Tensors.values(logProbs)
+  let tv = Tensors.values(targets)
+
+  if n == 0 { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..n {
+    let cls = Option.unwrapOr(F.toInt(F.trunc(tv[i])), -1)
+
+    if cls < 0 || cls >= c { return Error.fail(Error.OutOfBounds, "nllLoss target class out of range") }
+
+    sum = sum - lv[i * c + cls]
+  }
+
+  Ok(sum / F.fromInt(n))
+}
+
+/**
+ * Poisson negative log-likelihood loss.
+ *
+ * @param input predicted log-rate (when `logInput == true`) or rate (when `false`)
+ * @param target non-negative count targets
+ * @param logInput whether `input` is in log space
+ * @param eps positive stability floor when `logInput == false`
+ * @returns mean Poisson NLL loss
+ */
+
+@since("0.1.0")
+export fn poissonNllLoss(input: &Tensor, target: &Tensor, logInput: Bool, eps: Float64) -> Result[Float64, KitError] {
+  if input.shape != target.shape { return Error.fail(Error.ShapeMismatch, "poissonNllLoss shapes must match") }
+
+  let iv = Tensors.values(input)
+  let tv = Tensors.values(target)
+
+  if iv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..iv.length() {
+    let term = if logInput { F.exp(iv[i]) - tv[i] * iv[i] } else { iv[i] - tv[i] * lnSafe(iv[i] + eps) }
+
+    sum = sum + term
+  }
+
+  Ok(sum / F.fromInt(iv.length()))
+}
+
+/**
+ * Gaussian negative log-likelihood loss with heteroscedastic variance `variance`.
+ *
+ * @param input predicted means
+ * @param target observed targets
+ * @param variance predicted variances (clamped below at `eps`)
+ * @param eps positive variance floor
+ * @returns mean Gaussian NLL loss
+ */
+
+@since("0.1.0")
+export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, eps: Float64) -> Result[Float64, KitError] {
+  if input.shape != target.shape || input.shape != variance.shape {
+    return Error.fail(Error.ShapeMismatch, "gaussianNllLoss requires matching shapes")
+  }
+  if eps <= 0.0 { return Error.fail(Error.InvalidArgument, "gaussianNllLoss eps must be > 0") }
+
+  let iv = Tensors.values(input)
+  let tv = Tensors.values(target)
+  let vv = Tensors.values(variance)
+
+  if iv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..iv.length() {
+    let v = if vv[i] > eps { vv[i] } else { eps }
+    let d = iv[i] - tv[i]
+
+    sum = sum + 0.5 * (lnSafe(v) + d * d / v)
+  }
+
+  Ok(sum / F.fromInt(iv.length()))
+}
+
+/**
+ * Hinge embedding loss: `x` when `y == 1`, `max(0, margin - x)` when `y == -1`.
+ *
+ * @param input distance tensor
+ * @param target label tensor with values in `{-1, 1}`
+ * @param margin separation margin
+ * @returns mean hinge embedding loss
+ */
+
+@since("0.1.0")
+export fn hingeEmbeddingLoss(input: &Tensor, target: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+  if input.shape != target.shape { return Error.fail(Error.ShapeMismatch, "hingeEmbeddingLoss shapes must match") }
+
+  let iv = Tensors.values(input)
+  let tv = Tensors.values(target)
+
+  if iv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..iv.length() {
+    let term = if tv[i] >= 0.0 { iv[i] } else {
+      let rem = margin - iv[i]
+
+      if rem > 0.0 { rem } else { 0.0 }
+    }
+
+    sum = sum + term
+  }
+
+  Ok(sum / F.fromInt(iv.length()))
+}
+
+/**
+ * Margin ranking loss: `max(0, -y * (x1 - x2) + margin)`.
+ *
+ * @param x1 first score tensor
+ * @param x2 second score tensor
+ * @param y preference labels in `{-1, 1}`
+ * @param margin ranking margin
+ * @returns mean margin ranking loss
+ */
+
+@since("0.1.0")
+export fn marginRankingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+  if x1.shape != x2.shape || x1.shape != y.shape { return Error.fail(Error.ShapeMismatch, "marginRankingLoss shapes must match") }
+
+  let v1 = Tensors.values(x1)
+  let v2 = Tensors.values(x2)
+  let vy = Tensors.values(y)
+
+  if v1.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..v1.length() {
+    let v = -vy[i] * (v1[i] - v2[i]) + margin
+
+    if v > 0.0 { sum = sum + v }
+  }
+
+  Ok(sum / F.fromInt(v1.length()))
+}
+
+/**
+ * Soft margin logistic loss: `mean(log(1 + exp(-y * x)))`.
+ *
+ * @param input predicted margins
+ * @param target binary labels in `{-1, 1}`
+ * @returns mean soft margin loss
+ */
+
+@since("0.1.0")
+export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Result[Float64, KitError] {
+  if input.shape != target.shape { return Error.fail(Error.ShapeMismatch, "softMarginLoss shapes must match") }
+
+  let iv = Tensors.values(input)
+  let tv = Tensors.values(target)
+
+  if iv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..iv.length() {
+    let z = -tv[i] * iv[i]
+    let term = if z > 20.0 { z } else { lnSafe(1.0 + F.exp(z)) }
+
+    sum = sum + term
+  }
+
+  Ok(sum / F.fromInt(iv.length()))
+}
+
+/**
+ * Binary focal loss for imbalanced classification from raw logits.
+ *
+ * @param logits raw prediction logits
+ * @param targets binary labels in `{0, 1}`
+ * @param alpha positive class balance factor
+ * @param gamma focusing exponent (`>= 0`)
+ * @returns mean focal loss
+ */
+
+@since("0.1.0")
+export fn focalLoss(logits: &Tensor, targets: &Tensor, alpha: Float64, gamma: Float64) -> Result[Float64, KitError] {
+  if logits.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "focalLoss shapes must match") }
+  if gamma < 0.0 { return Error.fail(Error.InvalidArgument, "focalLoss gamma must be >= 0") }
+
+  let lv = Tensors.values(logits)
+  let tv = Tensors.values(targets)
+
+  if lv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..lv.length() {
+    let x = lv[i]
+    let y = tv[i]
+    let p = if x >= 0.0 { 1.0 / (1.0 + F.exp(-x)) } else {
+      let e = F.exp(x)
+
+      e / (1.0 + e)
+    }
+    let pt = if y >= 0.5 { p } else { 1.0 - p }
+    let a = if y >= 0.5 { alpha } else { 1.0 - alpha }
+    let ptSafe = if pt > 1e-12 { pt } else { 1e-12 }
+    let modFactor = Option.unwrapOr(F.powf(1.0 - ptSafe, gamma), 1.0)
+
+    sum = sum - a * modFactor * lnSafe(ptSafe)
+  }
+
+  Ok(sum / F.fromInt(lv.length()))
+}
