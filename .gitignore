@@ -18,3 +18,4 @@ artifacts/
 datasets/
 .research/
 native/metal/libkit_metal.dylib
+native/metal/*.metallib
