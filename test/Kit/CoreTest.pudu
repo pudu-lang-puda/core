@@ -52,7 +52,10 @@ type FunctionsFacts = {
   found: Option[Int],
   counted: Int,
   allPos: Bool,
-  anyBig: Bool
+  anyBig: Bool,
+  zipped: Array[Int],
+  tryComposedOk: Int,
+  partitionOk: Bool
 }
 
 /// Whether `found` lies within `tolerance` of `expected`.
@@ -265,7 +268,17 @@ fn functionsFacts() -> FunctionsFacts {
     found: Comb.findBy(&nums, Comb.either(isBig, isEven)),
     counted: Comb.countBy(&nums, isEven),
     allPos: Comb.allMatch(&nums, isPos),
-    anyBig: Comb.anyMatch(&nums, isBig)
+    anyBig: Comb.anyMatch(&nums, isBig),
+    zipped: Comb.zipWith(&[1, 2, 3], &[10, 20, 30], |a: Int, b: Int| a + b),
+    tryComposedOk: Result.unwrapOr(
+      (Comb.tryCompose(|x: Int| Ok(x * 2), |x: Int| Ok(x + 3)))(5),
+        -1
+    ),
+    partitionOk: {
+      let (evens, odds) = Comb.partitionBy(&nums, isEven)
+
+      evens == [2, 4] && odds == [1, 3, 5]
+    }
   }
 }
 
@@ -290,7 +303,10 @@ fn functionsSchema() -> Validator.Validator[FunctionsFacts] {
       Rules.check("found", |f: FunctionsFacts| f.found, |v: Option[Int]| v == Some(2), "FindBy", "findBy returns first match."),
       Rules.check("counted", |f: FunctionsFacts| f.counted, |v: Int| v == 2, "CountBy", "countBy counts matching elements."),
       Rules.check("allPos", |f: FunctionsFacts| f.allPos, Rules.isTrue, "AllMatch", "allMatch checks universal truth."),
-      Rules.check("anyBig", |f: FunctionsFacts| f.anyBig, Rules.isFalse, "AnyMatch", "anyMatch checks existential truth.")
+      Rules.check("anyBig", |f: FunctionsFacts| f.anyBig, Rules.isFalse, "AnyMatch", "anyMatch checks existential truth."),
+      Rules.check("zipped", |f: FunctionsFacts| f.zipped, |v: Array[Int]| v == [11, 22, 33], "ZipWith", "zipWith combines pairs in order."),
+      Rules.check("tryComposedOk", |f: FunctionsFacts| f.tryComposedOk, |v: Int| v == 13, "TryCompose", "tryCompose chains fallible mappers."),
+      Rules.check("partitionOk", |f: FunctionsFacts| f.partitionOk, Rules.isTrue, "PartitionBy", "partitionBy splits matching and non-matching items.")
     ])
 }
 
