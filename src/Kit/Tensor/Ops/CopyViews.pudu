@@ -10,6 +10,7 @@ import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {BiMapper}
+import Kit.Core.Functions.Combinators as Combinators
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -305,9 +306,7 @@ export fn map(tensor: &Tensor, other: &Tensor, f: BiMapper[Float64, Float64, Flo
   let rhs = View.expand(other, &tensor.shape)?
   let a = Tensors.values(tensor)
   let b = Tensors.values(&rhs)
-  var out: Array[Float64] = []
-
-  for i in 0..a.length() { out = out.push(f(a[i], b[i])) }
+  let out = Combinators.zipWith(&a, &b, f)
 
   Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
 }

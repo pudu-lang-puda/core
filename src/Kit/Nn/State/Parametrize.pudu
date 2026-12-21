@@ -7,6 +7,7 @@ import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {TryTransform}
+import Kit.Core.Functions.Combinators as Combinators
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Pruning as Pruning
@@ -99,11 +100,7 @@ fn stripKeys(store: &Store, dropA: Str, dropB: Str) -> Result[Store, KitError] {
 
 /// Applies every transform in `transforms` sequentially starting from `base`.
 fn applyChain(base: &Tensor, transforms: &Array[TryTransform[Tensor, KitError]]) -> Result[Tensor, KitError] {
-  var current = *base
-
-  for step in *transforms { current = step(current)? }
-
-  Ok(current)
+  Combinators.tryPipe(*base, transforms)
 }
 
 /// Normalizes a vector by its L2 norm with denominator floor `eps`.

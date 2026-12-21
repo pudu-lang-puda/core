@@ -7,6 +7,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {TryTransform}
+import Kit.Core.Functions.Combinators as Combinators
 import Kit.Tensor.Storage.Tensor {Tensor}
 
 /** @Kit.Autograd.Engine.TensorHooks.PostAccumulateGradHook — fallible callback invoked after a variable's gradient has been accumulated */
@@ -141,13 +142,18 @@ export fn runPostAccumulateGradHooks(
   varId: Int,
   grad: &Tensor
 ) -> Result[Tensor, KitError] {
-  var current = *grad
+  let matching = Combinators.filterBy(&registry.entries, |entry: &(PostAccumulateHookHandle, PostAccumulateGradHook)| {
+      let (handle, _) = *entry
 
-  for (handle, hook) in registry.entries {
-    if handle.varId == varId { current = hook(current)? }
-  }
+      handle.varId == varId
+    })
+  let hooks = Combinators.mapAll(&matching, |entry: (PostAccumulateHookHandle, PostAccumulateGradHook)| {
+      let (_, hook) = entry
 
-  Ok(current)
+      hook
+    })
+
+  Combinators.tryPipe(*grad, &hooks)
 }
 
 /**

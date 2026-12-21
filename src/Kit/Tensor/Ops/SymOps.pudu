@@ -9,6 +9,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Combinators as Combinators
 import Kit.Core.Platform.Device {Device}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType as Dtypes
@@ -132,11 +133,7 @@ export fn symSqrt(value: Float64) -> Result[Float64, KitError] {
 
 @since("0.1.0")
 export fn symSum(values: &Array[Int]) -> Int {
-  var total = 0
-
-  for entry in *values { total = total + entry }
-
-  total
+  Combinators.fold(values, 0, |acc: Int, entry: Int| acc + entry)
 }
 
 /**
