@@ -486,6 +486,37 @@ int32_t kit_metal_vdsp_binary_f64(int32_t op, int32_t count) {
   return KIT_OK;
 }
 
+int32_t kit_metal_vdsp_softmax_f64(int32_t rows, int32_t cols) {
+  KitMetalContext *ctx = acquire_context(0);
+  if (!ctx) return KIT_ERR_UNAVAILABLE;
+  pthread_mutex_lock(&ctx->lock);
+  if (rows < 1 || cols < 1 || !ctx->inAF64) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
+  }
+  size_t total = (size_t)rows * (size_t)cols;
+  if (!ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, total)) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_ALLOC;
+  }
+  int nCols = (int)cols;
+  for (int32_t r = 0; r < rows; ++r) {
+    const double *src = ctx->inAF64 + (size_t)r * (size_t)cols;
+    double *dst = ctx->outF64 + (size_t)r * (size_t)cols;
+    double maxVal = 0.0;
+    vDSP_maxvD(src, 1, &maxVal, (vDSP_Length)cols);
+    double negMax = -maxVal;
+    vDSP_vsaddD(src, 1, &negMax, dst, 1, (vDSP_Length)cols);
+    vvexp(dst, dst, &nCols);
+    double sumVal = 0.0;
+    vDSP_sveD(dst, 1, &sumVal, (vDSP_Length)cols);
+    vDSP_vsdivD(dst, 1, &sumVal, dst, 1, (vDSP_Length)cols);
+  }
+  ctx->amxOps += 1;
+  pthread_mutex_unlock(&ctx->lock);
+  return KIT_OK;
+}
+
 /* Execution Context Lifecycle */
 
 int32_t kit_metal_ctx_create(uint64_t budgetBytes) {

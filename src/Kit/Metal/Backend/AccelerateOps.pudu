@@ -1,0 +1,84 @@
+/** @Kit.Metal.Backend.AccelerateOps — vectorized Apple Accelerate FP64 kernels over the native Metal/Accelerate ABI */
+@since("0.1.0")
+module Kit.Metal.Backend.AccelerateOps
+
+import Std.Lanes as Lanes
+import Std.Sys.Native as Sys
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Metal.Backend.Bridge as Bridge
+
+foreign "native/metal/libkit_metal.dylib" {
+  fn metalStageARaw symbol "kit_metal_stage_a" (count: Int32) -> UInt64
+  fn metalOutputPtrRaw symbol "kit_metal_output_ptr" () -> UInt64
+  fn metalVdspSoftmaxRaw symbol "kit_metal_vdsp_softmax_f64" (rows: Int32, cols: Int32) -> Int32
+}
+
+/// Bulk-copies `lanes` into the native FP64 input A buffer via `memcpy`.
+fn stageInput(lanes: &Lanes.Lanes) -> Result[(), KitError] {
+  let count = Lanes.count(lanes)
+  let byteCount = count * 8
+  var copied: Int64 = 0i64
+
+  unsafe(foreign) {
+    let ptr = metalStageARaw(Sys.intToI32(count))
+
+    if ptr != 0u64 { copied = Sys.ptrCopyFromBytes(ptr, Lanes.toBytes(lanes), Sys.intToI64(byteCount)) }
+  }
+
+  if Sys.i64ToInt(copied) != byteCount { return Error.fail(Error.DeviceUnavailable, "Accelerate stage copy failed") }
+
+  Ok(())
+}
+
+/// Reads `count` FP64 outputs back into packed `Std.Lanes`.
+fn readOutput(count: Int) -> Result[Lanes.Lanes, KitError] {
+  var ptr: UInt64 = 0u64
+
+  unsafe(foreign) { ptr = metalOutputPtrRaw() }
+
+  if ptr == 0u64 { return Error.fail(Error.DeviceUnavailable, "Accelerate output buffer is null") }
+
+  var vals: Array[Float64] = []
+  var addr = ptr
+
+  unsafe(foreign) {
+    for _ in 0..count {
+      vals = vals.push(Sys.ptrReadF64(addr))
+      addr = addr + 8u64
+    }
+  }
+
+  Ok(Lanes.fromArray(&vals))
+}
+
+/**
+ * Executes exact binary64 row-wise softmax over `[rows, cols]` via Apple Accelerate `vDSP` + `vvexp`.
+ *
+ * @param input contiguous row-major binary64 lane buffer of length `rows * cols`
+ * @param rows number of rows (`>= 1`)
+ * @param cols row width (`>= 1`)
+ * @returns exact binary64 softmax lanes of length `rows * cols`
+ */
+
+@since("0.1.0")
+export fn vdspSoftmaxF64(input: &Lanes.Lanes, rows: Int, cols: Int) -> Result[Lanes.Lanes, KitError] {
+  if !Bridge.isAccelerateAvailable() {
+    return Error.fail(Error.DeviceUnavailable, "Apple Accelerate library is unavailable")
+  }
+  if rows < 1 || cols < 1 || Lanes.count(input) != rows * cols {
+    return Error.fail(Error.ShapeMismatch, "vdspSoftmaxF64 requires rows >= 1, cols >= 1, and count == rows * cols")
+  }
+
+  stageInput(input)?
+
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = metalVdspSoftmaxRaw(Sys.intToI32(rows), Sys.intToI32(cols)) }
+
+  let code = Sys.i32ToInt(rc)
+
+  if code != 0 { return Error.fail(Error.DeviceUnavailable, Bridge.errorMessage(code)) }
+
+  readOutput(rows * cols)
+}
