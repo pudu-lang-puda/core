@@ -1,4 +1,4 @@
-/** @Kit.Models.Checkpoint.State — serializable training checkpoints for model weights, config, and optimizer step */
+/** @Kit.Models.Checkpoint.State — serializable training checkpoints for model weights, config, and optimizer state */
 @since("0.1.0")
 module Kit.Models.Checkpoint.State
 
@@ -15,11 +15,17 @@ import Kit.Models.Schemas.Config as ConfigSchemas
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
 import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Engine.Optimizers {Slot}
+import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /** @Kit.Models.Checkpoint.State.ParamRecord — one serialized parameter tensor inside a checkpoint */
 @since("0.1.0")
 export type ParamRecord = { name: Str, dtype: Str, shape: Array[Int], values: Array[Float64], frozen: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Models.Checkpoint.State.MomentRecord — one parameter's optimizer moments */
+@since("0.1.0")
+export type MomentRecord = { name: Str, first: ParamRecord, second: ParamRecord } derives Show, Ord, Encode, Decode
 
 /** @Kit.Models.Checkpoint.State.Checkpoint — full JSON-serializable training checkpoint */
 @since("0.1.0")
@@ -29,7 +35,8 @@ export type Checkpoint = {
   loss: Float64,
   config: ModelConfig,
   params: Array[ParamRecord],
-  optimizerStep: Int
+  optimizerStep: Int,
+  moments: Array[MomentRecord]
 } derives Show, Ord, Encode, Decode
 
 /**
@@ -52,16 +59,12 @@ export fn save(step: Int, epoch: Int, loss: Float64, config: ModelConfig, params
   for name in params.order {
     let tensor = Stores.get(params, name)?
 
-    records = records.push(ParamRecord {
-        name: name,
-        dtype: Dtypes.info(tensor.dtype).interchange,
-        shape: tensor.shape,
-        values: Tensors.values(&tensor),
-        frozen: Stores.isFrozen(params, name)
-      })
+    records = records.push(recordOf(name, &tensor, Stores.isFrozen(params, name)))
   }
 
-  Ok(Checkpoint{step: step, epoch: epoch, loss: loss, config: validCfg, params: records, optimizerStep: optState.step})
+  let moments = optState.slots.entries().map(|entry: (Str, Slot)| MomentRecord{name: entry[0], first: recordOf(entry[0], &entry[1].first, false), second: recordOf(entry[0], &entry[1].second, false)})
+
+  Ok(Checkpoint{step: step, epoch: epoch, loss: loss, config: validCfg, params: records, optimizerStep: optState.step, moments: moments})
 }
 
 /**
@@ -77,17 +80,42 @@ export fn restoreStore(checkpoint: &Checkpoint) -> Result[Store, KitError] {
   var store = Stores.empty()
 
   for rec in checkpoint.params {
-    let Some(dt) = Dtypes.fromInterchange(rec.dtype) else {
-      return Error.fail(Error.UnsupportedDType, "checkpoint parameter `" + rec.name + "` has unknown dtype `" + rec.dtype + "`")
-    }
-    let tensor = Tensors.fromValues(&rec.values, &rec.shape, dt)?
-
-    store = Stores.insert(&store, rec.name, tensor)?
+    store = Stores.insert(&store, rec.name, tensorOf(&rec)?)?
 
     if rec.frozen { store = Stores.freeze(&store, rec.name)? }
   }
 
   Ok(store)
+}
+
+/**
+ * Restores the optimizer state from `checkpoint`: the step count and every parameter's moments.
+ *
+ * @param checkpoint saved checkpoint
+ * @returns optimizer state that continues the saved run exactly, or `KitError`
+ */
+
+@since("0.1.0")
+export fn restoreOptimizer(checkpoint: &Checkpoint) -> Result[Optimizers.State, KitError] {
+  var slots: Map[Str, Slot] = mapOf([])
+
+  for moment in checkpoint.moments {
+    slots = slots.insert(moment.name, Slot{first: tensorOf(&moment.first)?, second: tensorOf(&moment.second)?})
+  }
+
+  Ok(Optimizers.State{step: checkpoint.optimizerStep, slots: slots})
+}
+
+fn recordOf(name: Str, tensor: &Tensor, frozen: Bool) -> ParamRecord {
+  ParamRecord{name: name, dtype: Dtypes.info(tensor.dtype).interchange, shape: tensor.shape, values: Tensors.values(tensor), frozen: frozen}
+}
+
+fn tensorOf(record: &ParamRecord) -> Result[Tensor, KitError] {
+  let Some(dtype) = Dtypes.fromInterchange(record.dtype) else {
+    return Error.fail(Error.UnsupportedDType, "checkpoint tensor `" + record.name + "` has unknown dtype `" + record.dtype + "`")
+  }
+
+  Tensors.fromValues(&record.values, &record.shape, dtype)
 }
 
 /**

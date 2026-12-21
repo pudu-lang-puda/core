@@ -9,5 +9,7 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/AutogradTest|AutogradTest]] | Reverse-mode gradients, accumulation, pause, higher-order backward, and gradient checking. |
 | [[test/Kit/NnTest|NnTest]] | Parameter stores, seeded schemes, layers, normalization, composition, attention, recurrence, and losses. |
 | [[test/Kit/OptimTest|OptimTest]] | Schedules, gradient clipping, parameter groups, and optimizer update rules. |
+| [[test/Kit/AutogradPointwiseTest|AutogradPointwiseTest]] | Derivatives of smooth, selection, and activation operations, with success, failure, regression, and diagnostic cases (design). |
+| [[test/Kit/StorageCodecTest|StorageCodecTest]] | Exact element codecs against independent reference bytes, archive file layout, and checkpoint resume. |
 
 Source map: [[src/_MOC|Src]]
