@@ -51,7 +51,10 @@ export trait Backend {
   fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
   fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError]
   fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
+  fn matmulT(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
   fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
+  fn rmsNorm(self: &Self, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError]
+  fn swiglu(self: &Self, gate: &Tensor, up: &Tensor) -> Result[Tensor, KitError]
   fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
   fn download(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
 }

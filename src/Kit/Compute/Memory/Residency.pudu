@@ -1,0 +1,174 @@
+/** @Kit.Compute.Memory.Residency — hardware-independent device-resident buffer accounting and budget enforcement */
+@since("0.1.0")
+module Kit.Compute.Memory.Residency
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device {Device}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+
+/** @Kit.Compute.Memory.Residency.StorageLocation — where a tensor's physical bytes reside */
+@since("0.1.0")
+export type StorageLocation =
+  | HostLanes
+  | DeviceResident
+  | SharedUnified
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Memory.Residency.DeviceTensorRef — ownership descriptor for one device-resident tensor buffer */
+@since("0.1.0")
+export type DeviceTensorRef = {
+  handle: Int,
+  contextId: Int,
+  device: Device,
+  location: StorageLocation,
+  dtype: DType,
+  shape: Array[Int],
+  logicalBytes: Int,
+  physicalBytes: Int
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Memory.Residency.ResidencyLedger — tracked resident allocations enforced against a byte budget */
+@since("0.1.0")
+export type ResidencyLedger = {
+  budgetBytes: Int,
+  activeBytes: Int,
+  peakBytes: Int,
+  totalUploads: Int,
+  totalReleases: Int,
+  entries: Map[Int, DeviceTensorRef]
+}
+
+/**
+ * Creates an empty `ResidencyLedger` bounded by `budgetBytes`.
+ *
+ * @param budgetBytes maximum resident physical bytes allowed
+ * @returns initialized ledger or `InvalidArgument`
+ */
+
+@since("0.1.0")
+export fn empty(budgetBytes: Int) -> Result[ResidencyLedger, KitError] {
+  if budgetBytes <= 0 { return Error.fail(Error.InvalidArgument, "residency budgetBytes must be positive") }
+
+  Ok(ResidencyLedger{budgetBytes: budgetBytes, activeBytes: 0, peakBytes: 0, totalUploads: 0, totalReleases: 0, entries: mapOf([])})
+}
+
+/**
+ * Builds a validated `DeviceTensorRef` with exact logical and physical byte sizes.
+ *
+ * @param handle opaque native buffer handle (`> 0`)
+ * @param contextId owning execution context ID (`>= 0`)
+ * @param device physical device descriptor
+ * @param location storage location kind
+ * @param dtype logical element dtype
+ * @param shape tensor dimensions
+ * @param physicalBytes actual allocated device bytes
+ * @returns `DeviceTensorRef`
+ */
+
+@since("0.1.0")
+export fn makeRef(
+  handle: Int,
+  contextId: Int,
+  device: Device,
+  location: StorageLocation,
+  dtype: DType,
+  shape: Array[Int],
+  physicalBytes: Int
+) -> Result[DeviceTensorRef, KitError] {
+  if handle <= 0 { return Error.fail(Error.InvalidArgument, "device buffer handle must be positive") }
+  if physicalBytes <= 0 { return Error.fail(Error.InvalidArgument, "physicalBytes must be positive") }
+
+  let count = Shape.validate(&shape)?
+  let logical = count * Dtypes.bytes(dtype)
+
+  Ok(DeviceTensorRef{handle: handle, contextId: contextId, device: device, location: location, dtype: dtype, shape: shape, logicalBytes: logical, physicalBytes: physicalBytes})
+}
+
+/**
+ * Registers `ref` into `ledger`, refusing the allocation if it would exceed `budgetBytes`.
+ *
+ * @param ledger current ledger
+ * @param entry device tensor reference
+ * @returns updated ledger or `ResourceExhausted`
+ */
+
+@since("0.1.0")
+export fn register(ledger: &ResidencyLedger, entry: DeviceTensorRef) -> Result[ResidencyLedger, KitError] {
+  let nextActive = ledger.activeBytes + entry.physicalBytes
+
+  if nextActive > ledger.budgetBytes {
+    return Error.fail(Error.ResourceExhausted, "resident budget " + ledger.budgetBytes.toText() + " bytes exceeded by " + entry.physicalBytes.toText() + " bytes")
+  }
+
+  let nextPeak = if nextActive > ledger.peakBytes { nextActive } else { ledger.peakBytes }
+
+  Ok(ResidencyLedger {
+      ..*ledger,
+      activeBytes: nextActive,
+      peakBytes: nextPeak,
+      totalUploads: ledger.totalUploads + 1,
+      entries: ledger.entries.insert(entry.handle, entry)
+    })
+}
+
+/**
+ * Releases `handle` from `ledger`, reclaiming its tracked physical bytes.
+ *
+ * @param ledger current ledger
+ * @param handle resident buffer handle
+ * @returns updated ledger or `InvalidArgument` if handle is unknown
+ */
+
+@since("0.1.0")
+export fn release(ledger: &ResidencyLedger, handle: Int) -> Result[ResidencyLedger, KitError] {
+  let Some(found) = ledger.entries.get(handle) else {
+    return Error.fail(Error.InvalidArgument, "resident handle " + handle.toText() + " is not active")
+  }
+  let nextActive = if ledger.activeBytes >= found.physicalBytes { ledger.activeBytes - found.physicalBytes } else { 0 }
+
+  Ok(ResidencyLedger {
+      ..*ledger,
+      activeBytes: nextActive,
+      totalReleases: ledger.totalReleases + 1,
+      entries: ledger.entries.remove(handle)
+    })
+}
+
+/**
+ * Looks up an active resident buffer descriptor by `handle`.
+ *
+ * @param ledger residency ledger
+ * @param handle resident buffer handle
+ * @returns `Some(ref)` if active, else `None`
+ */
+
+@since("0.1.0")
+export fn lookup(ledger: &ResidencyLedger, handle: Int) -> Option[DeviceTensorRef] { ledger.entries.get(handle) }
+
+/**
+ * Returns remaining resident byte capacity before budget exhaustion.
+ *
+ * @param ledger residency ledger
+ * @returns remaining bytes (`>= 0`)
+ */
+
+@since("0.1.0")
+export fn remainingBytes(ledger: &ResidencyLedger) -> Int {
+  if ledger.budgetBytes > ledger.activeBytes { ledger.budgetBytes - ledger.activeBytes } else { 0 }
+}
+
+/**
+ * Returns the number of currently active resident buffers.
+ *
+ * @param ledger residency ledger
+ * @returns active buffer count
+ */
+
+@since("0.1.0")
+export fn activeCount(ledger: &ResidencyLedger) -> Int { ledger.totalUploads - ledger.totalReleases }

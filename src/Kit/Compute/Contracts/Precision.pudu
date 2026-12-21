@@ -1,0 +1,139 @@
+/** @Kit.Compute.Contracts.Precision — formal numerical precision modes, execution path labels, and tolerances */
+@since("0.1.0")
+module Kit.Compute.Contracts.Precision
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+
+/** @Kit.Compute.Contracts.Precision.PrecisionMode — closed set of backend computation precision modes */
+@since("0.1.0")
+export type PrecisionMode =
+  | Fp64Reference
+  | Fp32Standard
+  | Fp16Accelerated
+  | MixedPrecision
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Contracts.Precision.ExecutionPath — concrete hardware or software path that ran an operation */
+@since("0.1.0")
+export type ExecutionPath =
+  | CpuLanes
+  | AccelerateFp64
+  | MetalMpsFp32
+  | MetalMpsFp16
+  | MetalMslFp32
+  | ReferenceFallback
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Compute.Contracts.Precision.PrecisionContract — documented dtype and tolerance contract for a precision mode */
+@since("0.1.0")
+export type PrecisionContract = {
+  mode: PrecisionMode,
+  inputDType: DType,
+  computeDType: DType,
+  accumulatorDType: DType,
+  outputDType: DType,
+  maxAbsTol: Float64,
+  relL2Tol: Float64,
+  summary: Str
+} derives Show, Ord, Encode, Decode
+
+const FP64_CONTRACT: PrecisionContract = PrecisionContract {
+  mode: Fp64Reference,
+  inputDType: Dtypes.Float64,
+  computeDType: Dtypes.Float64,
+  accumulatorDType: Dtypes.Float64,
+  outputDType: Dtypes.Float64,
+  maxAbsTol: 1e-11,
+  relL2Tol: 1e-11,
+  summary: "Exact IEEE-754 binary64 computation and accumulation"
+}
+
+const FP32_CONTRACT: PrecisionContract = PrecisionContract {
+  mode: Fp32Standard,
+  inputDType: Dtypes.Float32,
+  computeDType: Dtypes.Float32,
+  accumulatorDType: Dtypes.Float32,
+  outputDType: Dtypes.Float32,
+  maxAbsTol: 1e-4,
+  relL2Tol: 1e-4,
+  summary: "IEEE-754 binary32 GPU computation (host binary64 inputs narrow to float32 before dispatch)"
+}
+
+const FP16_CONTRACT: PrecisionContract = PrecisionContract {
+  mode: Fp16Accelerated,
+  inputDType: Dtypes.Float16,
+  computeDType: Dtypes.Float16,
+  accumulatorDType: Dtypes.Float32,
+  outputDType: Dtypes.Float16,
+  maxAbsTol: 1e-2,
+  relL2Tol: 5e-3,
+  summary: "IEEE-754 binary16 storage and tensor-core GEMM with float32 accumulation"
+}
+
+const MIXED_CONTRACT: PrecisionContract = PrecisionContract {
+  mode: MixedPrecision,
+  inputDType: Dtypes.Float16,
+  computeDType: Dtypes.Float16,
+  accumulatorDType: Dtypes.Float32,
+  outputDType: Dtypes.Float32,
+  maxAbsTol: 5e-3,
+  relL2Tol: 2e-3,
+  summary: "Reduced-precision activations and weights with float32 accumulation and output"
+}
+
+/// Const factory table mapping each `PrecisionMode` to its formal contract.
+const CONTRACT_TABLE: Map[PrecisionMode, PrecisionContract] = mapOf([
+    (Fp64Reference, FP64_CONTRACT),
+    (Fp32Standard, FP32_CONTRACT),
+    (Fp16Accelerated, FP16_CONTRACT),
+    (MixedPrecision, MIXED_CONTRACT)
+  ])
+
+/// Const factory table mapping each `ExecutionPath` to its human-readable diagnostic label.
+const PATH_LABELS: Map[ExecutionPath, Str] = mapOf([
+    (CpuLanes, "cpu.lanes.fp64"),
+    (AccelerateFp64, "accelerate.cblas.fp64"),
+    (MetalMpsFp32, "metal.mps.fp32"),
+    (MetalMpsFp16, "metal.mps.fp16"),
+    (MetalMslFp32, "metal.msl.fp32"),
+    (ReferenceFallback, "cpu.reference.fallback")
+  ])
+
+/**
+ * Returns the formal `PrecisionContract` for `mode`.
+ *
+ * @param mode computation precision mode
+ * @returns precision contract
+ */
+
+@since("0.1.0")
+export fn contractOf(mode: PrecisionMode) -> PrecisionContract { Option.unwrapOr(CONTRACT_TABLE.get(mode), FP64_CONTRACT) }
+
+/**
+ * Returns the canonical diagnostic label for `path`.
+ *
+ * @param path concrete execution path
+ * @returns diagnostic label string
+ */
+
+@since("0.1.0")
+export fn pathLabel(path: ExecutionPath) -> Str { Option.unwrapOr(PATH_LABELS.get(path), "unknown") }
+
+/**
+ * Reports whether observed `maxAbs` and `relL2` errors satisfy `contract`.
+ *
+ * @param maxAbs maximum absolute difference
+ * @param relL2 relative L2 error
+ * @param contract precision contract
+ * @returns `true` when both errors are within tolerance
+ */
+
+@since("0.1.0")
+export fn withinContract(maxAbs: Float64, relL2: Float64, contract: &PrecisionContract) -> Bool {
+  maxAbs <= contract.maxAbsTol && relL2 <= contract.relL2Tol
+}
