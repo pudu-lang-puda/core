@@ -11,19 +11,28 @@ import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.Layers.Activation as Act
 import Kit.Nn.Layers.Compat as NnCompat
+import Kit.Nn.Layers.FunctionalFinal as FnFinal
+import Kit.Nn.Layers.GradClipExt as GradClip
 import Kit.Nn.Modules.Containers as Containers
 import Kit.Optim.Engine.AdvancedOpt as AdvOpt
 import Kit.Optim.Engine.Compat as OptCompat
+import Kit.Optim.Engine.MuonCompat as MuonCompat
 import Kit.Optim.Schedule.Compat as SchedCompat
+import Kit.Research.Probabilistic.TransformApi as TrApi
+import Kit.Research.Probabilistic.Transforms as ProbTr
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.CastsAndMeta as Casts
+import Kit.Tensor.Ops.FftN as FftN
+import Kit.Tensor.Ops.FinalCompat as FinalCompat
 import Kit.Tensor.Ops.LinalgEx as LinalgEx
+import Kit.Tensor.Sparse.BlockFormats as BlockSp
 import Kit.Tensor.Sparse.Formats as SparseFmt
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 import PuduLangValidator.Validator as Validator
 
 type CompatFacts = { castsOk: Bool, sparseFmtOk: Bool, linalgExOk: Bool, dualApiOk: Bool, containersOk: Bool, nnCompatOk: Bool, optimCompatOk: Bool }
+type FinalBatchFacts = { finalCompatOk: Bool, fftNOk: Bool, blockSpOk: Bool, fnFinalOk: Bool, gradClipOk: Bool, trApiOk: Bool, muonCompatOk: Bool }
 
 fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Create.scalar(0.0, Dtypes.Float64))
@@ -113,9 +122,64 @@ fn compatSchema() -> Validator.Validator[CompatFacts] {
     ])
 }
 
+fn finalBatchFacts() -> FinalBatchFacts {
+  let filled = valsOf(FinalCompat.fill(&t([1.0, 2.0, 3.0], [3]), 7.0))
+  let fd = valsOf(FinalCompat.fillDiagonal(&t([1.0, 2.0, 3.0, 4.0], [2, 2]), 9.0))
+  let cm = valsOf(FinalCompat.combinations(&t([1.0, 2.0, 3.0], [3]), 2))
+  let finalCompatOk = filled == [7.0, 7.0, 7.0] && fd == [9.0, 2.0, 3.0, 9.0] && cm == [1.0, 2.0, 1.0, 3.0, 2.0, 3.0]
+  let sig = t([1.0, 2.0, 3.0, 4.0], [4])
+  let z4 = t([0.0, 0.0, 0.0, 0.0], [4])
+  let fftNOk = match FftN.fftn(&sig, &z4) {
+    case Ok(sp) => match FftN.ifftn(&sp.real, &sp.imag) {
+      case Ok(rec) => near(Tensors.values(&rec.real)[0], 1.0, 1e-5) && near(Tensors.values(&rec.real)[3], 4.0, 1e-5)
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let blockSpOk = match BlockSp.sparseBsrTensor(&t([1.0, 0.0, 0.0, 2.0], [2, 2]), 1, 1) {
+    case Ok(bsr) => bsr.rows == 2 && bsr.cols == 2
+    case Err(_) => false
+  }
+  let qkv = t([1.0, 0.0, 0.0, 1.0], [2, 2])
+  let sdpa = Result.unwrapOr(FnFinal.scaledDotProductAttention(&qkv, &qkv, &qkv, false), qkv)
+  let smm = valsOf(FnFinal.scaledMm(&t([2.0, 0.0, 0.0, 2.0], [2, 2]), &t([3.0, 0.0, 0.0, 3.0], [2, 2]), 0.5, 1.0))
+  let fnFinalOk = sdpa.shape == [2, 2] && smm == [3.0, 0.0, 0.0, 3.0]
+  let cv = Result.unwrapOr(GradClip.clipGradValue(&[t([-5.0, 1.0, 5.0], [3])], 2.0), [])
+  let gradClipOk = cv.length() == 1 && Tensors.values(&cv[0]) == [-2.0, 1.0, 2.0]
+  let trApiOk = match TrApi.transformTo(ProbTr.PositiveConstraint) {
+    case Ok(k) => k == ProbTr.ExpTransform
+    case Err(_) => false
+  }
+  let zg = Result.unwrapOr(MuonCompat.zeroGrad(&[t([3.0, 4.0], [2])]), [])
+  let muonCompatOk = zg.length() == 1 && Tensors.values(&zg[0]) == [0.0, 0.0]
+
+  FinalBatchFacts {
+    finalCompatOk: finalCompatOk,
+    fftNOk: fftNOk,
+    blockSpOk: blockSpOk,
+    fnFinalOk: fnFinalOk,
+    gradClipOk: gradClipOk,
+    trApiOk: trApiOk,
+    muonCompatOk: muonCompatOk
+  }
+}
+
+fn finalBatchSchema() -> Validator.Validator[FinalBatchFacts] {
+  Rules.schema([
+      Rules.check("finalCompatOk", |f: FinalBatchFacts| f.finalCompatOk, Rules.isTrue, "FinalCompat", "fill, fillDiagonal, combinations hold."),
+      Rules.check("fftNOk", |f: FinalBatchFacts| f.fftNOk, Rules.isTrue, "FftN", "fftn/ifftn round-trip holds."),
+      Rules.check("blockSpOk", |f: FinalBatchFacts| f.blockSpOk, Rules.isTrue, "BlockFormats", "BSR sparse construction holds."),
+      Rules.check("fnFinalOk", |f: FinalBatchFacts| f.fnFinalOk, Rules.isTrue, "FunctionalFinal", "scaledDotProductAttention and scaledMm hold."),
+      Rules.check("gradClipOk", |f: FinalBatchFacts| f.gradClipOk, Rules.isTrue, "GradClipExt", "clipGradValue holds."),
+      Rules.check("trApiOk", |f: FinalBatchFacts| f.trApiOk, Rules.isTrue, "TransformApi", "transformTo resolves bijector."),
+      Rules.check("muonCompatOk", |f: FinalBatchFacts| f.muonCompatOk, Rules.isTrue, "MuonCompat", "zeroGrad zeroes gradients.")
+    ])
+}
+
 fn main() -> Int {
   let checks = Test.suite("CompatApi", &[
-      Test.that("CastsAndMeta, Sparse.Formats, LinalgEx, DualApi, Containers, Nn.Compat, and Optim.Compat", Rules.holds(&compatSchema(), compatFacts()))
+      Test.that("CastsAndMeta, Sparse.Formats, LinalgEx, DualApi, Containers, Nn.Compat, and Optim.Compat", Rules.holds(&compatSchema(), compatFacts())),
+      Test.that("FinalCompat, FftN, BlockFormats, FunctionalFinal, GradClipExt, TransformApi, and MuonCompat", Rules.holds(&finalBatchSchema(), finalBatchFacts()))
     ])
   let ran = Test.run(&checks)
 

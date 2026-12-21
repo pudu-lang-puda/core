@@ -1,0 +1,443 @@
+/** @Kit.Nn.Layers.FunctionalFinal — SDPA, fused linear cross-entropy, 3D fractional pooling, feature dropout, upsample, scaled/grouped mm, global pruning, and stateless grad clipping */
+@since("0.1.0")
+module Kit.Nn.Layers.FunctionalFinal
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Nn.Layers.Spatial as Spatial
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+const ALPHA_PRIME: Float64 = -1.7580993408473768
+
+/// Computes scaled dot-product attention for one `[seqQ, d]`, `[seqK, d]`, `[seqK, dV]` head slice.
+fn sdpaHead(qv: &Array[Float64], kv: &Array[Float64], vv: &Array[Float64], qOff: Int, kOff: Int, vOff: Int, seqQ: Int, seqK: Int, d: Int, dV: Int, scale: Float64, isCausal: Bool) -> Array[Float64] {
+  var out: Array[Float64] = []
+
+  for qi in 0..seqQ {
+    let validLen = if isCausal {
+      let lim = qi + 1
+
+      if lim < seqK { lim } else { seqK }
+    } else {
+      seqK
+    }
+
+    if validLen <= 0 {
+      for _ in 0..dV { out = out.push(0.0) }
+    } else {
+      var scores: Array[Float64] = []
+      var mx = 0.0
+
+      for ki in 0..validLen {
+        var dot = 0.0
+
+        for j in 0..d { dot = dot + qv[qOff + qi * d + j] * kv[kOff + ki * d + j] }
+
+        let s = dot * scale
+
+        if ki == 0 || s > mx { mx = s }
+
+        scores = scores.push(s)
+      }
+
+      var exps: Array[Float64] = []
+      var sumExp = 0.0
+
+      for ki in 0..validLen {
+        let e = F.exp(scores[ki] - mx)
+
+        exps = exps.push(e)
+        sumExp = sumExp + e
+      }
+
+      for dv in 0..dV {
+        var acc = 0.0
+
+        for ki in 0..validLen { acc = acc + (exps[ki] / sumExp) * vv[vOff + ki * dV + dv] }
+
+        out = out.push(acc)
+      }
+    }
+  }
+
+  out
+}
+
+/**
+ * Scaled dot-product attention over rank-2 `[seqQ, d]` or rank-3 `[h, seqQ, d]` query, key, and value tensors.
+ *
+ * @param q query tensor `[seqQ, d]` or `[h, seqQ, d]`
+ * @param k key tensor `[seqK, d]` or `[h, seqK, d]`
+ * @param v value tensor `[seqK, dV]` or `[h, seqK, dV]`
+ * @param isCausal applies a lower-triangular causal mask (`ki <= qi`) when `true`
+ * @returns attended output tensor `[seqQ, dV]` or `[h, seqQ, dV]`
+ */
+
+@since("0.1.0")
+export fn scaledDotProductAttention(q: &Tensor, k: &Tensor, v: &Tensor, isCausal: Bool) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(q)
+
+  if (r != 2 && r != 3) || Tensors.rank(k) != r || Tensors.rank(v) != r {
+    return Error.fail(Error.ShapeMismatch, "scaledDotProductAttention requires matching rank-2 or rank-3 Q, K, V tensors")
+  }
+
+  let heads = if r == 3 { q.shape[0] } else { 1 }
+  let seqQ = if r == 3 { q.shape[1] } else { q.shape[0] }
+  let d = if r == 3 { q.shape[2] } else { q.shape[1] }
+  let seqK = if r == 3 { k.shape[1] } else { k.shape[0] }
+  let dK = if r == 3 { k.shape[2] } else { k.shape[1] }
+  let seqV = if r == 3 { v.shape[1] } else { v.shape[0] }
+  let dV = if r == 3 { v.shape[2] } else { v.shape[1] }
+
+  if r == 3 && (k.shape[0] != heads || v.shape[0] != heads) {
+    return Error.fail(Error.ShapeMismatch, "scaledDotProductAttention head counts must match")
+  }
+  if d < 1 || d != dK || seqK != seqV {
+    return Error.fail(Error.ShapeMismatch, "scaledDotProductAttention Q/K/V inner dimensions disagree")
+  }
+
+  let scale = 1.0 / Option.unwrapOr(F.sqrt(F.fromInt(d)), 1.0)
+  let qv = Tensors.values(q)
+  let kv = Tensors.values(k)
+  let vv = Tensors.values(v)
+  var out: Array[Float64] = []
+
+  for h in 0..heads {
+    let part = sdpaHead(&qv, &kv, &vv, h * seqQ * d, h * seqK * d, h * seqK * dV, seqQ, seqK, d, dV, scale, isCausal)
+
+    for x in part { out = out.push(x) }
+  }
+
+  let outShape = if r == 3 { [heads, seqQ, dV] } else { [seqQ, dV] }
+  let dtype = Dtypes.promote(Dtypes.promote(q.dtype, k.dtype), v.dtype)
+
+  Tensors.fromValues(&out, &outShape, dtype)
+}
+
+/**
+ * Fused linear projection and mean cross-entropy loss: computes `crossEntropy(hidden @ weight^T, targets)`
+ * using online log-sum-exp without materializing the `[n, c]` logits matrix.
+ *
+ * @param hidden rank-2 input features `[n, d]`
+ * @param weight rank-2 class weight matrix `[c, d]`
+ * @param targets rank-1 class indices `[n]` in `[0, c)`
+ * @returns mean cross-entropy loss
+ */
+
+@since("0.1.0")
+export fn linearCrossEntropy(hidden: &Tensor, weight: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+  if Tensors.rank(hidden) != 2 || Tensors.rank(weight) != 2 || Tensors.rank(targets) != 1 {
+    return Error.fail(Error.ShapeMismatch, "linearCrossEntropy requires hidden [n, d], weight [c, d], targets [n]")
+  }
+
+  let n = hidden.shape[0]
+  let d = hidden.shape[1]
+  let c = weight.shape[0]
+
+  if weight.shape[1] != d || targets.shape[0] != n || c < 1 {
+    return Error.fail(Error.ShapeMismatch, "linearCrossEntropy dimensions disagree or class count < 1")
+  }
+  if n == 0 { return Ok(0.0) }
+
+  let hv = Tensors.values(hidden)
+  let wv = Tensors.values(weight)
+  let tv = Tensors.values(targets)
+  var total = 0.0
+
+  for r in 0..n {
+    let cls = Option.unwrapOr(F.toInt(F.trunc(tv[r])), -1)
+
+    if cls < 0 || cls >= c {
+      return Error.fail(Error.OutOfBounds, "linearCrossEntropy target class out of range")
+    }
+
+    let hOff = r * d
+    var mx = 0.0
+    var sumExp = 0.0
+    var targetLogit = 0.0
+
+    for j in 0..c {
+      let wOff = j * d
+      var z = 0.0
+
+      for k in 0..d { z = z + hv[hOff + k] * wv[wOff + k] }
+      if j == cls { targetLogit = z }
+      if j == 0 {
+        mx = z
+        sumExp = 1.0
+      } else if z > mx {
+        sumExp = sumExp * F.exp(mx - z) + 1.0
+        mx = z
+      } else {
+        sumExp = sumExp + F.exp(z - mx)
+      }
+    }
+
+    let lse = mx + Option.unwrapOr(F.ln(sumExp), 0.0)
+
+    total = total + (lse - targetLogit)
+  }
+
+  Ok(total / F.fromInt(n))
+}
+
+/**
+ * 3D fractional max pooling over a 5D `[N, C, D, H, W]` tensor to `[N, C, outD, outH, outW]`.
+ *
+ * @param x rank-5 NCDHW tensor
+ * @param outD target depth (`1 <= outD <= D`)
+ * @param outH target height (`1 <= outH <= H`)
+ * @param outW target width (`1 <= outW <= W`)
+ * @returns pooled 5D tensor `[N, C, outD, outH, outW]`
+ */
+
+@since("0.1.0")
+export fn fractionalMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 5 {
+    return Error.fail(Error.ShapeMismatch, "fractionalMaxPool3d requires a 5D NCDHW tensor")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inD = x.shape[2]
+  let inH = x.shape[3]
+  let inW = x.shape[4]
+
+  if outD < 1 || outH < 1 || outW < 1 || outD > inD || outH > inH || outW > inW {
+    return Error.fail(Error.InvalidArgument, "fractionalMaxPool3d output dims must lie in [1, inputDim]")
+  }
+
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * inD * inH * inW
+
+      for od in 0..outD {
+        let d0 = (od * inD) / outD
+        let d1 = ((od + 1) * inD + outD - 1) / outD
+
+        for oh in 0..outH {
+          let h0 = (oh * inH) / outH
+          let h1 = ((oh + 1) * inH + outH - 1) / outH
+
+          for ow in 0..outW {
+            let w0 = (ow * inW) / outW
+            let w1 = ((ow + 1) * inW + outW - 1) / outW
+            var best = vals[off + (d0 * inH + h0) * inW + w0]
+
+            for id in d0..d1 {
+              for ih in h0..h1 {
+                for iw in w0..w1 {
+                  let v = vals[off + (id * inH + ih) * inW + iw]
+
+                  if v > best { best = v }
+                }
+              }
+            }
+
+            out = out.push(best)
+          }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outD, outH, outW], x.dtype)
+}
+
+/**
+ * Channel-wise self-normalizing alpha dropout over `[N, C, ...]` tensors, preserving zero mean and unit variance for SELU activations.
+ *
+ * @param stream random stream
+ * @param x tensor of rank `>= 2` (`[N, C, ...]`)
+ * @param p channel drop probability in `[0, 1)`
+ * @param training active when `true`
+ * @returns updated stream and alpha-dropped tensor
+ */
+
+@since("0.1.0")
+export fn featureAlphaDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+  if Tensors.rank(x) < 2 {
+    return Error.fail(Error.ShapeMismatch, "featureAlphaDropout requires a tensor of rank >= 2")
+  }
+  if !F.isFinite(p) || p < 0.0 || p >= 1.0 {
+    return Error.fail(Error.InvalidArgument, "featureAlphaDropout p must be in [0, 1)")
+  }
+  if !training || p == 0.0 { return Ok((*stream, *x)) }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let spatial = if n * c == 0 { 0 } else { Tensors.count(x) / (n * c) }
+  let keepProb = 1.0 - p
+  let denom = keepProb * (1.0 + p * ALPHA_PRIME * ALPHA_PRIME)
+  let a = 1.0 / Option.unwrapOr(F.sqrt(denom), 1.0)
+  let b = -a * ALPHA_PRIME * p
+  let dropVal = a * ALPHA_PRIME + b
+  let (next, draws) = Streams.many(stream, n * c, |s: &Stream| Streams.between(s, 0.0, 1.0))
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let dropped = draws[bi * c + ci] < p
+      let off = (bi * c + ci) * spatial
+
+      for s in 0..spatial { out = out.push(if dropped { dropVal } else { a * vals[off + s] + b }) }
+    }
+  }
+
+  Ok((next, Tensors.fromValues(&out, &x.shape, x.dtype)?))
+}
+
+/**
+ * Channel-wise inverted feature dropout over `[N, C, ...]` tensors.
+ *
+ * @param stream random stream
+ * @param x tensor of rank `>= 2` (`[N, C, ...]`)
+ * @param p channel drop probability in `[0, 1)`
+ * @param training active when `true`
+ * @returns updated stream and feature-dropped tensor
+ */
+
+@since("0.1.0")
+export fn featureDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+  if Tensors.rank(x) < 2 {
+    return Error.fail(Error.ShapeMismatch, "featureDropout requires a tensor of rank >= 2")
+  }
+  if !F.isFinite(p) || p < 0.0 || p >= 1.0 {
+    return Error.fail(Error.InvalidArgument, "featureDropout p must be in [0, 1)")
+  }
+  if !training || p == 0.0 { return Ok((*stream, *x)) }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let spatial = if n * c == 0 { 0 } else { Tensors.count(x) / (n * c) }
+  let scale = 1.0 / (1.0 - p)
+  let (next, draws) = Streams.many(stream, n * c, |s: &Stream| Streams.between(s, 0.0, 1.0))
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let keep = draws[bi * c + ci] >= p
+      let off = (bi * c + ci) * spatial
+
+      for s in 0..spatial { out = out.push(if keep { vals[off + s] * scale } else { 0.0 }) }
+    }
+  }
+
+  Ok((next, Tensors.fromValues(&out, &x.shape, x.dtype)?))
+}
+
+/**
+ * 2D spatial upsampling of `[N, C, H, W]` to `[N, C, outH, outW]`, selecting bilinear when `bilinear` is `true` and nearest-neighbor otherwise.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param outH target height (`>= 1`)
+ * @param outW target width (`>= 1`)
+ * @param bilinear uses bilinear interpolation when `true`, nearest-neighbor when `false`
+ * @returns upsampled 4D tensor
+ */
+
+@since("0.1.0")
+export fn upsample(x: &Tensor, outH: Int, outW: Int, bilinear: Bool) -> Result[Tensor, KitError] {
+  if bilinear { Spatial.interpolateBilinear2d(x, outH, outW) } else { Spatial.interpolateNearest2d(x, outH, outW) }
+}
+
+/**
+ * Scaled rank-2 matrix multiplication `(scaleA * a) @ (scaleB * b)`.
+ *
+ * @param a left rank-2 matrix `[m, k]`
+ * @param b right rank-2 matrix `[k, n]`
+ * @param scaleA finite scalar factor for `a`
+ * @param scaleB finite scalar factor for `b`
+ * @returns scaled `[m, n]` product tensor
+ */
+
+@since("0.1.0")
+export fn scaledMm(a: &Tensor, b: &Tensor, scaleA: Float64, scaleB: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(a) != 2 || Tensors.rank(b) != 2 {
+    return Error.fail(Error.ShapeMismatch, "scaledMm requires rank-2 operands")
+  }
+  if !F.isFinite(scaleA) || !F.isFinite(scaleB) {
+    return Error.fail(Error.InvalidArgument, "scaledMm scales must be finite")
+  }
+
+  let prod = Linalg.matmul(a, b)?
+  let factor = scaleA * scaleB
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(&prod) { out = out.push(v * factor) }
+
+  Tensors.fromValues(&out, &prod.shape, prod.dtype)
+}
+
+/**
+ * Scaled matrix multiply-add `beta * input + alpha * (scaleA * a) @ (scaleB * b)`.
+ *
+ * @param input rank-2 accumulator `[m, n]`
+ * @param a left rank-2 matrix `[m, k]`
+ * @param b right rank-2 matrix `[k, n]`
+ * @param scaleA finite scalar factor for `a`
+ * @param scaleB finite scalar factor for `b`
+ * @param beta finite scalar factor for `input`
+ * @param alpha finite scalar factor for the scaled product
+ * @returns `[m, n]` output tensor
+ */
+
+@since("0.1.0")
+export fn scaledAddmm(input: &Tensor, a: &Tensor, b: &Tensor, scaleA: Float64, scaleB: Float64, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+  if !F.isFinite(beta) || !F.isFinite(alpha) {
+    return Error.fail(Error.InvalidArgument, "scaledAddmm beta and alpha must be finite")
+  }
+
+  let prod = scaledMm(a, b, scaleA, scaleB)?
+
+  if Tensors.rank(input) != 2 || input.shape != prod.shape {
+    return Error.fail(Error.ShapeMismatch, "scaledAddmm input shape must match product shape")
+  }
+
+  let iv = Tensors.values(input)
+  let pv = Tensors.values(&prod)
+  var out: Array[Float64] = []
+
+  for i in 0..iv.length() { out = out.push(beta * iv[i] + alpha * pv[i]) }
+
+  Tensors.fromValues(&out, &prod.shape, Dtypes.promote(input.dtype, prod.dtype))
+}
+
+/**
+ * Grouped matrix multiplication: multiplies each paired matrix `lhs[i] @ rhs[i]`.
+ *
+ * @param lhs array of left rank-2 matrices
+ * @param rhs array of right rank-2 matrices of matching length
+ * @returns array of product matrices
+ */
+
+@since("0.1.0")
+export fn groupedMm(lhs: &Array[Tensor], rhs: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+  if lhs.length() != rhs.length() {
+    return Error.fail(Error.ShapeMismatch, "groupedMm requires arrays of equal length")
+  }
+
+  var out: Array[Tensor] = []
+
+  for i in 0..lhs.length() {
+    if Tensors.rank(&lhs[i]) != 2 || Tensors.rank(&rhs[i]) != 2 {
+      return Error.fail(Error.ShapeMismatch, "groupedMm requires rank-2 matrices in every group")
+    }
+
+    out = out.push(Linalg.matmul(&lhs[i], &rhs[i])?)
+  }
+
+  Ok(out)
+}

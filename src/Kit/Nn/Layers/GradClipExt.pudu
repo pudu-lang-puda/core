@@ -1,0 +1,175 @@
+/** @Kit.Nn.Layers.GradClipExt — global unstructured L1 pruning, gradient value clipping, and precomputed-norm gradient clipping */
+@since("0.1.0")
+module Kit.Nn.Layers.GradClipExt
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Deterministic ascending merge sort over `Float64` magnitudes.
+fn sortFloats(xs: &Array[Float64]) -> Array[Float64] {
+  let n = xs.length()
+
+  if n <= 1 { return *xs }
+
+  let mid = n / 2
+  var left: Array[Float64] = []
+  var right: Array[Float64] = []
+
+  for i in 0..mid { left = left.push(xs[i]) }
+  for i in mid..n { right = right.push(xs[i]) }
+
+  let sl = sortFloats(&left)
+  let sr = sortFloats(&right)
+  var merged: Array[Float64] = []
+  var i = 0
+  var j = 0
+
+  while i < sl.length() && j < sr.length() {
+    if sl[i] <= sr[j] {
+      merged = merged.push(sl[i])
+      i = i + 1
+    } else {
+      merged = merged.push(sr[j])
+      j = j + 1
+    }
+  }
+  while i < sl.length() {
+    merged = merged.push(sl[i])
+    i = i + 1
+  }
+  while j < sr.length() {
+    merged = merged.push(sr[j])
+    j = j + 1
+  }
+
+  merged
+}
+
+/**
+ * Global unstructured L1 magnitude pruning across an array of parameter tensors.
+ *
+ * @param params array of parameter tensors
+ * @param amount fraction of global parameters to prune in `[0.0, 1.0]`
+ * @returns array of pruned tensors
+ */
+
+@since("0.1.0")
+export fn globalUnstructured(params: &Array[Tensor], amount: Float64) -> Result[Array[Tensor], KitError] {
+  if !F.isFinite(amount) || amount < 0.0 || amount > 1.0 {
+    return Error.fail(Error.InvalidArgument, "globalUnstructured amount must lie in [0.0, 1.0]")
+  }
+  if params.isEmpty() || amount == 0.0 { return Ok(*params) }
+
+  var mags: Array[Float64] = []
+
+  for i in 0..params.length() {
+    for v in Tensors.values(&params[i]) { mags = mags.push(F.abs(v)) }
+  }
+
+  let total = mags.length()
+  let k = Option.unwrapOr(F.toInt(F.floor(amount * F.fromInt(total))), 0)
+
+  if k <= 0 { return Ok(*params) }
+
+  let sorted = sortFloats(&mags)
+  let thresh = sorted[k - 1]
+  var strictlyLess = 0
+
+  for m in mags {
+    if m < thresh { strictlyLess = strictlyLess + 1 }
+  }
+
+  var tiesLeft = k - strictlyLess
+  var pruned: Array[Tensor] = []
+
+  for i in 0..params.length() {
+    let t = params[i]
+    var vals: Array[Float64] = []
+
+    for v in Tensors.values(&t) {
+      let av = F.abs(v)
+
+      if av < thresh {
+        vals = vals.push(0.0)
+      } else if av == thresh && tiesLeft > 0 {
+        tiesLeft = tiesLeft - 1
+        vals = vals.push(0.0)
+      } else {
+        vals = vals.push(v)
+      }
+    }
+
+    pruned = pruned.push(Tensors.fromValues(&vals, &t.shape, t.dtype)?)
+  }
+
+  Ok(pruned)
+}
+
+/**
+ * Element-wise gradient value clipping: clamps every element of each gradient tensor to `[-clipVal, clipVal]`.
+ *
+ * @param grads array of gradient tensors
+ * @param clipVal finite non-negative clipping bound
+ * @returns array of value-clipped gradient tensors
+ */
+
+@since("0.1.0")
+export fn clipGradValue(grads: &Array[Tensor], clipVal: Float64) -> Result[Array[Tensor], KitError] {
+  if !F.isFinite(clipVal) || clipVal < 0.0 {
+    return Error.fail(Error.InvalidArgument, "clipGradValue clipVal must be finite and >= 0")
+  }
+
+  var out: Array[Tensor] = []
+
+  for i in 0..grads.length() {
+    let g = grads[i]
+    var vals: Array[Float64] = []
+
+    for v in Tensors.values(&g) {
+      let clamped = if v > clipVal { clipVal } else if v < -clipVal { -clipVal } else { v }
+
+      vals = vals.push(clamped)
+    }
+
+    out = out.push(Tensors.fromValues(&vals, &g.shape, g.dtype)?)
+  }
+
+  Ok(out)
+}
+
+/**
+ * Scales all gradient tensors by `maxNorm / (totalNorm + 1e-6)` when `totalNorm` exceeds `maxNorm`.
+ *
+ * @param grads array of gradient tensors
+ * @param maxNorm finite non-negative maximum allowed norm
+ * @param totalNorm finite non-negative precomputed global gradient norm
+ * @returns array of norm-clipped gradient tensors
+ */
+
+@since("0.1.0")
+export fn clipGradsWithNorm(grads: &Array[Tensor], maxNorm: Float64, totalNorm: Float64) -> Result[Array[Tensor], KitError] {
+  if !F.isFinite(maxNorm) || maxNorm < 0.0 || !F.isFinite(totalNorm) || totalNorm < 0.0 {
+    return Error.fail(Error.InvalidArgument, "clipGradsWithNorm maxNorm and totalNorm must be finite and >= 0")
+  }
+
+  let coef = maxNorm / (totalNorm + 1e-6)
+
+  if coef >= 1.0 { return Ok(*grads) }
+
+  var out: Array[Tensor] = []
+
+  for i in 0..grads.length() {
+    let g = grads[i]
+    var vals: Array[Float64] = []
+
+    for v in Tensors.values(&g) { vals = vals.push(v * coef) }
+
+    out = out.push(Tensors.fromValues(&vals, &g.shape, g.dtype)?)
+  }
+
+  Ok(out)
+}

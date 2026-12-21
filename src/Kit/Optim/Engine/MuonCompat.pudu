@@ -1,0 +1,89 @@
+/** @Kit.Optim.Engine.MuonCompat — Muon entry point, multi-tensor SWA averaging callback, and gradient zeroing */
+@since("0.1.0")
+module Kit.Optim.Engine.MuonCompat
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryMapper}
+import Kit.Nn.State.Store {Store}
+import Kit.Optim.Engine.AdvancedOpt as AdvancedOpt
+import Kit.Optim.Engine.Muon as Muon
+import Kit.Optim.Engine.Muon {MuonConfig, MuonState}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Optim.Engine.MuonCompat.MultiAvgInput — arguments passed to a multi-tensor parameter-averaging callback */
+@since("0.1.0")
+export type MultiAvgInput = {
+  averaged: Array[Tensor],
+  model: Array[Tensor],
+  nAveraged: Int
+}
+
+/** @Kit.Optim.Engine.MuonCompat.MultiAvgFn — fallible multi-tensor parameter-averaging rule */
+@since("0.1.0")
+export type MultiAvgFn = TryMapper[MultiAvgInput, Array[Tensor], KitError]
+
+/// Applies `AdvancedOpt.swaUpdate` pairwise across equal-length averaged and model tensor arrays.
+fn swaMultiUpdate(input: MultiAvgInput) -> Result[Array[Tensor], KitError] {
+  if input.averaged.length() != input.model.length() {
+    return Error.fail(Error.ShapeMismatch, "swaMultiUpdate averaged and model lists must have equal length")
+  }
+  if input.nAveraged < 0 {
+    return Error.fail(Error.InvalidArgument, "swaMultiUpdate nAveraged must be >= 0")
+  }
+
+  var out: Array[Tensor] = []
+
+  for i in 0..input.averaged.length() {
+    out = out.push(AdvancedOpt.swaUpdate(&input.averaged[i], &input.model[i], input.nAveraged)?)
+  }
+
+  Ok(out)
+}
+
+/**
+ * Applies one Muon optimization step across all unfrozen parameters in `params`, delegating to `Kit.Optim.Engine.Muon.apply`.
+ *
+ * @param cfg Muon hyperparameters
+ * @param params current parameter `Store`
+ * @param grads gradient `Store`
+ * @param state prior `MuonState`
+ * @returns `(updatedParams, nextState)` pair
+ */
+
+@since("0.1.0")
+export fn muon(
+  cfg: &MuonConfig,
+  params: &Store,
+  grads: &Store,
+  state: &MuonState
+) -> Result[(Store, MuonState), KitError] {
+  Muon.apply(cfg, params, grads, state)
+}
+
+/**
+ * Returns the multi-tensor Stochastic Weight Averaging (SWA) callback applying `AdvancedOpt.swaUpdate`
+ * elementwise across parallel parameter tensor lists.
+ *
+ * @returns `MultiAvgFn` callback for batched SWA updates
+ */
+
+@since("0.1.0")
+export fn getSwaMultiAvgFn() -> MultiAvgFn { swaMultiUpdate }
+
+/**
+ * Returns a new array of zero-filled tensors matching the shape and dtype of each tensor in `grads`.
+ *
+ * @param grads array of gradient tensors
+ * @returns array of zero-filled tensors with matching shapes and dtypes
+ */
+
+@since("0.1.0")
+export fn zeroGrad(grads: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+  var out: Array[Tensor] = []
+
+  for g in *grads { out = out.push(Create.zeros(&g.shape, g.dtype)?) }
+
+  Ok(out)
+}
