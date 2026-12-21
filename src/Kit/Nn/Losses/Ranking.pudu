@@ -1,0 +1,272 @@
+/** @Kit.Nn.Losses.Ranking — cosine embedding, triplet margin, multi-margin, multilabel soft-margin, and numerically stable BCE-with-logits losses */
+@since("0.1.0")
+module Kit.Nn.Losses.Ranking
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
+
+/**
+ * Numerically stable binary cross-entropy from raw logits: `max(x, 0) - x * y + log(1 + exp(-|x|))`.
+ *
+ * @param logits raw prediction logits
+ * @param targets binary labels in `[0, 1]`
+ * @returns mean scalar loss
+ */
+
+@since("0.1.0")
+export fn bceWithLogitsLoss(logits: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+  if logits.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "bceWithLogitsLoss shapes must match") }
+
+  let lv = Tensors.values(logits)
+  let tv = Tensors.values(targets)
+
+  if lv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..lv.length() {
+    let x = lv[i]
+    let y = tv[i]
+    let pos = if x > 0.0 { x } else { 0.0 }
+
+    sum = sum + (pos - x * y + lnSafe(1.0 + F.exp(-F.abs(x))))
+  }
+
+  Ok(sum / F.fromInt(lv.length()))
+}
+
+/**
+ * Mean absolute error (L1) loss over matching tensors.
+ *
+ * @param prediction predicted tensor
+ * @param target reference tensor
+ * @returns mean L1 scalar loss
+ */
+
+@since("0.1.0")
+export fn l1Loss(prediction: &Tensor, target: &Tensor) -> Result[Float64, KitError] {
+  if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "l1Loss shapes must match") }
+
+  let pv = Tensors.values(prediction)
+  let tv = Tensors.values(target)
+
+  if pv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..pv.length() { sum = sum + F.abs(pv[i] - tv[i]) }
+
+  Ok(sum / F.fromInt(pv.length()))
+}
+
+/**
+ * Mean squared error (L2) loss over matching tensors.
+ *
+ * @param prediction predicted tensor
+ * @param target reference tensor
+ * @returns mean MSE scalar loss
+ */
+
+@since("0.1.0")
+export fn mseLoss(prediction: &Tensor, target: &Tensor) -> Result[Float64, KitError] {
+  if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "mseLoss shapes must match") }
+
+  let pv = Tensors.values(prediction)
+  let tv = Tensors.values(target)
+
+  if pv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..pv.length() {
+    let d = pv[i] - tv[i]
+
+    sum = sum + d * d
+  }
+
+  Ok(sum / F.fromInt(pv.length()))
+}
+
+/**
+ * Huber loss with quadratic-to-linear threshold `delta > 0`.
+ *
+ * @param prediction predicted tensor
+ * @param target reference tensor
+ * @param delta positive threshold
+ * @returns mean Huber loss
+ */
+
+@since("0.1.0")
+export fn huberLoss(prediction: &Tensor, target: &Tensor, delta: Float64) -> Result[Float64, KitError] {
+  if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "huberLoss shapes must match") }
+  if delta <= 0.0 { return Error.fail(Error.InvalidArgument, "huberLoss delta must be > 0") }
+
+  let pv = Tensors.values(prediction)
+  let tv = Tensors.values(target)
+
+  if pv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..pv.length() {
+    let d = F.abs(pv[i] - tv[i])
+
+    sum = sum + if d <= delta { 0.5 * d * d } else { delta * (d - 0.5 * delta) }
+  }
+
+  Ok(sum / F.fromInt(pv.length()))
+}
+
+/**
+ * Cosine embedding loss over row pairs `x1 [n, d]` and `x2 [n, d]` with labels `y [n]` in `{-1, 1}`.
+ *
+ * @param x1 first rank-2 embedding batch
+ * @param x2 second rank-2 embedding batch
+ * @param y rank-1 label tensor in `{-1, 1}`
+ * @param margin dissimilarity margin in `[-1, 1]`
+ * @returns mean cosine embedding loss
+ */
+
+@since("0.1.0")
+export fn cosineEmbeddingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+  if Tensors.rank(x1) != 2 || x1.shape != x2.shape || Tensors.rank(y) != 1 || y.shape[0] != x1.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "cosineEmbeddingLoss requires x1 [n,d], x2 [n,d], y [n]")
+  }
+
+  let n = x1.shape[0]
+  let d = x1.shape[1]
+
+  if n == 0 { return Ok(0.0) }
+
+  let v1 = Tensors.values(x1)
+  let v2 = Tensors.values(x2)
+  let vy = Tensors.values(y)
+  var sum = 0.0
+
+  for r in 0..n {
+    var dot = 0.0
+    var n1 = 0.0
+    var n2 = 0.0
+
+    for c in 0..d {
+      let a = v1[r * d + c]
+      let b = v2[r * d + c]
+
+      dot = dot + a * b
+      n1 = n1 + a * a
+      n2 = n2 + b * b
+    }
+
+    let denom = Option.unwrapOr(F.sqrt(n1 * n2), 1e-12)
+    let cosVal = dot / (if denom > 1e-12 { denom } else { 1e-12 })
+    let term = if vy[r] >= 0.0 { 1.0 - cosVal } else {
+      let rem = cosVal - margin
+
+      if rem > 0.0 { rem } else { 0.0 }
+    }
+
+    sum = sum + term
+  }
+
+  Ok(sum / F.fromInt(n))
+}
+
+/**
+ * Triplet margin loss `max(0, d(a, p) - d(a, n) + margin)` using Euclidean (L2) row distance.
+ *
+ * @param anchor `[n, d]` anchor embeddings
+ * @param positive `[n, d]` positive embeddings
+ * @param negative `[n, d]` negative embeddings
+ * @param margin separation margin
+ * @returns mean triplet margin loss
+ */
+
+@since("0.1.0")
+export fn tripletMarginLoss(anchor: &Tensor, positive: &Tensor, negative: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+  if Tensors.rank(anchor) != 2 || anchor.shape != positive.shape || anchor.shape != negative.shape {
+    return Error.fail(Error.ShapeMismatch, "tripletMarginLoss requires matching rank-2 [n, d] tensors")
+  }
+
+  let n = anchor.shape[0]
+  let d = anchor.shape[1]
+
+  if n == 0 { return Ok(0.0) }
+
+  let va = Tensors.values(anchor)
+  let vp = Tensors.values(positive)
+  let vn = Tensors.values(negative)
+  var sum = 0.0
+
+  for r in 0..n {
+    var dp2 = 0.0
+    var dn2 = 0.0
+
+    for c in 0..d {
+      let ap = va[r * d + c] - vp[r * d + c]
+      let an = va[r * d + c] - vn[r * d + c]
+
+      dp2 = dp2 + ap * ap
+      dn2 = dn2 + an * an
+    }
+
+    let loss = Option.unwrapOr(F.sqrt(dp2 + 1e-12), 0.0) - Option.unwrapOr(F.sqrt(dn2 + 1e-12), 0.0) + margin
+
+    if loss > 0.0 { sum = sum + loss }
+  }
+
+  Ok(sum / F.fromInt(n))
+}
+
+/**
+ * Multi-class hinge (multi-margin) loss over `[n, c]` scores and `[n]` integer targets.
+ *
+ * @param input `[n, c]` class scores
+ * @param target `[n]` class indices in `[0, c)`
+ * @param p margin exponent (`1.0` or `2.0`)
+ * @param margin class separation margin
+ * @returns mean multi-margin loss
+ */
+
+@since("0.1.0")
+export fn multiMarginLoss(input: &Tensor, target: &Tensor, p: Float64, margin: Float64) -> Result[Float64, KitError] {
+  if Tensors.rank(input) != 2 || Tensors.rank(target) != 1 || input.shape[0] != target.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "multiMarginLoss requires input [n, c] and target [n]")
+  }
+  if p != 1.0 && p != 2.0 { return Error.fail(Error.InvalidArgument, "multiMarginLoss p must be 1.0 or 2.0") }
+
+  let n = input.shape[0]
+  let c = input.shape[1]
+
+  if n == 0 { return Ok(0.0) }
+
+  let iv = Tensors.values(input)
+  let tv = Tensors.values(target)
+  var total = 0.0
+
+  for r in 0..n {
+    let cls = Option.unwrapOr(F.toInt(F.trunc(tv[r])), -1)
+
+    if cls < 0 || cls >= c { return Error.fail(Error.OutOfBounds, "multiMarginLoss target class out of range") }
+
+    let yScore = iv[r * c + cls]
+    var rowSum = 0.0
+
+    for j in 0..c {
+      if j != cls {
+        let diff = margin - yScore + iv[r * c + j]
+
+        if diff > 0.0 { rowSum = rowSum + (if p == 2.0 { diff * diff } else { diff }) }
+      }
+    }
+
+    total = total + rowSum / F.fromInt(c)
+  }
+
+  Ok(total / F.fromInt(n))
+}

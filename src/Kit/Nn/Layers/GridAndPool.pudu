@@ -1,0 +1,260 @@
+/** @Kit.Nn.Layers.GridAndPool — 2D affine grid generation, bilinear grid sampling, LpPool2d, MaxUnpool1d, and multilabel margin loss */
+@since("0.1.0")
+module Kit.Nn.Layers.GridAndPool
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Generates a 2D normalized sampling grid `[N, outH, outW, 2]` from `[N, 2, 3]` affine transform matrices `theta` (align-corners = `true`).
+ *
+ * @param theta `[N, 2, 3]` affine matrices
+ * @param outH target grid height (`>= 1`)
+ * @param outW target grid width (`>= 1`)
+ * @returns `[N, outH, outW, 2]` coordinate grid in `[-1, 1]`
+ */
+
+@since("0.1.0")
+export fn affineGrid2d(theta: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(theta) != 3 || theta.shape[1] != 2 || theta.shape[2] != 3 || outH < 1 || outW < 1 {
+    return Error.fail(Error.InvalidArgument, "affineGrid2d requires theta [N, 2, 3] and positive outH, outW")
+  }
+
+  let n = theta.shape[0]
+  let tv = Tensors.values(theta)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    let off = bi * 6
+    let t00 = tv[off]
+    let t01 = tv[off + 1]
+    let t02 = tv[off + 2]
+    let t10 = tv[off + 3]
+    let t11 = tv[off + 4]
+    let t12 = tv[off + 5]
+
+    for y in 0..outH {
+      let yn = if outH == 1 { 0.0 } else { -1.0 + 2.0 * F.fromInt(y) / F.fromInt(outH - 1) }
+
+      for x in 0..outW {
+        let xn = if outW == 1 { 0.0 } else { -1.0 + 2.0 * F.fromInt(x) / F.fromInt(outW - 1) }
+
+        out = out.push(t00 * xn + t01 * yn + t02)
+        out = out.push(t10 * xn + t11 * yn + t12)
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, outH, outW, 2], theta.dtype)
+}
+
+/**
+ * Bilinear 2D grid sampler: samples `[N, C, H, W]` at normalized coordinates `grid [N, outH, outW, 2]` in `[-1, 1]` with zero padding.
+ *
+ * @param input `[N, C, H, W]` feature map
+ * @param grid `[N, outH, outW, 2]` normalized `(x, y)` coordinates
+ * @returns `[N, C, outH, outW]` sampled feature map
+ */
+
+@since("0.1.0")
+export fn gridSample2d(input: &Tensor, grid: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(input) != 4 || Tensors.rank(grid) != 4 || grid.shape[0] != input.shape[0] || grid.shape[3] != 2 {
+    return Error.fail(Error.ShapeMismatch, "gridSample2d requires input [N,C,H,W] and grid [N,outH,outW,2]")
+  }
+
+  let n = input.shape[0]
+  let c = input.shape[1]
+  let h = input.shape[2]
+  let w = input.shape[3]
+  let outH = grid.shape[1]
+  let outW = grid.shape[2]
+  let iv = Tensors.values(input)
+  let gv = Tensors.values(grid)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let planeOff = (bi * c + ci) * h * w
+
+      for oh in 0..outH {
+        for ow in 0..outW {
+          let gOff = ((bi * outH + oh) * outW + ow) * 2
+          let gx = (gv[gOff] + 1.0) * 0.5 * F.fromInt(w - 1)
+          let gy = (gv[gOff + 1] + 1.0) * 0.5 * F.fromInt(h - 1)
+          let x0 = Option.unwrapOr(F.toInt(F.floor(gx)), 0)
+          let y0 = Option.unwrapOr(F.toInt(F.floor(gy)), 0)
+          let wx = gx - F.fromInt(x0)
+          let wy = gy - F.fromInt(y0)
+          let s00 = if y0 >= 0 && y0 < h && x0 >= 0 && x0 < w { iv[planeOff + y0 * w + x0] } else { 0.0 }
+          let s01 = if y0 >= 0 && y0 < h && x0 + 1 >= 0 && x0 + 1 < w { iv[planeOff + y0 * w + (x0 + 1)] } else { 0.0 }
+          let s10 = if y0 + 1 >= 0 && y0 + 1 < h && x0 >= 0 && x0 < w { iv[planeOff + (y0 + 1) * w + x0] } else { 0.0 }
+          let s11 = if y0 + 1 >= 0 && y0 + 1 < h && x0 + 1 >= 0 && x0 + 1 < w { iv[planeOff + (y0 + 1) * w + (x0 + 1)] } else { 0.0 }
+          let top = s00 * (1.0 - wx) + s01 * wx
+          let bot = s10 * (1.0 - wx) + s11 * wx
+
+          out = out.push(top * (1.0 - wy) + bot * wy)
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outH, outW], input.dtype)
+}
+
+/**
+ * 2D power-average (`Lp`) pooling over `[N, C, H, W]`.
+ *
+ * @param x rank-4 NCHW tensor
+ * @param p positive norm exponent
+ * @param kH kernel height (`>= 1`)
+ * @param kW kernel width (`>= 1`)
+ * @param sH vertical stride (`>= 1`)
+ * @param sW horizontal stride (`>= 1`)
+ * @returns pooled `[N, C, outH, outW]` tensor
+ */
+
+@since("0.1.0")
+export fn lpPool2d(x: &Tensor, p: Float64, kH: Int, kW: Int, sH: Int, sW: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 || p <= 0.0 || kH < 1 || kW < 1 || sH < 1 || sW < 1 || kH > x.shape[2] || kW > x.shape[3] {
+    return Error.fail(Error.InvalidArgument, "invalid lpPool2d arguments")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let h = x.shape[2]
+  let w = x.shape[3]
+  let outH = (h - kH) / sH + 1
+  let outW = (w - kW) / sW + 1
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * h * w
+
+      for oh in 0..outH {
+        for ow in 0..outW {
+          var acc = 0.0
+
+          for kh in 0..kH {
+            for kw in 0..kW {
+              let v = F.abs(vals[off + (oh * sH + kh) * w + (ow * sW + kw)])
+
+              acc = acc + Option.unwrapOr(F.powf(v, p), 0.0)
+            }
+          }
+
+          out = out.push(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outH, outW], x.dtype)
+}
+
+/**
+ * 1D max unpooling: scatters values from `[N, C, L]` into a zero-filled `[N, C, outLen]` tensor using `indices`.
+ *
+ * @param x pooled `[N, C, L]` tensor
+ * @param indices `[N, C, L]` argmax positions in `[0, outLen)`
+ * @param outLen target unpooled length (`>= 1`)
+ * @returns `[N, C, outLen]` unpooled tensor
+ */
+
+@since("0.1.0")
+export fn maxUnpool1d(x: &Tensor, indices: &Tensor, outLen: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 3 || x.shape != indices.shape || outLen < 1 {
+    return Error.fail(Error.InvalidArgument, "maxUnpool1d requires matching 3D x and indices and outLen >= 1")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inLen = x.shape[2]
+  let xv = Tensors.values(x)
+  let iv = Tensors.values(indices)
+  var out: Array[Float64] = []
+
+  for _ in 0..(n * c * outLen) { out = out.push(0.0) }
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let inOff = (bi * c + ci) * inLen
+      let outOff = (bi * c + ci) * outLen
+
+      for i in 0..inLen {
+        let dst = Option.unwrapOr(F.toInt(F.trunc(iv[inOff + i])), -1)
+
+        if dst < 0 || dst >= outLen { return Error.fail(Error.OutOfBounds, "maxUnpool1d index out of bounds") }
+
+        out[outOff + dst] = xv[inOff + i]
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outLen], x.dtype)
+}
+
+/**
+ * Multi-label multi-class hinge (margin) loss over `[n, c]` scores and `[n, c]` target class lists terminated by `-1`.
+ *
+ * @param input `[n, c]` predicted scores
+ * @param targets `[n, c]` positive class indices padded with `-1`
+ * @returns mean multilabel margin loss
+ */
+
+@since("0.1.0")
+export fn multilabelMarginLoss(input: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+  if Tensors.rank(input) != 2 || input.shape != targets.shape {
+    return Error.fail(Error.ShapeMismatch, "multilabelMarginLoss requires matching [n, c] input and targets")
+  }
+
+  let n = input.shape[0]
+  let c = input.shape[1]
+
+  if n == 0 || c == 0 { return Ok(0.0) }
+
+  let iv = Tensors.values(input)
+  let tv = Tensors.values(targets)
+  var total = 0.0
+
+  for r in 0..n {
+    var isTarget: Array[Bool] = []
+
+    for _ in 0..c { isTarget = isTarget.push(false) }
+
+    var posClasses: Array[Int] = []
+
+    for j in 0..c {
+      let cls = Option.unwrapOr(F.toInt(F.trunc(tv[r * c + j])), -1)
+
+      if cls < 0 { break }
+      if cls >= c { return Error.fail(Error.OutOfBounds, "multilabelMarginLoss class index out of range") }
+
+      isTarget[cls] = true
+      posClasses = posClasses.push(cls)
+    }
+
+    var rowLoss = 0.0
+
+    for yCls in posClasses {
+      let yScore = iv[r * c + yCls]
+
+      for j in 0..c {
+        if !isTarget[j] {
+          let margin = 1.0 - (yScore - iv[r * c + j])
+
+          if margin > 0.0 { rowLoss = rowLoss + margin }
+        }
+      }
+    }
+
+    total = total + rowLoss / F.fromInt(c)
+  }
+
+  Ok(total / F.fromInt(n))
+}

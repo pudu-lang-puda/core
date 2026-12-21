@@ -1,0 +1,387 @@
+/** @Kit.Nn.Layers.ConvExt — transposed convolutions, Lp/adaptive-max pooling, embeddingBag, stochastic dropout/RReLU, and multilabel losses */
+@since("0.1.0")
+module Kit.Nn.Layers.ConvExt
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Nn.Layers.ConvExt.BagMode — closed set of EmbeddingBag aggregation modes */
+@since("0.1.0")
+export type BagMode =
+  | BagSum
+  | BagMean
+  | BagMax
+
+/**
+ * 1D transposed convolution (deconvolution) over `[N, C_in, L]` with weights `[C_in, C_out, K]`.
+ *
+ * @param x rank-3 NCL input
+ * @param weight rank-3 `[C_in, C_out, K]` kernel
+ * @param bias rank-1 `[C_out]` bias
+ * @param stride positive stride
+ * @param padding non-negative padding
+ * @returns rank-3 `[N, C_out, L_out]` tensor
+ */
+
+@since("0.1.0")
+export fn convTranspose1d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: Int, padding: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 3 || Tensors.rank(weight) != 3 || Tensors.rank(bias) != 1 {
+    return Error.fail(Error.ShapeMismatch, "convTranspose1d requires x [N,Cin,L], weight [Cin,Cout,K], bias [Cout]")
+  }
+  if stride < 1 || padding < 0 { return Error.fail(Error.InvalidArgument, "invalid stride or padding") }
+
+  let n = x.shape[0]
+  let cIn = x.shape[1]
+  let inL = x.shape[2]
+  let cOut = weight.shape[1]
+  let k = weight.shape[2]
+
+  if weight.shape[0] != cIn || bias.shape[0] != cOut { return Error.fail(Error.ShapeMismatch, "convTranspose1d channel mismatch") }
+
+  let outL = (inL - 1) * stride - 2 * padding + k
+
+  if outL < 1 { return Error.fail(Error.ShapeMismatch, "convTranspose1d output length < 1") }
+
+  let xv = Tensors.values(x)
+  let wv = Tensors.values(weight)
+  let bv = Tensors.values(bias)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for co in 0..cOut {
+      for _ in 0..outL { out = out.push(bv[co]) }
+    }
+  }
+
+  for bi in 0..n {
+    for ci in 0..cIn {
+      for il in 0..inL {
+        let xvVal = xv[(bi * cIn + ci) * inL + il]
+
+        for co in 0..cOut {
+          for ki in 0..k {
+            let ol = il * stride - padding + ki
+
+            if ol >= 0 && ol < outL {
+              let idx = (bi * cOut + co) * outL + ol
+
+              out[idx] = out[idx] + xvVal * wv[(ci * cOut + co) * k + ki]
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, cOut, outL], x.dtype)
+}
+
+/**
+ * 2D transposed convolution over `[N, C_in, H, W]` with weights `[C_in, C_out, kH, kW]`.
+ *
+ * @param x rank-4 NCHW input
+ * @param weight rank-4 `[C_in, C_out, kH, kW]` kernel
+ * @param bias rank-1 `[C_out]` bias
+ * @param stride positive stride
+ * @param padding non-negative padding
+ * @returns rank-4 `[N, C_out, H_out, W_out]` tensor
+ */
+
+@since("0.1.0")
+export fn convTranspose2d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: Int, padding: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 4 || Tensors.rank(weight) != 4 || Tensors.rank(bias) != 1 {
+    return Error.fail(Error.ShapeMismatch, "convTranspose2d requires 4D x, 4D weight, 1D bias")
+  }
+  if stride < 1 || padding < 0 { return Error.fail(Error.InvalidArgument, "invalid stride or padding") }
+
+  let n = x.shape[0]
+  let cIn = x.shape[1]
+  let inH = x.shape[2]
+  let inW = x.shape[3]
+  let cOut = weight.shape[1]
+  let kH = weight.shape[2]
+  let kW = weight.shape[3]
+
+  if weight.shape[0] != cIn || bias.shape[0] != cOut { return Error.fail(Error.ShapeMismatch, "convTranspose2d channel mismatch") }
+
+  let outH = (inH - 1) * stride - 2 * padding + kH
+  let outW = (inW - 1) * stride - 2 * padding + kW
+
+  if outH < 1 || outW < 1 { return Error.fail(Error.ShapeMismatch, "convTranspose2d output spatial dim < 1") }
+
+  let xv = Tensors.values(x)
+  let wv = Tensors.values(weight)
+  let bv = Tensors.values(bias)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for co in 0..cOut {
+      for _ in 0..(outH * outW) { out = out.push(bv[co]) }
+    }
+  }
+
+  for bi in 0..n {
+    for ci in 0..cIn {
+      for ih in 0..inH {
+        for iw in 0..inW {
+          let xvVal = xv[((bi * cIn + ci) * inH + ih) * inW + iw]
+
+          for co in 0..cOut {
+            for kh in 0..kH {
+              let oh = ih * stride - padding + kh
+
+              if oh >= 0 && oh < outH {
+                for kw in 0..kW {
+                  let ow = iw * stride - padding + kw
+
+                  if ow >= 0 && ow < outW {
+                    let oIdx = ((bi * cOut + co) * outH + oh) * outW + ow
+                    let wIdx = ((ci * cOut + co) * kH + kh) * kW + kw
+
+                    out[oIdx] = out[oIdx] + xvVal * wv[wIdx]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, cOut, outH, outW], x.dtype)
+}
+
+/**
+ * 1D adaptive max pooling over `[N, C, L]` to `[N, C, outLen]`.
+ *
+ * @param x rank-3 NCL tensor
+ * @param outLen positive target length
+ * @returns pooled `[N, C, outLen]` tensor
+ */
+
+@since("0.1.0")
+export fn adaptiveMaxPool1d(x: &Tensor, outLen: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 3 { return Error.fail(Error.ShapeMismatch, "adaptiveMaxPool1d requires a 3D NCL tensor") }
+  if outLen < 1 { return Error.fail(Error.InvalidArgument, "adaptiveMaxPool1d outLen must be >= 1") }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inLen = x.shape[2]
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * inLen
+
+      for o in 0..outLen {
+        let s = (o * inLen) / outLen
+        let e = ((o + 1) * inLen + outLen - 1) / outLen
+        var best = vals[off + s]
+
+        for i in s..e {
+          if vals[off + i] > best { best = vals[off + i] }
+        }
+
+        out = out.push(best)
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outLen], x.dtype)
+}
+
+/**
+ * 1D power-average (`Lp`) pooling over `[N, C, L]`.
+ *
+ * @param x rank-3 NCL tensor
+ * @param p positive norm exponent
+ * @param kernel positive window width
+ * @param stride positive stride
+ * @returns pooled `[N, C, L_out]` tensor
+ */
+
+@since("0.1.0")
+export fn lpPool1d(x: &Tensor, p: Float64, kernel: Int, stride: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(x) != 3 || p <= 0.0 || kernel < 1 || stride < 1 || kernel > x.shape[2] {
+    return Error.fail(Error.InvalidArgument, "invalid lpPool1d arguments")
+  }
+
+  let n = x.shape[0]
+  let c = x.shape[1]
+  let inLen = x.shape[2]
+  let outLen = (inLen - kernel) / stride + 1
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * inLen
+
+      for o in 0..outLen {
+        let s = o * stride
+        var acc = 0.0
+
+        for ki in 0..kernel { acc = acc + Option.unwrapOr(F.powf(F.abs(vals[off + s + ki]), p), 0.0) }
+
+        out = out.push(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, c, outLen], x.dtype)
+}
+
+/**
+ * Computes bags of embeddings from `weight [vocab, dim]` using flat `indices` and bag start `offsets`.
+ *
+ * @param weight `[vocab, dim]` embedding table
+ * @param indices flat 0-based token indices
+ * @param offsets strictly increasing start indices of each bag in `indices`
+ * @param mode aggregation mode (`BagSum`, `BagMean`, `BagMax`)
+ * @returns `[offsets.length(), dim]` aggregated bag embeddings
+ */
+
+@since("0.1.0")
+export fn embeddingBag(weight: &Tensor, indices: &Array[Int], offsets: &Array[Int], mode: BagMode) -> Result[Tensor, KitError] {
+  if Tensors.rank(weight) != 2 || offsets.isEmpty() { return Error.fail(Error.InvalidArgument, "invalid embeddingBag inputs") }
+
+  let vocab = weight.shape[0]
+  let dim = weight.shape[1]
+  let wv = Tensors.values(weight)
+  let numBags = offsets.length()
+  var out: Array[Float64] = []
+
+  for b in 0..numBags {
+    let start = offsets[b]
+    let end = if b + 1 < numBags { offsets[b + 1] } else { indices.length() }
+
+    if start < 0 || end < start || end > indices.length() { return Error.fail(Error.OutOfBounds, "embeddingBag offset out of range") }
+
+    let bagLen = end - start
+
+    for d in 0..dim {
+      var acc = 0.0
+
+      for pos in start..end {
+        let tok = indices[pos]
+
+        if tok < 0 || tok >= vocab { return Error.fail(Error.OutOfBounds, "embeddingBag token index out of range") }
+
+        let v = wv[tok * dim + d]
+
+        if pos == start {
+          acc = v
+        } else if mode == BagMax {
+          if v > acc { acc = v }
+        } else {
+          acc = acc + v
+        }
+      }
+
+      let finalVal = if mode == BagMean && bagLen > 0 { acc / F.fromInt(bagLen) } else { acc }
+
+      out = out.push(finalVal)
+    }
+  }
+
+  Tensors.fromValues(&out, &[numBags, dim], weight.dtype)
+}
+
+/**
+ * Inverted stochastic dropout zeroing elements with probability `p` during training and scaling survivors by `1 / (1 - p)`.
+ *
+ * @param stream random stream
+ * @param x input tensor
+ * @param p drop probability in `[0, 1)`
+ * @param training applies dropout when `true`, identity when `false`
+ * @returns updated stream and dropped tensor
+ */
+
+@since("0.1.0")
+export fn dropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+  if p < 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "dropout p must be in [0, 1)") }
+  if !training || p == 0.0 { return Ok((*stream, *x)) }
+
+  let vals = Tensors.values(x)
+  let scale = 1.0 / (1.0 - p)
+  let (next, draws) = Streams.many(stream, vals.length(), |s: &Stream| Streams.between(s, 0.0, 1.0))
+  var out: Array[Float64] = []
+
+  for i in 0..vals.length() { out = out.push(if draws[i] < p { 0.0 } else { vals[i] * scale }) }
+
+  let res = Tensors.fromValues(&out, &x.shape, x.dtype)?
+
+  Ok((next, res))
+}
+
+/**
+ * Randomized Leaky ReLU: draws slope in `[lower, upper)` during training, uses `(lower + upper) / 2` in eval mode.
+ *
+ * @param stream random stream
+ * @param x input tensor
+ * @param lower lower negative-slope bound
+ * @param upper upper negative-slope bound (`>= lower`)
+ * @param training stochastic training flag
+ * @returns updated stream and activated tensor
+ */
+
+@since("0.1.0")
+export fn rrelu(stream: &Stream, x: &Tensor, lower: Float64, upper: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+  if lower > upper { return Error.fail(Error.InvalidArgument, "rrelu requires lower <= upper") }
+
+  let vals = Tensors.values(x)
+  let mid = 0.5 * (lower + upper)
+
+  if !training || lower == upper {
+    var out: Array[Float64] = []
+
+    for v in vals { out = out.push(if v >= 0.0 { v } else { mid * v }) }
+
+    return Ok((*stream, Tensors.fromValues(&out, &x.shape, x.dtype)?))
+  }
+
+  let (next, slopes) = Streams.many(stream, vals.length(), |s: &Stream| Streams.between(s, lower, upper))
+  var out: Array[Float64] = []
+
+  for i in 0..vals.length() { out = out.push(if vals[i] >= 0.0 { vals[i] } else { slopes[i] * vals[i] }) }
+
+  Ok((next, Tensors.fromValues(&out, &x.shape, x.dtype)?))
+}
+
+/**
+ * Multi-label soft-margin loss (one-versus-all logistic loss) over `[n, c]` logits and `{0, 1}` targets.
+ *
+ * @param logits `[n, c]` raw scores
+ * @param targets `[n, c]` binary multi-label targets
+ * @returns mean scalar loss
+ */
+
+@since("0.1.0")
+export fn multilabelSoftMarginLoss(logits: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+  if logits.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "multilabelSoftMarginLoss shapes must match") }
+
+  let lv = Tensors.values(logits)
+  let tv = Tensors.values(targets)
+
+  if lv.isEmpty() { return Ok(0.0) }
+
+  var sum = 0.0
+
+  for i in 0..lv.length() {
+    let x = lv[i]
+    let y = tv[i]
+    let pos = if x > 0.0 { x } else { 0.0 }
+
+    sum = sum + (pos - x * y + Option.unwrapOr(F.ln(1.0 + F.exp(-F.abs(x))), 0.0))
+  }
+
+  Ok(sum / F.fromInt(lv.length()))
+}

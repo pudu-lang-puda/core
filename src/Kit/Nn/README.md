@@ -18,8 +18,8 @@ $$
 |---|---|---|
 | `Init` | `Schemes` | `Zeros`, `Ones`, `FanInUniform`, `GlorotUniform`, `StandardNormal` |
 | `State` | `Store` | Named parameter `Store`, freezing, `selectPrefix`, SIMD `emaUpdate`, `gradientsOf` |
-| `Losses` | `Regression`, `Classification`, `Sequence`, `Metric`, `Functional` | MSE, MAE, Huber, SmoothL1, CE, NLL, Poisson/Gaussian NLL, BCE, KL, CTC, Contrastive, Triplet, Hinge, MarginRanking, Focal |
+| `Losses` | `Regression`, `Classification`, `Sequence`, `Metric`, `Functional`, `Ranking` | MSE, MAE, Huber, SmoothL1, CE, NLL, BCEWithLogits, Poisson/Gaussian NLL, KL, CTC, Contrastive, Triplet, Hinge, CosineEmbedding, MultiMargin, Focal |
 | `Modules` | `Module`, `Compose` | `Module`, `Pass`, `withTape`, `sequential`, `residual`, `parallel` |
-| `Layers` | `Linear`, `Embedding`, `Conv`, `Pool`, `Norm`, `Activation`, `Dropout`, `Patches`, `Functional`, `Spatial` | Dense, lookup, Conv1D/2D/3D, pooling, Layer/RMS/Group/BatchNorm, activations, `oneHot`, `pixelShuffle`, adaptive pools, 2D interpolation |
+| `Layers` | `Linear`, `Embedding`, `Conv`, `ConvExt`, `Pool`, `Norm`, `Activation`, `Dropout`, `Patches`, `Functional`, `FunctionalExt`, `Spatial`, `GridAndPool` | Dense, bilinear, `embeddingBag`, Conv1D/2D/3D, ConvTranspose1D/2D, pooling, `affineGrid2d`/`gridSample2d`/`lpPool2d`/`maxUnpool1d`, norms, `pixelShuffle` |
 | `Attention` | `Attention` | Differentiable multi-head self-attention and pre-norm transformer block |
-| `Recurrent` | `Recurrent` | Differentiable LSTM and GRU sequence cells |
+| `Recurrent` | `Recurrent`, `Cells` | Differentiable LSTM/GRU sequence cells and stateless `rnnCell`/`gruCell`/`lstmCell` |
