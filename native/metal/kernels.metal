@@ -226,7 +226,7 @@ kernel void kit_reduce_rows(
       float m = simd_max(v);
       if (simdLane == 0u) out[row] = m;
     }
-  } else {
+  } else if (op == 3u) {
     float acc = INFINITY;
     for (uint c = tid; c < cols; c += tgSize) acc = fmin(acc, x[off + c]);
     acc = simd_min(acc);
@@ -236,6 +236,20 @@ kernel void kit_reduce_rows(
       float v = simdLane < numSimds ? shared[simdLane] : INFINITY;
       float m = simd_min(v);
       if (simdLane == 0u) out[row] = m;
+    }
+  } else {
+    float acc = 0.0f;
+    for (uint c = tid; c < cols; c += tgSize) {
+      float v = x[off + c];
+      acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (simdLane == 0u) shared[simdId] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simdId == 0u) {
+      float v = simdLane < numSimds ? shared[simdLane] : 0.0f;
+      float tot = simd_sum(v);
+      if (simdLane == 0u) out[row] = sqrt(tot);
     }
   }
 }

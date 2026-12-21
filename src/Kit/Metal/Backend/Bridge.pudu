@@ -2,6 +2,7 @@
 @since("0.1.0")
 module Kit.Metal.Backend.Bridge
 
+import Std.Bytes as Bytes
 import Std.Darwin as Darwin
 import Std.Io as Io
 import Std.Json {Decode, Encode}
@@ -41,6 +42,9 @@ foreign "native/metal/libkit_metal.dylib" {
   fn metalWorkingSetRaw symbol "kit_metal_working_set_bytes" () -> UInt64
   fn metalUnifiedRaw symbol "kit_metal_unified_memory" () -> Int32
   fn metalMaxThreadsRaw symbol "kit_metal_max_threads" () -> Int32
+  fn metalDeviceNameLenRaw symbol "kit_metal_device_name_len" () -> Int32
+  fn metalDeviceNameByteRaw symbol "kit_metal_device_name_byte" (index: Int32) -> Int32
+  fn metalVdspBinaryRaw symbol "kit_metal_vdsp_binary_f64" (op: Int32, count: Int32) -> Int32
   fn metalStageARaw symbol "kit_metal_stage_a" (count: Int32) -> UInt64
   fn metalStageBRaw symbol "kit_metal_stage_b" (count: Int32) -> UInt64
   fn metalOutputPtrRaw symbol "kit_metal_output_ptr" () -> UInt64
@@ -66,6 +70,7 @@ foreign "native/metal/libkit_metal.dylib" {
 export type GpuHardwareInfo = {
   available: Bool,
   abiVersion: Int,
+  deviceName: Str,
   workingSetBytes: Int,
   unifiedMemory: Bool,
   maxThreadsPerGroup: Int
@@ -109,25 +114,46 @@ export fn hardwareInfo() -> GpuHardwareInfo {
   let abi = abiVersion()
 
   if !isGpuAvailable() {
-    return GpuHardwareInfo{available: false, abiVersion: abi, workingSetBytes: 0, unifiedMemory: false, maxThreadsPerGroup: 0}
+    return GpuHardwareInfo{available: false, abiVersion: abi, deviceName: "unavailable", workingSetBytes: 0, unifiedMemory: false, maxThreadsPerGroup: 0}
   }
 
   var ws: UInt64 = 0u64
   var unified: Int32 = 0i32
   var maxThreads: Int32 = 0i32
+  var nameLen: Int32 = 0i32
 
   unsafe(foreign) {
     ws = metalWorkingSetRaw()
     unified = metalUnifiedRaw()
     maxThreads = metalMaxThreadsRaw()
+    nameLen = metalDeviceNameLenRaw()
   }
 
+  let nLen = Sys.i32ToInt(nameLen)
+  var nameBytes: Array[UInt8] = []
+
+  unsafe(foreign) {
+    for i in 0..nLen {
+      let b = Sys.i32ToInt(metalDeviceNameByteRaw(Sys.intToI32(i)))
+
+      if let Some(u) = convertInteger[UInt8](b) { nameBytes = nameBytes.push(u) }
+    }
+  }
+
+  let devName = if nameBytes.isEmpty() {
+    "Apple Silicon Metal"
+  } else {
+    match Bytes.toText(&Bytes.fromArray(&nameBytes)) {
+      case Ok(s) => s
+      case Err(_) => "Apple Silicon Metal"
+    }
+  }
   let wsInt = match convertInteger[Int](ws) {
     case Some(v) => v
     case None => 0
   }
 
-  GpuHardwareInfo{available: true, abiVersion: abi, workingSetBytes: wsInt, unifiedMemory: unified != 0i32, maxThreadsPerGroup: Sys.i32ToInt(maxThreads)}
+  GpuHardwareInfo{available: true, abiVersion: abi, deviceName: devName, workingSetBytes: wsInt, unifiedMemory: unified != 0i32, maxThreadsPerGroup: Sys.i32ToInt(maxThreads)}
 }
 
 /// Uploads a frozen weight matrix `[rows, cols]` once to a default-context resident `MTLBuffer`.
@@ -139,9 +165,7 @@ export fn uploadResident(weight: &Lanes.Lanes, rows: Int, cols: Int, fp16: Bool)
 
   var handle: Int32 = -1i32
 
-  unsafe(foreign) {
-    handle = metalUploadResidentRaw(Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 })
-  }
+  unsafe(foreign) { handle = metalUploadResidentRaw(Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 }) }
 
   let h = Sys.i32ToInt(handle)
 
@@ -155,9 +179,7 @@ export fn uploadResident(weight: &Lanes.Lanes, rows: Int, cols: Int, fp16: Bool)
 export fn releaseResident(handle: Int) -> () {
   if !isGpuAvailable() || handle < 1 { return () }
 
-  unsafe(foreign) {
-    metalReleaseResidentRaw(Sys.intToI32(handle))
-  }
+  unsafe(foreign) { metalReleaseResidentRaw(Sys.intToI32(handle)) }
 }
 
 /// Executes `left [m, k] @ residentB [k, n]` on the GPU without re-uploading `B`.
@@ -169,9 +191,7 @@ export fn matmulResidentGpu(left: &Lanes.Lanes, handleB: Int, m: Int, k: Int, n:
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalMatmulResidentRaw(Sys.intToI32(handleB), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n))
-  }
+  unsafe(foreign) { rc = metalMatmulResidentRaw(Sys.intToI32(handleB), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n)) }
 
   checkRc(rc, "matmulResidentGpu")?
   readOutputLanes(m * n)
@@ -186,15 +206,30 @@ export fn matmulResidentArgmaxGpu(left: &Lanes.Lanes, handleB: Int, m: Int, k: I
 
   var best: Int32 = -1i32
 
-  unsafe(foreign) {
-    best = metalMatmulResidentArgmaxRaw(Sys.intToI32(handleB), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n))
-  }
+  unsafe(foreign) { best = metalMatmulResidentArgmaxRaw(Sys.intToI32(handleB), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n)) }
 
   let idx = Sys.i32ToInt(best)
 
   if idx < 0 { return Error.fail(Error.DeviceUnavailable, errorMessage(idx)) }
 
   Ok(idx)
+}
+
+/// Executes exact binary64 vector binary op (`0=add, 1=sub, 2=mul, 3=div`) via Apple Accelerate vDSP.
+@since("0.1.0")
+export fn vdspBinaryF64(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Result[Lanes.Lanes, KitError] {
+  if !isAccelerateAvailable() { return Error.fail(Error.DeviceUnavailable, "Apple Accelerate library is unavailable") }
+
+  stageA(left)?
+  stageB(right)?
+
+  let count = Lanes.count(left)
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = metalVdspBinaryRaw(Sys.intToI32(opCode), Sys.intToI32(count)) }
+
+  checkRc(rc, "vdspBinaryF64")?
+  readOutputLanes(count)
 }
 
 /// Executes exact binary64 GEMM via Apple Accelerate `cblas_dgemm`.
@@ -213,9 +248,7 @@ export fn amxMatmulTF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalAmxMatmulTRaw(Sys.intToI32(batches), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n), if transposeB { 1i32 } else { 0i32 })
-  }
+  unsafe(foreign) { rc = metalAmxMatmulTRaw(Sys.intToI32(batches), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n), if transposeB { 1i32 } else { 0i32 }) }
 
   checkRc(rc, "amxMatmulTF64")?
   readOutputLanes(batches * m * n)
@@ -237,9 +270,7 @@ export fn matmulTGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: I
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalMatmulTRaw(Sys.intToI32(batches), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n), if transposeB { 1i32 } else { 0i32 })
-  }
+  unsafe(foreign) { rc = metalMatmulTRaw(Sys.intToI32(batches), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n), if transposeB { 1i32 } else { 0i32 }) }
 
   checkRc(rc, "matmulTGpu")?
   readOutputLanes(batches * m * n)
@@ -256,9 +287,7 @@ export fn binaryGpu(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Res
   let count = Lanes.count(left)
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalBinaryRaw(Sys.intToI32(opCode), Sys.intToI32(count))
-  }
+  unsafe(foreign) { rc = metalBinaryRaw(Sys.intToI32(opCode), Sys.intToI32(count)) }
 
   checkRc(rc, "binaryGpu")?
   readOutputLanes(count)
@@ -274,9 +303,7 @@ export fn unaryGpu(opCode: Int, input: &Lanes.Lanes) -> Result[Lanes.Lanes, KitE
   let count = Lanes.count(input)
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalUnaryRaw(Sys.intToI32(opCode), Sys.intToI32(count))
-  }
+  unsafe(foreign) { rc = metalUnaryRaw(Sys.intToI32(opCode), Sys.intToI32(count)) }
 
   checkRc(rc, "unaryGpu")?
   readOutputLanes(count)
@@ -293,9 +320,7 @@ export fn swigluGpu(gate: &Lanes.Lanes, up: &Lanes.Lanes) -> Result[Lanes.Lanes,
   let count = Lanes.count(gate)
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalSwigluRaw(Sys.intToI32(count))
-  }
+  unsafe(foreign) { rc = metalSwigluRaw(Sys.intToI32(count)) }
 
   checkRc(rc, "swigluGpu")?
   readOutputLanes(count)
@@ -310,9 +335,7 @@ export fn softmaxRowsGpu(input: &Lanes.Lanes, rows: Int, cols: Int) -> Result[La
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalSoftmaxRowsRaw(Sys.intToI32(rows), Sys.intToI32(cols))
-  }
+  unsafe(foreign) { rc = metalSoftmaxRowsRaw(Sys.intToI32(rows), Sys.intToI32(cols)) }
 
   checkRc(rc, "softmaxRowsGpu")?
   readOutputLanes(rows * cols)
@@ -328,9 +351,7 @@ export fn rmsNormRowsGpu(input: &Lanes.Lanes, weight: &Lanes.Lanes, rows: Int, c
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalRmsNormRowsRaw(Sys.intToI32(rows), Sys.intToI32(cols), eps)
-  }
+  unsafe(foreign) { rc = metalRmsNormRowsRaw(Sys.intToI32(rows), Sys.intToI32(cols), eps) }
 
   checkRc(rc, "rmsNormRowsGpu")?
   readOutputLanes(rows * cols)
@@ -346,9 +367,7 @@ export fn layerNormRowsGpu(input: &Lanes.Lanes, weightBeta: &Lanes.Lanes, rows: 
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalLayerNormRowsRaw(Sys.intToI32(rows), Sys.intToI32(cols), eps)
-  }
+  unsafe(foreign) { rc = metalLayerNormRowsRaw(Sys.intToI32(rows), Sys.intToI32(cols), eps) }
 
   checkRc(rc, "layerNormRowsGpu")?
   readOutputLanes(rows * cols)
@@ -363,9 +382,7 @@ export fn reduceRowsGpu(opCode: Int, input: &Lanes.Lanes, rows: Int, cols: Int) 
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalReduceRowsRaw(Sys.intToI32(opCode), Sys.intToI32(rows), Sys.intToI32(cols))
-  }
+  unsafe(foreign) { rc = metalReduceRowsRaw(Sys.intToI32(opCode), Sys.intToI32(rows), Sys.intToI32(cols)) }
 
   checkRc(rc, "reduceRowsGpu")?
   readOutputLanes(rows)
@@ -380,9 +397,7 @@ export fn ropeGpu(input: &Lanes.Lanes, seqLen: Int, heads: Int, headDim: Int, po
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = metalRopeRaw(Sys.intToI32(seqLen), Sys.intToI32(heads), Sys.intToI32(headDim), Sys.intToI32(posOffset), theta)
-  }
+  unsafe(foreign) { rc = metalRopeRaw(Sys.intToI32(seqLen), Sys.intToI32(heads), Sys.intToI32(headDim), Sys.intToI32(posOffset), theta) }
 
   checkRc(rc, "ropeGpu")?
   readOutputLanes(seqLen * heads * headDim)
@@ -434,34 +449,21 @@ fn checkRc(rc: Int32, op: Str) -> Result[(), KitError] {
   Error.fail(kind, op + ": " + errorMessage(code))
 }
 
-fn stageA(lanes: &Lanes.Lanes) -> Result[(), KitError] {
+fn stageA(lanes: &Lanes.Lanes) -> Result[(), KitError] { stageSlot(lanes, false) }
+fn stageB(lanes: &Lanes.Lanes) -> Result[(), KitError] { stageSlot(lanes, true) }
+
+fn stageSlot(lanes: &Lanes.Lanes, isB: Bool) -> Result[(), KitError] {
   let count = Lanes.count(lanes)
   let byteCount = count * 8
   var copied: Int64 = 0i64
 
   unsafe(foreign) {
-    let ptr = metalStageARaw(Sys.intToI32(count))
+    let ptr = if isB { metalStageBRaw(Sys.intToI32(count)) } else { metalStageARaw(Sys.intToI32(count)) }
 
     if ptr != 0u64 { copied = Sys.ptrCopyFromBytes(ptr, Lanes.toBytes(lanes), Sys.intToI64(byteCount)) }
   }
 
-  if Sys.i64ToInt(copied) != byteCount { return Error.fail(Error.DeviceUnavailable, "Metal stageA copy failed") }
-
-  Ok(())
-}
-
-fn stageB(lanes: &Lanes.Lanes) -> Result[(), KitError] {
-  let count = Lanes.count(lanes)
-  let byteCount = count * 8
-  var copied: Int64 = 0i64
-
-  unsafe(foreign) {
-    let ptr = metalStageBRaw(Sys.intToI32(count))
-
-    if ptr != 0u64 { copied = Sys.ptrCopyFromBytes(ptr, Lanes.toBytes(lanes), Sys.intToI64(byteCount)) }
-  }
-
-  if Sys.i64ToInt(copied) != byteCount { return Error.fail(Error.DeviceUnavailable, "Metal stageB copy failed") }
+  if Sys.i64ToInt(copied) != byteCount { return Error.fail(Error.DeviceUnavailable, "Metal stage copy failed") }
 
   Ok(())
 }
@@ -469,9 +471,7 @@ fn stageB(lanes: &Lanes.Lanes) -> Result[(), KitError] {
 fn readOutputLanes(count: Int) -> Result[Lanes.Lanes, KitError] {
   var ptr: UInt64 = 0u64
 
-  unsafe(foreign) {
-    ptr = metalOutputPtrRaw()
-  }
+  unsafe(foreign) { ptr = metalOutputPtrRaw() }
 
   if ptr == 0u64 { return Error.fail(Error.DeviceUnavailable, "Metal output buffer is null") }
 

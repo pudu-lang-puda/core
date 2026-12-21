@@ -88,6 +88,7 @@ typedef struct {
   uint64_t workingSetBytes;
   int32_t unifiedMemory;
   int32_t maxThreadsPerGroup;
+  char deviceName[128];
 } KitMetalShared;
 
 typedef struct {
@@ -204,6 +205,13 @@ static void kit_metal_init_shared(void) {
       g_shared.workingSetBytes = (uint64_t)[dev recommendedMaxWorkingSetSize];
       g_shared.unifiedMemory = [dev hasUnifiedMemory] ? 1 : 0;
       g_shared.maxThreadsPerGroup = (int32_t)[dev maxThreadsPerThreadgroup].width;
+      const char *nm = [[dev name] UTF8String];
+      if (nm != NULL) {
+        strncpy(g_shared.deviceName, nm, sizeof(g_shared.deviceName) - 1);
+        g_shared.deviceName[sizeof(g_shared.deviceName) - 1] = '\0';
+      } else {
+        g_shared.deviceName[0] = '\0';
+      }
       g_shared.ready = 1;
     }
   });
@@ -404,7 +412,7 @@ static id<MTLCommandBuffer> active_cmd_locked(KitMetalContext *ctx, int *isBatch
   return [ctx->queue commandBuffer];
 }
 
-/* ==================== ABI Version & Device Discovery ==================== */
+/* ABI Version & Device Discovery */
 
 int32_t kit_metal_abi_version(void) { return KIT_METAL_ABI_VERSION; }
 
@@ -428,7 +436,47 @@ int32_t kit_metal_max_threads(void) {
   return g_shared.ready ? g_shared.maxThreadsPerGroup : 0;
 }
 
-/* ==================== Execution Context Lifecycle ==================== */
+int32_t kit_metal_device_name_len(void) {
+  kit_metal_init_shared();
+  return g_shared.ready ? (int32_t)strlen(g_shared.deviceName) : 0;
+}
+
+int32_t kit_metal_device_name_byte(int32_t index) {
+  kit_metal_init_shared();
+  if (!g_shared.ready || index < 0) return 0;
+  size_t len = strlen(g_shared.deviceName);
+  if ((size_t)index >= len) return 0;
+  return (int32_t)(uint8_t)g_shared.deviceName[index];
+}
+
+int32_t kit_metal_vdsp_binary_f64(int32_t op, int32_t count) {
+  KitMetalContext *ctx = acquire_context(0);
+  if (!ctx) return KIT_ERR_UNAVAILABLE;
+  pthread_mutex_lock(&ctx->lock);
+  if (count < 1 || op < 0 || op > 3 || !ctx->inAF64 || !ctx->inBF64) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
+  }
+  size_t n = (size_t)count;
+  if (!ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, n)) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_ALLOC;
+  }
+  if (op == 0) {
+    vDSP_vaddD(ctx->inAF64, 1, ctx->inBF64, 1, ctx->outF64, 1, n);
+  } else if (op == 1) {
+    vDSP_vsubD(ctx->inBF64, 1, ctx->inAF64, 1, ctx->outF64, 1, n);
+  } else if (op == 2) {
+    vDSP_vmulD(ctx->inAF64, 1, ctx->inBF64, 1, ctx->outF64, 1, n);
+  } else {
+    vDSP_vdivD(ctx->inBF64, 1, ctx->inAF64, 1, ctx->outF64, 1, n);
+  }
+  ctx->amxOps += 1;
+  pthread_mutex_unlock(&ctx->lock);
+  return KIT_OK;
+}
+
+/* Execution Context Lifecycle */
 
 int32_t kit_metal_ctx_create(uint64_t budgetBytes) {
   kit_metal_init_shared();
@@ -573,7 +621,7 @@ uint64_t kit_metal_stage_a(int32_t count) { return kit_metal_ctx_stage_a(0, coun
 uint64_t kit_metal_stage_b(int32_t count) { return kit_metal_ctx_stage_b(0, count); }
 uint64_t kit_metal_output_ptr(void) { return kit_metal_ctx_output_ptr(0); }
 
-/* ==================== Device-Resident Tensor Buffers ==================== */
+/* Device-Resident Tensor Buffers */
 
 static int32_t alloc_resident_locked(KitMetalContext *ctx, int32_t rows, int32_t cols, int32_t isFp16, int uploadFromStageA) {
   if (!g_shared.ready || ctx->queue == nil) return KIT_ERR_UNAVAILABLE;
@@ -697,7 +745,7 @@ void kit_metal_release_resident(int32_t handle) {
   (void)kit_metal_buf_release(0, handle);
 }
 
-/* ==================== Async Command Batching ==================== */
+/* Async Command Batching */
 
 int32_t kit_metal_batch_begin(int32_t ctxHandle) {
   KitMetalContext *ctx = acquire_context(ctxHandle);
@@ -731,7 +779,7 @@ int32_t kit_metal_batch_commit_wait(int32_t ctxHandle) {
   return rc;
 }
 
-/* ==================== Device-to-Device Batched GPU Operations ==================== */
+/* Device-to-Device Batched GPU Operations */
 
 int32_t kit_metal_dev_matmul(int32_t ctxHandle, int32_t hA, int32_t hB, int32_t hOut, int32_t transposeB) {
   KitMetalContext *ctx = acquire_context(ctxHandle);
@@ -1020,7 +1068,7 @@ int32_t kit_metal_dev_softmax(int32_t ctxHandle, int32_t hX, int32_t hOut) {
   return rc;
 }
 
-/* ==================== Staged Resident & Direct Operations (Default Context) ==================== */
+/* Staged Resident & Direct Operations (Default Context) */
 
 int32_t kit_metal_matmul_resident(int32_t handleB, int32_t m, int32_t k, int32_t n) {
   KitMetalContext *ctx = acquire_context(0);
@@ -1327,75 +1375,6 @@ int32_t kit_metal_ewise_binary_f64(int32_t op, int32_t count) {
 }
 
 
-int32_t kit_metal_sdpa_causal_f64(
-    int32_t qLen,
-    int32_t kvLen,
-    int32_t numHeads,
-    int32_t numKvHeads,
-    int32_t headDim,
-    int32_t pastLen,
-    int32_t causal) {
-  KitMetalContext *ctx = acquire_context(0);
-  if (!ctx) return KIT_ERR_UNAVAILABLE;
-  pthread_mutex_lock(&ctx->lock);
-  if (!g_shared.ready || ctx->queue == nil || qLen < 1 || kvLen < 1 || numHeads < 1 || numKvHeads < 1 ||
-      (numHeads % numKvHeads) != 0 || headDim < 1 || pastLen < 0 || !ctx->inAF64 || !ctx->inBF64) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_INVALID_ARG;
-  }
-  size_t qCount = 0, kvSingle = 0, kvCount = 0, qBytes = 0, kvBytes = 0;
-  if (!checked_mul3_size((size_t)qLen, (size_t)numHeads, (size_t)headDim, &qCount) ||
-      !checked_mul3_size((size_t)kvLen, (size_t)numKvHeads, (size_t)headDim, &kvSingle) ||
-      !checked_mul_size(kvSingle, 2u, &kvCount) ||
-      !checked_mul_size(qCount, sizeof(float), &qBytes) ||
-      !checked_mul_size(kvCount, sizeof(float), &kvBytes)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_OVERFLOW;
-  }
-  if (!ensure_buffer(&ctx->bufA, &ctx->capA, qBytes) ||
-      !ensure_buffer(&ctx->bufB, &ctx->capB, kvBytes) ||
-      !ensure_buffer(&ctx->bufC, &ctx->capC, qBytes) ||
-      !ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, qCount)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_ALLOC;
-  }
-  vDSP_vdpsp(ctx->inAF64, 1, (float *)[ctx->bufA contents], 1, qCount);
-  vDSP_vdpsp(ctx->inBF64, 1, (float *)[ctx->bufB contents], 1, kvCount);
-  int32_t rc = KIT_OK;
-  @autoreleasepool {
-    uint32_t uQLen = (uint32_t)qLen;
-    uint32_t uKvLen = (uint32_t)kvLen;
-    uint32_t uHeads = (uint32_t)numHeads;
-    uint32_t uKvHeads = (uint32_t)numKvHeads;
-    uint32_t uDim = (uint32_t)headDim;
-    uint32_t uPast = (uint32_t)pastLen;
-    uint32_t uCausal = causal ? 1u : 0u;
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    [enc setComputePipelineState:g_shared.psoSdpa];
-    [enc setBuffer:ctx->bufA offset:0 atIndex:0];
-    [enc setBuffer:ctx->bufB offset:0 atIndex:1];
-    [enc setBuffer:ctx->bufC offset:0 atIndex:2];
-    [enc setBytes:&uQLen length:sizeof(uint32_t) atIndex:3];
-    [enc setBytes:&uKvLen length:sizeof(uint32_t) atIndex:4];
-    [enc setBytes:&uHeads length:sizeof(uint32_t) atIndex:5];
-    [enc setBytes:&uKvHeads length:sizeof(uint32_t) atIndex:6];
-    [enc setBytes:&uDim length:sizeof(uint32_t) atIndex:7];
-    [enc setBytes:&uPast length:sizeof(uint32_t) atIndex:8];
-    [enc setBytes:&uCausal length:sizeof(uint32_t) atIndex:9];
-    NSUInteger tg = g_shared.psoSdpa.maxTotalThreadsPerThreadgroup;
-    if (tg > 256) tg = 256;
-    [enc dispatchThreads:MTLSizeMake(qCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    ctx->gpuOps += 1;
-    if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
-  }
-  if (rc == KIT_OK) vDSP_vspdp((const float *)[ctx->bufC contents], 1, ctx->outF64, 1, qCount);
-  pthread_mutex_unlock(&ctx->lock);
-  return rc;
-}
 
 int32_t kit_metal_ewise_unary_f64(int32_t op, int32_t count) {
   KitMetalContext *ctx = acquire_context(0);
@@ -1444,75 +1423,6 @@ int32_t kit_metal_ewise_unary_f64(int32_t op, int32_t count) {
 }
 
 
-int32_t kit_metal_sdpa_causal_f64(
-    int32_t qLen,
-    int32_t kvLen,
-    int32_t numHeads,
-    int32_t numKvHeads,
-    int32_t headDim,
-    int32_t pastLen,
-    int32_t causal) {
-  KitMetalContext *ctx = acquire_context(0);
-  if (!ctx) return KIT_ERR_UNAVAILABLE;
-  pthread_mutex_lock(&ctx->lock);
-  if (!g_shared.ready || ctx->queue == nil || qLen < 1 || kvLen < 1 || numHeads < 1 || numKvHeads < 1 ||
-      (numHeads % numKvHeads) != 0 || headDim < 1 || pastLen < 0 || !ctx->inAF64 || !ctx->inBF64) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_INVALID_ARG;
-  }
-  size_t qCount = 0, kvSingle = 0, kvCount = 0, qBytes = 0, kvBytes = 0;
-  if (!checked_mul3_size((size_t)qLen, (size_t)numHeads, (size_t)headDim, &qCount) ||
-      !checked_mul3_size((size_t)kvLen, (size_t)numKvHeads, (size_t)headDim, &kvSingle) ||
-      !checked_mul_size(kvSingle, 2u, &kvCount) ||
-      !checked_mul_size(qCount, sizeof(float), &qBytes) ||
-      !checked_mul_size(kvCount, sizeof(float), &kvBytes)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_OVERFLOW;
-  }
-  if (!ensure_buffer(&ctx->bufA, &ctx->capA, qBytes) ||
-      !ensure_buffer(&ctx->bufB, &ctx->capB, kvBytes) ||
-      !ensure_buffer(&ctx->bufC, &ctx->capC, qBytes) ||
-      !ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, qCount)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_ALLOC;
-  }
-  vDSP_vdpsp(ctx->inAF64, 1, (float *)[ctx->bufA contents], 1, qCount);
-  vDSP_vdpsp(ctx->inBF64, 1, (float *)[ctx->bufB contents], 1, kvCount);
-  int32_t rc = KIT_OK;
-  @autoreleasepool {
-    uint32_t uQLen = (uint32_t)qLen;
-    uint32_t uKvLen = (uint32_t)kvLen;
-    uint32_t uHeads = (uint32_t)numHeads;
-    uint32_t uKvHeads = (uint32_t)numKvHeads;
-    uint32_t uDim = (uint32_t)headDim;
-    uint32_t uPast = (uint32_t)pastLen;
-    uint32_t uCausal = causal ? 1u : 0u;
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    [enc setComputePipelineState:g_shared.psoSdpa];
-    [enc setBuffer:ctx->bufA offset:0 atIndex:0];
-    [enc setBuffer:ctx->bufB offset:0 atIndex:1];
-    [enc setBuffer:ctx->bufC offset:0 atIndex:2];
-    [enc setBytes:&uQLen length:sizeof(uint32_t) atIndex:3];
-    [enc setBytes:&uKvLen length:sizeof(uint32_t) atIndex:4];
-    [enc setBytes:&uHeads length:sizeof(uint32_t) atIndex:5];
-    [enc setBytes:&uKvHeads length:sizeof(uint32_t) atIndex:6];
-    [enc setBytes:&uDim length:sizeof(uint32_t) atIndex:7];
-    [enc setBytes:&uPast length:sizeof(uint32_t) atIndex:8];
-    [enc setBytes:&uCausal length:sizeof(uint32_t) atIndex:9];
-    NSUInteger tg = g_shared.psoSdpa.maxTotalThreadsPerThreadgroup;
-    if (tg > 256) tg = 256;
-    [enc dispatchThreads:MTLSizeMake(qCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    ctx->gpuOps += 1;
-    if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
-  }
-  if (rc == KIT_OK) vDSP_vspdp((const float *)[ctx->bufC contents], 1, ctx->outF64, 1, qCount);
-  pthread_mutex_unlock(&ctx->lock);
-  return rc;
-}
 
 int32_t kit_metal_swiglu_f64(int32_t count) {
   KitMetalContext *ctx = acquire_context(0);
@@ -1562,75 +1472,6 @@ int32_t kit_metal_swiglu_f64(int32_t count) {
 }
 
 
-int32_t kit_metal_sdpa_causal_f64(
-    int32_t qLen,
-    int32_t kvLen,
-    int32_t numHeads,
-    int32_t numKvHeads,
-    int32_t headDim,
-    int32_t pastLen,
-    int32_t causal) {
-  KitMetalContext *ctx = acquire_context(0);
-  if (!ctx) return KIT_ERR_UNAVAILABLE;
-  pthread_mutex_lock(&ctx->lock);
-  if (!g_shared.ready || ctx->queue == nil || qLen < 1 || kvLen < 1 || numHeads < 1 || numKvHeads < 1 ||
-      (numHeads % numKvHeads) != 0 || headDim < 1 || pastLen < 0 || !ctx->inAF64 || !ctx->inBF64) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_INVALID_ARG;
-  }
-  size_t qCount = 0, kvSingle = 0, kvCount = 0, qBytes = 0, kvBytes = 0;
-  if (!checked_mul3_size((size_t)qLen, (size_t)numHeads, (size_t)headDim, &qCount) ||
-      !checked_mul3_size((size_t)kvLen, (size_t)numKvHeads, (size_t)headDim, &kvSingle) ||
-      !checked_mul_size(kvSingle, 2u, &kvCount) ||
-      !checked_mul_size(qCount, sizeof(float), &qBytes) ||
-      !checked_mul_size(kvCount, sizeof(float), &kvBytes)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_OVERFLOW;
-  }
-  if (!ensure_buffer(&ctx->bufA, &ctx->capA, qBytes) ||
-      !ensure_buffer(&ctx->bufB, &ctx->capB, kvBytes) ||
-      !ensure_buffer(&ctx->bufC, &ctx->capC, qBytes) ||
-      !ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, qCount)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_ALLOC;
-  }
-  vDSP_vdpsp(ctx->inAF64, 1, (float *)[ctx->bufA contents], 1, qCount);
-  vDSP_vdpsp(ctx->inBF64, 1, (float *)[ctx->bufB contents], 1, kvCount);
-  int32_t rc = KIT_OK;
-  @autoreleasepool {
-    uint32_t uQLen = (uint32_t)qLen;
-    uint32_t uKvLen = (uint32_t)kvLen;
-    uint32_t uHeads = (uint32_t)numHeads;
-    uint32_t uKvHeads = (uint32_t)numKvHeads;
-    uint32_t uDim = (uint32_t)headDim;
-    uint32_t uPast = (uint32_t)pastLen;
-    uint32_t uCausal = causal ? 1u : 0u;
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    [enc setComputePipelineState:g_shared.psoSdpa];
-    [enc setBuffer:ctx->bufA offset:0 atIndex:0];
-    [enc setBuffer:ctx->bufB offset:0 atIndex:1];
-    [enc setBuffer:ctx->bufC offset:0 atIndex:2];
-    [enc setBytes:&uQLen length:sizeof(uint32_t) atIndex:3];
-    [enc setBytes:&uKvLen length:sizeof(uint32_t) atIndex:4];
-    [enc setBytes:&uHeads length:sizeof(uint32_t) atIndex:5];
-    [enc setBytes:&uKvHeads length:sizeof(uint32_t) atIndex:6];
-    [enc setBytes:&uDim length:sizeof(uint32_t) atIndex:7];
-    [enc setBytes:&uPast length:sizeof(uint32_t) atIndex:8];
-    [enc setBytes:&uCausal length:sizeof(uint32_t) atIndex:9];
-    NSUInteger tg = g_shared.psoSdpa.maxTotalThreadsPerThreadgroup;
-    if (tg > 256) tg = 256;
-    [enc dispatchThreads:MTLSizeMake(qCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    ctx->gpuOps += 1;
-    if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
-  }
-  if (rc == KIT_OK) vDSP_vspdp((const float *)[ctx->bufC contents], 1, ctx->outF64, 1, qCount);
-  pthread_mutex_unlock(&ctx->lock);
-  return rc;
-}
 
 int32_t kit_metal_softmax_rows_f64(int32_t rows, int32_t cols) {
   KitMetalContext *ctx = acquire_context(0);
@@ -1677,75 +1518,6 @@ int32_t kit_metal_softmax_rows_f64(int32_t rows, int32_t cols) {
 }
 
 
-int32_t kit_metal_sdpa_causal_f64(
-    int32_t qLen,
-    int32_t kvLen,
-    int32_t numHeads,
-    int32_t numKvHeads,
-    int32_t headDim,
-    int32_t pastLen,
-    int32_t causal) {
-  KitMetalContext *ctx = acquire_context(0);
-  if (!ctx) return KIT_ERR_UNAVAILABLE;
-  pthread_mutex_lock(&ctx->lock);
-  if (!g_shared.ready || ctx->queue == nil || qLen < 1 || kvLen < 1 || numHeads < 1 || numKvHeads < 1 ||
-      (numHeads % numKvHeads) != 0 || headDim < 1 || pastLen < 0 || !ctx->inAF64 || !ctx->inBF64) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_INVALID_ARG;
-  }
-  size_t qCount = 0, kvSingle = 0, kvCount = 0, qBytes = 0, kvBytes = 0;
-  if (!checked_mul3_size((size_t)qLen, (size_t)numHeads, (size_t)headDim, &qCount) ||
-      !checked_mul3_size((size_t)kvLen, (size_t)numKvHeads, (size_t)headDim, &kvSingle) ||
-      !checked_mul_size(kvSingle, 2u, &kvCount) ||
-      !checked_mul_size(qCount, sizeof(float), &qBytes) ||
-      !checked_mul_size(kvCount, sizeof(float), &kvBytes)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_OVERFLOW;
-  }
-  if (!ensure_buffer(&ctx->bufA, &ctx->capA, qBytes) ||
-      !ensure_buffer(&ctx->bufB, &ctx->capB, kvBytes) ||
-      !ensure_buffer(&ctx->bufC, &ctx->capC, qBytes) ||
-      !ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, qCount)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_ALLOC;
-  }
-  vDSP_vdpsp(ctx->inAF64, 1, (float *)[ctx->bufA contents], 1, qCount);
-  vDSP_vdpsp(ctx->inBF64, 1, (float *)[ctx->bufB contents], 1, kvCount);
-  int32_t rc = KIT_OK;
-  @autoreleasepool {
-    uint32_t uQLen = (uint32_t)qLen;
-    uint32_t uKvLen = (uint32_t)kvLen;
-    uint32_t uHeads = (uint32_t)numHeads;
-    uint32_t uKvHeads = (uint32_t)numKvHeads;
-    uint32_t uDim = (uint32_t)headDim;
-    uint32_t uPast = (uint32_t)pastLen;
-    uint32_t uCausal = causal ? 1u : 0u;
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    [enc setComputePipelineState:g_shared.psoSdpa];
-    [enc setBuffer:ctx->bufA offset:0 atIndex:0];
-    [enc setBuffer:ctx->bufB offset:0 atIndex:1];
-    [enc setBuffer:ctx->bufC offset:0 atIndex:2];
-    [enc setBytes:&uQLen length:sizeof(uint32_t) atIndex:3];
-    [enc setBytes:&uKvLen length:sizeof(uint32_t) atIndex:4];
-    [enc setBytes:&uHeads length:sizeof(uint32_t) atIndex:5];
-    [enc setBytes:&uKvHeads length:sizeof(uint32_t) atIndex:6];
-    [enc setBytes:&uDim length:sizeof(uint32_t) atIndex:7];
-    [enc setBytes:&uPast length:sizeof(uint32_t) atIndex:8];
-    [enc setBytes:&uCausal length:sizeof(uint32_t) atIndex:9];
-    NSUInteger tg = g_shared.psoSdpa.maxTotalThreadsPerThreadgroup;
-    if (tg > 256) tg = 256;
-    [enc dispatchThreads:MTLSizeMake(qCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    ctx->gpuOps += 1;
-    if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
-  }
-  if (rc == KIT_OK) vDSP_vspdp((const float *)[ctx->bufC contents], 1, ctx->outF64, 1, qCount);
-  pthread_mutex_unlock(&ctx->lock);
-  return rc;
-}
 
 int32_t kit_metal_rmsnorm_rows_f64(int32_t rows, int32_t cols, double eps) {
   KitMetalContext *ctx = acquire_context(0);
@@ -1799,75 +1571,6 @@ int32_t kit_metal_rmsnorm_rows_f64(int32_t rows, int32_t cols, double eps) {
 }
 
 
-int32_t kit_metal_sdpa_causal_f64(
-    int32_t qLen,
-    int32_t kvLen,
-    int32_t numHeads,
-    int32_t numKvHeads,
-    int32_t headDim,
-    int32_t pastLen,
-    int32_t causal) {
-  KitMetalContext *ctx = acquire_context(0);
-  if (!ctx) return KIT_ERR_UNAVAILABLE;
-  pthread_mutex_lock(&ctx->lock);
-  if (!g_shared.ready || ctx->queue == nil || qLen < 1 || kvLen < 1 || numHeads < 1 || numKvHeads < 1 ||
-      (numHeads % numKvHeads) != 0 || headDim < 1 || pastLen < 0 || !ctx->inAF64 || !ctx->inBF64) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_INVALID_ARG;
-  }
-  size_t qCount = 0, kvSingle = 0, kvCount = 0, qBytes = 0, kvBytes = 0;
-  if (!checked_mul3_size((size_t)qLen, (size_t)numHeads, (size_t)headDim, &qCount) ||
-      !checked_mul3_size((size_t)kvLen, (size_t)numKvHeads, (size_t)headDim, &kvSingle) ||
-      !checked_mul_size(kvSingle, 2u, &kvCount) ||
-      !checked_mul_size(qCount, sizeof(float), &qBytes) ||
-      !checked_mul_size(kvCount, sizeof(float), &kvBytes)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_OVERFLOW;
-  }
-  if (!ensure_buffer(&ctx->bufA, &ctx->capA, qBytes) ||
-      !ensure_buffer(&ctx->bufB, &ctx->capB, kvBytes) ||
-      !ensure_buffer(&ctx->bufC, &ctx->capC, qBytes) ||
-      !ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, qCount)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_ALLOC;
-  }
-  vDSP_vdpsp(ctx->inAF64, 1, (float *)[ctx->bufA contents], 1, qCount);
-  vDSP_vdpsp(ctx->inBF64, 1, (float *)[ctx->bufB contents], 1, kvCount);
-  int32_t rc = KIT_OK;
-  @autoreleasepool {
-    uint32_t uQLen = (uint32_t)qLen;
-    uint32_t uKvLen = (uint32_t)kvLen;
-    uint32_t uHeads = (uint32_t)numHeads;
-    uint32_t uKvHeads = (uint32_t)numKvHeads;
-    uint32_t uDim = (uint32_t)headDim;
-    uint32_t uPast = (uint32_t)pastLen;
-    uint32_t uCausal = causal ? 1u : 0u;
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    [enc setComputePipelineState:g_shared.psoSdpa];
-    [enc setBuffer:ctx->bufA offset:0 atIndex:0];
-    [enc setBuffer:ctx->bufB offset:0 atIndex:1];
-    [enc setBuffer:ctx->bufC offset:0 atIndex:2];
-    [enc setBytes:&uQLen length:sizeof(uint32_t) atIndex:3];
-    [enc setBytes:&uKvLen length:sizeof(uint32_t) atIndex:4];
-    [enc setBytes:&uHeads length:sizeof(uint32_t) atIndex:5];
-    [enc setBytes:&uKvHeads length:sizeof(uint32_t) atIndex:6];
-    [enc setBytes:&uDim length:sizeof(uint32_t) atIndex:7];
-    [enc setBytes:&uPast length:sizeof(uint32_t) atIndex:8];
-    [enc setBytes:&uCausal length:sizeof(uint32_t) atIndex:9];
-    NSUInteger tg = g_shared.psoSdpa.maxTotalThreadsPerThreadgroup;
-    if (tg > 256) tg = 256;
-    [enc dispatchThreads:MTLSizeMake(qCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    ctx->gpuOps += 1;
-    if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
-  }
-  if (rc == KIT_OK) vDSP_vspdp((const float *)[ctx->bufC contents], 1, ctx->outF64, 1, qCount);
-  pthread_mutex_unlock(&ctx->lock);
-  return rc;
-}
 
 int32_t kit_metal_layernorm_rows_f64(int32_t rows, int32_t cols, double eps) {
   KitMetalContext *ctx = acquire_context(0);
@@ -1922,81 +1625,12 @@ int32_t kit_metal_layernorm_rows_f64(int32_t rows, int32_t cols, double eps) {
 }
 
 
-int32_t kit_metal_sdpa_causal_f64(
-    int32_t qLen,
-    int32_t kvLen,
-    int32_t numHeads,
-    int32_t numKvHeads,
-    int32_t headDim,
-    int32_t pastLen,
-    int32_t causal) {
-  KitMetalContext *ctx = acquire_context(0);
-  if (!ctx) return KIT_ERR_UNAVAILABLE;
-  pthread_mutex_lock(&ctx->lock);
-  if (!g_shared.ready || ctx->queue == nil || qLen < 1 || kvLen < 1 || numHeads < 1 || numKvHeads < 1 ||
-      (numHeads % numKvHeads) != 0 || headDim < 1 || pastLen < 0 || !ctx->inAF64 || !ctx->inBF64) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_INVALID_ARG;
-  }
-  size_t qCount = 0, kvSingle = 0, kvCount = 0, qBytes = 0, kvBytes = 0;
-  if (!checked_mul3_size((size_t)qLen, (size_t)numHeads, (size_t)headDim, &qCount) ||
-      !checked_mul3_size((size_t)kvLen, (size_t)numKvHeads, (size_t)headDim, &kvSingle) ||
-      !checked_mul_size(kvSingle, 2u, &kvCount) ||
-      !checked_mul_size(qCount, sizeof(float), &qBytes) ||
-      !checked_mul_size(kvCount, sizeof(float), &kvBytes)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_OVERFLOW;
-  }
-  if (!ensure_buffer(&ctx->bufA, &ctx->capA, qBytes) ||
-      !ensure_buffer(&ctx->bufB, &ctx->capB, kvBytes) ||
-      !ensure_buffer(&ctx->bufC, &ctx->capC, qBytes) ||
-      !ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, qCount)) {
-    pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_ALLOC;
-  }
-  vDSP_vdpsp(ctx->inAF64, 1, (float *)[ctx->bufA contents], 1, qCount);
-  vDSP_vdpsp(ctx->inBF64, 1, (float *)[ctx->bufB contents], 1, kvCount);
-  int32_t rc = KIT_OK;
-  @autoreleasepool {
-    uint32_t uQLen = (uint32_t)qLen;
-    uint32_t uKvLen = (uint32_t)kvLen;
-    uint32_t uHeads = (uint32_t)numHeads;
-    uint32_t uKvHeads = (uint32_t)numKvHeads;
-    uint32_t uDim = (uint32_t)headDim;
-    uint32_t uPast = (uint32_t)pastLen;
-    uint32_t uCausal = causal ? 1u : 0u;
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    [enc setComputePipelineState:g_shared.psoSdpa];
-    [enc setBuffer:ctx->bufA offset:0 atIndex:0];
-    [enc setBuffer:ctx->bufB offset:0 atIndex:1];
-    [enc setBuffer:ctx->bufC offset:0 atIndex:2];
-    [enc setBytes:&uQLen length:sizeof(uint32_t) atIndex:3];
-    [enc setBytes:&uKvLen length:sizeof(uint32_t) atIndex:4];
-    [enc setBytes:&uHeads length:sizeof(uint32_t) atIndex:5];
-    [enc setBytes:&uKvHeads length:sizeof(uint32_t) atIndex:6];
-    [enc setBytes:&uDim length:sizeof(uint32_t) atIndex:7];
-    [enc setBytes:&uPast length:sizeof(uint32_t) atIndex:8];
-    [enc setBytes:&uCausal length:sizeof(uint32_t) atIndex:9];
-    NSUInteger tg = g_shared.psoSdpa.maxTotalThreadsPerThreadgroup;
-    if (tg > 256) tg = 256;
-    [enc dispatchThreads:MTLSizeMake(qCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    ctx->gpuOps += 1;
-    if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
-  }
-  if (rc == KIT_OK) vDSP_vspdp((const float *)[ctx->bufC contents], 1, ctx->outF64, 1, qCount);
-  pthread_mutex_unlock(&ctx->lock);
-  return rc;
-}
 
 int32_t kit_metal_reduce_rows_f64(int32_t op, int32_t rows, int32_t cols) {
   KitMetalContext *ctx = acquire_context(0);
   if (!ctx) return KIT_ERR_UNAVAILABLE;
   pthread_mutex_lock(&ctx->lock);
-  if (!g_shared.ready || ctx->queue == nil || op < 0 || op > 3 || rows < 1 || cols < 1 || !ctx->inAF64) {
+  if (!g_shared.ready || ctx->queue == nil || op < 0 || op > 4 || rows < 1 || cols < 1 || !ctx->inAF64) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_INVALID_ARG;
   }

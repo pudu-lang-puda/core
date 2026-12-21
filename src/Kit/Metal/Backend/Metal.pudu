@@ -106,7 +106,7 @@ type ModeDispatch = {
 }
 
 const REF_DISPATCH: ModeDispatch = ModeDispatch{binary: refBinary, unary: refUnary, matmul: refMatmul, softmax: refSoftmax, rmsNorm: refRmsNorm, swiglu: refSwiglu}
-const AMX_DISPATCH: ModeDispatch = ModeDispatch{binary: refBinary, unary: refUnary, matmul: amxMatmul, softmax: refSoftmax, rmsNorm: refRmsNorm, swiglu: refSwiglu}
+const AMX_DISPATCH: ModeDispatch = ModeDispatch{binary: amxBinary, unary: refUnary, matmul: amxMatmul, softmax: refSoftmax, rmsNorm: refRmsNorm, swiglu: refSwiglu}
 const GPU_DISPATCH: ModeDispatch = ModeDispatch{binary: gpuBinary, unary: gpuUnary, matmul: gpuMatmul, softmax: gpuSoftmax, rmsNorm: gpuRmsNorm, swiglu: gpuSwiglu}
 
 /// Const factory table dispatching every `ExecutionMode` without branching per call.
@@ -189,6 +189,23 @@ export fn layerNorm(backend: &Metal, input: &Tensor, gamma: &Tensor, beta: &Tens
   Ok(onDevice(Elementwise.binary(Elementwise.Add, &scaled, beta)?, backend.device))
 }
 
+/// Executes row-wise L2 norm on `[rows, cols]` via Metal MSL `kit_reduce_rows` (`op=4`).
+@since("0.1.0")
+export fn l2NormRows(backend: &Metal, input: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(input) != 2 { return Error.fail(Error.ShapeMismatch, "Metal.l2NormRows expects rank-2 [rows, cols]") }
+  if backend.mode == NativeGpu {
+    let out = Bridge.reduceRowsGpu(4, &Tensors.lanes(input), input.shape[0], input.shape[1])?
+
+    return Ok(wrapNativeOutput(out, [input.shape[0]], input.dtype, backend.device))
+  }
+  if backend.strict { return Error.fail(Error.DeviceUnavailable, "strict Metal.l2NormRows requires NativeGpu") }
+
+  let sq = Elementwise.unary(Elementwise.Square, input)?
+  let sumSq = Reduce.along(Reduce.Sum, &sq, 1, false)?
+
+  Ok(onDevice(Elementwise.unary(Elementwise.SquareRoot, &sumSq)?, backend.device))
+}
+
 /// Executes fused split-half RoPE on `[seqLen, heads, headDim]` on Metal GPU.
 @since("0.1.0")
 export fn rope(backend: &Metal, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
@@ -238,29 +255,57 @@ fn refSwiglu(req: SwigluReq) -> Result[Tensor, KitError] {
   Ok(onDevice(Elementwise.binary(Elementwise.Multiply, &act, &req.up)?, req.device))
 }
 
-fn matmulDims(req: &MatmulReq) -> Result[(Int, Int, Int), KitError] {
-  let m = req.left.shape[0]
-  let k = req.left.shape[1]
-  let bk = if req.transposeB { req.right.shape[1] } else { req.right.shape[0] }
-  let n = if req.transposeB { req.right.shape[0] } else { req.right.shape[1] }
+fn matmulDims(req: &MatmulReq) -> Result[(Int, Int, Int, Int, Array[Int]), KitError] {
+  let lr = Tensors.rank(&req.left)
+  let rr = Tensors.rank(&req.right)
 
-  if bk != k {
-    return Error.fail(Error.ShapeMismatch, "cannot multiply " + Shape.render(&req.left.shape) + " by " + Shape.render(&req.right.shape))
+  if lr == 2 && rr == 2 {
+    let m = req.left.shape[0]
+    let k = req.left.shape[1]
+    let bk = if req.transposeB { req.right.shape[1] } else { req.right.shape[0] }
+    let n = if req.transposeB { req.right.shape[0] } else { req.right.shape[1] }
+
+    if bk != k { return Error.fail(Error.ShapeMismatch, "cannot multiply " + Shape.render(&req.left.shape) + " by " + Shape.render(&req.right.shape)) }
+
+    return Ok((1, m, k, n, [m, n]))
+  }
+  if lr == 3 && rr == 3 && req.left.shape[0] == req.right.shape[0] {
+    let b = req.left.shape[0]
+    let m = req.left.shape[1]
+    let k = req.left.shape[2]
+    let bk = if req.transposeB { req.right.shape[2] } else { req.right.shape[1] }
+    let n = if req.transposeB { req.right.shape[1] } else { req.right.shape[2] }
+
+    if bk != k { return Error.fail(Error.ShapeMismatch, "cannot batch-multiply " + Shape.render(&req.left.shape) + " by " + Shape.render(&req.right.shape)) }
+
+    return Ok((b, m, k, n, [b, m, n]))
   }
 
-  Ok((m, k, n))
+  Error.fail(Error.UnsupportedOperation, "expected rank-2 or matching rank-3 tensors for native matmul")
+}
+
+fn amxBinary(req: BinaryReq) -> Result[Tensor, KitError] {
+  if req.left.shape == req.right.shape && Shape.count(&req.left.shape) > 0 {
+    if let Some(opCode) = BINARY_OP_CODES.get(req.op) {
+      if opCode <= 3 {
+        let outLanes = Bridge.vdspBinaryF64(opCode, &Tensors.lanes(&req.left), &Tensors.lanes(&req.right))?
+
+        return Ok(wrapNativeOutput(outLanes, req.left.shape, Dtypes.promote(req.left.dtype, req.right.dtype), req.device))
+      }
+    }
+  }
+
+  refBinary(req)
 }
 
 fn amxMatmul(req: MatmulReq) -> Result[Tensor, KitError] {
-  if Tensors.rank(&req.left) != 2 || Tensors.rank(&req.right) != 2 { return refMatmul(req) }
+  let Ok((batches, m, k, n, outShape)) = matmulDims(&req) else { return refMatmul(req) }
 
-  let (m, k, n) = matmulDims(&req)?
+  if batches <= 0 || m <= 0 || k <= 0 || n <= 0 { return refMatmul(req) }
 
-  if m <= 0 || k <= 0 || n <= 0 { return refMatmul(req) }
+  let outLanes = Bridge.amxMatmulTF64(&Tensors.lanes(&req.left), &Tensors.lanes(&req.right), batches, m, k, n, req.transposeB)?
 
-  let outLanes = Bridge.amxMatmulTF64(&Tensors.lanes(&req.left), &Tensors.lanes(&req.right), 1, m, k, n, req.transposeB)?
-
-  Ok(wrapNativeOutput(outLanes, [m, n], Dtypes.promote(req.left.dtype, req.right.dtype), req.device))
+  Ok(wrapNativeOutput(outLanes, outShape, Dtypes.promote(req.left.dtype, req.right.dtype), req.device))
 }
 
 fn gpuBinary(req: BinaryReq) -> Result[Tensor, KitError] {
@@ -290,27 +335,26 @@ fn gpuUnary(req: UnaryReq) -> Result[Tensor, KitError] {
 }
 
 fn gpuMatmul(req: MatmulReq) -> Result[Tensor, KitError] {
-  if Tensors.rank(&req.left) != 2 || Tensors.rank(&req.right) != 2 {
-    if req.strict { return Error.fail(Error.UnsupportedOperation, "strict Metal matmul currently requires rank-2 tensors") }
+  let dimsRes = matmulDims(&req)
+  let Ok((batches, m, k, n, outShape)) = dimsRes else {
+    if req.strict { return Error.fail(Error.UnsupportedOperation, "strict Metal matmul requires rank-2 or matching rank-3 tensors") }
 
     return refMatmul(req)
   }
 
-  let (m, k, n) = matmulDims(&req)?
-
-  if m <= 0 || k <= 0 || n <= 0 {
+  if batches <= 0 || m <= 0 || k <= 0 || n <= 0 {
     if req.strict { return Error.fail(Error.InvalidArgument, "strict Metal matmul requires positive dimensions") }
 
     return refMatmul(req)
   }
 
-  let outLanes = if !req.strict && m * k * n < GPU_MATMUL_THRESHOLD {
-    Bridge.amxMatmulTF64(&Tensors.lanes(&req.left), &Tensors.lanes(&req.right), 1, m, k, n, req.transposeB)?
+  let outLanes = if !req.strict && batches * m * k * n < GPU_MATMUL_THRESHOLD {
+    Bridge.amxMatmulTF64(&Tensors.lanes(&req.left), &Tensors.lanes(&req.right), batches, m, k, n, req.transposeB)?
   } else {
-    Bridge.matmulTGpu(&Tensors.lanes(&req.left), &Tensors.lanes(&req.right), 1, m, k, n, req.transposeB)?
+    Bridge.matmulTGpu(&Tensors.lanes(&req.left), &Tensors.lanes(&req.right), batches, m, k, n, req.transposeB)?
   }
 
-  Ok(wrapNativeOutput(outLanes, [m, n], Dtypes.promote(req.left.dtype, req.right.dtype), req.device))
+  Ok(wrapNativeOutput(outLanes, outShape, Dtypes.promote(req.left.dtype, req.right.dtype), req.device))
 }
 
 fn gpuSoftmax(req: SoftmaxReq) -> Result[Tensor, KitError] {
