@@ -1,0 +1,170 @@
+/** @Kit.Tensor.Sparse.SparseCopy — contiguous tensor copies of sparse index/value buffers and functional COO sparse matrix resizing */
+@since("0.1.0")
+module Kit.Tensor.Sparse.SparseCopy
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Sparse.Csr {CsrMatrix}
+import Kit.Tensor.Sparse.Formats {CscMatrix}
+import Kit.Tensor.Sparse.Formats as Formats
+import Kit.Tensor.Sparse.SparseOps {CooMatrix}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Materializes an integer index array as a contiguous rank-1 `Int64` tensor.
+fn intArrayToTensor(indices: &Array[Int]) -> Result[Tensor, KitError] {
+  var vals: Array[Float64] = []
+
+  for idx in *indices { vals = vals.push(F.fromInt(idx)) }
+
+  Tensors.fromValues(&vals, &[indices.length()], Dtypes.Int64)
+}
+
+/// Validates structural invariants of a `CscMatrix`.
+fn validateCsc(matrix: &CscMatrix) -> Result[Bool, KitError] {
+  if matrix.rows < 0 || matrix.cols < 0 {
+    return Error.fail(Error.InvalidArgument, "CSC matrix dimensions must be non-negative")
+  }
+  if matrix.colPtrs.length() != matrix.cols + 1 {
+    return Error.fail(Error.InvalidArgument, "CSC colPtrs length must equal cols + 1")
+  }
+
+  let nnz = matrix.values.length()
+
+  if matrix.rowIndices.length() != nnz {
+    return Error.fail(Error.InvalidArgument, "CSC rowIndices and values lengths must match")
+  }
+  if matrix.colPtrs[0] != 0 || matrix.colPtrs[matrix.cols] != nnz {
+    return Error.fail(Error.InvalidArgument, "CSC colPtrs endpoints must span [0, nnz]")
+  }
+
+  for c in 0..matrix.cols {
+    if matrix.colPtrs[c] > matrix.colPtrs[c + 1] {
+      return Error.fail(Error.InvalidArgument, "CSC colPtrs must be non-decreasing")
+    }
+  }
+
+  for r in matrix.rowIndices {
+    if r < 0 || r >= matrix.rows { return Error.fail(Error.OutOfBounds, "CSC row index out of bounds") }
+  }
+
+  Ok(true)
+}
+
+/// Validates structural invariants of a `CooMatrix`.
+fn validateCoo(matrix: &CooMatrix) -> Result[Bool, KitError] {
+  if matrix.rows < 0 || matrix.cols < 0 {
+    return Error.fail(Error.InvalidArgument, "COO matrix dimensions must be non-negative")
+  }
+
+  let nnz = matrix.values.length()
+
+  if matrix.rowIndices.length() != nnz || matrix.colIndices.length() != nnz {
+    return Error.fail(Error.InvalidArgument, "COO index and value lengths must match")
+  }
+
+  for i in 0..nnz {
+    let r = matrix.rowIndices[i]
+    let c = matrix.colIndices[i]
+
+    if r < 0 || r >= matrix.rows || c < 0 || c >= matrix.cols {
+      return Error.fail(Error.OutOfBounds, "COO coordinate out of bounds")
+    }
+  }
+
+  Ok(true)
+}
+
+/** Returns a contiguous rank-1 `Int64` tensor copy of a `CscMatrix`'s compressed column pointers. */
+@since("0.1.0")
+export fn ccolIndicesCopy(matrix: &CscMatrix) -> Result[Tensor, KitError] {
+  let _ = validateCsc(matrix)?
+
+  intArrayToTensor(&matrix.colPtrs)
+}
+
+/** Returns a contiguous rank-1 `Int64` tensor copy of a `CsrMatrix`'s column indices. */
+@since("0.1.0")
+export fn colIndicesCopy(matrix: &CsrMatrix) -> Result[Tensor, KitError] {
+  let _ = Formats.checkSparseInvariants(matrix)?
+
+  intArrayToTensor(&matrix.colIndices)
+}
+
+/** Returns a contiguous rank-1 `Int64` tensor copy of a `CsrMatrix`'s compressed row pointers. */
+@since("0.1.0")
+export fn crowIndicesCopy(matrix: &CsrMatrix) -> Result[Tensor, KitError] {
+  let _ = Formats.checkSparseInvariants(matrix)?
+
+  intArrayToTensor(&matrix.rowPtrs)
+}
+
+/** Returns a contiguous rank-2 `Int64` tensor `[2, nnz]` copying a `CooMatrix`'s row and column coordinates. */
+@since("0.1.0")
+export fn indicesCopy(matrix: &CooMatrix) -> Result[Tensor, KitError] {
+  let _ = validateCoo(matrix)?
+
+  let nnz = matrix.values.length()
+  var vals: Array[Float64] = []
+
+  for r in matrix.rowIndices { vals = vals.push(F.fromInt(r)) }
+  for c in matrix.colIndices { vals = vals.push(F.fromInt(c)) }
+
+  Tensors.fromValues(&vals, &[2, nnz], Dtypes.Int64)
+}
+
+/** Returns a contiguous rank-1 `Int64` tensor copy of a `CscMatrix`'s row indices. */
+@since("0.1.0")
+export fn rowIndicesCopy(matrix: &CscMatrix) -> Result[Tensor, KitError] {
+  let _ = validateCsc(matrix)?
+
+  intArrayToTensor(&matrix.rowIndices)
+}
+
+/** Returns a contiguous rank-1 tensor copy of a `CooMatrix`'s stored values in `matrix.dtype`. */
+@since("0.1.0")
+export fn valuesCopy(matrix: &CooMatrix) -> Result[Tensor, KitError] {
+  let _ = validateCoo(matrix)?
+
+  Tensors.fromValues(&matrix.values, &[matrix.values.length()], matrix.dtype)
+}
+
+/** Resizes `matrix` to match `template`'s `(rows, cols)`, preserving stored entries if all fit within bounds. */
+@since("0.1.0")
+export fn resizeAsSparse(matrix: &CooMatrix, template: &CooMatrix) -> Result[CooMatrix, KitError] {
+  let _ = validateCoo(template)?
+
+  sparseResize(matrix, template.rows, template.cols)
+}
+
+/** Resizes a `CooMatrix` to `(rows, cols)`, preserving stored entries and rejecting shrinkage below existing coordinates. */
+@since("0.1.0")
+export fn sparseResize(matrix: &CooMatrix, rows: Int, cols: Int) -> Result[CooMatrix, KitError] {
+  let _ = validateCoo(matrix)?
+
+  if rows < 0 || cols < 0 {
+    return Error.fail(Error.InvalidArgument, "sparseResize dimensions must be non-negative")
+  }
+
+  for i in 0..matrix.values.length() {
+    if matrix.rowIndices[i] >= rows || matrix.colIndices[i] >= cols {
+      return Error.fail(Error.OutOfBounds, "sparseResize cannot shrink below existing sparse coordinates")
+    }
+  }
+
+  Ok(CooMatrix{..*matrix, rows: rows, cols: cols})
+}
+
+/** Resizes a `CooMatrix` to `(rows, cols)` and clears all stored non-zero entries. */
+@since("0.1.0")
+export fn sparseResizeAndClear(matrix: &CooMatrix, rows: Int, cols: Int) -> Result[CooMatrix, KitError] {
+  let _ = validateCoo(matrix)?
+
+  if rows < 0 || cols < 0 {
+    return Error.fail(Error.InvalidArgument, "sparseResizeAndClear dimensions must be non-negative")
+  }
+
+  Ok(CooMatrix{rows: rows, cols: cols, rowIndices: [], colIndices: [], values: [], dtype: matrix.dtype})
+}
