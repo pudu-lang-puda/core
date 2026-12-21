@@ -7,7 +7,7 @@ All public interfaces are exposed under the `Kit` module root. Design records an
 ## 1. Installation
 
 ```bash
-pudu add @pudu-lang-puda/core
+pudu install @pudu-lang-puda/core
 ```
 
 Requires Pudu `>=0.1.5 <0.2.0`.
