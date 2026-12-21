@@ -2,6 +2,7 @@
 @since("0.1.0")
 module Kit.Metal.Backend.Context
 
+import Std.Bytes as Bytes
 import Std.Json {Decode, Encode}
 import Std.Lanes as Lanes
 import Std.Order {Ord}
@@ -38,6 +39,9 @@ foreign "native/metal/libkit_metal.dylib" {
   fn devSwigluRaw symbol "kit_metal_dev_swiglu" (ctx: Int32, hGate: Int32, hUp: Int32, hOut: Int32) -> Int32
   fn devRmsNormRaw symbol "kit_metal_dev_rmsnorm" (ctx: Int32, hX: Int32, hW: Int32, hOut: Int32, eps: Float64) -> Int32
   fn devSoftmaxRaw symbol "kit_metal_dev_softmax" (ctx: Int32, hX: Int32, hOut: Int32) -> Int32
+  fn bufLoadBf16Raw symbol "kit_metal_buf_load_bf16" (ctx: Int32, pathLen: Int32, byteOffset: UInt64, rows: Int32, cols: Int32, isFp16: Int32) -> Int32
+  fn bufGatherRowRaw symbol "kit_metal_buf_gather_row" (ctx: Int32, handle: Int32, rowIdx: Int32) -> Int32
+  fn ctxMatmulTArgmaxRaw symbol "kit_metal_ctx_matmul_t_argmax" (ctx: Int32, handleB: Int32, m: Int32, k: Int32, n: Int32) -> Int32
 }
 
 /** @Kit.Metal.Backend.Context.MetalContext — opaque handle to an isolated Metal execution context */
@@ -76,9 +80,7 @@ export fn create(budgetBytes: Int) -> Result[MetalContext, KitError] {
   }
   var rawHandle: Int32 = -1i32
 
-  unsafe(foreign) {
-    rawHandle = ctxCreateRaw(budgetU64)
-  }
+  unsafe(foreign) { rawHandle = ctxCreateRaw(budgetU64) }
 
   let h = Sys.i32ToInt(rawHandle)
 
@@ -100,9 +102,7 @@ export fn destroy(ctx: &MetalContext) -> Result[(), KitError] {
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = ctxDestroyRaw(Sys.intToI32(ctx.handle))
-  }
+  unsafe(foreign) { rc = ctxDestroyRaw(Sys.intToI32(ctx.handle)) }
 
   checkCode(rc, "ctx_destroy")
 }
@@ -166,9 +166,7 @@ export fn uploadTensor(ctx: &MetalContext, tensor: &Tensor, fp16: Bool) -> Resul
 
   var h: Int32 = -1i32
 
-  unsafe(foreign) {
-    h = bufUploadRaw(Sys.intToI32(ctx.handle), Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 })
-  }
+  unsafe(foreign) { h = bufUploadRaw(Sys.intToI32(ctx.handle), Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 }) }
 
   let hi = Sys.i32ToInt(h)
 
@@ -193,9 +191,7 @@ export fn allocBuffer(ctx: &MetalContext, rows: Int, cols: Int, fp16: Bool) -> R
 
   var h: Int32 = -1i32
 
-  unsafe(foreign) {
-    h = bufAllocRaw(Sys.intToI32(ctx.handle), Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 })
-  }
+  unsafe(foreign) { h = bufAllocRaw(Sys.intToI32(ctx.handle), Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 }) }
 
   let hi = Sys.i32ToInt(h)
 
@@ -218,9 +214,7 @@ export fn downloadTensor(ctx: &MetalContext, buf: &DeviceBuffer) -> Result[Tenso
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = bufDownloadRaw(Sys.intToI32(ctx.handle), Sys.intToI32(buf.handle))
-  }
+  unsafe(foreign) { rc = bufDownloadRaw(Sys.intToI32(ctx.handle), Sys.intToI32(buf.handle)) }
 
   checkCode(rc, "buf_download")?
 
@@ -244,9 +238,7 @@ export fn releaseBuffer(ctx: &MetalContext, buf: &DeviceBuffer) -> Result[(), Ki
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = bufReleaseRaw(Sys.intToI32(ctx.handle), Sys.intToI32(buf.handle))
-  }
+  unsafe(foreign) { rc = bufReleaseRaw(Sys.intToI32(ctx.handle), Sys.intToI32(buf.handle)) }
 
   checkCode(rc, "buf_release")
 }
@@ -264,9 +256,7 @@ export fn batchBegin(ctx: &MetalContext) -> Result[(), KitError] {
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = batchBeginRaw(Sys.intToI32(ctx.handle))
-  }
+  unsafe(foreign) { rc = batchBeginRaw(Sys.intToI32(ctx.handle)) }
 
   checkCode(rc, "batch_begin")
 }
@@ -284,9 +274,7 @@ export fn batchCommitWait(ctx: &MetalContext) -> Result[(), KitError] {
 
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = batchCommitWaitRaw(Sys.intToI32(ctx.handle))
-  }
+  unsafe(foreign) { rc = batchCommitWaitRaw(Sys.intToI32(ctx.handle)) }
 
   checkCode(rc, "batch_commit_wait")
 }
@@ -296,9 +284,7 @@ export fn batchCommitWait(ctx: &MetalContext) -> Result[(), KitError] {
 export fn devMatmul(ctx: &MetalContext, a: &DeviceBuffer, b: &DeviceBuffer, out: &DeviceBuffer, transposeB: Bool) -> Result[(), KitError] {
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = devMatmulRaw(Sys.intToI32(ctx.handle), Sys.intToI32(a.handle), Sys.intToI32(b.handle), Sys.intToI32(out.handle), if transposeB { 1i32 } else { 0i32 })
-  }
+  unsafe(foreign) { rc = devMatmulRaw(Sys.intToI32(ctx.handle), Sys.intToI32(a.handle), Sys.intToI32(b.handle), Sys.intToI32(out.handle), if transposeB { 1i32 } else { 0i32 }) }
 
   checkCode(rc, "dev_matmul")
 }
@@ -308,9 +294,7 @@ export fn devMatmul(ctx: &MetalContext, a: &DeviceBuffer, b: &DeviceBuffer, out:
 export fn devBinary(ctx: &MetalContext, opCode: Int, a: &DeviceBuffer, b: &DeviceBuffer, out: &DeviceBuffer) -> Result[(), KitError] {
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = devBinaryRaw(Sys.intToI32(ctx.handle), Sys.intToI32(opCode), Sys.intToI32(a.handle), Sys.intToI32(b.handle), Sys.intToI32(out.handle))
-  }
+  unsafe(foreign) { rc = devBinaryRaw(Sys.intToI32(ctx.handle), Sys.intToI32(opCode), Sys.intToI32(a.handle), Sys.intToI32(b.handle), Sys.intToI32(out.handle)) }
 
   checkCode(rc, "dev_binary")
 }
@@ -320,9 +304,7 @@ export fn devBinary(ctx: &MetalContext, opCode: Int, a: &DeviceBuffer, b: &Devic
 export fn devUnary(ctx: &MetalContext, opCode: Int, a: &DeviceBuffer, out: &DeviceBuffer) -> Result[(), KitError] {
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = devUnaryRaw(Sys.intToI32(ctx.handle), Sys.intToI32(opCode), Sys.intToI32(a.handle), Sys.intToI32(out.handle))
-  }
+  unsafe(foreign) { rc = devUnaryRaw(Sys.intToI32(ctx.handle), Sys.intToI32(opCode), Sys.intToI32(a.handle), Sys.intToI32(out.handle)) }
 
   checkCode(rc, "dev_unary")
 }
@@ -332,9 +314,7 @@ export fn devUnary(ctx: &MetalContext, opCode: Int, a: &DeviceBuffer, out: &Devi
 export fn devSwiglu(ctx: &MetalContext, gate: &DeviceBuffer, up: &DeviceBuffer, out: &DeviceBuffer) -> Result[(), KitError] {
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = devSwigluRaw(Sys.intToI32(ctx.handle), Sys.intToI32(gate.handle), Sys.intToI32(up.handle), Sys.intToI32(out.handle))
-  }
+  unsafe(foreign) { rc = devSwigluRaw(Sys.intToI32(ctx.handle), Sys.intToI32(gate.handle), Sys.intToI32(up.handle), Sys.intToI32(out.handle)) }
 
   checkCode(rc, "dev_swiglu")
 }
@@ -344,9 +324,7 @@ export fn devSwiglu(ctx: &MetalContext, gate: &DeviceBuffer, up: &DeviceBuffer, 
 export fn devRmsNorm(ctx: &MetalContext, x: &DeviceBuffer, w: &DeviceBuffer, out: &DeviceBuffer, eps: Float64) -> Result[(), KitError] {
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = devRmsNormRaw(Sys.intToI32(ctx.handle), Sys.intToI32(x.handle), Sys.intToI32(w.handle), Sys.intToI32(out.handle), eps)
-  }
+  unsafe(foreign) { rc = devRmsNormRaw(Sys.intToI32(ctx.handle), Sys.intToI32(x.handle), Sys.intToI32(w.handle), Sys.intToI32(out.handle), eps) }
 
   checkCode(rc, "dev_rmsnorm")
 }
@@ -356,11 +334,76 @@ export fn devRmsNorm(ctx: &MetalContext, x: &DeviceBuffer, w: &DeviceBuffer, out
 export fn devSoftmax(ctx: &MetalContext, x: &DeviceBuffer, out: &DeviceBuffer) -> Result[(), KitError] {
   var rc: Int32 = -1i32
 
-  unsafe(foreign) {
-    rc = devSoftmaxRaw(Sys.intToI32(ctx.handle), Sys.intToI32(x.handle), Sys.intToI32(out.handle))
-  }
+  unsafe(foreign) { rc = devSoftmaxRaw(Sys.intToI32(ctx.handle), Sys.intToI32(x.handle), Sys.intToI32(out.handle)) }
 
   checkCode(rc, "dev_softmax")
+}
+
+/// Streams a raw BF16 tensor directly from a checkpoint file into a resident GPU buffer without host FP64 expansion.
+@since("0.1.0")
+export fn loadBf16File(ctx: &MetalContext, path: Str, byteOffset: Int, rows: Int, cols: Int, fp16: Bool) -> Result[DeviceBuffer, KitError] {
+  if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  let pathBytes = Bytes.fromText(path)
+  let pLen = Bytes.length(&pathBytes)
+  let f64Slots = (pLen + 7) / 8 + 1
+  var copied: Int64 = 0i64
+
+  unsafe(foreign) {
+    let ptr = ctxStageARaw(Sys.intToI32(ctx.handle), Sys.intToI32(f64Slots))
+
+    if ptr != 0u64 { copied = Sys.ptrCopyFromBytes(ptr, pathBytes, Sys.intToI64(pLen)) }
+  }
+
+  if Sys.i64ToInt(copied) != pLen { return Error.fail(Error.DeviceUnavailable, "path staging failed") }
+
+  let offU64 = match convertInteger[UInt64](byteOffset) {
+    case Some(v) => v
+    case None => 0u64
+  }
+  var h: Int32 = -1i32
+
+  unsafe(foreign) { h = bufLoadBf16Raw(Sys.intToI32(ctx.handle), Sys.intToI32(pLen), offU64, Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 }) }
+
+  let hi = Sys.i32ToInt(h)
+
+  if hi <= 0 { return Error.fail(errorKindFor(hi), Bridge.errorMessage(hi)) }
+
+  Ok(DeviceBuffer{handle: hi, ctxHandle: ctx.handle, rows: rows, cols: cols, fp16: fp16, dtype: if fp16 { Dtypes.Float16 } else { Dtypes.Float32 }})
+}
+
+/// Reads one row from a resident GPU embedding table into a `[1, cols]` tensor.
+@since("0.1.0")
+export fn gatherRow(ctx: &MetalContext, buf: &DeviceBuffer, rowIdx: Int) -> Result[Tensor, KitError] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = bufGatherRowRaw(Sys.intToI32(ctx.handle), Sys.intToI32(buf.handle), Sys.intToI32(rowIdx)) }
+
+  checkCode(rc, "buf_gather_row")?
+
+  let lanes = readCtxOutput(ctx.handle, buf.cols)?
+
+  Ok(Tensors.wrap(lanes, [1, buf.cols], Dtypes.Float32))
+}
+
+/// Executes `left [m, k] @ residentB^T [n, k]` on GPU and returns the last-row argmax column index.
+@since("0.1.0")
+export fn matmulResidentTArgmax(ctx: &MetalContext, left: &Tensor, bufB: &DeviceBuffer) -> Result[Int, KitError] {
+  let m = left.shape[0]
+  let k = left.shape[1]
+  let n = bufB.rows
+
+  stageCtxA(ctx.handle, &Tensors.lanes(left))?
+
+  var best: Int32 = -1i32
+
+  unsafe(foreign) { best = ctxMatmulTArgmaxRaw(Sys.intToI32(ctx.handle), Sys.intToI32(bufB.handle), Sys.intToI32(m), Sys.intToI32(k), Sys.intToI32(n)) }
+
+  let idx = Sys.i32ToInt(best)
+
+  if idx < 0 { return Error.fail(errorKindFor(idx), Bridge.errorMessage(idx)) }
+
+  Ok(idx)
 }
 
 fn u64ToInt(v: UInt64) -> Int {
@@ -409,9 +452,7 @@ fn stageCtxA(ctxHandle: Int, lanes: &Lanes.Lanes) -> Result[(), KitError] {
 fn readCtxOutput(ctxHandle: Int, count: Int) -> Result[Lanes.Lanes, KitError] {
   var ptr: UInt64 = 0u64
 
-  unsafe(foreign) {
-    ptr = ctxOutputPtrRaw(Sys.intToI32(ctxHandle))
-  }
+  unsafe(foreign) { ptr = ctxOutputPtrRaw(Sys.intToI32(ctxHandle)) }
 
   if ptr == 0u64 { return Error.fail(Error.DeviceUnavailable, "Metal context output buffer is null") }
 

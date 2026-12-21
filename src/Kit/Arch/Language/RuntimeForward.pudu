@@ -144,9 +144,15 @@ export fn forwardHiddenWithRuntime(
 
     rep = logOp(&rep, "rmsNorm", &device, &normed1)
 
-    let qFlat = Runtimes.matmul(runtime, &normed1, &wq)?
-    let kFlat = Runtimes.matmul(runtime, &normed1, &wk)?
-    let vFlat = Runtimes.matmul(runtime, &normed1, &wv)?
+    var qFlat = Runtimes.matmul(runtime, &normed1, &wq)?
+    var kFlat = Runtimes.matmul(runtime, &normed1, &wk)?
+    var vFlat = Runtimes.matmul(runtime, &normed1, &wv)?
+
+    if fSpec.qkvBias {
+      qFlat = addOptionalBias(runtime, &qFlat, weights, prefix + "attn.bq")?
+      kFlat = addOptionalBias(runtime, &kFlat, weights, prefix + "attn.bk")?
+      vFlat = addOptionalBias(runtime, &vFlat, weights, prefix + "attn.bv")?
+    }
 
     rep = logOp(&rep, "attn.wq", &device, &qFlat)
     rep = logOp(&rep, "attn.wk", &device, &kFlat)
@@ -210,6 +216,12 @@ export fn forwardHiddenWithRuntime(
 
   rep = logOp(&rep, "final.rmsNorm", &device, &finalHidden)
   Ok((finalHidden, nextCaches, rep))
+}
+
+fn addOptionalBias(runtime: &Runtime, x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitError] {
+  let Ok(bias) = Stores.get(weights, key) else { return Ok(*x) }
+
+  Runtimes.binary(runtime, Elementwise.Add, x, &bias)
 }
 
 fn logOp(rep: &DispatchReport, op: Str, device: &Device, out: &Tensor) -> DispatchReport {

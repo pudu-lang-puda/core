@@ -20,6 +20,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1795,4 +1796,211 @@ int32_t kit_metal_sdpa_causal_f64(
   if (rc == KIT_OK) vDSP_vspdp((const float *)[ctx->bufC contents], 1, ctx->outF64, 1, qCount);
   pthread_mutex_unlock(&ctx->lock);
   return rc;
+}
+
+/* Streams a raw BF16 tensor directly from a binary checkpoint file (path bytes staged in inAF64) into a resident GPU MTLBuffer. */
+int32_t kit_metal_buf_load_bf16(int32_t ctxHandle, int32_t pathLen, uint64_t byteOffset, int32_t rows, int32_t cols, int32_t isFp16) {
+  KitMetalContext *ctx = acquire_context(ctxHandle);
+  if (!ctx) return KIT_ERR_INVALID_HANDLE;
+  pthread_mutex_lock(&ctx->lock);
+  if (!g_shared.ready || ctx->queue == nil || pathLen < 1 || pathLen >= 1024 || rows < 1 || cols < 1 || !ctx->inAF64) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
+  }
+  char path[1024];
+  memcpy(path, (const char *)ctx->inAF64, (size_t)pathLen);
+  path[pathLen] = '\0';
+
+  size_t count = 0, rawBytes = 0, totalBytes = 0;
+  size_t elemBytes = isFp16 ? sizeof(__fp16) : sizeof(float);
+  size_t rowBytes = mps_aligned_row_bytes((size_t)cols, elemBytes);
+  if (!checked_mul_size((size_t)rows, (size_t)cols, &count) ||
+      !checked_mul_size(count, 2u, &rawBytes) ||
+      !checked_mul_size((size_t)rows, rowBytes, &totalBytes)) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_OVERFLOW;
+  }
+  if (ctx->residentBytes + (uint64_t)totalBytes > ctx->residentBudgetBytes) {
+    ctx->lastError = KIT_ERR_BUDGET;
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_BUDGET;
+  }
+  int32_t slot = -1;
+  for (int32_t i = 0; i < KIT_MAX_RESIDENT_BUFFERS; ++i) {
+    if (!ctx->resident[i].inUse) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_ALLOC;
+  }
+
+  FILE *fp = fopen(path, "rb");
+  if (!fp) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
+  }
+  if (fseeko(fp, (off_t)byteOffset, SEEK_SET) != 0) {
+    fclose(fp);
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
+  }
+  uint16_t *bf16 = (uint16_t *)malloc(rawBytes);
+  if (!bf16) {
+    fclose(fp);
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_ALLOC;
+  }
+  size_t got = fread(bf16, 1, rawBytes, fp);
+  fclose(fp);
+  if (got != rawBytes) {
+    free(bf16);
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
+  }
+
+  int32_t handle = KIT_ERR_ALLOC;
+  @autoreleasepool {
+    id<MTLBuffer> buf = [g_shared.device newBufferWithLength:totalBytes options:MTLResourceStorageModeShared];
+    if (buf != nil) {
+      uint8_t *base = (uint8_t *)[buf contents];
+      for (int32_t r = 0; r < rows; ++r) {
+        const uint16_t *srcRow = bf16 + (size_t)r * (size_t)cols;
+        if (isFp16) {
+          __fp16 *dstRow = (__fp16 *)(base + (size_t)r * rowBytes);
+          for (int32_t c = 0; c < cols; ++c) {
+            uint32_t bits = ((uint32_t)srcRow[c]) << 16u;
+            float f = 0.0f;
+            memcpy(&f, &bits, sizeof(float));
+            dstRow[c] = (__fp16)f;
+          }
+        } else {
+          float *dstRow = (float *)(base + (size_t)r * rowBytes);
+          for (int32_t c = 0; c < cols; ++c) {
+            uint32_t bits = ((uint32_t)srcRow[c]) << 16u;
+            float f = 0.0f;
+            memcpy(&f, &bits, sizeof(float));
+            dstRow[c] = f;
+          }
+        }
+      }
+      KitResidentBuffer *rb = &ctx->resident[slot];
+      rb->inUse = 1;
+      rb->generation = (rb->generation & 0xFFFFu) + 1u;
+      if (rb->generation == 0) rb->generation = 1u;
+      rb->isFp16 = isFp16 ? 1 : 0;
+      rb->rows = rows;
+      rb->cols = cols;
+      rb->rowBytes = rowBytes;
+      rb->byteSize = totalBytes;
+      rb->buffer = buf;
+      ctx->residentBytes += (uint64_t)totalBytes;
+      if (ctx->residentBytes > ctx->peakResidentBytes) ctx->peakResidentBytes = ctx->residentBytes;
+      handle = (int32_t)((rb->generation << 12u) | (uint32_t)(slot + 1));
+    }
+  }
+  free(bf16);
+  pthread_mutex_unlock(&ctx->lock);
+  return handle;
+}
+
+/* Copies one row of a resident GPU embedding table into ctx->outF64 without copying the full table. */
+int32_t kit_metal_buf_gather_row(int32_t ctxHandle, int32_t bufHandle, int32_t rowIdx) {
+  KitMetalContext *ctx = acquire_context(ctxHandle);
+  if (!ctx) return KIT_ERR_INVALID_HANDLE;
+  pthread_mutex_lock(&ctx->lock);
+  KitResidentBuffer *rb = lookup_resident(ctx, bufHandle);
+  if (!rb || rowIdx < 0 || rowIdx >= rb->rows) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
+  }
+  if (!ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, (size_t)rb->cols)) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_ALLOC;
+  }
+  const uint8_t *rowPtr = (const uint8_t *)[rb->buffer contents] + (size_t)rowIdx * rb->rowBytes;
+  if (rb->isFp16) {
+    const __fp16 *p = (const __fp16 *)rowPtr;
+    for (int32_t c = 0; c < rb->cols; ++c) ctx->outF64[c] = (double)p[c];
+  } else {
+    vDSP_vspdp((const float *)rowPtr, 1, ctx->outF64, 1, (size_t)rb->cols);
+  }
+  pthread_mutex_unlock(&ctx->lock);
+  return KIT_OK;
+}
+
+/* Multiplies staged A [m, k] by resident B^T [n, k] on GPU and returns the last-row argmax column index. */
+int32_t kit_metal_ctx_matmul_t_argmax(int32_t ctxHandle, int32_t handleB, int32_t m, int32_t k, int32_t n) {
+  KitMetalContext *ctx = acquire_context(ctxHandle);
+  if (!ctx) return KIT_ERR_INVALID_HANDLE;
+  pthread_mutex_lock(&ctx->lock);
+  if (!g_shared.ready || ctx->queue == nil || m < 1 || k < 1 || n < 1 || !ctx->inAF64) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_INVALID_ARG;
+  }
+  KitResidentBuffer *rb = lookup_resident(ctx, handleB);
+  if (!rb || rb->rows != n || rb->cols != k) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_SHAPE;
+  }
+  size_t elemBytes = rb->isFp16 ? sizeof(__fp16) : sizeof(float);
+  size_t rowBytesA = mps_aligned_row_bytes((size_t)k, elemBytes);
+  size_t rowBytesC = mps_aligned_row_bytes((size_t)n, elemBytes);
+  size_t bytesA = (size_t)m * rowBytesA;
+  size_t bytesC = (size_t)m * rowBytesC;
+  size_t countA = (size_t)m * (size_t)k;
+  if (!ensure_buffer(&ctx->bufA, &ctx->capA, bytesA) ||
+      !ensure_buffer(&ctx->bufC, &ctx->capC, bytesC) ||
+      (rb->isFp16 && !ensure_f32_buf(&ctx->tmpF32, &ctx->capTmpF32, countA))) {
+    pthread_mutex_unlock(&ctx->lock);
+    return KIT_ERR_ALLOC;
+  }
+  write_f64_to_buf(ctx, ctx->inAF64, [ctx->bufA contents], m, k, rowBytesA, rb->isFp16);
+  MPSDataType dt = rb->isFp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+  int32_t rc = KIT_OK;
+  @autoreleasepool {
+    MPSMatrixDescriptor *descA = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)k rowBytes:rowBytesA dataType:dt];
+    MPSMatrixDescriptor *descB = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)n columns:(NSUInteger)k rowBytes:rb->rowBytes dataType:dt];
+    MPSMatrixDescriptor *descC = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:rowBytesC dataType:dt];
+    MPSMatrix *matA = [[MPSMatrix alloc] initWithBuffer:ctx->bufA descriptor:descA];
+    MPSMatrix *matB = [[MPSMatrix alloc] initWithBuffer:rb->buffer descriptor:descB];
+    MPSMatrix *matC = [[MPSMatrix alloc] initWithBuffer:ctx->bufC descriptor:descC];
+    MPSMatrixMultiplication *gemm = cached_mps_gemm(ctx, 1, m, k, n, 1);
+    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+    [gemm encodeToCommandBuffer:cmd leftMatrix:matA rightMatrix:matB resultMatrix:matC];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    ctx->gpuOps += 1;
+    if ([cmd status] != MTLCommandBufferStatusCompleted) rc = KIT_ERR_EXEC;
+  }
+  if (rc != KIT_OK) {
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
+  }
+  const uint8_t *lastRowBytes = (const uint8_t *)[ctx->bufC contents] + (size_t)(m - 1) * rowBytesC;
+  int32_t bestIdx = 0;
+  if (rb->isFp16) {
+    const __fp16 *row = (const __fp16 *)lastRowBytes;
+    float bestVal = (float)row[0];
+    for (int32_t j = 1; j < n; ++j) {
+      float v = (float)row[j];
+      if (v > bestVal) {
+        bestVal = v;
+        bestIdx = j;
+      }
+    }
+  } else {
+    const float *row = (const float *)lastRowBytes;
+    float bestVal = row[0];
+    for (int32_t j = 1; j < n; ++j) {
+      if (row[j] > bestVal) {
+        bestVal = row[j];
+        bestIdx = j;
+      }
+    }
+  }
+  pthread_mutex_unlock(&ctx->lock);
+  return bestIdx;
 }

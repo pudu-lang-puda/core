@@ -1,0 +1,237 @@
+/** @Tools.RunQwen25Metal — streams Qwen2.5-0.5B-Instruct BF16 weights into resident FP16 Metal GPU buffers and runs 24-layer KV-cached generation */
+module RunQwen25Metal
+
+import Std.Io as Io
+import Std.Json {Decode}
+import Std.Json as Json
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Time as Time
+import Kit.Compute.Contracts.Backend {Backend}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Metal.Backend.Context {DeviceBuffer, MetalContext}
+import Kit.Metal.Backend.Context as MtlCtx
+import Kit.Metal.Backend.Metal as Metal
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+type WeightOffset = { name: Str, rows: Int, cols: Int, offset: Int } derives Decode
+type QwenMeta = { safetensorsPath: Str, promptIds: Array[Int], eosTokenId: Int, entries: Array[WeightOffset] } derives Decode
+type KvCache = { keys: Tensor, values: Tensor, seqLen: Int }
+
+fn elapsedMs(startNs: Int) -> Float64 { F.fromInt(Time.monotonicNanos() - startNs) / 1000000.0 }
+
+fn addRowBias(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
+  let rows = x.shape[0]
+  let cols = x.shape[1]
+  let xv = Tensors.values(x)
+  let bv = Tensors.values(bias)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols { out = out.push(xv[r * cols + c] + bv[c]) }
+  }
+
+  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float32)
+}
+
+fn residentMatmulT(ctx: &MetalContext, x: &Tensor, wBuf: &DeviceBuffer) -> Result[Tensor, KitError] {
+  let inBuf = MtlCtx.uploadTensor(ctx, x, true)?
+  let outBuf = MtlCtx.allocBuffer(ctx, inBuf.rows, wBuf.rows, true)?
+
+  MtlCtx.devMatmul(ctx, &inBuf, wBuf, &outBuf, true)?
+
+  let out = MtlCtx.downloadTensor(ctx, &outBuf)?
+  let _r1 = MtlCtx.releaseBuffer(ctx, &inBuf)
+  let _r2 = MtlCtx.releaseBuffer(ctx, &outBuf)
+
+  Ok(out)
+}
+
+fn getBuf(bufs: &Map[Str, DeviceBuffer], name: Str) -> Result[DeviceBuffer, KitError] {
+  match bufs.get(name) {
+    case Some(b) => Ok(b)
+    case None => Error.fail(Error.InvalidArgument, "missing resident weight " + name)
+  }
+}
+
+fn getHost(host: &Map[Str, Tensor], name: Str) -> Result[Tensor, KitError] {
+  match host.get(name) {
+    case Some(t) => Ok(t)
+    case None => Error.fail(Error.InvalidArgument, "missing host weight " + name)
+  }
+}
+
+fn concatKv(prev: &Tensor, cur: &Tensor) -> Result[Tensor, KitError] {
+  let combined = Linalg.concatAll(&[Tensors.lanes(prev), Tensors.lanes(cur)])
+
+  Ok(Tensors.wrap(combined, [prev.shape[0] + cur.shape[0], prev.shape[1], prev.shape[2]], Dtypes.Float32))
+}
+
+fn forwardStep(
+  ctx: &MetalContext,
+  gpu: &Metal.Metal,
+  devBufs: &Map[Str, DeviceBuffer],
+  host1d: &Map[Str, Tensor],
+  tokenIds: &Array[Int],
+  pastCaches: &Array[KvCache]
+) -> Result[(Int, Array[KvCache]), KitError] {
+  let seqLen = tokenIds.length()
+  let pastLen = if pastCaches.isEmpty() { 0 } else { pastCaches[0].seqLen }
+  let d = 896
+  let numHeads = 14
+  let numKvHeads = 2
+  let headDim = 64
+  let eps = 1e-6
+  let theta = 1000000.0
+  let embedBuf = getBuf(devBufs, "model.embed_tokens.weight")?
+  var embPieces: Array[Lanes.Lanes] = []
+
+  for tok in *tokenIds {
+    let row = MtlCtx.gatherRow(ctx, &embedBuf, tok)?
+
+    embPieces = embPieces.push(Tensors.lanes(&row))
+  }
+
+  var hidden = Tensors.wrap(Linalg.concatAll(&embPieces), [seqLen, d], Dtypes.Float32)
+  var nextCaches: Array[KvCache] = []
+
+  for layer in 0..24 {
+    let p = "model.layers." + layer.toText() + "."
+    let n1W = getHost(host1d, p + "input_layernorm.weight")?
+    let n2W = getHost(host1d, p + "post_attention_layernorm.weight")?
+    let norm1 = gpu.rmsNorm(&hidden, &n1W, eps)?
+    let qLin = addRowBias(&residentMatmulT(ctx, &norm1, &getBuf(devBufs, p + "self_attn.q_proj.weight")?)?, &getHost(host1d, p + "self_attn.q_proj.bias")?)?
+    let kLin = addRowBias(&residentMatmulT(ctx, &norm1, &getBuf(devBufs, p + "self_attn.k_proj.weight")?)?, &getHost(host1d, p + "self_attn.k_proj.bias")?)?
+    let vLin = addRowBias(&residentMatmulT(ctx, &norm1, &getBuf(devBufs, p + "self_attn.v_proj.weight")?)?, &getHost(host1d, p + "self_attn.v_proj.bias")?)?
+    let qRot = gpu.rope(&View.reshape(&qLin, &[seqLen, numHeads, headDim])?, pastLen, theta)?
+    let kRot = gpu.rope(&View.reshape(&kLin, &[seqLen, numKvHeads, headDim])?, pastLen, theta)?
+    let v3d = View.reshape(&vLin, &[seqLen, numKvHeads, headDim])?
+    let (fullK, fullV) = if layer < pastCaches.length() {
+      let prev = pastCaches[layer]
+
+      (concatKv(&prev.keys, &kRot)?, concatKv(&prev.values, &v3d)?)
+    } else {
+      (kRot, v3d)
+    }
+
+    nextCaches = nextCaches.push(KvCache{keys: fullK, values: fullV, seqLen: fullK.shape[0]})
+
+    let attnOut = gpu.sdpaCausal(&qRot, &fullK, &fullV, pastLen, true)?
+    let attnProj = residentMatmulT(ctx, &View.reshape(&attnOut, &[seqLen, d])?, &getBuf(devBufs, p + "self_attn.o_proj.weight")?)?
+
+    hidden = gpu.binary(Elementwise.Add, &hidden, &attnProj)?
+
+    let norm2 = gpu.rmsNorm(&hidden, &n2W, eps)?
+    let gate = residentMatmulT(ctx, &norm2, &getBuf(devBufs, p + "mlp.gate_proj.weight")?)?
+    let up = residentMatmulT(ctx, &norm2, &getBuf(devBufs, p + "mlp.up_proj.weight")?)?
+    let act = gpu.swiglu(&gate, &up)?
+    let down = residentMatmulT(ctx, &act, &getBuf(devBufs, p + "mlp.down_proj.weight")?)?
+
+    hidden = gpu.binary(Elementwise.Add, &hidden, &down)?
+  }
+
+  let finalW = getHost(host1d, "model.norm.weight")?
+  let finalH = gpu.rmsNorm(&hidden, &finalW, eps)?
+  let hLanes = Tensors.lanes(&finalH)
+  let Some(lastRow) = Lanes.slice(&hLanes, (seqLen - 1) * d, d) else {
+    return Error.fail(Error.OutOfBounds, "final hidden row slice")
+  }
+  let lastH = Tensors.wrap(lastRow, [1, d], Dtypes.Float32)
+  let nextTok = MtlCtx.matmulResidentTArgmax(ctx, &lastH, &embedBuf)?
+
+  Ok((nextTok, nextCaches))
+}
+
+fn runQwen() -> Result[Array[Str], KitError] {
+  let metaPath = ".research/fixtures/qwen25_05b_meta.json"
+  let Ok(raw) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }
+  let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON") }
+  let Ok(meta) = QwenMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid QwenMeta") }
+  let tLoad = Time.monotonicNanos()
+  let ctx = MtlCtx.create(2048 * 1024 * 1024)?
+  let gpu = Metal.withStrictGpu()
+  var devBufs: Map[Str, DeviceBuffer] = mapOf([])
+  var host1d: Map[Str, Tensor] = mapOf([])
+
+  for e in meta.entries {
+    if e.rows == 1 {
+      let tmp = MtlCtx.loadBf16File(&ctx, meta.safetensorsPath, e.offset, 1, e.cols, false)?
+      let t2d = MtlCtx.downloadTensor(&ctx, &tmp)?
+      let t1d = View.reshape(&t2d, &[e.cols])?
+      let _rel = MtlCtx.releaseBuffer(&ctx, &tmp)
+
+      host1d = host1d.insert(e.name, t1d)
+    } else {
+      let buf = MtlCtx.loadBf16File(&ctx, meta.safetensorsPath, e.offset, e.rows, e.cols, true)?
+
+      devBufs = devBufs.insert(e.name, buf)
+    }
+  }
+
+  let loadMs = elapsedMs(tLoad)
+  let resMb = MtlCtx.stats(&ctx).residentBytes / (1024 * 1024)
+  let tPre = Time.monotonicNanos()
+  let (firstTok, preCaches) = forwardStep(&ctx, &gpu, &devBufs, &host1d, &meta.promptIds, &[])?
+  let preMs = elapsedMs(tPre)
+  var caches = preCaches
+  var generated: Array[Int] = [firstTok]
+  var curTok = firstTok
+  let tDec = Time.monotonicNanos()
+
+  for _ in 0..23 {
+    if curTok == meta.eosTokenId { break }
+
+    let (nt, nextC) = forwardStep(&ctx, &gpu, &devBufs, &host1d, &[curTok], &caches)?
+
+    caches = nextC
+    curTok = nt
+
+    if curTok == meta.eosTokenId { break }
+
+    generated = generated.push(curTok)
+  }
+
+  let decMs = elapsedMs(tDec)
+  let decToks = generated.length() - 1
+  let tokPerSec = if decMs > 0.0 && decToks > 0 { F.fromInt(decToks) * 1000.0 / decMs } else { 0.0 }
+  let gpuOps = MtlCtx.stats(&ctx).gpuOps
+
+  MtlCtx.destroy(&ctx)?
+
+  var idStr = ""
+
+  for i in 0..generated.length() {
+    if i > 0 { idStr = idStr + "," }
+
+    idStr = idStr + generated[i].toText()
+  }
+
+  Ok([
+      "=== Qwen2.5-0.5B-Instruct (24L, 494M params, 151936 vocab) on Apple Silicon Metal GPU ===",
+      "load_bf16_to_fp16_gpu: " + loadMs.toText() + "ms | residentGPU=" + resMb.toText() + " MB | ctxGpuOps=" + gpuOps.toText(),
+      "prefill_" + meta.promptIds.length().toText() + "tok: " + preMs.toText() + "ms | decode_" + decToks.toText() + "tok: " + decMs.toText() + "ms (" + tokPerSec.toText() + " tok/s)",
+      "generated_ids: [" + idStr + "]"
+    ])
+}
+
+fn main() -> Int {
+  match runQwen() {
+    case Ok(lines) => {
+      for line in lines { let _w = Io.writeLine(line) }
+
+      0
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      1
+    }
+  }
+}
