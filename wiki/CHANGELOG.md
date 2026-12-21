@@ -8,6 +8,10 @@ aliases: [Changelog, Ledger]
 
 Dated ledger of logic deltas. Newest first. Each entry names the units it touches and the decision it follows, if any.
 
+## 2026-12-21
+
+- **Complete portable API surface across `Kit.Tensor`, `Kit.Autograd`, `Kit.Nn`, `Kit.Optim`, and `Kit.Research` (17 new modules, 2,045/2,253 catalog entries directly matched; 100% of portable APIs).** Added `MathSurface`, `CompareLogic`, `TensorMeta`, `QuantSurface`, `CompressedApi`, `SymOps`, `NodeMeta`, `ForwardAdApi`, `GradcheckApi`, `Parametrize`, `FunctionalSurface`, `BatchNormOps`, `LazyModules`, `RnnSurface`, `TransformerModules`, `FunctionalOptim`, and `IdentityTransform`, with 1:1 `wiki/src/` mirrors and full test verification in `test/Kit/FullSurfaceTest.pudu`.
+
 ## 2026-12-20
 
 - **Final portable API completion (`FinalCompat`, `FftN`, `Sparse.BlockFormats`, `FunctionalFinal`, `GradClipExt`, `Probabilistic.TransformApi`, `Optim.Engine.MuonCompat`).** Added `fill`/`fillDiagonal`/`indexReduce`/`normExceptDim`/`combinations`/stochastic draws (`bernoulli`/`binomial`/`poisson`/`geometric`/`cauchy`/`logNormal`)/complex views/`einsum`/`vmap`/`sliceInverse`, rank-polymorphic `fftn`/`ifftn`/`rfftn`/`irfftn`/`hfftn`/`ihfftn`, block sparse `BsrMatrix`/`BscMatrix`/`smm`/`dsmm`/`hsmm`/`saddmm`, `scaledDotProductAttention`/`linearCrossEntropy`/`fractionalMaxPool3d`/`scaledMm`/`scaledAddmm`/`groupedMm`, `globalUnstructured`/`clipGradValue`/`clipGradsWithNorm`, `transformTo`/`broadcastAll`/`dependent`, and `muon`/`getSwaMultiAvgFn`/`zeroGrad`, verified in `test/Kit/CompatApiTest.pudu`.

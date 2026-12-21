@@ -1,0 +1,280 @@
+/** @Kit.Nn.Recurrent.RnnSurface — stateless ReLU/Tanh RNN cells, sequence rollouts, and affine-quantized recurrent cells */
+@since("0.1.0")
+module Kit.Nn.Recurrent.RnnSurface
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Nn.Recurrent.Cells as Cells
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Dequantizes an affine-quantized tensor `(q - zeroPoint) * scale`.
+fn dequantizeWeight(qWeight: &Tensor, scale: Float64, zeroPoint: Int) -> Result[Tensor, KitError] {
+  if !F.isFinite(scale) || scale <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "quantized recurrent cell scale must be finite and > 0")
+  }
+
+  let zp = F.fromInt(zeroPoint)
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(qWeight) { out = out.push((v - zp) * scale) }
+
+  Tensors.fromValues(&out, &qWeight.shape, qWeight.dtype)
+}
+
+/// Rolls out a stateless Elman RNN over `input [seqLen, batch, inDim]` with initial hidden `h0 [batch, hiddenDim]`.
+fn rolloutRnn(
+  input: &Tensor,
+  h0: &Tensor,
+  wIh: &Tensor,
+  wHh: &Tensor,
+  bIh: &Tensor,
+  bHh: &Tensor,
+  useRelu: Bool
+) -> Result[(Tensor, Tensor), KitError] {
+  if Tensors.rank(input) != 3 || Tensors.rank(h0) != 2 {
+    return Error.fail(Error.ShapeMismatch, "rnn rollout requires input [seqLen, batch, inDim] and h0 [batch, hiddenDim]")
+  }
+
+  let seqLen = input.shape[0]
+  let batch = input.shape[1]
+  let inDim = input.shape[2]
+  let hidDim = h0.shape[1]
+
+  if h0.shape[0] != batch {
+    return Error.fail(Error.ShapeMismatch, "rnn rollout input and h0 batch sizes must match")
+  }
+
+  let iv = Tensors.values(input)
+  let stepSize = batch * inDim
+  var h = *h0
+  var allOutputs: Array[Float64] = []
+
+  for t in 0..seqLen {
+    var stepVals: Array[Float64] = []
+    let off = t * stepSize
+
+    for k in 0..stepSize { stepVals = stepVals.push(iv[off + k]) }
+
+    let xStep = Tensors.fromValues(&stepVals, &[batch, inDim], input.dtype)?
+
+    h = Cells.rnnCell(&xStep, &h, wIh, wHh, bIh, bHh, useRelu)?
+
+    for v in Tensors.values(&h) { allOutputs = allOutputs.push(v) }
+  }
+
+  let outputs = Tensors.fromValues(&allOutputs, &[seqLen, batch, hidDim], input.dtype)?
+
+  Ok((outputs, h))
+}
+
+/**
+ * Single-step Elman RNN cell with ReLU nonlinearity.
+ *
+ * @param x    `[batch, inDim]` input
+ * @param h    `[batch, hiddenDim]` previous hidden state
+ * @param wIh  `[hiddenDim, inDim]` input weights
+ * @param wHh  `[hiddenDim, hiddenDim]` recurrent weights
+ * @param bIh  `[hiddenDim]` input bias
+ * @param bHh  `[hiddenDim]` recurrent bias
+ * @returns `[batch, hiddenDim]` next hidden state
+ */
+
+@since("0.1.0")
+export fn rnnReluCell(x: &Tensor, h: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Result[Tensor, KitError] {
+  Cells.rnnCell(x, h, wIh, wHh, bIh, bHh, true)
+}
+
+/**
+ * Single-step Elman RNN cell with Tanh nonlinearity.
+ *
+ * @param x    `[batch, inDim]` input
+ * @param h    `[batch, hiddenDim]` previous hidden state
+ * @param wIh  `[hiddenDim, inDim]` input weights
+ * @param wHh  `[hiddenDim, hiddenDim]` recurrent weights
+ * @param bIh  `[hiddenDim]` input bias
+ * @param bHh  `[hiddenDim]` recurrent bias
+ * @returns `[batch, hiddenDim]` next hidden state
+ */
+
+@since("0.1.0")
+export fn rnnTanhCell(x: &Tensor, h: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Result[Tensor, KitError] {
+  Cells.rnnCell(x, h, wIh, wHh, bIh, bHh, false)
+}
+
+/**
+ * Multi-step Elman RNN sequence rollout with ReLU nonlinearity.
+ *
+ * @param input  `[seqLen, batch, inDim]` sequence input
+ * @param h0     `[batch, hiddenDim]` initial hidden state
+ * @param wIh    `[hiddenDim, inDim]` input weights
+ * @param wHh    `[hiddenDim, hiddenDim]` recurrent weights
+ * @param bIh    `[hiddenDim]` input bias
+ * @param bHh    `[hiddenDim]` recurrent bias
+ * @returns `(outputs [seqLen, batch, hiddenDim], finalH [batch, hiddenDim])`
+ */
+
+@since("0.1.0")
+export fn rnnRelu(input: &Tensor, h0: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Result[(Tensor, Tensor), KitError] {
+  rolloutRnn(input, h0, wIh, wHh, bIh, bHh, true)
+}
+
+/**
+ * Multi-step Elman RNN sequence rollout with Tanh nonlinearity.
+ *
+ * @param input  `[seqLen, batch, inDim]` sequence input
+ * @param h0     `[batch, hiddenDim]` initial hidden state
+ * @param wIh    `[hiddenDim, inDim]` input weights
+ * @param wHh    `[hiddenDim, hiddenDim]` recurrent weights
+ * @param bIh    `[hiddenDim]` input bias
+ * @param bHh    `[hiddenDim]` recurrent bias
+ * @returns `(outputs [seqLen, batch, hiddenDim], finalH [batch, hiddenDim])`
+ */
+
+@since("0.1.0")
+export fn rnnTanh(input: &Tensor, h0: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Result[(Tensor, Tensor), KitError] {
+  rolloutRnn(input, h0, wIh, wHh, bIh, bHh, false)
+}
+
+/**
+ * Single-step affine-quantized GRU cell dequantizing `wIh` and `wHh` before gate evaluation.
+ *
+ * @param x        `[batch, inDim]` input
+ * @param h        `[batch, hiddenDim]` previous hidden state
+ * @param wIh      `[3 * hiddenDim, inDim]` quantized input weights
+ * @param wHh      `[3 * hiddenDim, hiddenDim]` quantized recurrent weights
+ * @param bIh      `[3 * hiddenDim]` input bias
+ * @param bHh      `[3 * hiddenDim]` recurrent bias
+ * @param scaleIh  positive dequantization scale for `wIh`
+ * @param zeroIh   zero-point offset for `wIh`
+ * @param scaleHh  positive dequantization scale for `wHh`
+ * @param zeroHh   zero-point offset for `wHh`
+ * @returns `[batch, hiddenDim]` next hidden state
+ */
+
+@since("0.1.0")
+export fn quantizedGruCell(
+  x: &Tensor,
+  h: &Tensor,
+  wIh: &Tensor,
+  wHh: &Tensor,
+  bIh: &Tensor,
+  bHh: &Tensor,
+  scaleIh: Float64,
+  zeroIh: Int,
+  scaleHh: Float64,
+  zeroHh: Int
+) -> Result[Tensor, KitError] {
+  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
+  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
+
+  Cells.gruCell(x, h, &dwIh, &dwHh, bIh, bHh)
+}
+
+/**
+ * Single-step affine-quantized LSTM cell dequantizing `wIh` and `wHh` before gate evaluation.
+ *
+ * @param x        `[batch, inDim]` input
+ * @param h        `[batch, hiddenDim]` previous hidden state
+ * @param c        `[batch, hiddenDim]` previous cell state
+ * @param wIh      `[4 * hiddenDim, inDim]` quantized input weights
+ * @param wHh      `[4 * hiddenDim, hiddenDim]` quantized recurrent weights
+ * @param bIh      `[4 * hiddenDim]` input bias
+ * @param bHh      `[4 * hiddenDim]` recurrent bias
+ * @param scaleIh  positive dequantization scale for `wIh`
+ * @param zeroIh   zero-point offset for `wIh`
+ * @param scaleHh  positive dequantization scale for `wHh`
+ * @param zeroHh   zero-point offset for `wHh`
+ * @returns `(nextH, nextC)` pair of `[batch, hiddenDim]` tensors
+ */
+
+@since("0.1.0")
+export fn quantizedLstmCell(
+  x: &Tensor,
+  h: &Tensor,
+  c: &Tensor,
+  wIh: &Tensor,
+  wHh: &Tensor,
+  bIh: &Tensor,
+  bHh: &Tensor,
+  scaleIh: Float64,
+  zeroIh: Int,
+  scaleHh: Float64,
+  zeroHh: Int
+) -> Result[(Tensor, Tensor), KitError] {
+  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
+  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
+
+  Cells.lstmCell(x, h, c, &dwIh, &dwHh, bIh, bHh)
+}
+
+/**
+ * Single-step affine-quantized ReLU RNN cell dequantizing `wIh` and `wHh`.
+ *
+ * @param x        `[batch, inDim]` input
+ * @param h        `[batch, hiddenDim]` previous hidden state
+ * @param wIh      `[hiddenDim, inDim]` quantized input weights
+ * @param wHh      `[hiddenDim, hiddenDim]` quantized recurrent weights
+ * @param bIh      `[hiddenDim]` input bias
+ * @param bHh      `[hiddenDim]` recurrent bias
+ * @param scaleIh  positive dequantization scale for `wIh`
+ * @param zeroIh   zero-point offset for `wIh`
+ * @param scaleHh  positive dequantization scale for `wHh`
+ * @param zeroHh   zero-point offset for `wHh`
+ * @returns `[batch, hiddenDim]` next hidden state
+ */
+
+@since("0.1.0")
+export fn quantizedRnnReluCell(
+  x: &Tensor,
+  h: &Tensor,
+  wIh: &Tensor,
+  wHh: &Tensor,
+  bIh: &Tensor,
+  bHh: &Tensor,
+  scaleIh: Float64,
+  zeroIh: Int,
+  scaleHh: Float64,
+  zeroHh: Int
+) -> Result[Tensor, KitError] {
+  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
+  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
+
+  rnnReluCell(x, h, &dwIh, &dwHh, bIh, bHh)
+}
+
+/**
+ * Single-step affine-quantized Tanh RNN cell dequantizing `wIh` and `wHh`.
+ *
+ * @param x        `[batch, inDim]` input
+ * @param h        `[batch, hiddenDim]` previous hidden state
+ * @param wIh      `[hiddenDim, inDim]` quantized input weights
+ * @param wHh      `[hiddenDim, hiddenDim]` quantized recurrent weights
+ * @param bIh      `[hiddenDim]` input bias
+ * @param bHh      `[hiddenDim]` recurrent bias
+ * @param scaleIh  positive dequantization scale for `wIh`
+ * @param zeroIh   zero-point offset for `wIh`
+ * @param scaleHh  positive dequantization scale for `wHh`
+ * @param zeroHh   zero-point offset for `wHh`
+ * @returns `[batch, hiddenDim]` next hidden state
+ */
+
+@since("0.1.0")
+export fn quantizedRnnTanhCell(
+  x: &Tensor,
+  h: &Tensor,
+  wIh: &Tensor,
+  wHh: &Tensor,
+  bIh: &Tensor,
+  bHh: &Tensor,
+  scaleIh: Float64,
+  zeroIh: Int,
+  scaleHh: Float64,
+  zeroHh: Int
+) -> Result[Tensor, KitError] {
+  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
+  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
+
+  rnnTanhCell(x, h, &dwIh, &dwHh, bIh, bHh)
+}

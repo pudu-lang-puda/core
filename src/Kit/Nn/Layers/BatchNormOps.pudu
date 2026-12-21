@@ -1,0 +1,486 @@
+/** @Kit.Nn.Layers.BatchNormOps — low-level batch-normalization statistics, distributed gathering, running-moment updates, elementwise affine forward, and backward reduction/elementwise steps */
+@since("0.1.0")
+module Kit.Nn.Layers.BatchNormOps
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Per-channel batch-normalization statistics paired as mean and inverse standard deviation.
+ *
+ * @field mean    rank-1 `[C]` channel means
+ * @field invstd  rank-1 `[C]` channel inverse standard deviations `1 / sqrt(var + eps)`
+ */
+
+@since("0.1.0")
+export type BatchNormStats = { mean: Tensor, invstd: Tensor }
+
+/// Extracts `(batch, channels, spatial)` from an `[N, C, *spatial]` tensor.
+fn dimsOf(input: &Tensor, op: Str) -> Result[(Int, Int, Int), KitError] {
+  if Tensors.rank(input) < 2 {
+    return Error.fail(Error.ShapeMismatch, op + " requires rank >= 2 tensor [N, C, *spatial]")
+  }
+
+  let n = input.shape[0]
+  let c = input.shape[1]
+  let spatial = if input.shape.length() == 2 { 1 } else { Shape.count(&input.shape.slice(2, input.shape.length())) }
+
+  if n < 1 || c < 1 || spatial < 1 {
+    return Error.fail(Error.InvalidArgument, op + " requires positive batch, channel, and spatial extents")
+  }
+
+  Ok((n, c, spatial))
+}
+
+/// Validates a finite positive epsilon.
+fn checkEps(eps: Float64, op: Str) -> Result[(), KitError] {
+  if !F.isFinite(eps) || eps <= 0.0 {
+    return Error.fail(Error.InvalidArgument, op + " eps must be finite and positive")
+  }
+
+  Ok(())
+}
+
+/// Validates a finite momentum in `[0, 1]`.
+fn checkMomentum(momentum: Float64, op: Str) -> Result[(), KitError] {
+  if !F.isFinite(momentum) || momentum < 0.0 || momentum > 1.0 {
+    return Error.fail(Error.InvalidArgument, op + " momentum must lie in [0, 1]")
+  }
+
+  Ok(())
+}
+
+/// Computes per-channel mean and biased variance over `[N, C, *spatial]`.
+fn channelMoments(input: &Tensor, n: Int, c: Int, spatial: Int) -> (Array[Float64], Array[Float64]) {
+  let vals = Tensors.values(input)
+  let countF = F.fromInt(n * spatial)
+  var means: Array[Float64] = []
+  var vars: Array[Float64] = []
+
+  for ci in 0..c {
+    var sum = 0.0
+
+    for bi in 0..n {
+      let off = (bi * c + ci) * spatial
+
+      for s in 0..spatial { sum = sum + vals[off + s] }
+    }
+
+    let mu = sum / countF
+    var sq = 0.0
+
+    for bi in 0..n {
+      let off = (bi * c + ci) * spatial
+
+      for s in 0..spatial {
+        let d = vals[off + s] - mu
+
+        sq = sq + d * d
+      }
+    }
+
+    means = means.push(mu)
+    vars = vars.push(sq / countF)
+  }
+
+  (means, vars)
+}
+
+/**
+ * Computes per-channel `mean` and `invstd = 1 / sqrt(var + eps)` for an `[N, C, *spatial]` tensor.
+ *
+ * @param input  rank `>= 2` tensor `[N, C, *spatial]`
+ * @param eps    positive variance stability constant
+ * @returns `BatchNormStats { mean, invstd }`
+ */
+
+@since("0.1.0")
+export fn batchNormStats(input: &Tensor, eps: Float64) -> Result[BatchNormStats, KitError] {
+  checkEps(eps, "batchNormStats")?
+  let (n, c, spatial) = dimsOf(input, "batchNormStats")?
+  let (means, vars) = channelMoments(input, n, c, spatial)
+  var invs: Array[Float64] = []
+
+  for ci in 0..c { invs = invs.push(1.0 / Option.unwrapOr(F.sqrt(vars[ci] + eps), 1.0)) }
+
+  let meanT = Tensors.fromValues(&means, &[c], input.dtype)?
+  let invT = Tensors.fromValues(&invs, &[c], input.dtype)?
+
+  Ok(BatchNormStats{mean: meanT, invstd: invT})
+}
+
+/**
+ * Gathers per-worker `[W, C]` means and inverse standard deviations assuming each worker processed `count` samples.
+ *
+ * @param input        reference `[N, C, *spatial]` tensor supplying channel count and dtype
+ * @param meanAll      `[W, C]` per-worker channel means
+ * @param invstdAll    `[W, C]` per-worker channel inverse standard deviations
+ * @param runningMean  `[C]` running mean buffer
+ * @param runningVar   `[C]` running variance buffer
+ * @param momentum     exponential moving average factor in `[0, 1]`
+ * @param eps          positive stability constant
+ * @param count        positive per-worker element count
+ * @returns combined global `BatchNormStats`
+ */
+
+@since("0.1.0")
+export fn batchNormGatherStats(
+  input: &Tensor,
+  meanAll: &Tensor,
+  invstdAll: &Tensor,
+  runningMean: &Tensor,
+  runningVar: &Tensor,
+  momentum: Float64,
+  eps: Float64,
+  count: Int
+) -> Result[BatchNormStats, KitError] {
+  if count < 1 { return Error.fail(Error.InvalidArgument, "batchNormGatherStats count must be >= 1") }
+  if Tensors.rank(meanAll) != 2 { return Error.fail(Error.ShapeMismatch, "batchNormGatherStats requires rank-2 meanAll [W, C]") }
+
+  let workers = meanAll.shape[0]
+  var countsArr: Array[Float64] = []
+
+  for _ in 0..workers { countsArr = countsArr.push(F.fromInt(count)) }
+
+  let countsT = Tensors.fromValues(&countsArr, &[workers], input.dtype)?
+
+  batchNormGatherStatsWithCounts(input, meanAll, invstdAll, runningMean, runningVar, momentum, eps, &countsT)
+}
+
+/**
+ * Gathers per-worker `[W, C]` means and inverse standard deviations weighted by per-worker `counts [W]`.
+ *
+ * @param input        reference `[N, C, *spatial]` tensor supplying channel count and dtype
+ * @param meanAll      `[W, C]` per-worker channel means
+ * @param invstdAll    `[W, C]` per-worker channel inverse standard deviations
+ * @param runningMean  `[C]` running mean buffer
+ * @param runningVar   `[C]` running variance buffer
+ * @param momentum     exponential moving average factor in `[0, 1]`
+ * @param eps          positive stability constant
+ * @param counts       `[W]` non-negative per-worker element counts with positive sum
+ * @returns combined global `BatchNormStats`
+ */
+
+@since("0.1.0")
+export fn batchNormGatherStatsWithCounts(
+  input: &Tensor,
+  meanAll: &Tensor,
+  invstdAll: &Tensor,
+  runningMean: &Tensor,
+  runningVar: &Tensor,
+  momentum: Float64,
+  eps: Float64,
+  counts: &Tensor
+) -> Result[BatchNormStats, KitError] {
+  checkEps(eps, "batchNormGatherStatsWithCounts")?
+  checkMomentum(momentum, "batchNormGatherStatsWithCounts")?
+  let (_, c, _) = dimsOf(input, "batchNormGatherStatsWithCounts")?
+
+  if Tensors.rank(meanAll) != 2 || meanAll.shape != invstdAll.shape || meanAll.shape[1] != c {
+    return Error.fail(Error.ShapeMismatch, "batchNormGatherStatsWithCounts requires matching [W, C] meanAll and invstdAll")
+  }
+  if Tensors.rank(counts) != 1 || counts.shape[0] != meanAll.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "batchNormGatherStatsWithCounts requires counts [W]")
+  }
+  if runningMean.shape != [c] || runningVar.shape != [c] {
+    return Error.fail(Error.ShapeMismatch, "batchNormGatherStatsWithCounts running buffers must have shape [C]")
+  }
+
+  let workers = meanAll.shape[0]
+  let mv = Tensors.values(meanAll)
+  let iv = Tensors.values(invstdAll)
+  let cv = Tensors.values(counts)
+  var totalCount = 0.0
+
+  for w in 0..workers {
+    if cv[w] < 0.0 || !F.isFinite(cv[w]) {
+      return Error.fail(Error.InvalidArgument, "batchNormGatherStatsWithCounts counts must be finite and >= 0")
+    }
+
+    totalCount = totalCount + cv[w]
+  }
+
+  if totalCount <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "batchNormGatherStatsWithCounts total count must be > 0")
+  }
+
+  var globalMean: Array[Float64] = []
+  var globalInv: Array[Float64] = []
+
+  for ci in 0..c {
+    var weightedMean = 0.0
+
+    for w in 0..workers { weightedMean = weightedMean + cv[w] * mv[w * c + ci] }
+
+    let mu = weightedMean / totalCount
+    var weightedVar = 0.0
+
+    for w in 0..workers {
+      let inv = iv[w * c + ci]
+      let rawVar = if inv > 0.0 { (1.0 / (inv * inv)) - eps } else { 0.0 }
+      let localVar = if rawVar > 0.0 { rawVar } else { 0.0 }
+      let diff = mv[w * c + ci] - mu
+
+      weightedVar = weightedVar + cv[w] * (localVar + diff * diff)
+    }
+
+    let varG = weightedVar / totalCount
+
+    globalMean = globalMean.push(mu)
+    globalInv = globalInv.push(1.0 / Option.unwrapOr(F.sqrt(varG + eps), 1.0))
+  }
+
+  let meanT = Tensors.fromValues(&globalMean, &[c], input.dtype)?
+  let invT = Tensors.fromValues(&globalInv, &[c], input.dtype)?
+
+  Ok(BatchNormStats{mean: meanT, invstd: invT})
+}
+
+/**
+ * Updates `runningMean` and `runningVar` from `input` using exponential moving average with `momentum`.
+ *
+ * @param input        rank `>= 2` tensor `[N, C, *spatial]`
+ * @param runningMean  `[C]` previous running mean
+ * @param runningVar   `[C]` previous running variance
+ * @param momentum     smoothing factor in `[0, 1]`
+ * @returns `(nextRunningMean, nextRunningVar)`
+ */
+
+@since("0.1.0")
+export fn batchNormUpdateStats(
+  input: &Tensor,
+  runningMean: &Tensor,
+  runningVar: &Tensor,
+  momentum: Float64
+) -> Result[(Tensor, Tensor), KitError] {
+  checkMomentum(momentum, "batchNormUpdateStats")?
+  let (n, c, spatial) = dimsOf(input, "batchNormUpdateStats")?
+
+  if runningMean.shape != [c] || runningVar.shape != [c] {
+    return Error.fail(Error.ShapeMismatch, "batchNormUpdateStats running buffers must have shape [C]")
+  }
+
+  let (means, vars) = channelMoments(input, n, c, spatial)
+  let count = n * spatial
+  let bessel = if count > 1 { F.fromInt(count) / F.fromInt(count - 1) } else { 1.0 }
+  let oldM = Tensors.values(runningMean)
+  let oldV = Tensors.values(runningVar)
+  let keep = 1.0 - momentum
+  var nextM: Array[Float64] = []
+  var nextV: Array[Float64] = []
+
+  for ci in 0..c {
+    nextM = nextM.push(keep * oldM[ci] + momentum * means[ci])
+    nextV = nextV.push(keep * oldV[ci] + momentum * vars[ci] * bessel)
+  }
+
+  let mT = Tensors.fromValues(&nextM, &[c], runningMean.dtype)?
+  let vT = Tensors.fromValues(&nextV, &[c], runningVar.dtype)?
+
+  Ok((mT, vT))
+}
+
+/**
+ * Applies elementwise batch normalization `(input - mean) * invstd * weight + bias` across `[N, C, *spatial]`.
+ *
+ * @param input   rank `>= 2` tensor `[N, C, *spatial]`
+ * @param weight  optional `[C]` affine scale
+ * @param bias    optional `[C]` affine shift
+ * @param mean    `[C]` channel means
+ * @param invstd  `[C]` channel inverse standard deviations
+ * @param eps     positive stability constant
+ * @returns normalized tensor of the same shape as `input`
+ */
+
+@since("0.1.0")
+export fn batchNormElemt(
+  input: &Tensor,
+  weight: &Option[Tensor],
+  bias: &Option[Tensor],
+  mean: &Tensor,
+  invstd: &Tensor,
+  eps: Float64
+) -> Result[Tensor, KitError] {
+  checkEps(eps, "batchNormElemt")?
+  let (n, c, spatial) = dimsOf(input, "batchNormElemt")?
+
+  if mean.shape != [c] || invstd.shape != [c] {
+    return Error.fail(Error.ShapeMismatch, "batchNormElemt requires [C] mean and invstd")
+  }
+
+  let wv = match *weight {
+    case Some(w) => {
+      if w.shape != [c] { return Error.fail(Error.ShapeMismatch, "batchNormElemt weight must have shape [C]") }
+
+      Tensors.values(&w)
+    }
+    case None => []
+  }
+  let bv = match *bias {
+    case Some(b) => {
+      if b.shape != [c] { return Error.fail(Error.ShapeMismatch, "batchNormElemt bias must have shape [C]") }
+
+      Tensors.values(&b)
+    }
+    case None => []
+  }
+  let xv = Tensors.values(input)
+  let mv = Tensors.values(mean)
+  let iv = Tensors.values(invstd)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * spatial
+      let mu = mv[ci]
+      let inv = iv[ci]
+      let gamma = if wv.isEmpty() { 1.0 } else { wv[ci] }
+      let beta = if bv.isEmpty() { 0.0 } else { bv[ci] }
+
+      for s in 0..spatial { out = out.push((xv[off + s] - mu) * inv * gamma + beta) }
+    }
+  }
+
+  Tensors.fromValues(&out, &input.shape, input.dtype)
+}
+
+/**
+ * Backward reduction step for batch normalization: computes per-channel `(sumDy, sumDyXmu, gradWeight, gradBias)`.
+ *
+ * @param gradOut  upstream gradient matching `input` shape `[N, C, *spatial]`
+ * @param input    forward input `[N, C, *spatial]`
+ * @param mean     `[C]` channel means
+ * @param invstd   `[C]` channel inverse standard deviations
+ * @param inputG   whether input gradient reductions are requested
+ * @param weightG  whether `gradWeight` is computed
+ * @param biasG    whether `gradBias` is computed
+ * @returns `(sumDy, sumDyXmu, gradWeight, gradBias)` each of shape `[C]`
+ */
+
+@since("0.1.0")
+export fn batchNormBackwardReduce(
+  gradOut: &Tensor,
+  input: &Tensor,
+  mean: &Tensor,
+  invstd: &Tensor,
+  inputG: Bool,
+  weightG: Bool,
+  biasG: Bool
+) -> Result[(Tensor, Tensor, Tensor, Tensor), KitError] {
+  let (n, c, spatial) = dimsOf(input, "batchNormBackwardReduce")?
+
+  if gradOut.shape != input.shape || mean.shape != [c] || invstd.shape != [c] {
+    return Error.fail(Error.ShapeMismatch, "batchNormBackwardReduce shapes disagree")
+  }
+
+  let gv = Tensors.values(gradOut)
+  let xv = Tensors.values(input)
+  let mv = Tensors.values(mean)
+  let iv = Tensors.values(invstd)
+  var sumDy: Array[Float64] = []
+  var sumDyXmu: Array[Float64] = []
+  var gradW: Array[Float64] = []
+  var gradB: Array[Float64] = []
+
+  for ci in 0..c {
+    var sDy = 0.0
+    var sDyX = 0.0
+
+    for bi in 0..n {
+      let off = (bi * c + ci) * spatial
+
+      for s in 0..spatial {
+        let dy = gv[off + s]
+
+        sDy = sDy + dy
+        sDyX = sDyX + dy * (xv[off + s] - mv[ci])
+      }
+    }
+
+    sumDy = sumDy.push(if inputG { sDy } else { 0.0 })
+    sumDyXmu = sumDyXmu.push(if inputG { sDyX } else { 0.0 })
+    gradW = gradW.push(if weightG { sDyX * iv[ci] } else { 0.0 })
+    gradB = gradB.push(if biasG { sDy } else { 0.0 })
+  }
+
+  let tDy = Tensors.fromValues(&sumDy, &[c], input.dtype)?
+  let tDyX = Tensors.fromValues(&sumDyXmu, &[c], input.dtype)?
+  let tW = Tensors.fromValues(&gradW, &[c], input.dtype)?
+  let tB = Tensors.fromValues(&gradB, &[c], input.dtype)?
+
+  Ok((tDy, tDyX, tW, tB))
+}
+
+/**
+ * Backward elementwise step computing `gradInput` from reduced batch-normalization statistics.
+ *
+ * @param gradOut   upstream gradient `[N, C, *spatial]`
+ * @param input     forward input `[N, C, *spatial]`
+ * @param mean      `[C]` channel means
+ * @param invstd    `[C]` channel inverse standard deviations
+ * @param weight    optional `[C]` affine scale
+ * @param sumDy     `[C]` per-channel sum of `gradOut`
+ * @param sumDyXmu  `[C]` per-channel sum of `gradOut * (input - mean)`
+ * @param count     total reduced element count per channel (`>= 1`)
+ * @returns `gradInput` matching `input` shape
+ */
+
+@since("0.1.0")
+export fn batchNormBackwardElemt(
+  gradOut: &Tensor,
+  input: &Tensor,
+  mean: &Tensor,
+  invstd: &Tensor,
+  weight: &Option[Tensor],
+  sumDy: &Tensor,
+  sumDyXmu: &Tensor,
+  count: Int
+) -> Result[Tensor, KitError] {
+  let (n, c, spatial) = dimsOf(input, "batchNormBackwardElemt")?
+
+  if count < 1 { return Error.fail(Error.InvalidArgument, "batchNormBackwardElemt count must be >= 1") }
+  if gradOut.shape != input.shape || mean.shape != [c] || invstd.shape != [c] || sumDy.shape != [c] || sumDyXmu.shape != [c] {
+    return Error.fail(Error.ShapeMismatch, "batchNormBackwardElemt shapes disagree")
+  }
+
+  let wv = match *weight {
+    case Some(w) => {
+      if w.shape != [c] { return Error.fail(Error.ShapeMismatch, "batchNormBackwardElemt weight must have shape [C]") }
+
+      Tensors.values(&w)
+    }
+    case None => []
+  }
+  let gv = Tensors.values(gradOut)
+  let xv = Tensors.values(input)
+  let mv = Tensors.values(mean)
+  let iv = Tensors.values(invstd)
+  let dyv = Tensors.values(sumDy)
+  let dyxv = Tensors.values(sumDyXmu)
+  let invCount = 1.0 / F.fromInt(count)
+  var out: Array[Float64] = []
+
+  for bi in 0..n {
+    for ci in 0..c {
+      let off = (bi * c + ci) * spatial
+      let mu = mv[ci]
+      let inv = iv[ci]
+      let gamma = if wv.isEmpty() { 1.0 } else { wv[ci] }
+      let meanDy = dyv[ci] * invCount
+      let meanDyXmu = dyxv[ci] * invCount * inv * inv
+
+      for s in 0..spatial {
+        let centered = xv[off + s] - mu
+
+        out = out.push((gv[off + s] - meanDy - centered * meanDyXmu) * inv * gamma)
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &input.shape, input.dtype)
+}
