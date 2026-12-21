@@ -77,6 +77,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          clang -O2 native/metal/test_native.c -Lnative/metal -lkit_metal -Wl,-rpath,native/metal -lpthread -lm -o "$RUNNER_TEMP/test_kit_metal_native"
           pudu build tools/QualifyMetalBackend.pudu --native -o "$RUNNER_TEMP/qualify_metal"
           pudu build tools/BenchMetalGpu.pudu --native -o "$RUNNER_TEMP/bench_metal"
           "$RUNNER_TEMP/bench_metal"

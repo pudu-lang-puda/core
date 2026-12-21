@@ -3,12 +3,14 @@ module BenchMetalGpu
 
 import Std.Io as Io
 import Std.Math.Float as F
+import Std.Option as Option
 import Std.Time as Time
 import Kit.Compute.Contracts.Backend {Backend}
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Cpu.Backend.Cpu as CpuBackend
 import Kit.Metal.Backend.Bridge as MetalBridge
+import Kit.Metal.Backend.Context as MtlCtx
 import Kit.Metal.Backend.Metal as Metal
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -26,6 +28,32 @@ fn maxDiff(a: &Tensor, b: &Tensor) -> Float64 {
   }
 
   worst
+}
+
+fn sortF64(xs: &Array[Float64]) -> Array[Float64] {
+  var arr = *xs
+  let n = arr.length()
+
+  for i in 0..n {
+    for j in i + 1..n {
+      if arr[j] < arr[i] {
+        let tmp = arr[i]
+
+        arr[i] = arr[j]
+        arr[j] = tmp
+      }
+    }
+  }
+
+  arr
+}
+
+fn pct(sorted: &Array[Float64], p: Float64) -> Float64 {
+  if sorted.isEmpty() { return 0.0 }
+
+  let idx = Option.unwrapOr(F.toInt(p * F.fromInt(sorted.length() - 1)), 0)
+
+  if idx < 0 { sorted[0] } else if idx >= sorted.length() { sorted[sorted.length() - 1] } else { sorted[idx] }
 }
 
 fn benchRect(
@@ -57,40 +85,76 @@ fn benchRect(
     let _w2 = gpu.matmul(&a, &b)?
   }
 
-  let tAmx = Time.monotonicNanos()
+  var amxSamples: Array[Float64] = []
+  var gpuSamples: Array[Float64] = []
+  var cpuSamples: Array[Float64] = []
 
-  for _ in 0..iters { let _r = amx.matmul(&a, &b)? }
+  for _ in 0..iters {
+    let t0 = Time.monotonicNanos()
+    let _r = amx.matmul(&a, &b)?
 
-  let amxUs = F.fromInt(Time.monotonicNanos() - tAmx) / (F.fromInt(iters) * 1000.0)
-  let tGpu = Time.monotonicNanos()
+    amxSamples = amxSamples.push(F.fromInt(Time.monotonicNanos() - t0) / 1000.0)
+  }
+  for _ in 0..iters {
+    let t0 = Time.monotonicNanos()
+    let _r = gpu.matmul(&a, &b)?
 
-  for _ in 0..iters { let _r = gpu.matmul(&a, &b)? }
+    gpuSamples = gpuSamples.push(F.fromInt(Time.monotonicNanos() - t0) / 1000.0)
+  }
+  for _ in 0..iters {
+    let t0 = Time.monotonicNanos()
+    let _r = cpu.matmul(&a, &b)?
 
-  let gpuUs = F.fromInt(Time.monotonicNanos() - tGpu) / (F.fromInt(iters) * 1000.0)
-  let tCpu = Time.monotonicNanos()
+    cpuSamples = cpuSamples.push(F.fromInt(Time.monotonicNanos() - t0) / 1000.0)
+  }
 
-  for _ in 0..iters { let _r = cpu.matmul(&a, &b)? }
-
-  let cpuUs = F.fromInt(Time.monotonicNanos() - tCpu) / (F.fromInt(iters) * 1000.0)
+  let sAmx = sortF64(&amxSamples)
+  let sGpu = sortF64(&gpuSamples)
+  let sCpu = sortF64(&cpuSamples)
+  let amxMed = pct(&sAmx, 0.5)
+  let gpuMed = pct(&sGpu, 0.5)
+  let gpuP95 = pct(&sGpu, 0.95)
+  let cpuMed = pct(&sCpu, 0.5)
   let flops = 2.0 * F.fromInt(m) * F.fromInt(k) * F.fromInt(n)
-  let amxGflops = if amxUs > 0.0 { flops / (amxUs * 1000.0) } else { 0.0 }
-  let gpuGflops = if gpuUs > 0.0 { flops / (gpuUs * 1000.0) } else { 0.0 }
-  let bestUs = if amxUs < gpuUs { amxUs } else { gpuUs }
-  let speedup = if bestUs > 0.0 { cpuUs / bestUs } else { 0.0 }
+  let bestUs = if amxMed < gpuMed { amxMed } else { gpuMed }
+  let bestGf = if bestUs > 0.0 { flops / (bestUs * 1000.0) } else { 0.0 }
+  let speedup = if bestUs > 0.0 { cpuMed / bestUs } else { 0.0 }
 
-  Ok(label + ": amxUs=" + amxUs.toText() + " (" + amxGflops.toText() + " GF/s, diff=" + amxDiff.toText() + ") | gpuUs=" + gpuUs.toText() + " (" + gpuGflops.toText() + " GF/s, diff=" + gpuDiff.toText() + ") | cpuUs=" + cpuUs.toText() + " | bestSpeedup=" + speedup.toText() + "x")
+  Ok(label + ": amxMedUs=" + amxMed.toText() + " (diff=" + amxDiff.toText() + ") | gpuMedUs=" + gpuMed.toText() + " p95Us=" + gpuP95.toText() + " (diff=" + gpuDiff.toText() + ") | cpuMedUs=" + cpuMed.toText() + " | best=" + bestGf.toText() + " GF/s (" + speedup.toText() + "x)")
 }
 
 fn runBench() -> Result[Array[Str], KitError] {
+  let tCold = Time.monotonicNanos()
   let gpu = Metal.defaultDevice()
+  let coldInitMs = F.fromInt(Time.monotonicNanos() - tCold) / 1000000.0
+  let tWarm = Time.monotonicNanos()
+  let hw = Metal.hardwareInfo()
+  let warmInitUs = F.fromInt(Time.monotonicNanos() - tWarm) / 1000.0
   let amx = Metal.withMode(Metal.AccelerateAmx)
   let cpu = CpuBackend.host()
-  let hw = Metal.hardwareInfo()
   let modeStr = if Metal.executionMode(&gpu) == Metal.NativeGpu { "NativeGpu" } else if Metal.executionMode(&gpu) == Metal.AccelerateAmx { "AccelerateAmx" } else { "ReferenceSimulation" }
   var lines = [
-    "=== Apple Silicon Metal GPU + Accelerate AMX Qualification ===",
-    "mode=" + modeStr + " available=" + hw.available.toText() + " unifiedMemory=" + hw.unifiedMemory.toText() + " workingSetMB=" + (hw.workingSetBytes / (1024 * 1024)).toText() + " maxThreadsPerGroup=" + hw.maxThreadsPerGroup.toText()
+    "=== Apple Silicon Metal GPU + Accelerate Benchmark (Median / P95 / Crossover) ===",
+    "device=\"" + hw.deviceName + "\" mode=" + modeStr + " coldInitMs=" + coldInitMs.toText() + " warmQueryUs=" + warmInitUs.toText() + " workingSetMB=" + (hw.workingSetBytes / (1024 * 1024)).toText()
   ]
+
+  if MetalBridge.isGpuAvailable() {
+    let ctx = MtlCtx.create(16 * 1024 * 1024)?
+    let tAlloc = Time.monotonicNanos()
+
+    for _ in 0..20 {
+      let b = MtlCtx.allocBuffer(&ctx, 128, 128, false)?
+
+      MtlCtx.releaseBuffer(&ctx, &b)?
+    }
+
+    let allocUs = F.fromInt(Time.monotonicNanos() - tAlloc) / 20000.0
+
+    MtlCtx.destroy(&ctx)?
+    lines = lines.push("alloc_release_64KB_buffer: avgUs=" + allocUs.toText())
+  }
+
+  lines = lines.push(benchRect("matmul_32x32", &gpu, &amx, &cpu, 32, 32, 32, 20)?)
 
   lines = lines.push(benchRect("matmul_64x64", &gpu, &amx, &cpu, 64, 64, 64, 20)?)
   lines = lines.push(benchRect("matmul_128x128", &gpu, &amx, &cpu, 128, 128, 128, 10)?)

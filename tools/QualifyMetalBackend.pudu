@@ -35,6 +35,30 @@ import Kit.Training.Ops.Qualification as Qual
 
 type BinWeightEntry = { name: Str, dtype: Str, shape: Array[Int], byteOffset: Int, byteLength: Int } derives Decode
 
+type BertMeta = {
+  modelId: Str,
+  safetensorsPath: Str,
+  binPath: Str,
+  sha256: Str,
+  vocabSize: Int,
+  hiddenSize: Int,
+  numLayers: Int,
+  numHeads: Int,
+  intermediateSize: Int,
+  layerNormEps: Float64,
+  inputIds: Array[Int],
+  tokenTypeIds: Array[Int],
+  attentionMask: Array[Int],
+  maskPosition: Int,
+  top5RefIds: Array[Int],
+  refEmbeddings: Array[Float64],
+  refLayer0: Array[Float64],
+  refLayer1: Array[Float64],
+  refPooled: Array[Float64],
+  refMlmMaskTop128: Array[Float64],
+  weights: Array[BinWeightEntry]
+} derives Decode
+
 type SmolMeta = {
   modelId: Str,
   safetensorsPath: Str,
@@ -405,7 +429,54 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
 
   let gradOk = maxDiff(&dxGpu, &dxCpu) < 1e-4 && maxDiff(&dwGpu, &dwCpu) < 1e-4 && loraLossEnd < loraLoss0
 
-  lines = lines.push((if gradOk { "[PASS]" } else { "[FAIL]" }) + " L7 AutogradAndGpuLora: dXDiff=" + maxDiff(&dxGpu, &dxCpu).toText() + " dWDiff=" + maxDiff(&dwGpu, &dwCpu).toText() + " gpuLoraMse=" + loraLoss0.toText() + "->" + loraLossEnd.toText())
+  // Finite-difference autograd checks on Metal GPU: softmax, SwiGLU, gradient accumulation, parameter sharing
+  let smX = makeMatrix(2, 4, 0.3)?
+  let smG = makeMatrix(2, 4, 0.7)?
+  let smP = strictGpu.softmax(&smX, 1)?
+  let smPG = strictGpu.binary(Elementwise.Multiply, &smP, &smG)?
+  let smDot = strictGpu.reduce(Reduce.Sum, &smPG, 1, true)?
+  let smGradDiff = Elementwise.binary(Elementwise.Subtract, &smG, &smDot)?
+  let smGradGpu = strictGpu.binary(Elementwise.Multiply, &smP, &smGradDiff)?
+  let epsFd = 1e-4
+  let smXVals = Tensors.values(&smX)
+  let smGVals = Tensors.values(&smG)
+  var smFdVals: Array[Float64] = []
+
+  for idx in 0..smXVals.length() {
+    var vp = smXVals
+    var vm = smXVals
+
+    vp[idx] = vp[idx] + epsFd
+    vm[idx] = vm[idx] - epsFd
+
+    let pp = Tensors.values(&strictGpu.softmax(&Tensors.fromValues(&vp, &[2, 4], Dtypes.Float32)?, 1)?)
+    let pm = Tensors.values(&strictGpu.softmax(&Tensors.fromValues(&vm, &[2, 4], Dtypes.Float32)?, 1)?)
+    var lp = 0.0
+    var lm = 0.0
+
+    for j in 0..pp.length() {
+      lp = lp + pp[j] * smGVals[j]
+      lm = lm + pm[j] * smGVals[j]
+    }
+
+    smFdVals = smFdVals.push((lp - lm) / (2.0 * epsFd))
+  }
+
+  let smFdErr = maxDiff(&smGradGpu, &Tensors.fromValues(&smFdVals, &[2, 4], Dtypes.Float64)?)
+
+  // Micro-batch gradient accumulation (2 halves == full batch) + parameter sharing (tied W used twice)
+  let mbX1 = makeMatrix(4, 16, 0.2)?
+  let mbX2 = makeMatrix(4, 16, 0.5)?
+  let mbG1 = makeMatrix(4, 8, 0.1)?
+  let mbG2 = makeMatrix(4, 8, 0.4)?
+  let mbFullX = Tensors.fromValues(&Tensors.values(&mbX1).concat(Tensors.values(&mbX2)), &[8, 16], Dtypes.Float32)?
+  let mbFullG = Tensors.fromValues(&Tensors.values(&mbG1).concat(Tensors.values(&mbG2)), &[8, 8], Dtypes.Float32)?
+  let gFull = strictGpu.matmul(&View.t(&mbFullX)?, &mbFullG)?
+  let gSum = strictGpu.binary(Elementwise.Add, &strictGpu.matmul(&View.t(&mbX1)?, &mbG1)?, &strictGpu.matmul(&View.t(&mbX2)?, &mbG2)?)?
+  let accumErr = maxDiff(&gFull, &gSum)
+  let allGradOk = gradOk && smFdErr < 5e-3 && accumErr < 1e-4
+
+  lines = lines.push((if allGradOk { "[PASS]" } else { "[FAIL]" }) + " L7 AutogradAndGpuLora: dXDiff=" + maxDiff(&dxGpu, &dxCpu).toText() + " dWDiff=" + maxDiff(&dwGpu, &dwCpu).toText() + " smFdErr=" + smFdErr.toText() + " accumSharedErr=" + accumErr.toText() + " gpuLoraMse=" + loraLoss0.toText() + "->" + loraLossEnd.toText())
 
   // Level 9: Strict mode + Managed ModelSession load/reuse/unload lifecycle
   let strictRefused = Result.isErr(&strictGpu.compare(Elementwise.Greater, &x, &y))
@@ -486,11 +557,116 @@ fn qualifySmolLm2OnMetal(metaPath: Str) -> Result[Str, KitError] {
   Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8 SmolLM2-135M Metal RuntimeForward: load=" + loadMs.toText() + "ms prefill=" + prefillMs.toText() + "ms decodeMed=" + medMs.toText() + "ms p95=" + p95Ms.toText() + "ms (" + tokPerSec.toText() + " tok/s) nextTok=" + predNext.toText() + "/" + meta.refNextToken.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " cos=" + mLogits.cosineSimilarity.toText() + " | " + Diag.formatSummary(&repPrefill))
 }
 
+fn bertGather(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+  let d = table.shape[1]
+  let vals = Tensors.values(table)
+  var out: Array[Float64] = []
+
+  for id in *ids {
+    for c in 0..d { out = out.push(vals[id * d + c]) }
+  }
+
+  Tensors.fromValues(&out, &[ids.length(), d], Dtypes.Float32)
+}
+
+fn bertAddBias(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
+  let rows = x.shape[0]
+  let cols = x.shape[1]
+  let xv = Tensors.values(x)
+  let bv = Tensors.values(bias)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols { out = out.push(xv[r * cols + c] + bv[c]) }
+  }
+
+  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float32)
+}
+
+fn bertLinearGpu(gpu: &Metal.Metal, x: &Tensor, store: &Stores.Store, wKey: Str, bKey: Str) -> Result[Tensor, KitError] {
+  let w = Stores.get(store, wKey)?
+  let b = Stores.get(store, bKey)?
+  let mm = gpu.matmulT(x, &w)?
+
+  bertAddBias(&mm, &b)
+}
+
+fn qualifyBertOnMetal(metaPath: Str) -> Result[Str, KitError] {
+  let Ok(raw) = Io.read(metaPath) else { return Ok("[SKIP] L8b BERT-Tiny Metal: fixture " + metaPath + " not present") }
+  let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
+  let Ok(meta) = BertMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid BertMeta") }
+  let blob = BinSt.loadBinaryFile(meta.binPath)?
+  var store = Stores.empty()
+
+  for w in meta.weights {
+    let dt = Option.unwrapOr(Dtypes.fromInterchange(w.dtype), Dtypes.Float32)
+    let lanes = BinSt.loadLanesSlice(&blob, w.byteOffset, w.byteLength)?
+
+    store = Stores.insert(&store, w.name, Tensors.wrap(lanes, w.shape, dt))?
+  }
+
+  let strictGpu = Metal.withStrictGpu()
+  let t0 = Time.monotonicNanos()
+  var validLen = 0
+
+  for m in meta.attentionMask {
+    if m != 0 { validLen = validLen + 1 }
+  }
+
+  let seqLen = validLen
+  let activeIds = meta.inputIds.slice(0, seqLen)
+  let activeTypes = meta.tokenTypeIds.slice(0, seqLen)
+  let d = meta.hiddenSize
+  let heads = meta.numHeads
+  let headDim = d / heads
+  let wordEmb = Stores.get(&store, "bert.embeddings.word_embeddings.weight")?
+  let posEmb = Stores.get(&store, "bert.embeddings.position_embeddings.weight")?
+  let typeEmb = Stores.get(&store, "bert.embeddings.token_type_embeddings.weight")?
+  let embSum = strictGpu.binary(Elementwise.Add, &strictGpu.binary(Elementwise.Add, &bertGather(&wordEmb, &activeIds)?, &bertGather(&posEmb, &(0..seqLen).toArray())?)?, &bertGather(&typeEmb, &activeTypes)?)?
+  var hidden = Metal.layerNorm(&strictGpu, &embSum, &Stores.get(&store, "bert.embeddings.LayerNorm.weight")?, &Stores.get(&store, "bert.embeddings.LayerNorm.bias")?, meta.layerNormEps)?
+
+  for layer in 0..meta.numLayers {
+    let p = "bert.encoder.layer." + layer.toText() + "."
+    let q = View.reshape(&bertLinearGpu(&strictGpu, &hidden, &store, p + "attention.self.query.weight", p + "attention.self.query.bias")?, &[seqLen, heads, headDim])?
+    let k = View.reshape(&bertLinearGpu(&strictGpu, &hidden, &store, p + "attention.self.key.weight", p + "attention.self.key.bias")?, &[seqLen, heads, headDim])?
+    let v = View.reshape(&bertLinearGpu(&strictGpu, &hidden, &store, p + "attention.self.value.weight", p + "attention.self.value.bias")?, &[seqLen, heads, headDim])?
+    let ctx = View.reshape(&strictGpu.sdpaCausal(&q, &k, &v, 0, false)?, &[seqLen, d])?
+    let attnOut = bertLinearGpu(&strictGpu, &ctx, &store, p + "attention.output.dense.weight", p + "attention.output.dense.bias")?
+    let n1 = Metal.layerNorm(&strictGpu, &strictGpu.binary(Elementwise.Add, &hidden, &attnOut)?, &Stores.get(&store, p + "attention.output.LayerNorm.weight")?, &Stores.get(&store, p + "attention.output.LayerNorm.bias")?, meta.layerNormEps)?
+    let inter = strictGpu.unary(Elementwise.GeluTanh, &bertLinearGpu(&strictGpu, &n1, &store, p + "intermediate.dense.weight", p + "intermediate.dense.bias")?)?
+    let ffnOut = bertLinearGpu(&strictGpu, &inter, &store, p + "output.dense.weight", p + "output.dense.bias")?
+
+    hidden = Metal.layerNorm(&strictGpu, &strictGpu.binary(Elementwise.Add, &n1, &ffnOut)?, &Stores.get(&store, p + "output.LayerNorm.weight")?, &Stores.get(&store, p + "output.LayerNorm.bias")?, meta.layerNormEps)?
+  }
+
+  let mlmDense = strictGpu.unary(Elementwise.GeluTanh, &bertLinearGpu(&strictGpu, &hidden, &store, "cls.predictions.transform.dense.weight", "cls.predictions.transform.dense.bias")?)?
+  let mlmNorm = Metal.layerNorm(&strictGpu, &mlmDense, &Stores.get(&store, "cls.predictions.transform.LayerNorm.weight")?, &Stores.get(&store, "cls.predictions.transform.LayerNorm.bias")?, meta.layerNormEps)?
+  let mlmLogits = bertAddBias(&strictGpu.matmulT(&mlmNorm, &wordEmb)?, &Stores.get(&store, "cls.predictions.bias")?)?
+  let inferMs = elapsedMs(t0)
+  let mL1 = Qual.compareArrays(&Tensors.values(&hidden), &meta.refLayer1.slice(0, seqLen * d))?
+  let mlmVals = Tensors.values(&mlmLogits)
+  let rowBase = meta.maskPosition * meta.vocabSize
+  let maskRow = mlmVals.slice(rowBase, rowBase + meta.vocabSize)
+  let predTop1 = argmaxRow(&maskRow, meta.vocabSize)
+  let passed = mL1.cosineSimilarity > 0.9999 && predTop1 == meta.top5RefIds[0]
+
+  Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8b BERT-Tiny Strict Metal GPU: infer=" + inferMs.toText() + "ms layer1Cos=" + mL1.cosineSimilarity.toText() + " maxAbs=" + mL1.maxAbsError.toText() + " mlmTop1=" + predTop1.toText() + "/" + meta.top5RefIds[0].toText())
+}
+
 fn main() -> Int {
   match qualifyLevels1To7() {
     case Ok(lines) => {
       for line in lines { let _w = Io.writeLine(line) }
     }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      return 1
+    }
+  }
+
+  match qualifyBertOnMetal(".research/fixtures/bert_tiny_meta.json") {
+    case Ok(line) => { let _w = Io.writeLine(line) }
     case Err(err) => {
       let _e = Io.writeErrorLine("[ERROR] " + err.message)
 
