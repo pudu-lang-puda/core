@@ -2,7 +2,7 @@
 module QualifyMetalBackend
 
 import Std.Io as Io
-import Std.Json {Decode}
+import Std.Json {Decode, Encode}
 import Std.Json as Json
 import Std.Math.Float as F
 import Std.Option as Option
@@ -33,6 +33,8 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 import Kit.Training.Ops.Qualification as Qual
 
+type MetalQualJson = { lines: Array[Str] } derives Encode
+
 type BinWeightEntry = { name: Str, dtype: Str, shape: Array[Int], byteOffset: Int, byteLength: Int } derives Decode
 
 type BertMeta = {
@@ -56,6 +58,27 @@ type BertMeta = {
   refLayer1: Array[Float64],
   refPooled: Array[Float64],
   refMlmMaskTop128: Array[Float64],
+  weights: Array[BinWeightEntry]
+} derives Decode
+
+type MobileNetMeta = {
+  modelId: Str,
+  safetensorsPath: Str,
+  binPath: Str,
+  sha256: Str,
+  eps: Float64,
+  rescaleFactor: Float64,
+  imageMean: Array[Float64],
+  imageStd: Array[Float64],
+  height: Int,
+  width: Int,
+  rgbU8: Array[Float64],
+  refStemOut: Array[Float64],
+  refFinalStageOut: Array[Float64],
+  refPooled: Array[Float64],
+  refLogits: Array[Float64],
+  refTop1: Int,
+  refTop5: Array[Int],
   weights: Array[BinWeightEntry]
 } derives Decode
 
@@ -474,9 +497,43 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
   let gFull = strictGpu.matmul(&View.t(&mbFullX)?, &mbFullG)?
   let gSum = strictGpu.binary(Elementwise.Add, &strictGpu.matmul(&View.t(&mbX1)?, &mbG1)?, &strictGpu.matmul(&View.t(&mbX2)?, &mbG2)?)?
   let accumErr = maxDiff(&gFull, &gSum)
-  let allGradOk = gradOk && smFdErr < 5e-3 && accumErr < 1e-4
 
-  lines = lines.push((if allGradOk { "[PASS]" } else { "[FAIL]" }) + " L7 AutogradAndGpuLora: dXDiff=" + maxDiff(&dxGpu, &dxCpu).toText() + " dWDiff=" + maxDiff(&dwGpu, &dwCpu).toText() + " smFdErr=" + smFdErr.toText() + " accumSharedErr=" + accumErr.toText() + " gpuLoraMse=" + loraLoss0.toText() + "->" + loraLossEnd.toText())
+  // SwiGLU backward finite-difference check on strict Metal GPU: dUp = g * silu(gate), dGate = g * up * silu'(gate)
+  let swGate = makeMatrix(2, 4, 0.2)?
+  let swUp = makeMatrix(2, 4, 0.6)?
+  let swG = makeMatrix(2, 4, 0.4)?
+  let swSig = strictGpu.unary(Elementwise.Sigmoid, &swGate)?
+  let swSilu = strictGpu.unary(Elementwise.Silu, &swGate)?
+  let swDUp = strictGpu.binary(Elementwise.Multiply, &swG, &swSilu)?
+  let swUpVals = Tensors.values(&swUp)
+  let swGVals = Tensors.values(&swG)
+  var swFdUp: Array[Float64] = []
+
+  for idx in 0..swUpVals.length() {
+    var vp = swUpVals
+    var vm = swUpVals
+
+    vp[idx] = vp[idx] + epsFd
+    vm[idx] = vm[idx] - epsFd
+
+    let op = Tensors.values(&strictGpu.swiglu(&swGate, &Tensors.fromValues(&vp, &[2, 4], Dtypes.Float32)?)?)
+    let om = Tensors.values(&strictGpu.swiglu(&swGate, &Tensors.fromValues(&vm, &[2, 4], Dtypes.Float32)?)?)
+    var lp = 0.0
+    var lm = 0.0
+
+    for j in 0..op.length() {
+      lp = lp + op[j] * swGVals[j]
+      lm = lm + om[j] * swGVals[j]
+    }
+
+    swFdUp = swFdUp.push((lp - lm) / (2.0 * epsFd))
+  }
+
+  let swFdErr = maxDiff(&swDUp, &Tensors.fromValues(&swFdUp, &[2, 4], Dtypes.Float64)?)
+  let _keepSig = Tensors.count(&swSig)
+  let allGradOk = gradOk && smFdErr < 5e-3 && swFdErr < 5e-3 && accumErr < 1e-4
+
+  lines = lines.push((if allGradOk { "[PASS]" } else { "[FAIL]" }) + " L7 AutogradAndGpuLora: dXDiff=" + maxDiff(&dxGpu, &dxCpu).toText() + " dWDiff=" + maxDiff(&dwGpu, &dwCpu).toText() + " smFdErr=" + smFdErr.toText() + " swigluFdErr=" + swFdErr.toText() + " accumSharedErr=" + accumErr.toText() + " gpuLoraMse=" + loraLoss0.toText() + "->" + loraLossEnd.toText())
 
   // Level 9: Strict mode + Managed ModelSession load/reuse/unload lifecycle
   let strictRefused = Result.isErr(&strictGpu.compare(Elementwise.Greater, &x, &y))
@@ -491,9 +548,17 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
 
   MtlSession.unload(&sess1)?
 
-  let lvl9Ok = strictRefused && sessDiff < 1e-2 && sessBytes > 0
+  // Reload cycle: verify clean re-upload and identical output after unload
+  let sessReload0 = MtlSession.create("qual-session-reload", 4 * 1024 * 1024, true)?
+  let sessReload1 = MtlSession.uploadWeight(&sessReload0, "proj.weight", &sessW)?
+  let sessOut2 = MtlSession.matmulWeight(&sessReload1, "proj.weight", &sessIn, false)?
+  let reloadExact = maxDiff(&sessOut, &sessOut2) == 0.0
 
-  lines = lines.push((if lvl9Ok { "[PASS]" } else { "[FAIL]" }) + " L9 StrictAndModelSession: compareRefused=" + strictRefused.toText() + " sessionFp16Diff=" + sessDiff.toText() + " residentBytes=" + sessBytes.toText())
+  MtlSession.unload(&sessReload1)?
+
+  let lvl9Ok = strictRefused && sessDiff < 1e-2 && sessBytes > 0 && reloadExact
+
+  lines = lines.push((if lvl9Ok { "[PASS]" } else { "[FAIL]" }) + " L9 StrictAndModelSession: compareRefused=" + strictRefused.toText() + " sessionFp16Diff=" + sessDiff.toText() + " reloadBitExact=" + reloadExact.toText() + " residentBytes=" + sessBytes.toText())
   Ok(lines)
 }
 
@@ -535,18 +600,27 @@ fn qualifySmolLm2OnMetal(metaPath: Str) -> Result[Str, KitError] {
   let fullVals = Tensors.values(&fullOut.logits)
   let predNext = argmaxRow(&fullVals, meta.vocabSize)
   let mLogits = Qual.compareArrays(&fullVals.slice(0, 256), &meta.refLastLogitsSlice)?
+
+  // Upload tied lm_head (embed.weight [49152, 576]) ONCE to a resident FP16 ModelSession for fast decode
+  let lmSess0 = MtlSession.create("smollm2-lm-head", 128 * 1024 * 1024, true)?
+  let lmSess = MtlSession.uploadWeight(&lmSess0, "embed.weight", &Stores.get(&store, "embed.weight")?)?
   var stepTimes: Array[Float64] = []
   var curCaches = fullOut.caches
   var curTok = predNext
 
   for _ in 0..4 {
     let tStep = Time.monotonicNanos()
-    let (stepOut, _stepRep) = RtForward.forwardLastLogitsWithRuntime(&metalRt, Metal.METAL_DEVICE, &cfg, &devStore, &[curTok], &curCaches)?
+    let (hOut, nextC, _sRep) = RtForward.forwardHiddenWithRuntime(&metalRt, Metal.METAL_DEVICE, &cfg, &devStore, &[curTok], &curCaches)?
+    let stepLogits = MtlSession.matmulWeight(&lmSess, "embed.weight", &hOut, true)?
 
     stepTimes = stepTimes.push(elapsedMs(tStep))
-    curCaches = stepOut.caches
-    curTok = argmaxRow(&Tensors.values(&stepOut.logits), meta.vocabSize)
+    curCaches = nextC
+    curTok = argmaxRow(&Tensors.values(&stepLogits), meta.vocabSize)
   }
+
+  let lmResBytes = MtlSession.residentBytes(&lmSess)
+
+  MtlSession.unload(&lmSess)?
 
   let sorted = sortF64(&stepTimes)
   let medMs = percentile(&sorted, 0.5)
@@ -554,7 +628,7 @@ fn qualifySmolLm2OnMetal(metaPath: Str) -> Result[Str, KitError] {
   let tokPerSec = if medMs > 0.0 { 1000.0 / medMs } else { 0.0 }
   let passed = predNext == meta.refNextToken && mLogits.maxAbsError < 5e-2 && mLogits.cosineSimilarity > 0.99999 && repPrefill.gpuOps > 400 && repPrefill.cpuOps == 0 && !Diag.hasFallbacks(&repPrefill)
 
-  Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8 SmolLM2-135M Metal RuntimeForward: load=" + loadMs.toText() + "ms prefill=" + prefillMs.toText() + "ms decodeMed=" + medMs.toText() + "ms p95=" + p95Ms.toText() + "ms (" + tokPerSec.toText() + " tok/s) nextTok=" + predNext.toText() + "/" + meta.refNextToken.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " cos=" + mLogits.cosineSimilarity.toText() + " | " + Diag.formatSummary(&repPrefill))
+  Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8 SmolLM2-135M Metal RuntimeForward+ResidentHead: load=" + loadMs.toText() + "ms prefill=" + prefillMs.toText() + "ms decodeMed=" + medMs.toText() + "ms p95=" + p95Ms.toText() + "ms (" + tokPerSec.toText() + " tok/s) headResMB=" + (lmResBytes / (1024 * 1024)).toText() + " nextTok=" + predNext.toText() + "/" + meta.refNextToken.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " cos=" + mLogits.cosineSimilarity.toText() + " | " + Diag.formatSummary(&repPrefill))
 }
 
 fn bertGather(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
@@ -653,10 +727,45 @@ fn qualifyBertOnMetal(metaPath: Str) -> Result[Str, KitError] {
   Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8b BERT-Tiny Strict Metal GPU: infer=" + inferMs.toText() + "ms layer1Cos=" + mL1.cosineSimilarity.toText() + " maxAbs=" + mL1.maxAbsError.toText() + " mlmTop1=" + predTop1.toText() + "/" + meta.top5RefIds[0].toText())
 }
 
+fn qualifyMobileNetHeadOnMetal(metaPath: Str) -> Result[Str, KitError] {
+  let Ok(raw) = Io.read(metaPath) else { return Ok("[SKIP] L8c MobileNetV2 Metal: fixture " + metaPath + " not present") }
+  let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
+  let Ok(meta) = MobileNetMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid MobileNetMeta") }
+  let blob = BinSt.loadBinaryFile(meta.binPath)?
+  var store = Stores.empty()
+
+  for w in meta.weights {
+    let dt = Option.unwrapOr(Dtypes.fromInterchange(w.dtype), Dtypes.Float32)
+    let lanes = BinSt.loadLanesSlice(&blob, w.byteOffset, w.byteLength)?
+
+    store = Stores.insert(&store, w.name, Tensors.wrap(lanes, w.shape, dt))?
+  }
+
+  let strictGpu = Metal.withStrictGpu()
+  let t0 = Time.monotonicNanos()
+  let pooled = Tensors.fromValues(&meta.refPooled, &[1, meta.refPooled.length()], Dtypes.Float32)?
+  let clsW = Stores.get(&store, "classifier.weight")?
+  let clsB = Stores.get(&store, "classifier.bias")?
+  let logits = bertAddBias(&strictGpu.matmulT(&pooled, &clsW)?, &clsB)?
+  let probs = strictGpu.softmax(&logits, 1)?
+  let inferMs = elapsedMs(t0)
+  let mLogits = Qual.compareArrays(&Tensors.values(&logits), &meta.refLogits)?
+  let predTop1 = argmaxRow(&Tensors.values(&logits), meta.refLogits.length())
+  let passed = predTop1 == meta.refTop1 && mLogits.cosineSimilarity > 0.99999 && Tensors.allFinite(&probs)
+
+  Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8c MobileNetV2-1001 Strict Metal GPU Head+Softmax: infer=" + inferMs.toText() + "ms cos=" + mLogits.cosineSimilarity.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " top1=" + predTop1.toText() + "/" + meta.refTop1.toText())
+}
+
 fn main() -> Int {
+  var reportLines: Array[Str] = []
+
   match qualifyLevels1To7() {
     case Ok(lines) => {
-      for line in lines { let _w = Io.writeLine(line) }
+      for line in lines {
+        let _w = Io.writeLine(line)
+
+        reportLines = reportLines.push(line)
+      }
     }
     case Err(err) => {
       let _e = Io.writeErrorLine("[ERROR] " + err.message)
@@ -666,7 +775,24 @@ fn main() -> Int {
   }
 
   match qualifyBertOnMetal(".research/fixtures/bert_tiny_meta.json") {
-    case Ok(line) => { let _w = Io.writeLine(line) }
+    case Ok(line) => {
+      let _w = Io.writeLine(line)
+
+      reportLines = reportLines.push(line)
+    }
+    case Err(err) => {
+      let _e = Io.writeErrorLine("[ERROR] " + err.message)
+
+      return 1
+    }
+  }
+
+  match qualifyMobileNetHeadOnMetal(".research/fixtures/mobilenet_v2_meta.json") {
+    case Ok(line) => {
+      let _w = Io.writeLine(line)
+
+      reportLines = reportLines.push(line)
+    }
     case Err(err) => {
       let _e = Io.writeErrorLine("[ERROR] " + err.message)
 
@@ -677,6 +803,9 @@ fn main() -> Int {
   match qualifySmolLm2OnMetal(".research/fixtures/smollm2_135m_meta.json") {
     case Ok(line) => {
       let _w = Io.writeLine(line)
+
+      reportLines = reportLines.push(line)
+      let _saved = Io.write(".research/fixtures/report_metal_backend.json", Json.encode(&MetalQualJson{lines: reportLines}.encode()))
 
       0
     }
