@@ -9,8 +9,10 @@ import Kit.Core.Errors.Error as Error
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.Layers.Functional as NnFn
+import Kit.Nn.Layers.FunctionalExt as NnExt
 import Kit.Nn.Layers.Spatial as Spatial
 import Kit.Nn.Losses.Functional as LossFn
+import Kit.Nn.Losses.Ranking as Ranking
 import Kit.Optim.Schedule.Advanced as AdvSched
 import Kit.Random.Sources.Stream as Streams
 import Kit.Research.Probabilistic.Distributions as Dist
@@ -19,9 +21,12 @@ import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Construct.Factories as Factories
 import Kit.Tensor.Layout.Transform as Transform
 import Kit.Tensor.Ops.Analytics as Analytics
+import Kit.Tensor.Ops.Decomp as Decomp
 import Kit.Tensor.Ops.Indexing as Indexing
 import Kit.Tensor.Ops.LinalgExt as LinalgExt
 import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Ops.MatrixOps as MatrixOps
+import Kit.Tensor.Ops.NumericExt as NumericExt
 import Kit.Tensor.Ops.Special as Special
 import Kit.Tensor.Ops.Spectral as Spectral
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -31,6 +36,7 @@ import PuduLangValidator.Validator as Validator
 type TensorExtFacts = { linOk: Bool, logOk: Bool, geomOk: Bool, diagOk: Bool, vanderOk: Bool, meshOk: Bool, blockOk: Bool, cartOk: Bool, transformOk: Bool, mathOk: Bool, specialOk: Bool, analyticsOk: Bool, combineOk: Bool }
 type LinalgSpecFacts = { rankOk: Bool, condOk: Bool, pinvOk: Bool, lstsqOk: Bool, powOk: Bool, slogOk: Bool, triSolveOk: Bool, normOk: Bool, freqOk: Bool, shiftOk: Bool, fft2Ok: Bool, windowsOk: Bool }
 type NnOptimDistFacts = { actOk: Bool, spatialOk: Bool, lossOk: Bool, schedOk: Bool, distOk: Bool }
+type Batch2Facts = { matrixOpsOk: Bool, numericExtOk: Bool, funcExtOk: Bool, rankingOk: Bool }
 
 fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Create.scalar(0.0, Dtypes.Float64))
@@ -239,11 +245,59 @@ fn nnOptimDistSchema() -> Validator.Validator[NnOptimDistFacts] {
     ])
 }
 
+fn batch2Facts() -> Batch2Facts {
+  let a = t([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let eye2 = t([1.0, 0.0, 0.0, 1.0], [2, 2])
+  let amm = valsOf(MatrixOps.addmm(&eye2, &a, &eye2, 2.0, 1.0))
+  let mexp = valsOf(MatrixOps.matrixExp(&t([0.0, 0.0, 0.0, 0.0], [2, 2])))
+  let spd = t([4.0, 2.0, 2.0, 3.0], [2, 2])
+  let chol = Result.unwrapOr(Decomp.cholesky(&spd), eye2)
+  let cInv = valsOf(MatrixOps.choleskyInverse(&chol))
+  let nuc = Result.unwrapOr(MatrixOps.nuclearNorm(&t([3.0, 0.0, 0.0, 5.0], [2, 2])), -1.0)
+  let packed = Result.unwrapOr(MatrixOps.trilMatrixToVec(&t([1.0, 9.0, 2.0, 3.0], [2, 2]), 0), t([], [0]))
+  let unpacked = valsOf(MatrixOps.vecToTrilMatrix(&packed))
+  let matrixOpsOk = amm == [3.0, 2.0, 3.0, 6.0] && mexp.length() == 4 && near(mexp[0], 1.0, 1e-12) && near(mexp[3], 1.0, 1e-12) && cInv.length() == 4 && near(cInv[0], 0.375, 1e-6) && near(nuc, 8.0, 1e-6) && unpacked == [1.0, 0.0, 2.0, 3.0]
+  let rad = valsOf(NumericExt.deg2rad(&t([180.0], [1])))
+  let deg = valsOf(NumericExt.rad2deg(&t([F.pi()], [1])))
+  let lcse = valsOf(NumericExt.logcumsumexp(&t([0.0, 0.0], [2])))
+  let trap = Result.unwrapOr(NumericExt.trapezoid(&t([0.0, 1.0, 2.0], [3]), 1.0), -1.0)
+  let grad = valsOf(NumericExt.gradient1d(&t([0.0, 2.0, 4.0], [3]), 1.0))
+  let g = valsOf(NumericExt.gcd(&t([12.0, 15.0], [2]), &t([8.0, 10.0], [2])))
+  let l = valsOf(NumericExt.lcm(&t([4.0, 6.0], [2]), &t([6.0, 8.0], [2])))
+  let comb = valsOf(NumericExt.combinations2(&t([1.0, 2.0, 3.0], [3])))
+  let numericExtOk = rad.length() == 1 && near(rad[0], F.pi(), 1e-12) && deg.length() == 1 && near(deg[0], 180.0, 1e-12) && lcse.length() == 2 && near(lcse[1], 0.69314718, 1e-6) && near(trap, 2.0, 1e-12) && grad == [2.0, 2.0, 2.0] && g == [4.0, 5.0] && l == [12.0, 24.0] && comb == [1.0, 2.0, 1.0, 3.0, 2.0, 3.0]
+  let bl = valsOf(NnExt.bilinear(&t([1.0, 2.0], [1, 2]), &t([3.0, 4.0], [1, 2]), &t([1.0, 0.0, 0.0, 1.0], [1, 2, 2]), &t([0.5], [1])))
+  let cs = valsOf(NnExt.channelShuffle(&t([1.0, 2.0, 3.0, 4.0], [1, 4, 1, 1]), 2))
+  let inorm = valsOf(NnExt.instanceNorm2d(&t([1.0, 3.0, 1.0, 3.0], [1, 1, 2, 2]), 1e-8))
+  let stream = Streams.seeded(7)
+  let (_, gs) = Result.unwrapOr(NnExt.gumbelSoftmax(&stream, &t([0.0, 10.0], [1, 2]), 0.5, true), (stream, t([], [0])))
+  let unf = Result.unwrapOr(NnExt.unfold2d(&t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], [1, 1, 3, 3]), 2, 2, 1, 1), t([], [0]))
+  let ap1 = valsOf(NnExt.adaptiveAvgPool1d(&t([1.0, 3.0, 5.0, 7.0], [1, 1, 4]), 2))
+  let funcExtOk = bl == [11.5] && cs == [1.0, 3.0, 2.0, 4.0] && inorm.length() == 4 && near(inorm[0], -1.0, 1e-5) && Tensors.values(&gs) == [0.0, 1.0] && unf.shape == [1, 4, 4] && ap1 == [2.0, 6.0]
+  let bce = Result.unwrapOr(Ranking.bceWithLogitsLoss(&t([0.0], [1]), &t([1.0], [1])), -1.0)
+  let cosE = Result.unwrapOr(Ranking.cosineEmbeddingLoss(&t([1.0, 0.0], [1, 2]), &t([1.0, 0.0], [1, 2]), &t([1.0], [1]), 0.0), -1.0)
+  let trip = Result.unwrapOr(Ranking.tripletMarginLoss(&t([0.0, 0.0], [1, 2]), &t([1.0, 0.0], [1, 2]), &t([3.0, 0.0], [1, 2]), 1.0), -1.0)
+  let mmL = Result.unwrapOr(Ranking.multiMarginLoss(&t([2.0, 0.5], [1, 2]), &t([0.0], [1]), 1.0, 1.0), -1.0)
+  let rankingOk = near(bce, 0.69314718, 1e-6) && near(cosE, 0.0, 1e-9) && near(trip, 0.0, 1e-9) && near(mmL, 0.0, 1e-9)
+
+  Batch2Facts{matrixOpsOk: matrixOpsOk, numericExtOk: numericExtOk, funcExtOk: funcExtOk, rankingOk: rankingOk}
+}
+
+fn batch2Schema() -> Validator.Validator[Batch2Facts] {
+  Rules.schema([
+      Rules.check("matrixOpsOk", |f: Batch2Facts| f.matrixOpsOk, Rules.isTrue, "MatrixOps", "addmm, matrixExp, choleskyInverse, nuclearNorm, tril packing hold."),
+      Rules.check("numericExtOk", |f: Batch2Facts| f.numericExtOk, Rules.isTrue, "NumericExt", "deg2rad, logcumsumexp, trapezoid, gradient1d, gcd/lcm, combinations2 hold."),
+      Rules.check("funcExtOk", |f: Batch2Facts| f.funcExtOk, Rules.isTrue, "FunctionalExt", "bilinear, channelShuffle, instanceNorm2d, gumbelSoftmax, unfold2d, adaptiveAvgPool1d hold."),
+      Rules.check("rankingOk", |f: Batch2Facts| f.rankingOk, Rules.isTrue, "Ranking", "bceWithLogits, cosineEmbedding, tripletMargin, multiMargin losses hold.")
+    ])
+}
+
 fn main() -> Int {
   let checks = Test.suite("ExtendedApi", &[
       Test.that("extended Tensor factories, transforms, math, special, analytics, and combine", Rules.holds(&tensorExtSchema(), tensorExtFacts())),
       Test.that("extended Linalg and 2D Spectral operations", Rules.holds(&linalgSpecSchema(), linalgSpecFacts())),
-      Test.that("extended NN functional/spatial/losses, Optim schedulers, and Distributions", Rules.holds(&nnOptimDistSchema(), nnOptimDistFacts()))
+      Test.that("extended NN functional/spatial/losses, Optim schedulers, and Distributions", Rules.holds(&nnOptimDistSchema(), nnOptimDistFacts())),
+      Test.that("matrix ops, numeric extensions, functional NN layers, and ranking losses", Rules.holds(&batch2Schema(), batch2Facts()))
     ])
   let ran = Test.run(&checks)
 
