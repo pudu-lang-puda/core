@@ -90,6 +90,48 @@ fn relL2(a: &Tensor, b: &Tensor) -> Float64 {
   Option.unwrapOr(F.sqrt(diffSq / refSq), 0.0)
 }
 
+fn rmsError(a: &Tensor, b: &Tensor) -> Float64 {
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var sq = 0.0
+
+  for i in 0..av.length() {
+    let d = av[i] - bv[i]
+
+    sq = sq + d * d
+  }
+
+  if av.isEmpty() { return 0.0 }
+
+  Option.unwrapOr(F.sqrt(sq / F.fromInt(av.length())), 0.0)
+}
+
+fn sortF64(xs: &Array[Float64]) -> Array[Float64] {
+  var arr = *xs
+  let n = arr.length()
+
+  for i in 0..n {
+    for j in i + 1..n {
+      if arr[j] < arr[i] {
+        let tmp = arr[i]
+
+        arr[i] = arr[j]
+        arr[j] = tmp
+      }
+    }
+  }
+
+  arr
+}
+
+fn percentile(sorted: &Array[Float64], p: Float64) -> Float64 {
+  if sorted.isEmpty() { return 0.0 }
+
+  let idx = Option.unwrapOr(F.toInt(p * F.fromInt(sorted.length() - 1)), 0)
+
+  if idx < 0 { sorted[0] } else if idx >= sorted.length() { sorted[sorted.length() - 1] } else { sorted[idx] }
+}
+
 fn argmaxRow(vals: &Array[Float64], width: Int) -> Int {
   var bestIdx = 0
   var bestVal = vals[0]
@@ -118,7 +160,7 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
   let abiOk = hw.abiVersion == Bridge.EXPECTED_ABI_VERSION && hw.available
 
   lines = lines.push("=== Pudu Native Metal Compute Backend Qualification (ABI " + hw.abiVersion.toText() + ") ===")
-  lines = lines.push("device: available=" + hw.available.toText() + " unified=" + hw.unifiedMemory.toText() + " workingSetMB=" + (hw.workingSetBytes / (1024 * 1024)).toText() + " maxThreads=" + hw.maxThreadsPerGroup.toText())
+  lines = lines.push("device: name=\"" + hw.deviceName + "\" available=" + hw.available.toText() + " unified=" + hw.unifiedMemory.toText() + " workingSetMB=" + (hw.workingSetBytes / (1024 * 1024)).toText() + " maxThreads=" + hw.maxThreadsPerGroup.toText())
 
   if !abiOk { return Error.fail(Error.DeviceUnavailable, "Live Metal GPU required for hardware qualification") }
 
@@ -189,9 +231,25 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
   let sdpaGpu = strictGpu.sdpaCausal(&sdpaQ, &sdpaK, &sdpaV, 2, true)?
   let sdpaCpu = cpu.sdpaCausal(&sdpaQ, &sdpaK, &sdpaV, 2, true)?
   let sdpaDiff = maxDiff(&sdpaGpu, &sdpaCpu)
-  let lvl4Ok = addDiff < 1e-5 && geluDiff < 1e-5 && swigluDiff < 1e-5 && smDiff < 1e-5 && rmsDiff < 1e-5 && lnDiff < 1e-5 && redDiff < 1e-5 && mtDiff < 1e-4 && ropeDiff < 1e-5 && sdpaDiff < 1e-5
+  let l2Gpu = Metal.l2NormRows(&strictGpu, &x)?
+  let l2Cpu = Metal.l2NormRows(&Metal.withMode(Metal.ReferenceSimulation), &x)?
+  let l2Diff = maxDiff(&l2Gpu, &l2Cpu)
+  let bmA = View.reshape(&makeMatrix(4, 16 * 32, 0.2)?, &[4, 16, 32])?
+  let bmB = View.reshape(&makeMatrix(4, 32 * 24, 0.4)?, &[4, 32, 24])?
+  let bmGpu = strictGpu.matmul(&bmA, &bmB)?
+  let bmCpu = cpu.matmul(&bmA, &bmB)?
+  let bmDiff = maxDiff(&bmGpu, &bmCpu)
+  let amxDev = Metal.withMode(Metal.AccelerateAmx)
+  let x64 = Tensors.cast(&x, Dtypes.Float64)
+  let y64 = Tensors.cast(&y, Dtypes.Float64)
+  let vdspDiff = maxDiff(&amxDev.binary(Elementwise.Multiply, &x64, &y64)?, &cpu.binary(Elementwise.Multiply, &x64, &y64)?)
+  let adv = Tensors.fromValues(&[1e5, -1e5, 1e-6, -1e-6, 0.0, 42.5, -0.25, 1.0], &[2, 4], Dtypes.Float32)?
+  let advGpu = strictGpu.softmax(&adv, 1)?
+  let advCpu = cpu.softmax(&adv, 1)?
+  let advOk = Tensors.allFinite(&advGpu) && maxDiff(&advGpu, &advCpu) < 1e-5
+  let lvl4Ok = addDiff < 1e-5 && geluDiff < 1e-5 && swigluDiff < 1e-5 && smDiff < 1e-5 && rmsDiff < 1e-5 && lnDiff < 1e-5 && redDiff < 1e-5 && mtDiff < 1e-4 && ropeDiff < 1e-5 && sdpaDiff < 1e-5 && l2Diff < 1e-4 && bmDiff < 1e-4 && vdspDiff < 1e-12 && advOk
 
-  lines = lines.push((if lvl4Ok { "[PASS]" } else { "[FAIL]" }) + " L4 OperatorParity: add=" + addDiff.toText() + " gelu=" + geluDiff.toText() + " swiglu=" + swigluDiff.toText() + " sm=" + smDiff.toText() + " rms=" + rmsDiff.toText() + " ln=" + lnDiff.toText() + " red=" + redDiff.toText() + " mt=" + mtDiff.toText() + " rope=" + ropeDiff.toText() + " sdpaGqa=" + sdpaDiff.toText())
+  lines = lines.push((if lvl4Ok { "[PASS]" } else { "[FAIL]" }) + " L4 OperatorParity: sdpaGqa=" + sdpaDiff.toText() + " rope=" + ropeDiff.toText() + " l2Norm=" + l2Diff.toText() + " batchGemm=" + bmDiff.toText() + " batchRms=" + rmsError(&bmGpu, &bmCpu).toText() + " vdspF64=" + vdspDiff.toText() + " adversarialOk=" + advOk.toText())
 
   // Level 5: Async Command Batching (chained GPU-to-GPU FFN block: rmsNorm -> matmul -> matmul -> swiglu -> matmul -> residual add)
   let bCtx = MtlCtx.create(64 * 1024 * 1024)?
@@ -271,7 +329,36 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
 
   MtlCtx.destroy(&ctx1)?
   MtlCtx.destroy(&ctx2)?
-  lines = lines.push((if iso1 < 1e-4 && iso2 < 1e-4 { "[PASS]" } else { "[FAIL]" }) + " L6 ConcurrentContexts: ctx1Diff=" + iso1.toText() + " ctx2Diff=" + iso2.toText())
+
+  // Stress churn: 100 alloc/release cycles + 20 context create/destroy cycles + memory-pressure recovery
+  let sCtx = MtlCtx.create(65536)?
+  let sMat = makeMatrix(32, 32, 0.2)?
+
+  for _ in 0..100 {
+    let sh = MtlCtx.uploadTensor(&sCtx, &sMat, false)?
+
+    MtlCtx.releaseBuffer(&sCtx, &sh)?
+  }
+
+  let postChurnBytes = MtlCtx.stats(&sCtx).residentBytes
+  let bigMat = makeMatrix(256, 256, 0.3)?
+  let oomCaught = Result.isErr(&MtlCtx.uploadTensor(&sCtx, &bigMat, false))
+  let recoveredBuf = MtlCtx.uploadTensor(&sCtx, &sMat, false)?
+
+  MtlCtx.releaseBuffer(&sCtx, &recoveredBuf)?
+  MtlCtx.destroy(&sCtx)?
+
+  var ctxChurnOk = true
+
+  for _ in 0..20 {
+    let tc = MtlCtx.create(16384)?
+
+    if Result.isErr(&MtlCtx.destroy(&tc)) { ctxChurnOk = false }
+  }
+
+  let stressOk = iso1 < 1e-4 && iso2 < 1e-4 && postChurnBytes == 0 && oomCaught && ctxChurnOk
+
+  lines = lines.push((if stressOk { "[PASS]" } else { "[FAIL]" }) + " L6 ConcurrencyAndStress: ctx1Diff=" + iso1.toText() + " ctx2Diff=" + iso2.toText() + " churnLeakedBytes=" + postChurnBytes.toText() + " oomRecovered=" + oomCaught.toText() + " ctx20CyclesOk=" + ctxChurnOk.toText())
 
   // Level 7: Autograd Backward Gradient Parity & GPU LoRA Fine-Tuning Step Verification
   let gx = makeMatrix(8, 32, 0.2)?
@@ -364,22 +451,26 @@ fn qualifySmolLm2OnMetal(metaPath: Str) -> Result[Str, KitError] {
   let fullVals = Tensors.values(&fullOut.logits)
   let predNext = argmaxRow(&fullVals, meta.vocabSize)
   let mLogits = Qual.compareArrays(&fullVals.slice(0, 256), &meta.refLastLogitsSlice)?
-  let tDecode = Time.monotonicNanos()
+  var stepTimes: Array[Float64] = []
   var curCaches = fullOut.caches
   var curTok = predNext
 
   for _ in 0..4 {
+    let tStep = Time.monotonicNanos()
     let (stepOut, _stepRep) = RtForward.forwardLastLogitsWithRuntime(&metalRt, Metal.METAL_DEVICE, &cfg, &devStore, &[curTok], &curCaches)?
 
+    stepTimes = stepTimes.push(elapsedMs(tStep))
     curCaches = stepOut.caches
     curTok = argmaxRow(&Tensors.values(&stepOut.logits), meta.vocabSize)
   }
 
-  let decodeMs = elapsedMs(tDecode)
-  let tokPerSec = 4000.0 / decodeMs
+  let sorted = sortF64(&stepTimes)
+  let medMs = percentile(&sorted, 0.5)
+  let p95Ms = percentile(&sorted, 0.95)
+  let tokPerSec = if medMs > 0.0 { 1000.0 / medMs } else { 0.0 }
   let passed = predNext == meta.refNextToken && mLogits.maxAbsError < 5e-2 && mLogits.cosineSimilarity > 0.99999 && repPrefill.gpuOps > 400 && repPrefill.cpuOps == 0 && !Diag.hasFallbacks(&repPrefill)
 
-  Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8 SmolLM2-135M Metal RuntimeForward: load=" + loadMs.toText() + "ms prefill=" + prefillMs.toText() + "ms decode4tok=" + decodeMs.toText() + "ms (" + tokPerSec.toText() + " tok/s) nextTok=" + predNext.toText() + "/" + meta.refNextToken.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " cos=" + mLogits.cosineSimilarity.toText() + " | " + Diag.formatSummary(&repPrefill))
+  Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8 SmolLM2-135M Metal RuntimeForward: load=" + loadMs.toText() + "ms prefill=" + prefillMs.toText() + "ms decodeMed=" + medMs.toText() + "ms p95=" + p95Ms.toText() + "ms (" + tokPerSec.toText() + " tok/s) nextTok=" + predNext.toText() + "/" + meta.refNextToken.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " cos=" + mLogits.cosineSimilarity.toText() + " | " + Diag.formatSummary(&repPrefill))
 }
 
 fn main() -> Int {

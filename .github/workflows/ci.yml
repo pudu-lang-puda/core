@@ -72,6 +72,14 @@ jobs:
           set -euo pipefail
           pudu build tools/Bench.pudu --native -o "$RUNNER_TEMP/bench_native"
           "$RUNNER_TEMP/bench_native"
+      - name: macOS Metal backend native build verification
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pudu build tools/QualifyMetalBackend.pudu --native -o "$RUNNER_TEMP/qualify_metal"
+          pudu build tools/BenchMetalGpu.pudu --native -o "$RUNNER_TEMP/bench_metal"
+          "$RUNNER_TEMP/bench_metal"
       - name: Examples
         shell: bash
         run: |
