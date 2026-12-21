@@ -20,7 +20,7 @@ The Metal and Accelerate backend calls a small native library through Pudu's `fo
 bash native/metal/build.sh
 ```
 
-At run time `Kit.Metal.Backend.Metal` selects an execution mode from a constant factory table, in order of preference: `NativeGpu`, `AccelerateAmx`, `ReferenceSimulation`. When the library or a GPU is unavailable, for example inside a sandbox or on Linux, execution falls back to the next mode without code changes.
+At run time `Kit.Metal.Backend.Metal` selects an execution mode from a constant factory table, in order of preference: `NativeGpu`, `AccelerateAmx`, `ReferenceSimulation`. When the library or a GPU is unavailable, for example inside a sandbox, on Linux, or on Windows, execution falls back to the next mode without code changes. `Kit.Core.Platform.Host` provides runtime OS, CPU architecture, and SIMD feature probing across macOS, Linux, Windows, and BSD hosts.
 
 ## 2. Measurements
 
@@ -28,7 +28,10 @@ Measured on an Apple M1 (8 GB unified memory) with `pudu build --native`. The CP
 
 | Workload | Accelerated | CPU baseline | Ratio | Parity |
 |---|---:|---:|---:|---:|
-| matmul 64 × 64 | 0.072 ms | 2.983 ms | 41.5 | 5.7e-8 |
+| elementwise add / mul 4096 (`Std.Lanes`, `--native`) | 0.0046 ms | 0.0526 ms (interp) | 11.3 | exact |
+| LayerNorm 64 × 64 (`Std.Lanes`, `--native`) | 0.071 ms | 35.32 ms (interp) | 500.3 | exact |
+| softmax 64 × 64 (`vDSP` + `vvexp`, `--native`) | 0.073 ms | 9.79 ms (interp) | 134.3 | exact |
+| matmul 64 × 64 (AMX `cblas_dgemm`) | 0.072 ms | 2.983 ms | 41.5 | 5.7e-8 |
 | matmul 128 × 128 | 0.243 ms | 12.132 ms | 49.9 | 3.0e-8 |
 | matmul 256 × 256 | 1.005 ms | 49.113 ms | 48.9 | 1.5e-8 |
 | matmul 512 × 512, resident FP16 | 0.638 ms | 222.561 ms | 349.0 | 6.9e-6 |
@@ -36,6 +39,7 @@ Measured on an Apple M1 (8 GB unified memory) with `pudu build --native`. The CP
 | SmolLM2 LM head, [4, 576] × [576, 49152], resident FP16 | 1.988 ms | 161.810 ms | 81.4 | 1.7e-6 |
 | 6-op FFN block (batched GPU command buffer vs per-op sync) | 0.396 ms | 1.719 ms | 4.3 | 7.7e-7 |
 | SmolLM2-135M (30 layers, 134.5M params) through `RuntimeForward` | 573 ms prefill / 3.22 tok/s | — | — | cos 0.9999999, exact next token |
+| Qwen2.5-0.5B-Instruct (24 layers, 494M params, batched FP16 GPU) | 846 ms load / 3.89 tok/s | — | — | 2,312 GPU ops, exact decode |
 
 Notes on interpretation:
 
@@ -50,15 +54,15 @@ Reproduce with `pudu build tools/BenchMetalGpu.pudu --native` and `pudu build to
 
 Supported execution targets:
 
-- CPU on macOS and Linux, through vectorized `Std.Lanes` kernels.
-- Apple Silicon GPU and AMX on macOS, through `native/metal/kit_metal.m`.
+- CPU on macOS, Linux, and Windows, through vectorized `Std.Lanes` kernels (verified in CI on `ubuntu-24.04`, `macos-14`, and `windows-latest`).
+- Apple Silicon GPU and AMX/vDSP on macOS, through `native/metal/kit_metal.m` and `Kit.Metal.Backend.AccelerateOps`.
 
 Known limitations:
 
 - **No CUDA support.** NVIDIA GPUs are not supported. A CUDA backend would follow the same structure as the Metal one (an isolated foreign-function library selected through a constant factory table) and requires access to NVIDIA hardware for numerical qualification.
-- **Storage width.** Reduced-precision types (`Float32`, `Float16`, `BFloat16`, `Int8`) are rounded exactly to their value sets, but host tensors are held in 64-bit lanes. Host memory use is therefore up to 2× (`Float32`) or 4× (`BFloat16`) the nominal size. Device-resident buffers use the native width.
+- **Storage width.** Reduced-precision types (`Float32`, `Float16`, `BFloat16`, `Int8`) are rounded exactly to their value sets, while default host tensors are held in 64-bit lanes. Compact native-width packing is available through `Kit.Tensor.Storage.Physical`, and device-resident buffers use the native width.
 - **Distributed execution.** Process grids, collectives, tensor and pipeline parallel schedules, and gradient averaging run in a single process. No multi-node transport is implemented.
-- **Scale.** The reference machine has 8 GB of memory; pretrained-model validation covers models up to the order of 10^8 parameters.
+- **Scale.** The reference machine has 8 GB of memory; pretrained-model validation covers models up to ~5 × 10^8 parameters (`Qwen2.5-0.5B-Instruct`).
 
 ## 4. Quick start
 
@@ -103,20 +107,20 @@ Examples under `examples/` are illustrative programs and are not part of the pub
 
 ## 6. Architecture
 
-The package contains 24 units in 16 layers (0–15), declared in [`units.toml`](units.toml). A unit may depend only on units in lower layers, and modules inside a unit may import only their own folder tier or a lower one. `pudu run tools/Dag.pudu check` verifies both rules, together with cycle freedom, against declared and observed imports. Each directory under `src/Kit/` has its own `README.md`.
+The package contains 24 units in 16 layers (0–15) across 1,279 verified dependency edges, declared in [`units.toml`](units.toml), and verified by 28 test suites (90 assertions). A unit may depend only on units in lower layers, and modules inside a unit may import only their own folder tier or a lower one. `pudu run tools/Dag.pudu check` verifies both rules, together with cycle freedom, against declared and observed imports. Each directory under `src/Kit/` has its own `README.md`.
 
 | Layer | Unit | Module | Contents |
 | --- | --- | --- | --- |
-| 0 | core | `Kit.Core` | Function-type aliases and combinators, errors, dtypes, shapes, devices, precision, validation |
+| 0 | core | `Kit.Core` | Function-type aliases and combinators (`Callback`, `Combinators`), errors, dtypes, shapes, devices, host OS/CPU probing (`Host`), runtime settings, precision, validation |
 | 0 | random | `Kit.Random` | Seeded stateless SplitMix64 streams, Box–Muller sampling |
 | 0 | metrics | `Kit.Metrics` | Counters, categorized memory ledgers, peak tracking, trace events |
-| 1 | tensor | `Kit.Tensor` | Strided tensors and views, blocked SIMD matmul, Cholesky/LU/QR/eigh/SVD, statistics, FFT, CSR sparse |
+| 1 | tensor | `Kit.Tensor` | Strided tensors, views and copy-views, strided buffer interchange, blocked SIMD matmul, Cholesky/LU/QR/LDL/eigh/SVD/polar/einsum, special functions, 1D/2D/3D/N-D FFT, CSR/COO/CSC/BSR/BSC/2:4 sparse, quantization surface, symbolic shape ops |
 | 2 | compute | `Kit.Compute` | Backend contract, capability negotiation, graph fusion, pooled allocator |
 | 3 | compute-cpu | `Kit.Cpu` | CPU backend over packed 64-bit SIMD lanes |
-| 3 | compute-metal | `Kit.Metal` | Metal/MPS and Accelerate backend via `foreign`, mode selection by constant factory |
-| 4 | autograd | `Kit.Autograd` | Higher-order reverse mode, forward mode (JVP), hooks, rematerialization, gradient checking |
-| 5 | nn | `Kit.Nn` | Functional modules and parameter stores, layers, attention, recurrent cells, losses |
-| 5 | optim | `Kit.Optim` | Ten vectorized optimizers, Muon, gradient clipping, learning-rate schedules |
+| 3 | compute-metal | `Kit.Metal` | Metal/MPS and Accelerate (`cblas_dgemm`, `vDSP`, `vvexp`) backend via `foreign`, mode selection by constant factory |
+| 4 | autograd | `Kit.Autograd` | Higher-order reverse mode, forward mode (JVP/dual levels), custom function contexts, node metadata, post-accumulate hooks, execution/memory profiler, gradient checking |
+| 5 | nn | `Kit.Nn` | Functional modules, parameter stores, containers, lifecycle hooks, spectral/weight parametrization, pruning, 1D/2D/3D conv/pool/norm, lazy modules, attention, Transformer/RNN stacks, losses |
+| 5 | optim | `Kit.Optim` | Vectorized and functional optimizers (`SGD`–`AdamW`, `Muon`, `L-BFGS`, `Lion`, `LAMB`, `SWA`/`EMA`), lifecycle hooks, gradient clipping, learning-rate schedules |
 | 6 | tokenizers | `Kit.Tokenizers` | Byte-level BPE with trainer, WordPiece, Unigram, batching |
 | 6 | data | `Kit.Data` | Datasets, streaming, columnar tables, CSV/JSONL/Parquet, deduplication, lineage, feature store |
 | 7 | safetensors | `Kit.Safetensors` | Bounded header parsing, tiling validation, binary wire format, file persistence |
@@ -124,11 +128,11 @@ The package contains 24 units in 16 layers (0–15), declared in [`units.toml`](
 | 7 | models | `Kit.Models` | Config parsers, pinned manifests, key remapping, tied weights, signed runs, checkpoints |
 | 8 | training | `Kit.Training` | Trainer with resumption, transfer learning, loss scaling, qualification reports, experiment tracking |
 | 9 | arch | `Kit.Arch` | GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5, MobileNet, latent attention, MoE, SSD, DeltaNet, vision, audio, diffusion, RL |
-| 9 | research | `Kit.Research` | Variational inference, graph networks, self-supervised and meta-learning, continual learning, causal models, Fourier neural operators |
+| 9 | research | `Kit.Research` | Variational inference, distributions and bijective transforms, graph networks, self-supervised and meta-learning, continual learning, causal models, Fourier neural operators |
 | 10 | inference | `Kit.Inference` | KV-cache decoding, prefix cache, chunked-prefill scheduling, pruning, distillation, drift detection |
 | 11 | peft | `Kit.Peft` | Trait-keyed adapter provider, LoRA/QLoRA, analytical gradients, adapter persistence |
 | 12 | distributed | `Kit.Distributed` | Collectives, data parallel averaging, tensor and pipeline parallel schedules (single process) |
-| 13 | interop | `Kit.Interop` | GGUF header and Q4_0 codec, portable graph validation, artifact bundle checks |
+| 13 | interop | `Kit.Interop` | GGUF header and Q4_0 codec, portable graph validation, operator-schema and IR parser, artifact bundle checks |
 | 14 | apps | `Kit.Apps` | Vector store, retrieval pipelines, agent memory, durable multi-agent workflows |
 | 15 | entry | `Kit` | `version`, `runtime`, `capabilities` |
 
