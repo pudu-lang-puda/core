@@ -135,13 +135,34 @@ const COMPARE: Map[Compare, Scalar2] = mapOf([
     (GreaterEqual, greaterEqualPair)
   ])
 
+/// Whether a unary operation is real-valued and promotes integer/bool inputs to floating.
+const UNARY_PROMOTES_FLOAT: Map[Unary, Bool] = mapOf([
+    (Negate, false),
+    (Absolute, false),
+    (SquareRoot, true),
+    (Floor, false),
+    (Exp, true),
+    (Log, true),
+    (Tanh, true),
+    (Sigmoid, true),
+    (Relu, false),
+    (Silu, true),
+    (GeluTanh, true),
+    (Reciprocal, true),
+    (Square, false),
+    (Sine, true),
+    (Cosine, true),
+    (ReciprocalSquareRoot, true)
+  ])
+
 /// `op` applied pairwise after broadcasting both operands to a common shape.
 @since("0.1.0")
 export fn binary(op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
   let shape = Shape.broadcast(&left.shape, &right.shape)?
   let a = operand(left, &shape)?
   let b = operand(right, &shape)?
-  let dtype = Dtypes.promote(left.dtype, right.dtype)
+  let promoted = Dtypes.promote(left.dtype, right.dtype)
+  let dtype = if op == Divide { Dtypes.toFloating(promoted) } else { promoted }
   let native = BINARY_LANES.get(op)
 
   if let Some(kernel) = native {
@@ -157,16 +178,17 @@ export fn binary(op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, Ki
 @since("0.1.0")
 export fn withScalar(op: Binary, tensor: &Tensor, value: Float64) -> Result[Tensor, KitError] {
   let data = Tensors.lanes(tensor)
+  let dtype = if op == Divide { Dtypes.toFloating(tensor.dtype) } else { tensor.dtype }
 
   match op {
-    case Add => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, value), tensor.shape, tensor.dtype))
-    case Subtract => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, -value), tensor.shape, tensor.dtype))
-    case Multiply => Ok(Tensors.wrapRounded(Lanes.scale(&data, value), tensor.shape, tensor.dtype))
+    case Add => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, value), tensor.shape, dtype))
+    case Subtract => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, -value), tensor.shape, dtype))
+    case Multiply => Ok(Tensors.wrapRounded(Lanes.scale(&data, value), tensor.shape, dtype))
     case _ => {
       let reference = scalar2(&BINARY, op)?
       let mapped = Lanes.toArray(&data).map(|element: Float64| reference(element, value))
 
-      Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, tensor.dtype))
+      Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, dtype))
     }
   }
 }
@@ -175,13 +197,18 @@ export fn withScalar(op: Binary, tensor: &Tensor, value: Float64) -> Result[Tens
 @since("0.1.0")
 export fn unary(op: Unary, tensor: &Tensor) -> Result[Tensor, KitError] {
   let data = Tensors.lanes(tensor)
+  let promotesFloat = match UNARY_PROMOTES_FLOAT.get(op) {
+    case Some(flag) => flag
+    case None => false
+  }
+  let dtype = if promotesFloat { Dtypes.toFloating(tensor.dtype) } else { tensor.dtype }
 
-  if let Some(kernel) = UNARY_LANES.get(op) { return Ok(Tensors.wrapRounded(kernel(&data), tensor.shape, tensor.dtype)) }
+  if let Some(kernel) = UNARY_LANES.get(op) { return Ok(Tensors.wrapRounded(kernel(&data), tensor.shape, dtype)) }
 
   let Some(reference) = UNARY.get(op) else { return Error.fail(Error.UnsupportedOperation, "unary operation has no definition") }
   let mapped = Lanes.toArray(&data).map(reference)
 
-  Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, tensor.dtype))
+  Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, dtype))
 }
 
 /// The reference result of `op` on one value; the oracle backends are checked against.

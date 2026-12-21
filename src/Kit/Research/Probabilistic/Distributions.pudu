@@ -79,15 +79,11 @@ export fn normalCdf(x: &Tensor, loc: Float64, scale: Float64) -> Result[Tensor, 
 
   var zVals: Array[Float64] = []
 
-  for v in Tensors.values(x) { zVals = zVals.push((v - loc) / (scale * SQRT2)) }
+  for v in Tensors.values(x) { zVals = zVals.push((v - loc) / scale) }
 
   let zT = Tensors.fromValues(&zVals, &x.shape, Dtypes.Float64)?
-  let erfT = Special.specialUnary(Special.Erf, &zT)?
-  var out: Array[Float64] = []
 
-  for e in Tensors.values(&erfT) { out = out.push(0.5 * (1.0 + e)) }
-
-  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+  Special.specialUnary(Special.Ndtr, &zT)
 }
 
 /**

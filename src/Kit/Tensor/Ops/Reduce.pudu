@@ -61,8 +61,9 @@ export fn along(op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result
   }
 
   let shape = reducedShape(&tensor.shape, resolved, keep)
+  let dtype = if op == Mean { Dtypes.toFloating(tensor.dtype) } else { tensor.dtype }
 
-  Ok(Tensors.wrapRounded(Lanes.fromArray(&out), shape, tensor.dtype))
+  Ok(Tensors.wrapRounded(Lanes.fromArray(&out), shape, dtype))
 }
 
 /// `op` over every element, answering a rank-zero tensor.
@@ -75,8 +76,9 @@ export fn all(op: Reduction, tensor: &Tensor) -> Result[Tensor, KitError] {
   }
 
   let value = reducer(&Tensors.lanes(tensor))
+  let dtype = if op == Mean { Dtypes.toFloating(tensor.dtype) } else { tensor.dtype }
 
-  Ok(Tensors.wrap(Lanes.fromArray(&[Precision.round(tensor.dtype, value)]), [], tensor.dtype))
+  Ok(Tensors.wrap(Lanes.fromArray(&[Precision.round(dtype, value)]), [], dtype))
 }
 
 /// The position of the largest element along `axis`, first on ties, as an int64 tensor.

@@ -52,6 +52,7 @@ export fn isFloating(dtype: DType) -> Bool
 export fn isInteger(dtype: DType) -> Bool
 export fn fromInterchange(text: Str) -> Option[DType]
 export fn fromName(text: Str) -> Option[DType]
+export fn toFloating(dtype: DType) -> DType
 export fn promote(left: DType, right: DType) -> DType
 ```
 
@@ -83,7 +84,7 @@ export fn promote(left: DType, right: DType) -> DType
 ## Edge Cases
 
 - `promote(Float16, BFloat16)` is `Float16`. The result has the narrower exponent range, which can overflow values that the bfloat operand held.
-- `promote(Int64, UInt64)` is `Int64`. Values above the signed maximum held by the unsigned operand are not representable in the result.
+- `promote(UInt8, Int8)` is `Int16`, `promote(UInt16, Int16)` is `Int32`, `promote(UInt32, Int32)` is `Int64`, and `promote(Int64, UInt64)` is `Float64`, preventing signedness saturation.
 - `promote(Float64, Complex64)` is `Complex64`. The real part narrows to 32-bit precision.
 - `promote(Bool, Bool)` returns `Bool`; `promote` of a logical with any numeric returns the numeric.
 

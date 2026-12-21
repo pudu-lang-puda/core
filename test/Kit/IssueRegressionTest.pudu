@@ -29,6 +29,9 @@ import Kit.Models.Config.Spec {ModelConfig}
 import Kit.Models.Config.Spec as Spec
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Math as MathOps
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Ops.Special as Special
 import Kit.Tensor.Storage.Tensor as Tensors
 import Kit.Tokenizers.Models.Subword as Subword
 import Kit.Tokenizers.Models.Subword {VocabSpec}
@@ -190,11 +193,102 @@ fn batch1Schema() -> Validator.Validator[Batch1Facts] {
     ])
 }
 
+type Batch2Facts = {
+  erfZeroExact: Bool,
+  erfOneAccurate: Bool,
+  erfcTailAccurate: Bool,
+  erfinvOneIsInf: Bool,
+  i0TenAccurate: Bool,
+  digammaOneAccurate: Bool,
+  hyperbolicLargeFinite: Bool,
+  negZeroSignsExact: Bool,
+  intMeanPromotes: Bool,
+  intDivPromotes: Bool,
+  intSqrtPromotes: Bool,
+  mixedSignPromotes: Bool,
+  normImagePromotes: Bool
+}
+
+fn relClose(actual: Float64, expected: Float64, tol: Float64) -> Bool {
+  F.abs(actual - expected) <= tol * F.abs(expected)
+}
+
+fn runBatch2() -> Result[Batch2Facts, KitError] {
+  // #12: Special kernels within 1e-12 relative error, plus overflow-safe & -0.0-preserving Math.
+  let t01 = Tensors.fromValues(&[0.0, 1.0], &[2], Dtypes.Float64)?
+  let erfOut = Tensors.values(&Special.specialUnary(Special.Erf, &t01)?)
+  let t25 = Tensors.fromValues(&[2.5], &[1], Dtypes.Float64)?
+  let erfc25 = Tensors.values(&Special.specialUnary(Special.Erfc, &t25)?)[0]
+  let t1 = Tensors.fromValues(&[1.0], &[1], Dtypes.Float64)?
+  let erfinv1 = Tensors.values(&Special.specialUnary(Special.Erfinv, &t1)?)[0]
+  let t10 = Tensors.fromValues(&[10.0], &[1], Dtypes.Float64)?
+  let i010 = Tensors.values(&Special.specialUnary(Special.I0, &t10)?)[0]
+  let dig1 = Tensors.values(&Special.specialUnary(Special.Digamma, &t1)?)[0]
+  let big = Tensors.fromValues(&[1e200], &[1], Dtypes.Float64)?
+  let asinhBig = Tensors.values(&MathOps.unaryMath(MathOps.Asinh, &big)?)[0]
+  let acoshBig = Tensors.values(&MathOps.unaryMath(MathOps.Acosh, &big)?)[0]
+  let hypotBig = Tensors.values(&MathOps.binaryMath(MathOps.Hypot, &big, &big)?)[0]
+  let negZero = Tensors.fromValues(&[-0.0], &[1], Dtypes.Float64)?
+  let negOne = Tensors.fromValues(&[-1.0], &[1], Dtypes.Float64)?
+  let sb = Tensors.values(&MathOps.unaryMath(MathOps.Signbit, &negZero)?)[0]
+  let cs = Tensors.values(&MathOps.binaryMath(MathOps.Copysign, &t1, &negZero)?)[0]
+  let at2 = Tensors.values(&MathOps.binaryMath(MathOps.Atan2, &negZero, &negOne)?)[0]
+
+  // #13: Integer mean, true division, sqrt, mixed signedness, and normalizeImage.
+  let i12 = Tensors.fromValues(&[1.0, 2.0], &[2], Dtypes.Int32)?
+  let i2 = Tensors.fromValues(&[2.0], &[1], Dtypes.Int32)?
+  let mInt = Reduce.all(Reduce.Mean, &i12)?
+  let dInt = Elementwise.binary(Elementwise.Divide, &i12, &i2)?
+  let sInt = Elementwise.unary(Elementwise.SquareRoot, &i2)?
+  let u200 = Tensors.fromValues(&[200.0], &[1], Dtypes.UInt8)?
+  let sm1 = Tensors.fromValues(&[-1.0], &[1], Dtypes.Int8)?
+  let mixed = Elementwise.binary(Elementwise.Add, &u200, &sm1)?
+  let img = Tensors.fromValues(&[0.0], &[1, 1, 1], Dtypes.UInt8)?
+  let normImg = Datasets.normalizeImage(&img, &[0.5], &[0.25])?
+
+  Ok(Batch2Facts {
+      erfZeroExact: erfOut[0] == 0.0,
+      erfOneAccurate: relClose(erfOut[1], 0.8427007929497148, 1e-12),
+      erfcTailAccurate: relClose(erfc25, 4.06952017444959e-4, 1e-12),
+      erfinvOneIsInf: F.isInfinite(erfinv1) && erfinv1 > 0.0,
+      i0TenAccurate: relClose(i010, 2815.716628466255, 1e-12),
+      digammaOneAccurate: relClose(dig1, -0.5772156649015329, 1e-12),
+      hyperbolicLargeFinite: F.isFinite(asinhBig) && F.isFinite(acoshBig) && F.isFinite(hypotBig),
+      negZeroSignsExact: sb == 1.0 && cs == -1.0 && relClose(at2, -F.pi(), 1e-12),
+      intMeanPromotes: mInt.dtype == Dtypes.Float64 && Tensors.values(&mInt)[0] == 1.5,
+      intDivPromotes: dInt.dtype == Dtypes.Float64 && Tensors.values(&dInt) == [0.5, 1.0],
+      intSqrtPromotes: sInt.dtype == Dtypes.Float64 && relClose(Tensors.values(&sInt)[0], 1.4142135623730951, 1e-12),
+      mixedSignPromotes: mixed.dtype == Dtypes.Int16 && Tensors.values(&mixed)[0] == 199.0,
+      normImagePromotes: normImg.dtype == Dtypes.Float64 && Tensors.values(&normImg)[0] == -2.0
+    })
+}
+
+fn batch2Schema() -> Validator.Validator[Batch2Facts] {
+  Rules.schema([
+      Rules.check("erf0", |f: Batch2Facts| f.erfZeroExact, Rules.isTrue, "Erf0", "erf(0) is exactly 0."),
+      Rules.check("erf1", |f: Batch2Facts| f.erfOneAccurate, Rules.isTrue, "Erf1", "erf(1) within 1e-12."),
+      Rules.check("erfc25", |f: Batch2Facts| f.erfcTailAccurate, Rules.isTrue, "Erfc25", "erfc(2.5) within 1e-12."),
+      Rules.check("erfinv1", |f: Batch2Facts| f.erfinvOneIsInf, Rules.isTrue, "Erfinv1", "erfinv(1) is +Infinity."),
+      Rules.check("i0", |f: Batch2Facts| f.i0TenAccurate, Rules.isTrue, "I0", "i0(10) within 1e-12."),
+      Rules.check("digamma1", |f: Batch2Facts| f.digammaOneAccurate, Rules.isTrue, "Digamma1", "digamma(1) within 1e-12."),
+      Rules.check("hypLarge", |f: Batch2Facts| f.hyperbolicLargeFinite, Rules.isTrue, "HypLarge", "asinh/acosh/hypot avoid overflow at 1e200."),
+      Rules.check("negZero", |f: Batch2Facts| f.negZeroSignsExact, Rules.isTrue, "NegZero", "signbit/copysign/atan2 respect -0.0."),
+      Rules.check("intMean", |f: Batch2Facts| f.intMeanPromotes, Rules.isTrue, "IntMean", "mean of Int32 promotes to Float64."),
+      Rules.check("intDiv", |f: Batch2Facts| f.intDivPromotes, Rules.isTrue, "IntDiv", "Int32 true division promotes to Float64."),
+      Rules.check("intSqrt", |f: Batch2Facts| f.intSqrtPromotes, Rules.isTrue, "IntSqrt", "sqrt of Int32 promotes to Float64."),
+      Rules.check("mixedSign", |f: Batch2Facts| f.mixedSignPromotes, Rules.isTrue, "MixedSign", "UInt8 + Int8 promotes to Int16 without saturation."),
+      Rules.check("normImg", |f: Batch2Facts| f.normImagePromotes, Rules.isTrue, "NormImg", "normalizeImage promotes UInt8 to Float64.")
+    ])
+}
+
 fn main() -> Int {
   let fallback = Batch1Facts{eosBeamMatchesGreedy: false, eosSpecMatchesGreedy: false, splitNonEmpty: false, epochShuffleDiffers: false, featureRegressionRefused: false, utf8ChecksumDiffers: false, truncationKeepsEos: false, byteLevelEncodesUtf8: false, ggufBadByteRefused: false, ggufU64HeaderRead: false, samplerOutOfBoundsRefused: false, samplerNanRefused: false, prefixCollisionRejected: false, ringMaxCorrect: false, powZeroNegIsInf: false, powZeroExpGradZero: false, csvQuotedCorrect: false}
   let facts = Result.unwrapOr(runBatch1(), fallback)
+  let fallback2 = Batch2Facts{erfZeroExact: false, erfOneAccurate: false, erfcTailAccurate: false, erfinvOneIsInf: false, i0TenAccurate: false, digammaOneAccurate: false, hyperbolicLargeFinite: false, negZeroSignsExact: false, intMeanPromotes: false, intDivPromotes: false, intSqrtPromotes: false, mixedSignPromotes: false, normImagePromotes: false}
+  let facts2 = Result.unwrapOr(runBatch2(), fallback2)
   let checks = Test.suite("IssueRegression", &[
-      Test.that("Batch 1 issue regressions hold", Rules.holds(&batch1Schema(), facts))
+      Test.that("Batch 1 issue regressions hold", Rules.holds(&batch1Schema(), facts)),
+      Test.that("Batch 2 precision and dtype regressions hold", Rules.holds(&batch2Schema(), facts2))
     ])
   let ran = Test.run(&checks)
 

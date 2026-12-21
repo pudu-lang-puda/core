@@ -36,8 +36,13 @@ export type SpecialBinary =
 
 const LN2: Float64 = 0.6931471805599453
 const SQRT2: Float64 = 1.4142135623730951
+const INV_SQRT_PI: Float64 = 0.5641895835477563
+const TWO_OVER_SQRT_PI: Float64 = 1.1283791670955126
+const INV_SQRT_2PI: Float64 = 0.3989422804014327
 
 fn nanVal() -> Float64 { 0.0 / 0.0 }
+
+fn posInfVal() -> Float64 { 1.0 / 0.0 }
 
 fn lnOpt(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), nanVal()) }
 
@@ -62,36 +67,97 @@ const SPECIAL_BINARY: Map[SpecialBinary, Combine[Float64]] = mapOf([
     (Xlogy, xlogyPair)
   ])
 
-fn erfOne(x: Float64) -> Float64 {
-  let sign = if x < 0.0 { -1.0 } else { 1.0 }
-  let ax = F.abs(x)
-  let t = 1.0 / (1.0 + 0.3275911 * ax)
-  let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+/// Convergent non-alternating series for `erf(x)` on `0 <= x <= 2.5`.
+fn erfSeries(ax: Float64) -> Float64 {
+  let x2 = ax * ax
+  var term = ax
+  var sum = ax
+  var k = 1
 
-  sign * (1.0 - poly * F.exp(-ax * ax))
-}
+  while k < 100 {
+    term = term * (2.0 * x2) / F.fromInt(2 * k + 1)
+    sum = sum + term
+    if term <= F.abs(sum) * 1e-16 { break }
 
-fn erfcOne(x: Float64) -> Float64 { 1.0 - erfOne(x) }
-
-fn erfinvOne(y: Float64) -> Float64 {
-  if y <= -1.0 || y >= 1.0 { return nanVal() }
-  if y == 0.0 { return 0.0 }
-
-  let a = 0.147
-  let l = lnOpt(1.0 - y * y)
-  let p = 2.0 / (F.pi() * a) + l * 0.5
-  let sign = if y < 0.0 { -1.0 } else { 1.0 }
-  var x = sign * sqrtOpt(sqrtOpt(p * p - l / a) - p)
-  let invSqrtPi = 0.5641895835477563
-
-  for _ in 0..3 {
-    let err = erfOne(x) - y
-    let deriv = 2.0 * invSqrtPi * F.exp(-x * x)
-
-    x = x - err / deriv
+    k = k + 1
   }
 
-  x
+  TWO_OVER_SQRT_PI * F.exp(-x2) * sum
+}
+
+/// Modified Lentz continued fraction for `erfc(x)` on `x > 0.5`.
+fn erfcContinuedFraction(ax: Float64) -> Float64 {
+  if ax > 27.3 { return 0.0 }
+
+  let tiny = 1e-300
+  var f = ax
+  var c = ax
+  var d = 0.0
+  var n = 1
+
+  while n < 200 {
+    let a = 0.5 * F.fromInt(n)
+
+    d = ax + a * d
+    if F.abs(d) < tiny { d = tiny }
+
+    c = ax + a / c
+    if F.abs(c) < tiny { c = tiny }
+
+    d = 1.0 / d
+
+    let delta = c * d
+
+    f = f * delta
+    if F.abs(delta - 1.0) < 1e-16 { break }
+
+    n = n + 1
+  }
+
+  INV_SQRT_PI * F.exp(-ax * ax) / f
+}
+
+fn erfOne(x: Float64) -> Float64 {
+  if F.isNan(x) { return x }
+  if x == 0.0 { return 0.0 }
+
+  let ax = F.abs(x)
+  let r = if ax <= 2.0 { erfSeries(ax) } else { 1.0 - erfcContinuedFraction(ax) }
+
+  if x < 0.0 { -r } else { r }
+}
+
+fn erfcOne(x: Float64) -> Float64 {
+  if F.isNan(x) { return x }
+  if x == 0.0 { return 1.0 }
+  if x < 0.0 { return 2.0 - erfcOne(-x) }
+  if x <= 0.5 { return 1.0 - erfSeries(x) }
+
+  erfcContinuedFraction(x)
+}
+
+fn erfinvOne(y: Float64) -> Float64 {
+  if F.isNan(y) || y < -1.0 || y > 1.0 { return nanVal() }
+  if y == 0.0 { return 0.0 }
+  if y == 1.0 { return posInfVal() }
+  if y == -1.0 { return -posInfVal() }
+
+  let ay = F.abs(y)
+  let a = 0.147
+  let l = lnOpt((1.0 - ay) * (1.0 + ay))
+  let p = 2.0 / (F.pi() * a) + l * 0.5
+  var x = sqrtOpt(sqrtOpt(p * p - l / a) - p)
+
+  for _ in 0..5 {
+    let err = if ay > 0.75 { (1.0 - ay) - erfcOne(x) } else { erfOne(x) - ay }
+    let deriv = TWO_OVER_SQRT_PI * F.exp(-x * x)
+    let u = err / deriv
+
+    x = x - u / (1.0 + x * u)
+    if F.abs(u) <= F.abs(x) * 1e-15 { break }
+  }
+
+  if y < 0.0 { -x } else { x }
 }
 
 fn lgammaOne(z: Float64) -> Float64 {
@@ -120,33 +186,74 @@ fn lgammaOne(z: Float64) -> Float64 {
 }
 
 fn digammaOne(xIn: Float64) -> Float64 {
+  if F.isNan(xIn) { return xIn }
+  if xIn <= 0.0 {
+    if xIn == F.floor(xIn) { return nanVal() }
+
+    return digammaOne(1.0 - xIn) - F.pi() * F.cos(F.pi() * xIn) / F.sin(F.pi() * xIn)
+  }
+
   var x = xIn
   var result = 0.0
 
-  while x < 6.0 {
+  while x < 12.0 {
     result = result - 1.0 / x
     x = x + 1.0
   }
 
   let inv = 1.0 / x
   let inv2 = inv * inv
+  let poly = (1.0 / 12.0) - inv2 * ((1.0 / 120.0) - inv2 * ((1.0 / 252.0) - inv2 * ((1.0 / 240.0) - inv2 * ((1.0 / 132.0) - inv2 * ((691.0 / 32760.0) - inv2 * (1.0 / 12.0))))))
 
-  result + lnOpt(x) - 0.5 * inv - inv2 * (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 / 252.0))
+  result + lnOpt(x) - 0.5 * inv - inv2 * poly
 }
 
 fn i0One(x: Float64) -> Float64 {
+  if F.isNan(x) { return x }
+
   let ax = F.abs(x)
 
-  if ax < 3.75 {
-    let y = (x / 3.75) * (x / 3.75)
+  if F.isInfinite(ax) { return posInfVal() }
 
-    return 1.0 + y * (3.5156229 + y * (3.0899424 + y * (1.2067492 + y * (0.2659732 + y * (0.0360768 + y * 0.0045813)))))
+  if ax <= 15.0 {
+    let half = 0.5 * ax
+    let half2 = half * half
+    var term = 1.0
+    var sum = 1.0
+    var k = 1
+
+    while k < 60 {
+      let fk = F.fromInt(k)
+
+      term = term * half2 / (fk * fk)
+      sum = sum + term
+      if term <= sum * 1e-16 { break }
+
+      k = k + 1
+    }
+
+    return sum
   }
 
-  let y = 3.75 / ax
-  let poly = 0.39894228 + y * (0.01328592 + y * (0.00225319 + y * (-0.00157565 + y * (0.00916281 + y * (-0.02057706 + y * (0.02635537 + y * (-0.01647633 + y * 0.00392377)))))))
+  let inv8x = 1.0 / (8.0 * ax)
+  var term = 1.0
+  var sum = 1.0
+  var k = 1
 
-  (F.exp(ax) / sqrtOpt(ax)) * poly
+  while k < 25 {
+    let odd = F.fromInt(2 * k - 1)
+    let next = term * (odd * odd) * inv8x / F.fromInt(k)
+
+    if next > term { break }
+
+    term = next
+    sum = sum + term
+    if term <= sum * 1e-16 { break }
+
+    k = k + 1
+  }
+
+  (F.exp(ax) * INV_SQRT_2PI / sqrtOpt(ax)) * sum
 }
 
 fn sincOne(x: Float64) -> Float64 {
@@ -167,7 +274,7 @@ fn expitOne(x: Float64) -> Float64 {
   }
 }
 
-fn ndtrOne(x: Float64) -> Float64 { 0.5 * (1.0 + erfOne(x / SQRT2)) }
+fn ndtrOne(x: Float64) -> Float64 { 0.5 * erfcOne(-x / SQRT2) }
 
 fn log1pSafe(x: Float64) -> Float64 {
   if F.abs(x) < 1e-5 { return x - 0.5 * x * x + x * x * x / 3.0 }
@@ -201,7 +308,7 @@ export fn specialUnary(kind: SpecialUnary, tensor: &Tensor) -> Result[Tensor, Ki
 
   for v in Tensors.values(tensor) { out = out.push(op(v)) }
 
-  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+  Tensors.fromValues(&out, &tensor.shape, Dtypes.toFloating(tensor.dtype))
 }
 
 /**
@@ -223,5 +330,5 @@ export fn specialBinary(kind: SpecialBinary, left: &Tensor, right: &Tensor) -> R
 
   for i in 0..a.length() { out = out.push(op(a[i], b[i])) }
 
-  Tensors.fromValues(&out, &target, Dtypes.promote(left.dtype, right.dtype))
+  Tensors.fromValues(&out, &target, Dtypes.toFloating(Dtypes.promote(left.dtype, right.dtype)))
 }
