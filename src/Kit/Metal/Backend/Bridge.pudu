@@ -1,4 +1,4 @@
-/** @Kit.Metal.Backend.Bridge — Pudu foreign FFI bridge to native/metal/libkit_metal.dylib (ABI v2) */
+/** @Kit.Metal.Backend.Bridge — Pudu foreign FFI bridge to native/metal/libkit_metal.dylib */
 @since("0.1.0")
 module Kit.Metal.Backend.Bridge
 
@@ -58,6 +58,7 @@ foreign "native/metal/libkit_metal.dylib" {
   fn metalLayerNormRowsRaw symbol "kit_metal_layernorm_rows_f64" (rows: Int32, cols: Int32, eps: Float64) -> Int32
   fn metalReduceRowsRaw symbol "kit_metal_reduce_rows_f64" (op: Int32, rows: Int32, cols: Int32) -> Int32
   fn metalRopeRaw symbol "kit_metal_rope_f64" (seqLen: Int32, heads: Int32, headDim: Int32, posOffset: Int32, theta: Float64) -> Int32
+  fn metalSdpaCausalRaw symbol "kit_metal_sdpa_causal_f64" (qLen: Int32, kvLen: Int32, numHeads: Int32, numKvHeads: Int32, headDim: Int32, pastLen: Int32, causal: Int32) -> Int32
 }
 
 /** @Kit.Metal.Backend.Bridge.GpuHardwareInfo — live hardware capabilities queried from `MTLCreateSystemDefaultDevice` */
@@ -70,69 +71,39 @@ export type GpuHardwareInfo = {
   maxThreadsPerGroup: Int
 } derives Show, Ord, Encode, Decode
 
-/**
- * Resolves a native C ABI error code to a human-readable diagnostic message.
- *
- * @param code native return code
- * @returns diagnostic message
- */
-
+/// Resolves a native C ABI error code to a diagnostic message.
 @since("0.1.0")
 export fn errorMessage(code: Int) -> Str { Option.unwrapOr(ERROR_MESSAGES.get(code), "native Metal error code " + code.toText()) }
 
-/**
- * Reports whether the macOS Accelerate (`cblas_dgemm`) dylib is present on this host.
- *
- * @returns `true` on macOS when `native/metal/libkit_metal.dylib` is present
- */
-
+/// Reports whether the macOS Accelerate library is present on this host.
 @since("0.1.0")
 export fn isAccelerateAvailable() -> Bool { Darwin.isAvailable() && Io.exists(METAL_DYLIB_PATH) }
 
-/**
- * Queries the C ABI version exported by the loaded `libkit_metal.dylib` (0 if unavailable).
- *
- * @returns ABI version integer
- */
-
+/// Queries the C ABI version exported by `libkit_metal.dylib` (`0` if unavailable).
 @since("0.1.0")
 export fn abiVersion() -> Int {
   if !isAccelerateAvailable() { return 0 }
 
   var v: Int32 = 0i32
 
-  unsafe(foreign) {
-    v = metalAbiVersionRaw()
-  }
+  unsafe(foreign) { v = metalAbiVersionRaw() }
 
   Sys.i32ToInt(v)
 }
 
-/**
- * Reports whether a real Apple Silicon Metal GPU device and compatible ABI v2 library are accessible.
- *
- * @returns `true` when `MTLCreateSystemDefaultDevice()` and all MSL pipelines initialized
- */
-
+/// Reports whether a Metal GPU device and compatible native library are accessible.
 @since("0.1.0")
 export fn isGpuAvailable() -> Bool {
   if !isAccelerateAvailable() || abiVersion() != EXPECTED_ABI_VERSION { return false }
 
   var avail: Int32 = 0i32
 
-  unsafe(foreign) {
-    avail = metalAvailableRaw()
-  }
+  unsafe(foreign) { avail = metalAvailableRaw() }
 
   avail != 0i32
 }
 
-/**
- * Queries live hardware properties from the active Metal GPU device.
- *
- * @returns `GpuHardwareInfo`
- */
-
+/// Queries live hardware properties from the active Metal GPU device.
 @since("0.1.0")
 export fn hardwareInfo() -> GpuHardwareInfo {
   let abi = abiVersion()
@@ -415,6 +386,42 @@ export fn ropeGpu(input: &Lanes.Lanes, seqLen: Int, heads: Int, headDim: Int, po
 
   checkRc(rc, "ropeGpu")?
   readOutputLanes(seqLen * heads * headDim)
+}
+
+/// Executes fused online-softmax causal Grouped-Query Attention (GQA) on the Metal GPU.
+@since("0.1.0")
+export fn sdpaCausalGpu(
+  q: &Lanes.Lanes,
+  kvPacked: &Lanes.Lanes,
+  qLen: Int,
+  kvLen: Int,
+  numHeads: Int,
+  numKvHeads: Int,
+  headDim: Int,
+  pastLen: Int,
+  causal: Bool
+) -> Result[Lanes.Lanes, KitError] {
+  if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
+
+  stageA(q)?
+  stageB(kvPacked)?
+
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) {
+    rc = metalSdpaCausalRaw(
+      Sys.intToI32(qLen),
+      Sys.intToI32(kvLen),
+      Sys.intToI32(numHeads),
+      Sys.intToI32(numKvHeads),
+      Sys.intToI32(headDim),
+      Sys.intToI32(pastLen),
+      if causal { 1i32 } else { 0i32 }
+    )
+  }
+
+  checkRc(rc, "sdpaCausalGpu")?
+  readOutputLanes(qLen * numHeads * headDim)
 }
 
 fn checkRc(rc: Int32, op: Str) -> Result[(), KitError] {

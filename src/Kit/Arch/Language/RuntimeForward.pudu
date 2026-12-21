@@ -5,8 +5,6 @@ module Kit.Arch.Language.RuntimeForward
 import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
-import Kit.Arch.Blocks.Attention as Attn
-import Kit.Arch.Blocks.Rope as Rope
 import Kit.Arch.Language.Transformer {ForwardOutput, LayerCache}
 import Kit.Arch.Language.Transformer as Transformer
 import Kit.Compute.Contracts.Precision as Precision
@@ -120,7 +118,6 @@ export fn forwardHiddenWithRuntime(
   if seqLen == 0 { return Error.fail(Error.InvalidArgument, "RuntimeForward requires at least one token") }
 
   let pastLen = if pastCaches.isEmpty() { 0 } else { pastCaches[0].seqLen }
-  let totalLen = pastLen + seqLen
   let d = cfg.hiddenSize
   let hDim = Spec.headDim(&cfg)
   let embedW = Stores.get(weights, "embed.weight")?
@@ -132,7 +129,6 @@ export fn forwardHiddenWithRuntime(
     hidden = Runtimes.uploadTo(runtime, &Elementwise.withScalar(Elementwise.Multiply, &hidden, scale)?, device)?
   }
 
-  let ropeTable = Rope.buildTable(Rope.RopeConfig{kind: Rope.Default, headDim: hDim, theta: cfg.ropeTheta, factor: 1.0, maxSeqLen: cfg.maxSeqLen}, totalLen)?
   var nextCaches: Array[LayerCache] = []
   var rep = Diag.emptyReport()
 
@@ -156,27 +152,31 @@ export fn forwardHiddenWithRuntime(
     rep = logOp(&rep, "attn.wk", &device, &kFlat)
     rep = logOp(&rep, "attn.wv", &device, &vFlat)
 
-    var q = View.reshape(&qFlat, &[seqLen, cfg.numHeads, hDim])?
-    var k = View.reshape(&kFlat, &[seqLen, cfg.numKvHeads, hDim])?
-    let v = View.reshape(&vFlat, &[seqLen, cfg.numKvHeads, hDim])?
+    var q = Runtimes.uploadTo(runtime, &View.reshape(&qFlat, &[seqLen, cfg.numHeads, hDim])?, device)?
+    var k = Runtimes.uploadTo(runtime, &View.reshape(&kFlat, &[seqLen, cfg.numKvHeads, hDim])?, device)?
+    let v = Runtimes.uploadTo(runtime, &View.reshape(&vFlat, &[seqLen, cfg.numKvHeads, hDim])?, device)?
 
     if fSpec.useRope {
-      q = Rope.apply(&q, &ropeTable, pastLen)?
-      k = Rope.apply(&k, &ropeTable, pastLen)?
-      rep = Diag.record(&rep, DispatchRecord{operation: "rope", path: Precision.CpuLanes, device: "cpu:0", dtype: Dtypes.name(q.dtype), fallback: false, reason: "precomputed table"})
+      q = Runtimes.rope(runtime, &q, pastLen, cfg.ropeTheta)?
+      k = Runtimes.rope(runtime, &k, pastLen, cfg.ropeTheta)?
+      rep = logOp(&rep, "attn.rope.q", &device, &q)
+      rep = logOp(&rep, "attn.rope.k", &device, &k)
     }
 
     let (fullK, fullV) = if layer < pastCaches.length() {
       let prev = pastCaches[layer]
 
-      (concatSeq(&prev.keys, &k)?, concatSeq(&prev.values, &v)?)
+      (Runtimes.uploadTo(runtime, &concatSeq(&prev.keys, &k)?, device)?, Runtimes.uploadTo(runtime, &concatSeq(&prev.values, &v)?, device)?)
     } else {
       (k, v)
     }
 
     nextCaches = nextCaches.push(LayerCache{keys: fullK, values: fullV, seqLen: fullK.shape[0]})
 
-    let attnOut = Attn.groupedAttention(&q, &fullK, &fullV, fSpec.causal, pastLen, fSpec.slidingWindow)?
+    let attnOut = Runtimes.sdpaCausal(runtime, &q, &fullK, &fullV, pastLen, fSpec.causal)?
+
+    rep = logOp(&rep, "attn.sdpa", &device, &attnOut)
+
     let attnFlat = Runtimes.uploadTo(runtime, &View.reshape(&attnOut, &[seqLen, d])?, device)?
     let attnProj = Runtimes.matmul(runtime, &attnFlat, &wo)?
 
@@ -234,7 +234,7 @@ fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
     pieces = pieces.push(row)
   }
 
-  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [ids.length(), dim], table.dtype))
+  Ok(Tensors.wrap(Linalg.concatAll(&pieces), [ids.length(), dim], Dtypes.Float32))
 }
 
 fn concatSeq(prev: &Tensor, cur: &Tensor) -> Result[Tensor, KitError] {

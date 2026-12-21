@@ -10,6 +10,7 @@ import Kit.Compute.Contracts.Backend {Backend, Capability}
 import Kit.Compute.Contracts.Backend as Backends
 import Kit.Compute.Contracts.Precision as Precision
 import Kit.Compute.Contracts.Precision {PrecisionContract}
+import Kit.Compute.Contracts.Reference as RefOps
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {TryMapper}
@@ -408,6 +409,33 @@ impl Backend for Metal {
 
   fn swiglu(self: &Self, gate: &Tensor, up: &Tensor) -> Result[Tensor, KitError] {
     (dispatchFor(self.mode).swiglu)(SwigluReq{device: self.device, strict: self.strict, gate: *gate, up: *up})
+  }
+
+  fn rope(self: &Self, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
+    if Tensors.rank(input) != 3 { return Error.fail(Error.ShapeMismatch, "Metal.rope expects rank-3 [seqLen, heads, headDim]") }
+    if self.mode == NativeGpu {
+      let out = Bridge.ropeGpu(&Tensors.lanes(input), input.shape[0], input.shape[1], input.shape[2], posOffset, theta)?
+
+      return Ok(wrapNativeOutput(out, input.shape, input.dtype, self.device))
+    }
+    if self.strict { return Error.fail(Error.DeviceUnavailable, "strict Metal.rope requires NativeGpu") }
+
+    Ok(onDevice(RefOps.rope(input, posOffset, theta)?, self.device))
+  }
+
+  fn sdpaCausal(self: &Self, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
+    if Tensors.rank(q) != 3 || Tensors.rank(k) != 3 || Tensors.rank(v) != 3 {
+      return Error.fail(Error.ShapeMismatch, "Metal.sdpaCausal expects rank-3 q, k, v")
+    }
+    if self.mode == NativeGpu {
+      let kvPacked = Linalg.concatAll(&[Tensors.lanes(k), Tensors.lanes(v)])
+      let out = Bridge.sdpaCausalGpu(&Tensors.lanes(q), &kvPacked, q.shape[0], k.shape[0], q.shape[1], k.shape[1], q.shape[2], pastLen, causal)?
+
+      return Ok(wrapNativeOutput(out, q.shape, q.dtype, self.device))
+    }
+    if self.strict { return Error.fail(Error.DeviceUnavailable, "strict Metal.sdpaCausal requires NativeGpu") }
+
+    Ok(onDevice(RefOps.sdpaCausal(q, k, v, pastLen, causal)?, self.device))
   }
 
   fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError] { Ok(onDevice(*tensor, self.device)) }

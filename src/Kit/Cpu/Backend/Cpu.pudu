@@ -14,6 +14,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Compute.Contracts.Backend {Backend, Capability}
 import Kit.Compute.Contracts.Backend as Backends
+import Kit.Compute.Contracts.Reference as RefOps
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType as Dtypes
@@ -102,6 +103,14 @@ impl Backend for Cpu {
     let activated = Elementwise.unary(Elementwise.Silu, gate)?
 
     Elementwise.binary(Elementwise.Multiply, &activated, up)
+  }
+
+  fn rope(self: &Self, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
+    RefOps.rope(input, posOffset, theta)
+  }
+
+  fn sdpaCausal(self: &Self, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
+    RefOps.sdpaCausal(q, k, v, pastLen, causal)
   }
 
   fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError] { Ok(*tensor) }

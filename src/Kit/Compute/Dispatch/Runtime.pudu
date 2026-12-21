@@ -163,6 +163,26 @@ export fn swiglu(runtime: &Runtime, gate: &Tensor, up: &Tensor) -> Result[Tensor
   backend.swiglu(gate, up)
 }
 
+/// Split-half rotary position embedding on `[seqLen, heads, headDim]`.
+@since("0.1.0")
+export fn rope(runtime: &Runtime, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
+  let backend = select(runtime, Backends.Elementwise, input)?
+
+  backend.rope(input, posOffset, theta)
+}
+
+/// Online-softmax causal Grouped-Query Attention on `q [qLen, heads, headDim]`, `k/v [kvLen, kvHeads, headDim]`.
+@since("0.1.0")
+export fn sdpaCausal(runtime: &Runtime, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
+  let backend = validateBinaryOperands(runtime, Backends.MatrixProduct, q, k)?
+
+  if v.device != q.device {
+    return Error.fail(Error.InvalidArgument, "cross-device sdpaCausal value tensor")
+  }
+
+  backend.sdpaCausal(q, k, v, pastLen, causal)
+}
+
 /// Transfers `tensor` onto the first registered backend whose device matches `target`.
 @since("0.1.0")
 export fn uploadTo(runtime: &Runtime, tensor: &Tensor, target: Devices.Device) -> Result[Tensor, KitError] {

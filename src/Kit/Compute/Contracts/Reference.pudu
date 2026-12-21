@@ -1,0 +1,127 @@
+/** @Kit.Compute.Contracts.Reference — shared CPU reference implementations for RoPE and causal GQA attention */
+@since("0.1.0")
+module Kit.Compute.Contracts.Reference
+
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Applies split-half rotary position embeddings to rank-3 `[seqLen, heads, headDim]` tensor `input`.
+ *
+ * @param input rank-3 tensor `[seqLen, heads, headDim]`
+ * @param posOffset starting sequence position offset
+ * @param theta RoPE base frequency
+ * @returns rotated tensor
+ */
+
+@since("0.1.0")
+export fn rope(input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(input) != 3 { return Error.fail(Error.ShapeMismatch, "rope requires rank-3 [seqLen, heads, headDim]") }
+
+  let seqLen = input.shape[0]
+  let heads = input.shape[1]
+  let headDim = input.shape[2]
+  let half = headDim / 2
+  let raw = Tensors.values(input)
+  var out = raw
+
+  for t in 0..seqLen {
+    let pos = F.fromInt(posOffset + t)
+
+    for h in 0..heads {
+      let base = (t * heads + h) * headDim
+
+      for i in 0..half {
+        let invFreq = 1.0 / Option.unwrapOr(F.powf(theta, F.fromInt(2 * i) / F.fromInt(headDim)), 1.0)
+        let angle = pos * invFreq
+        let c = F.cos(angle)
+        let s = F.sin(angle)
+        let x0 = raw[base + i]
+        let x1 = raw[base + half + i]
+
+        out[base + i] = x0 * c - x1 * s
+        out[base + half + i] = x0 * s + x1 * c
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &input.shape, input.dtype)
+}
+
+/**
+ * Executes online-softmax causal Grouped-Query Attention on `q [qLen, heads, headDim]` and
+ * `k, v [kvLen, kvHeads, headDim]`.
+ *
+ * @param q query tensor `[qLen, numHeads, headDim]`
+ * @param k key tensor `[kvLen, numKvHeads, headDim]`
+ * @param v value tensor `[kvLen, numKvHeads, headDim]`
+ * @param pastLen prior cached sequence length
+ * @param causal apply causal mask when `true`
+ * @returns attention output `[qLen, numHeads, headDim]`
+ */
+
+@since("0.1.0")
+export fn sdpaCausal(q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
+  if Tensors.rank(q) != 3 || Tensors.rank(k) != 3 || Tensors.rank(v) != 3 {
+    return Error.fail(Error.ShapeMismatch, "sdpaCausal requires rank-3 q, k, v")
+  }
+
+  let qLen = q.shape[0]
+  let numHeads = q.shape[1]
+  let headDim = q.shape[2]
+  let kvLen = k.shape[0]
+  let numKvHeads = k.shape[1]
+  let groupSize = numHeads / numKvHeads
+  let scale = 1.0 / Option.unwrapOr(F.sqrt(F.fromInt(headDim)), 1.0)
+  let qLanes = Tensors.lanes(q)
+  let kLanes = Tensors.lanes(k)
+  let vLanes = Tensors.lanes(v)
+  var outPieces: Array[Lanes.Lanes] = []
+
+  for qi in 0..qLen {
+    let maxK = if causal {
+      let lim = pastLen + qi + 1
+
+      if lim < kvLen { lim } else { kvLen }
+    } else {
+      kvLen
+    }
+
+    for h in 0..numHeads {
+      let kvh = h / groupSize
+      let Some(qVec) = Lanes.slice(&qLanes, (qi * numHeads + h) * headDim, headDim) else {
+        return Error.fail(Error.OutOfBounds, "sdpa q slice")
+      }
+      var runMax = -1e30
+      var runSum = 0.0
+      let Some(zeroAcc) = Lanes.filled(headDim, 0.0) else { return Error.fail(Error.InvalidArgument, "headDim") }
+      var acc = zeroAcc
+
+      for ki in 0..maxK {
+        let off = (ki * numKvHeads + kvh) * headDim
+        let Some(kVec) = Lanes.slice(&kLanes, off, headDim) else { return Error.fail(Error.OutOfBounds, "sdpa k slice") }
+        let Some(vVec) = Lanes.slice(&vLanes, off, headDim) else { return Error.fail(Error.OutOfBounds, "sdpa v slice") }
+        let score = Option.unwrapOr(Lanes.dot(&qVec, &kVec), 0.0) * scale
+        let nextMax = if score > runMax { score } else { runMax }
+        let alpha = F.exp(runMax - nextMax)
+        let w = F.exp(score - nextMax)
+        let scaledAcc = Lanes.scale(&acc, alpha)
+        let Some(updated) = Lanes.axpy(&scaledAcc, w, &vVec) else { return Error.fail(Error.ShapeMismatch, "sdpa axpy") }
+
+        acc = updated
+        runSum = runSum * alpha + w
+        runMax = nextMax
+      }
+
+      outPieces = outPieces.push(Lanes.scale(&acc, if runSum > 0.0 { 1.0 / runSum } else { 0.0 }))
+    }
+  }
+
+  Ok(Tensors.wrap(Linalg.concatAll(&outPieces), [qLen, numHeads, headDim], q.dtype))
+}

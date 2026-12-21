@@ -55,6 +55,8 @@ export trait Backend {
   fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
   fn rmsNorm(self: &Self, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError]
   fn swiglu(self: &Self, gate: &Tensor, up: &Tensor) -> Result[Tensor, KitError]
+  fn rope(self: &Self, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError]
+  fn sdpaCausal(self: &Self, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError]
   fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
   fn download(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
 }
