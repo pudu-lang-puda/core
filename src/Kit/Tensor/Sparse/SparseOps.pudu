@@ -1,0 +1,226 @@
+/** @Kit.Tensor.Sparse.SparseOps — COO sparse format, coalesce, COO/CSR conversion, spdiags, sparseMask, SDDMM, and sparse linear solver */
+@since("0.1.0")
+module Kit.Tensor.Sparse.SparseOps
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Sparse.Csr as Csr
+import Kit.Tensor.Sparse.Csr {CsrMatrix}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Sparse.SparseOps.CooMatrix — Coordinate-list (COO) sparse 2D matrix */
+@since("0.1.0")
+export type CooMatrix = { rows: Int, cols: Int, rowIndices: Array[Int], colIndices: Array[Int], values: Array[Float64], dtype: DType } derives Show, Ord, Encode, Decode
+
+/**
+ * Converts a dense rank-2 tensor to COO sparse format, keeping entries with `|v| > tolerance`.
+ *
+ * @param tensor rank-2 dense tensor
+ * @param tolerance non-negative sparsity cutoff
+ * @returns `CooMatrix`
+ */
+
+@since("0.1.0")
+export fn cooFromDense(tensor: &Tensor, tolerance: Float64) -> Result[CooMatrix, KitError] {
+  if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "cooFromDense requires a rank-2 tensor") }
+
+  let rows = tensor.shape[0]
+  let cols = tensor.shape[1]
+  let vals = Tensors.values(tensor)
+  var rIdx: Array[Int] = []
+  var cIdx: Array[Int] = []
+  var vOut: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols {
+      let v = vals[r * cols + c]
+
+      if F.abs(v) > tolerance {
+        rIdx = rIdx.push(r)
+        cIdx = cIdx.push(c)
+        vOut = vOut.push(v)
+      }
+    }
+  }
+
+  Ok(CooMatrix{rows: rows, cols: cols, rowIndices: rIdx, colIndices: cIdx, values: vOut, dtype: tensor.dtype})
+}
+
+/**
+ * Materializes a `CooMatrix` into a dense rank-2 tensor, summing duplicate coordinates.
+ *
+ * @param coo sparse COO matrix
+ * @returns dense rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn cooToDense(coo: &CooMatrix) -> Result[Tensor, KitError] {
+  var out: Array[Float64] = []
+
+  for _ in 0..(coo.rows * coo.cols) { out = out.push(0.0) }
+
+  for i in 0..coo.values.length() {
+    let r = coo.rowIndices[i]
+    let c = coo.colIndices[i]
+
+    if r < 0 || r >= coo.rows || c < 0 || c >= coo.cols { return Error.fail(Error.OutOfBounds, "COO coordinate out of bounds") }
+
+    let off = r * coo.cols + c
+
+    out[off] = out[off] + coo.values[i]
+  }
+
+  Tensors.fromValues(&out, &[coo.rows, coo.cols], coo.dtype)
+}
+
+/**
+ * Coalesces duplicate `(row, col)` entries in a `CooMatrix` by summing them in row-major order.
+ *
+ * @param coo input COO matrix
+ * @returns coalesced `CooMatrix`
+ */
+
+@since("0.1.0")
+export fn coalesce(coo: &CooMatrix) -> Result[CooMatrix, KitError] {
+  let dense = cooToDense(coo)?
+
+  cooFromDense(&dense, 0.0)
+}
+
+/**
+ * Converts a `CooMatrix` to a `CsrMatrix`.
+ *
+ * @param coo input COO matrix
+ * @returns `CsrMatrix`
+ */
+
+@since("0.1.0")
+export fn cooToCsr(coo: &CooMatrix) -> Result[CsrMatrix, KitError] {
+  let dense = cooToDense(coo)?
+
+  Csr.fromDense(&dense, 0.0)
+}
+
+/**
+ * Constructs a sparse diagonal `CsrMatrix` of shape `[rows, cols]` from a rank-1 `diagonal` at `offset`.
+ *
+ * @param diagonal rank-1 diagonal entries
+ * @param offset diagonal offset (`0` = main)
+ * @param rows row count
+ * @param cols column count
+ * @returns `CsrMatrix`
+ */
+
+@since("0.1.0")
+export fn spdiags(diagonal: &Tensor, offset: Int, rows: Int, cols: Int) -> Result[CsrMatrix, KitError] {
+  if Tensors.rank(diagonal) != 1 || rows < 1 || cols < 1 { return Error.fail(Error.InvalidArgument, "invalid spdiags arguments") }
+
+  let dv = Tensors.values(diagonal)
+  var out: Array[Float64] = []
+
+  for _ in 0..(rows * cols) { out = out.push(0.0) }
+
+  for r in 0..rows {
+    let c = r + offset
+
+    if c >= 0 && c < cols && r < dv.length() { out[r * cols + c] = dv[r] }
+  }
+
+  let dense = Tensors.fromValues(&out, &[rows, cols], diagonal.dtype)?
+
+  Csr.fromDense(&dense, 0.0)
+}
+
+/**
+ * Masks dense rank-2 `tensor` to retain only entries at the non-zero pattern of `mask`.
+ *
+ * @param tensor dense rank-2 tensor `[rows, cols]`
+ * @param mask sparse CSR mask of matching dimensions
+ * @returns masked `CsrMatrix`
+ */
+
+@since("0.1.0")
+export fn sparseMask(tensor: &Tensor, mask: &CsrMatrix) -> Result[CsrMatrix, KitError] {
+  if Tensors.rank(tensor) != 2 || tensor.shape[0] != mask.rows || tensor.shape[1] != mask.cols {
+    return Error.fail(Error.ShapeMismatch, "sparseMask requires dense tensor matching CSR dimensions")
+  }
+
+  let tv = Tensors.values(tensor)
+  var vals: Array[Float64] = []
+
+  for r in 0..mask.rows {
+    let start = mask.rowPtrs[r]
+    let end = mask.rowPtrs[r + 1]
+
+    for idx in start..end {
+      let c = mask.colIndices[idx]
+
+      vals = vals.push(tv[r * mask.cols + c])
+    }
+  }
+
+  Ok(CsrMatrix{..*mask, values: vals})
+}
+
+/**
+ * Sampled Dense-Dense Matrix Multiplication (SDDMM): computes `(mat1 @ mat2)` exclusively at the non-zero positions of `mask`.
+ *
+ * @param mat1 left dense matrix `[m, k]`
+ * @param mat2 right dense matrix `[k, n]`
+ * @param mask sparse CSR pattern `[m, n]`
+ * @returns `CsrMatrix` with sampled inner products
+ */
+
+@since("0.1.0")
+export fn sampledAddmm(mat1: &Tensor, mat2: &Tensor, mask: &CsrMatrix) -> Result[CsrMatrix, KitError] {
+  if Tensors.rank(mat1) != 2 || Tensors.rank(mat2) != 2 || mat1.shape[1] != mat2.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "sampledAddmm requires compatible rank-2 matrices")
+  }
+  if mat1.shape[0] != mask.rows || mat2.shape[1] != mask.cols {
+    return Error.fail(Error.ShapeMismatch, "sampledAddmm mask shape mismatch")
+  }
+
+  let k = mat1.shape[1]
+  let n = mat2.shape[1]
+  let v1 = Tensors.values(mat1)
+  let v2 = Tensors.values(mat2)
+  var vals: Array[Float64] = []
+
+  for r in 0..mask.rows {
+    let start = mask.rowPtrs[r]
+    let end = mask.rowPtrs[r + 1]
+
+    for idx in start..end {
+      let c = mask.colIndices[idx]
+      var acc = 0.0
+
+      for p in 0..k { acc = acc + v1[r * k + p] * v2[p * n + c] }
+
+      vals = vals.push(acc)
+    }
+  }
+
+  Ok(CsrMatrix{..*mask, values: vals})
+}
+
+/**
+ * Solves sparse linear system `A x = b` where `a` is a square `CsrMatrix` and `b` is a dense RHS.
+ *
+ * @param a square `CsrMatrix` `[n, n]`
+ * @param b right-hand side `[n]` or `[n, k]`
+ * @returns dense solution tensor
+ */
+
+@since("0.1.0")
+export fn spsolve(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError] {
+  let dense = Csr.toDense(a)?
+
+  Decomp.solve(&dense, b)
+}

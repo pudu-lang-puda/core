@@ -1,0 +1,362 @@
+/** @Kit.Tensor.Ops.TensorOps — extrema/stat pairs, nan-safe quantiles, scatter/segment reductions, argwhere, and coordinate utilities */
+@since("0.1.0")
+module Kit.Tensor.Ops.TensorOps
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {Combine}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Ops.Analytics as Analytics
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.TensorOps.ReduceMode — closed set of scatter/segment reduction modes */
+@since("0.1.0")
+export type ReduceMode =
+  | SumMode
+  | ProdMode
+  | MeanMode
+  | MaxMode
+  | MinMode
+
+const REDUCE_STEP: Map[ReduceMode, Combine[Float64]] = mapOf([
+    (SumMode, sumStep),
+    (MeanMode, sumStep),
+    (ProdMode, prodStep),
+    (MaxMode, maxStep),
+    (MinMode, minStep)
+  ])
+
+fn sumStep(a: Float64, b: Float64) -> Float64 { a + b }
+
+fn prodStep(a: Float64, b: Float64) -> Float64 { a * b }
+
+fn maxStep(a: Float64, b: Float64) -> Float64 { if b > a { b } else { a } }
+
+fn minStep(a: Float64, b: Float64) -> Float64 { if b < a { b } else { a } }
+
+/**
+ * Returns `(min, max)` over all elements of a non-empty tensor.
+ *
+ * @param tensor non-empty input tensor
+ * @returns `(minVal, maxVal)` pair
+ */
+
+@since("0.1.0")
+export fn aminmax(tensor: &Tensor) -> Result[(Float64, Float64), KitError] {
+  let vals = Tensors.values(tensor)
+
+  if vals.isEmpty() { return Error.fail(Error.InvalidArgument, "aminmax requires a non-empty tensor") }
+
+  var lo = vals[0]
+  var hi = vals[0]
+
+  for i in 1..vals.length() {
+    if vals[i] < lo { lo = vals[i] }
+    if vals[i] > hi { hi = vals[i] }
+  }
+
+  Ok((lo, hi))
+}
+
+/**
+ * Computes `(variance, mean)` over all elements of `tensor`.
+ *
+ * @param tensor non-empty input tensor
+ * @param unbiased uses Bessel correction `n - 1` when `true`, `n` when `false`
+ * @returns `(variance, mean)` pair
+ */
+
+@since("0.1.0")
+export fn varMean(tensor: &Tensor, unbiased: Bool) -> Result[(Float64, Float64), KitError] {
+  let vals = Tensors.values(tensor)
+  let n = vals.length()
+
+  if n == 0 || (unbiased && n < 2) { return Error.fail(Error.InvalidArgument, "insufficient elements for varMean") }
+
+  var sum = 0.0
+
+  for v in vals { sum = sum + v }
+
+  let mean = sum / F.fromInt(n)
+  var sq = 0.0
+
+  for v in vals {
+    let d = v - mean
+
+    sq = sq + d * d
+  }
+
+  let denom = F.fromInt(if unbiased { n - 1 } else { n })
+
+  Ok((sq / denom, mean))
+}
+
+/**
+ * Computes `(std, mean)` over all elements of `tensor`.
+ *
+ * @param tensor non-empty input tensor
+ * @param unbiased Bessel correction flag
+ * @returns `(std, mean)` pair
+ */
+
+@since("0.1.0")
+export fn stdMean(tensor: &Tensor, unbiased: Bool) -> Result[(Float64, Float64), KitError] {
+  let (v, m) = varMean(tensor, unbiased)?
+
+  Ok((Option.unwrapOr(F.sqrt(v), 0.0), m))
+}
+
+/**
+ * Computes quantile `q` in `[0, 1]` ignoring `NaN` values.
+ *
+ * @param tensor input tensor
+ * @param q quantile in `[0.0, 1.0]`
+ * @returns interpolated quantile
+ */
+
+@since("0.1.0")
+export fn nanquantile(tensor: &Tensor, q: Float64) -> Result[Float64, KitError] {
+  if q < 0.0 || q > 1.0 { return Error.fail(Error.InvalidArgument, "nanquantile q must be in [0, 1]") }
+
+  var clean: Array[Float64] = []
+
+  for v in Tensors.values(tensor) {
+    if !F.isNan(v) { clean = clean.push(v) }
+  }
+
+  if clean.isEmpty() { return Error.fail(Error.InvalidArgument, "nanquantile requires at least one non-NaN element") }
+
+  let cleanT = Tensors.fromValues(&clean, &[clean.length()], Dtypes.Float64)?
+  let sorted = Analytics.sort(&cleanT, false)?
+  let sv = Tensors.values(&sorted.values)
+  let n = sv.length()
+
+  if n == 1 { return Ok(sv[0]) }
+
+  let pos = q * F.fromInt(n - 1)
+  let lo = Option.unwrapOr(F.toInt(F.floor(pos)), 0)
+  let hi = if lo + 1 < n { lo + 1 } else { lo }
+  let w = pos - F.fromInt(lo)
+
+  Ok(sv[lo] * (1.0 - w) + sv[hi] * w)
+}
+
+/**
+ * Computes the median ignoring `NaN` values.
+ *
+ * @param tensor input tensor
+ * @returns median scalar
+ */
+
+@since("0.1.0")
+export fn nanmedian(tensor: &Tensor) -> Result[Float64, KitError] { nanquantile(tensor, 0.5) }
+
+/**
+ * Removes consecutive duplicate elements from a rank-1 tensor.
+ *
+ * @param tensor rank-1 input tensor
+ * @returns deduplicated rank-1 tensor
+ */
+
+@since("0.1.0")
+export fn uniqueConsecutive(tensor: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 1 { return Error.fail(Error.ShapeMismatch, "uniqueConsecutive requires a rank-1 tensor") }
+
+  let vals = Tensors.values(tensor)
+  var out: Array[Float64] = []
+
+  for i in 0..vals.length() {
+    if i == 0 || vals[i] != vals[i - 1] { out = out.push(vals[i]) }
+  }
+
+  Tensors.fromValues(&out, &[out.length()], tensor.dtype)
+}
+
+/**
+ * Repeats each element of a rank-1 tensor `repeats` times consecutively.
+ *
+ * @param tensor rank-1 tensor
+ * @param repeats positive repeat count
+ * @returns interleaved rank-1 tensor
+ */
+
+@since("0.1.0")
+export fn repeatInterleave(tensor: &Tensor, repeats: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 1 { return Error.fail(Error.ShapeMismatch, "repeatInterleave requires a rank-1 tensor") }
+  if repeats < 0 { return Error.fail(Error.InvalidArgument, "repeatInterleave repeats must be >= 0") }
+
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(tensor) {
+    for _ in 0..repeats { out = out.push(v) }
+  }
+
+  Tensors.fromValues(&out, &[out.length()], tensor.dtype)
+}
+
+/**
+ * Copies rows from `src [k, cols]` into a copy of `target [rows, cols]` at row positions `indices`.
+ *
+ * @param target rank-2 target matrix `[rows, cols]`
+ * @param indices destination row indices (length `k`)
+ * @param src rank-2 source rows `[k, cols]`
+ * @returns updated rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn indexCopy(target: &Tensor, indices: &Array[Int], src: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(target) != 2 || Tensors.rank(src) != 2 { return Error.fail(Error.ShapeMismatch, "indexCopy requires rank-2 tensors") }
+
+  let rows = target.shape[0]
+  let cols = target.shape[1]
+
+  if src.shape[0] != indices.length() || src.shape[1] != cols { return Error.fail(Error.ShapeMismatch, "indexCopy src shape mismatch") }
+
+  var out = Tensors.values(target)
+  let sv = Tensors.values(src)
+
+  for i in 0..indices.length() {
+    let dst = indices[i]
+
+    if dst < 0 || dst >= rows { return Error.fail(Error.OutOfBounds, "indexCopy index out of bounds") }
+
+    for c in 0..cols { out[dst * cols + c] = sv[i * cols + c] }
+  }
+
+  Tensors.fromValues(&out, &target.shape, target.dtype)
+}
+
+/**
+ * Reduces contiguous segments of rank-1 `data` defined by `lengths` under `mode`.
+ *
+ * @param data rank-1 input values
+ * @param lengths positive segment lengths summing to `data.shape[0]`
+ * @param mode reduction mode (`SumMode`, `ProdMode`, `MeanMode`, `MaxMode`, `MinMode`)
+ * @returns rank-1 tensor of length `lengths.length()`
+ */
+
+@since("0.1.0")
+export fn segmentReduce(data: &Tensor, lengths: &Array[Int], mode: ReduceMode) -> Result[Tensor, KitError] {
+  if Tensors.rank(data) != 1 { return Error.fail(Error.ShapeMismatch, "segmentReduce requires rank-1 data") }
+
+  let Some(stepFn) = REDUCE_STEP.get(mode) else { return Error.fail(Error.UnsupportedOperation, "unknown reduce mode") }
+  let vals = Tensors.values(data)
+  var pos = 0
+  var out: Array[Float64] = []
+
+  for len in *lengths {
+    if len < 1 || pos + len > vals.length() { return Error.fail(Error.InvalidArgument, "invalid segment length") }
+
+    var acc = vals[pos]
+
+    for i in 1..len { acc = stepFn(acc, vals[pos + i]) }
+
+    let finalVal = if mode == MeanMode { acc / F.fromInt(len) } else { acc }
+
+    out = out.push(finalVal)
+    pos = pos + len
+  }
+
+  Tensors.fromValues(&out, &[out.length()], data.dtype)
+}
+
+/**
+ * Converts a 0-based flat index into multi-dimensional coordinates for `shape`.
+ *
+ * @param flatIndex non-negative flat offset
+ * @param shape target tensor shape
+ * @returns coordinate array of length `shape.length()`
+ */
+
+@since("0.1.0")
+export fn unravelIndex(flatIndex: Int, shape: &Array[Int]) -> Result[Array[Int], KitError] {
+  let total = Shape.validate(shape)?
+
+  if flatIndex < 0 || flatIndex >= total { return Error.fail(Error.OutOfBounds, "unravelIndex out of bounds") }
+
+  let strides = Shape.rowMajor(shape)
+  var rem = flatIndex
+  var coords: Array[Int] = []
+
+  for s in strides {
+    coords = coords.push(rem / s)
+    rem = rem % s
+  }
+
+  Ok(coords)
+}
+
+/**
+ * Returns a rank-2 `[nnz, rank]` `Int64` matrix of multi-dimensional coordinates of all non-zero elements.
+ *
+ * @param tensor input tensor (rank >= 1)
+ * @returns `[nnz, rank]` coordinate tensor
+ */
+
+@since("0.1.0")
+export fn argwhere(tensor: &Tensor) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 { return Error.fail(Error.ShapeMismatch, "argwhere requires rank >= 1") }
+
+  let vals = Tensors.values(tensor)
+  let strides = Shape.rowMajor(&tensor.shape)
+  var out: Array[Float64] = []
+  var count = 0
+
+  for flat in 0..vals.length() {
+    if vals[flat] != 0.0 {
+      var rem = flat
+
+      for s in strides {
+        out = out.push(F.fromInt(rem / s))
+        rem = rem % s
+      }
+
+      count = count + 1
+    }
+  }
+
+  Tensors.fromValues(&out, &[count, r], Dtypes.Int64)
+}
+
+/**
+ * Writes rank-1 `src` onto the `diagonal`-th diagonal of a copy of rank-2 `matrix`.
+ *
+ * @param matrix rank-2 target matrix `[rows, cols]`
+ * @param src rank-1 replacement diagonal values
+ * @param diagonal diagonal offset (`0` = main)
+ * @returns updated rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn diagonalScatter(matrix: &Tensor, src: &Tensor, diagonal: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) != 2 || Tensors.rank(src) != 1 {
+    return Error.fail(Error.ShapeMismatch, "diagonalScatter requires rank-2 matrix and rank-1 src")
+  }
+
+  let rows = matrix.shape[0]
+  let cols = matrix.shape[1]
+  var out = Tensors.values(matrix)
+  let sv = Tensors.values(src)
+  var idx = 0
+
+  for r in 0..rows {
+    let c = r + diagonal
+
+    if c >= 0 && c < cols {
+      if idx >= sv.length() { return Error.fail(Error.ShapeMismatch, "diagonalScatter src too short") }
+
+      out[r * cols + c] = sv[idx]
+      idx = idx + 1
+    }
+  }
+
+  if idx != sv.length() { return Error.fail(Error.ShapeMismatch, "diagonalScatter src length does not match diagonal") }
+
+  Tensors.fromValues(&out, &matrix.shape, matrix.dtype)
+}

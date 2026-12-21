@@ -19,7 +19,7 @@ $$
 | `Storage` | `Tensor`, `Physical` | Packed lane storage, rank/shape metadata, compact native-width physical buffers |
 | `Layout` | `View`, `Transform` | Zero-copy `reshape`, `permute`, `transpose`, `slice`, `expand`, `squeeze`, `flattenRange`, `unflatten`, `moveaxis`, `flip`, `rot90`, `roll`, `repeat`, `chunk`, `unbind` |
 | `Construct` | `Create`, `Factories` | `zeros`, `ones`, `full`, `arange`, `linspace`, `logspace`, `geomspace`, `diag`, `vander`, `meshgrid`, `blockDiag`, `cartesianProd`, random initializers |
-| `Ops` | `Elementwise`, `Math`, `Special`, `Reduce`, `Linalg` | Broadcast unary/binary/trig/hyperbolic/special/logical ops, axis reductions, matmul and batched matmul |
-| `Ops` | `Decomp`, `Eigen`, `LinalgExt`, `Signal`, `Spectral`, `Stats`, `Indexing`, `Analytics` | Cholesky/LU/QR/SVD/`pinv`/`lstsq`/`cond`/`slogdet`, FFT/2D-FFT/STFT/windows, `topk`/`sort`/`diff`/`logsumexp`/`searchsorted`/`histc` |
-| `Compose` | `Join`, `Combine` | `concat`, `stack`, `vstack`, `hstack`, `dstack`, `split`, `pad`, `gather`, `scatter`, `maskedSelect`, `kron`, `cross`, `cdist`, `pdist`, `tensordot` |
-| `Sparse` | `Csr` | Compressed Sparse Row conversion, `spmv`, `spmm` |
+| `Ops` | `Elementwise`, `Math`, `Special`, `SpecialExt`, `Bitwise`, `Reduce`, `Linalg` | Broadcast unary/binary/trig/hyperbolic/special (`igamma`, `mvlgamma`, `polygamma`, `nextafter`, `addbmm`, `ihfft`, `istft`)/logical/bitwise ops |
+| `Ops` | `Decomp`, `Eigen`, `LinalgExt`, `LinalgAdv`, `MatrixOps`, `NumericExt`, `Signal`, `Spectral`, `SpectralExt`, `Stats`, `Indexing`, `Analytics`, `TensorOps` | Cholesky/LU/QR/SVD/polar/`matrixExp`/`einsum2`, 1D/2D/real FFT, `topk`/`sort`/`segmentReduce`/`argwhere`/`trapezoid` |
+| `Compose` | `Join`, `Combine`, `ShapeOps` | `concat`, `vstack`, `hstack`, `dstack`, `columnStack`, `hsplit`/`vsplit`, `gather`/`scatter`, `kron`, `cross`, `cdist`, `tensordot`, `randperm`/`multinomial` |
+| `Sparse` | `Csr`, `SparseOps` | CSR & COO sparse matrices, `coalesce`, `spdiags`, `sparseMask`, SDDMM (`sampledAddmm`), `spmv`, `spmm`, `spsolve` |

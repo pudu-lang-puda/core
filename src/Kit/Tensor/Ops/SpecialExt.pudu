@@ -1,0 +1,350 @@
+/** @Kit.Tensor.Ops.SpecialExt — incomplete gamma, multivariate log-gamma, polygamma, IEEE nextafter, addbmm, ihfft, and istft */
+@since("0.1.0")
+module Kit.Tensor.Ops.SpecialExt
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Ops.Special as Special
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), 0.0 / 0.0) }
+
+fn lgammaScalar(x: Float64) -> Result[Float64, KitError] {
+  let t = Tensors.fromValues(&[x], &[1], Dtypes.Float64)?
+  let r = Special.specialUnary(Special.Lgamma, &t)?
+
+  Ok(Tensors.values(&r)[0])
+}
+
+fn igammaSeries(a: Float64, x: Float64, logGammaA: Float64) -> Float64 {
+  var ap = a
+  var sum = 1.0 / a
+  var del = sum
+
+  for _ in 0..100 {
+    ap = ap + 1.0
+    del = del * x / ap
+    sum = sum + del
+
+    if F.abs(del) < F.abs(sum) * 1e-14 { break }
+  }
+
+  sum * F.exp(-x + a * lnSafe(x) - logGammaA)
+}
+
+fn igammacCF(a: Float64, x: Float64, logGammaA: Float64) -> Float64 {
+  let fpmin = 1e-300
+  var b = x + 1.0 - a
+  var c = 1.0 / fpmin
+  var d = 1.0 / b
+  var h = d
+
+  for i in 1..101 {
+    let fi = F.fromInt(i)
+    let an = -fi * (fi - a)
+
+    b = b + 2.0
+    d = an * d + b
+
+    if F.abs(d) < fpmin { d = fpmin }
+
+    c = b + an / c
+
+    if F.abs(c) < fpmin { c = fpmin }
+
+    d = 1.0 / d
+
+    let del = d * c
+
+    h = h * del
+
+    if F.abs(del - 1.0) < 1e-14 { break }
+  }
+
+  F.exp(-x + a * lnSafe(x) - logGammaA) * h
+}
+
+fn igammaScalar(a: Float64, x: Float64) -> Result[Float64, KitError] {
+  if a <= 0.0 || x < 0.0 { return Error.fail(Error.InvalidArgument, "igamma requires a > 0 and x >= 0") }
+  if x == 0.0 { return Ok(0.0) }
+
+  let lga = lgammaScalar(a)?
+
+  if x < a + 1.0 { return Ok(igammaSeries(a, x, lga)) }
+
+  Ok(1.0 - igammacCF(a, x, lga))
+}
+
+/**
+ * Regularized lower incomplete gamma function `P(a, x)` with broadcasting.
+ *
+ * @param a positive shape parameter tensor
+ * @param x non-negative upper limit tensor
+ * @returns `P(a, x)` tensor in `[0, 1]`
+ */
+
+@since("0.1.0")
+export fn igamma(a: &Tensor, x: &Tensor) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&a.shape, &x.shape)?
+  let av = Tensors.values(&View.expand(a, &target)?)
+  let xv = Tensors.values(&View.expand(x, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..av.length() { out = out.push(igammaScalar(av[i], xv[i])?) }
+
+  Tensors.fromValues(&out, &target, Dtypes.Float64)
+}
+
+/**
+ * Regularized upper incomplete gamma function `Q(a, x) = 1 - P(a, x)` with broadcasting.
+ *
+ * @param a positive shape parameter tensor
+ * @param x non-negative lower limit tensor
+ * @returns `Q(a, x)` tensor in `[0, 1]`
+ */
+
+@since("0.1.0")
+export fn igammac(a: &Tensor, x: &Tensor) -> Result[Tensor, KitError] {
+  let p = igamma(a, x)?
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(&p) { out = out.push(1.0 - v) }
+
+  Tensors.fromValues(&out, &p.shape, Dtypes.Float64)
+}
+
+/**
+ * Multivariate log-gamma function of dimension `p >= 1`: `log Gamma_p(x)`.
+ *
+ * @param x input tensor with elements `> (p - 1) / 2`
+ * @param p positive integer dimension
+ * @returns multivariate log-gamma tensor
+ */
+
+@since("0.1.0")
+export fn mvlgamma(x: &Tensor, p: Int) -> Result[Tensor, KitError] {
+  if p < 1 { return Error.fail(Error.InvalidArgument, "mvlgamma p must be >= 1") }
+
+  let pf = F.fromInt(p)
+  let c = 0.25 * pf * (pf - 1.0) * lnSafe(F.pi())
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) {
+    if v <= 0.5 * (pf - 1.0) { return Error.fail(Error.InvalidArgument, "mvlgamma requires x > (p - 1) / 2") }
+
+    var acc = c
+
+    for j in 1..(p + 1) { acc = acc + lgammaScalar(v + 0.5 * (1.0 - F.fromInt(j)))? }
+
+    out = out.push(acc)
+  }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Polygamma function `psi^(n)(x)` for order `n >= 0` (`n == 0` digamma, `n == 1` trigamma, `n >= 2` higher derivatives).
+ *
+ * @param n non-negative derivative order
+ * @param x positive input tensor
+ * @returns polygamma tensor
+ */
+
+@since("0.1.0")
+export fn polygamma(n: Int, x: &Tensor) -> Result[Tensor, KitError] {
+  if n < 0 { return Error.fail(Error.InvalidArgument, "polygamma order n must be >= 0") }
+  if n == 0 { return Special.specialUnary(Special.Digamma, x) }
+
+  let nf = F.fromInt(n)
+  var factN = 1.0
+
+  for k in 2..(n + 1) { factN = factN * F.fromInt(k) }
+
+  let sign = if n % 2 == 1 { 1.0 } else { -1.0 }
+  var out: Array[Float64] = []
+
+  for vIn in Tensors.values(x) {
+    if vIn <= 0.0 { return Error.fail(Error.InvalidArgument, "polygamma requires x > 0") }
+
+    var v = vIn
+    var acc = 0.0
+
+    while v < 10.0 {
+      acc = acc + 1.0 / Option.unwrapOr(F.powf(v, nf + 1.0), 1.0)
+      v = v + 1.0
+    }
+
+    let inv = 1.0 / v
+    let invN = Option.unwrapOr(F.powf(inv, nf), 0.0)
+    let asymp = invN * (1.0 / nf + 0.5 * inv + (nf + 1.0) * inv * inv / 12.0)
+
+    out = out.push(sign * factN * (acc + asymp))
+  }
+
+  Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
+}
+
+/**
+ * Next representable IEEE 754 `Float64` value after `input` toward `other` with broadcasting.
+ *
+ * @param input starting tensor
+ * @param other direction target tensor
+ * @returns adjacent representable float64 tensor
+ */
+
+@since("0.1.0")
+export fn nextafter(input: &Tensor, other: &Tensor) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&input.shape, &other.shape)?
+  let iv = Tensors.values(&View.expand(input, &target)?)
+  let ov = Tensors.values(&View.expand(other, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..iv.length() {
+    let x = iv[i]
+    let y = ov[i]
+
+    if F.isNan(x) || F.isNan(y) {
+      out = out.push(0.0 / 0.0)
+    } else if x == y {
+      out = out.push(y)
+    } else if x == 0.0 {
+      let minSub = F.fromBits(1)
+
+      out = out.push(if y > 0.0 { minSub } else { -minSub })
+    } else {
+      let bits = F.toBits(x)
+      let nextBits = if (x > 0.0 && y > x) || (x < 0.0 && y < x) { bits + 1 } else { bits - 1 }
+
+      out = out.push(F.fromBits(nextBits))
+    }
+  }
+
+  Tensors.fromValues(&out, &target, Dtypes.Float64)
+}
+
+/**
+ * Summed batched matrix multiply-add: `beta * input + alpha * sum_b (batch1[b] @ batch2[b])`.
+ *
+ * @param input `[m, n]` accumulator matrix
+ * @param batch1 `[b, m, k]` left batch
+ * @param batch2 `[b, k, n]` right batch
+ * @param beta scale for `input`
+ * @param alpha scale for summed products
+ * @returns `[m, n]` result matrix
+ */
+
+@since("0.1.0")
+export fn addbmm(input: &Tensor, batch1: &Tensor, batch2: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(input) != 2 || Tensors.rank(batch1) != 3 || Tensors.rank(batch2) != 3 {
+    return Error.fail(Error.ShapeMismatch, "addbmm requires input [m,n] and rank-3 batches")
+  }
+
+  let prod = Linalg.matmul(batch1, batch2)?
+  let b = prod.shape[0]
+  let m = prod.shape[1]
+  let n = prod.shape[2]
+
+  if input.shape != [m, n] { return Error.fail(Error.ShapeMismatch, "addbmm input shape mismatch") }
+
+  let iv = Tensors.values(input)
+  let pv = Tensors.values(&prod)
+  var out: Array[Float64] = []
+
+  for r in 0..m {
+    for c in 0..n {
+      var bSum = 0.0
+
+      for bi in 0..b { bSum = bSum + pv[(bi * m + r) * n + c] }
+
+      out = out.push(beta * iv[r * n + c] + alpha * bSum)
+    }
+  }
+
+  Tensors.fromValues(&out, &[m, n], input.dtype)
+}
+
+/**
+ * Inverse Hermitian FFT of a real rank-1 spectrum, returning the one-sided complex signal `[n / 2 + 1]`.
+ *
+ * @param signal rank-1 real input tensor
+ * @returns `ComplexPair` of length `n / 2 + 1`
+ */
+
+@since("0.1.0")
+export fn ihfft(signal: &Tensor) -> Result[ComplexPair, KitError] {
+  let spec = Signal.rfft(signal)?
+  let scale = 1.0 / F.fromInt(signal.shape[0])
+  var re: Array[Float64] = []
+  var im: Array[Float64] = []
+
+  for v in Tensors.values(&spec.real) { re = re.push(v * scale) }
+  for v in Tensors.values(&spec.imag) { im = im.push(-v * scale) }
+
+  let rT = Tensors.fromValues(&re, &spec.real.shape, Dtypes.Float64)?
+  let iT = Tensors.fromValues(&im, &spec.imag.shape, Dtypes.Float64)?
+
+  Ok(ComplexPair{real: rT, imag: iT})
+}
+
+/**
+ * Inverse Short-Time Fourier Transform via overlap-add synthesis from `[frames, nFft]` complex spectra.
+ *
+ * @param realSpec `[frames, nFft]` real STFT matrix
+ * @param imagSpec `[frames, nFft]` imaginary STFT matrix
+ * @param hopLength positive hop stride between frames
+ * @returns reconstructed rank-1 real waveform
+ */
+
+@since("0.1.0")
+export fn istft(realSpec: &Tensor, imagSpec: &Tensor, hopLength: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(realSpec) != 2 || realSpec.shape != imagSpec.shape || hopLength < 1 {
+    return Error.fail(Error.InvalidArgument, "istft requires matching [frames, nFft] spectra and hopLength >= 1")
+  }
+
+  let frames = realSpec.shape[0]
+  let nFft = realSpec.shape[1]
+  let outLen = (frames - 1) * hopLength + nFft
+  let rv = Tensors.values(realSpec)
+  let iv = Tensors.values(imagSpec)
+  var acc: Array[Float64] = []
+  var weight: Array[Float64] = []
+
+  for _ in 0..outLen {
+    acc = acc.push(0.0)
+    weight = weight.push(0.0)
+  }
+
+  for f in 0..frames {
+    var fr: Array[Float64] = []
+    var fi: Array[Float64] = []
+
+    for k in 0..nFft {
+      fr = fr.push(rv[f * nFft + k])
+      fi = fi.push(iv[f * nFft + k])
+    }
+
+    let inv = Signal.ifft(&Tensors.fromValues(&fr, &[nFft], Dtypes.Float64)?, &Tensors.fromValues(&fi, &[nFft], Dtypes.Float64)?)?
+    let samples = Tensors.values(&inv.real)
+    let off = f * hopLength
+
+    for k in 0..nFft {
+      acc[off + k] = acc[off + k] + samples[k]
+      weight[off + k] = weight[off + k] + 1.0
+    }
+  }
+
+  var out: Array[Float64] = []
+
+  for i in 0..outLen { out = out.push(if weight[i] > 0.0 { acc[i] / weight[i] } else { 0.0 }) }
+
+  Tensors.fromValues(&out, &[outLen], Dtypes.Float64)
+}

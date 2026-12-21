@@ -1,0 +1,329 @@
+/** @Kit.Tensor.Compose.ShapeOps — splitting, column/row stacking, broadcast alignment, diagflat, tiling, and random permutations/multinomial draws */
+@since("0.1.0")
+module Kit.Tensor.Compose.ShapeOps
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Compose.Combine as Combine
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Construct.Factories as Factories
+import Kit.Tensor.Layout.Transform as Transform
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Stacks 1D or 2D tensors as columns into a 2D matrix (promoting 1D `[n]` to `[n, 1]`).
+ *
+ * @param tensors non-empty array of tensors
+ * @returns column-stacked rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn columnStack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
+  if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "columnStack requires at least one tensor") }
+
+  var cols: Array[Tensor] = []
+
+  for t in *tensors {
+    let col = if Tensors.rank(&t) == 1 { View.reshape(&t, &[t.shape[0], 1])? } else { t }
+
+    cols = cols.push(col)
+  }
+
+  Join.concat(&cols, 1)
+}
+
+/**
+ * Alias for `Combine.vstack` stacking tensors row-wise.
+ *
+ * @param tensors non-empty array of tensors
+ * @returns row-stacked tensor
+ */
+
+@since("0.1.0")
+export fn rowStack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] { Combine.vstack(tensors) }
+
+/**
+ * Splits `tensor` into `sections` equal-sized (or nearly equal) pieces along `dim`.
+ *
+ * @param tensor input tensor
+ * @param sections positive number of sections
+ * @param dim split axis
+ * @returns array of views
+ */
+
+@since("0.1.0")
+export fn tensorSplit(tensor: &Tensor, sections: Int, dim: Int) -> Result[Array[Tensor], KitError] {
+  if sections < 1 { return Error.fail(Error.InvalidArgument, "tensorSplit sections must be >= 1") }
+
+  let d = Shape.normalizeAxis(dim, Tensors.rank(tensor))?
+  let extent = tensor.shape[d]
+  let base = extent / sections
+  let extra = extent % sections
+  var parts: Array[Tensor] = []
+  var pos = 0
+
+  for i in 0..sections {
+    let sz = base + (if i < extra { 1 } else { 0 })
+
+    parts = parts.push(View.slice(tensor, d, pos, pos + sz, 1)?)
+    pos = pos + sz
+  }
+
+  Ok(parts)
+}
+
+/**
+ * Splits `tensor` horizontally into `sections` equal chunks (axis 0 for 1D, axis 1 for rank >= 2).
+ *
+ * @param tensor rank >= 1 tensor
+ * @param sections positive section count
+ * @returns array of views
+ */
+
+@since("0.1.0")
+export fn hsplit(tensor: &Tensor, sections: Int) -> Result[Array[Tensor], KitError] {
+  let axis = if Tensors.rank(tensor) == 1 { 0 } else { 1 }
+
+  tensorSplit(tensor, sections, axis)
+}
+
+/**
+ * Splits a rank >= 2 tensor vertically along axis 0 into `sections` chunks.
+ *
+ * @param tensor rank >= 2 tensor
+ * @param sections positive section count
+ * @returns array of views
+ */
+
+@since("0.1.0")
+export fn vsplit(tensor: &Tensor, sections: Int) -> Result[Array[Tensor], KitError] {
+  if Tensors.rank(tensor) < 2 { return Error.fail(Error.ShapeMismatch, "vsplit requires rank >= 2") }
+
+  tensorSplit(tensor, sections, 0)
+}
+
+/**
+ * Splits a rank >= 3 tensor depth-wise along axis 2 into `sections` chunks.
+ *
+ * @param tensor rank >= 3 tensor
+ * @param sections positive section count
+ * @returns array of views
+ */
+
+@since("0.1.0")
+export fn dsplit(tensor: &Tensor, sections: Int) -> Result[Array[Tensor], KitError] {
+  if Tensors.rank(tensor) < 3 { return Error.fail(Error.ShapeMismatch, "dsplit requires rank >= 3") }
+
+  tensorSplit(tensor, sections, 2)
+}
+
+/**
+ * Broadcasts all tensors in `tensors` to their common broadcast shape.
+ *
+ * @param tensors non-empty array of broadcast-compatible tensors
+ * @returns array of expanded views sharing the broadcast shape
+ */
+
+@since("0.1.0")
+export fn broadcastTensors(tensors: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+  if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "broadcastTensors requires at least one tensor") }
+
+  var target = tensors[0].shape
+
+  for i in 1..tensors.length() { target = Shape.broadcast(&target, &tensors[i].shape)? }
+
+  var out: Array[Tensor] = []
+
+  for t in *tensors { out = out.push(View.expand(&t, &target)?) }
+
+  Ok(out)
+}
+
+/**
+ * Flattens `tensor` into 1D and constructs a 2D diagonal matrix at `offset`.
+ *
+ * @param tensor input tensor of any rank
+ * @param offset diagonal offset
+ * @returns square diagonal matrix
+ */
+
+@since("0.1.0")
+export fn diagflat(tensor: &Tensor, offset: Int) -> Result[Tensor, KitError] {
+  let flat = View.flatten(tensor)?
+
+  Factories.diag(&flat, offset)
+}
+
+/**
+ * Tiles `tensor` according to `reps`, prepending leading 1-dims if `reps.length() > rank(tensor)`.
+ *
+ * @param tensor input tensor
+ * @param reps repeat counts
+ * @returns tiled tensor
+ */
+
+@since("0.1.0")
+export fn tile(tensor: &Tensor, reps: &Array[Int]) -> Result[Tensor, KitError] {
+  var cur = *tensor
+
+  while Tensors.rank(&cur) < reps.length() { cur = View.unsqueeze(&cur, 0)? }
+
+  var fullReps: Array[Int] = []
+  let pad = Tensors.rank(&cur) - reps.length()
+
+  for _ in 0..pad { fullReps = fullReps.push(1) }
+  for r in *reps { fullReps = fullReps.push(r) }
+
+  Transform.repeat(&cur, &fullReps)
+}
+
+/**
+ * Contiguous 1D view of all elements in `tensor`.
+ *
+ * @param tensor input tensor
+ * @returns rank-1 tensor
+ */
+
+@since("0.1.0")
+export fn ravel(tensor: &Tensor) -> Result[Tensor, KitError] { View.flatten(tensor) }
+
+/**
+ * Returns a random permutation of integers `0 .. n - 1` using Fisher-Yates shuffle.
+ *
+ * @param stream random stream
+ * @param n non-negative permutation size
+ * @returns updated stream and rank-1 `Int64` permutation tensor
+ */
+
+@since("0.1.0")
+export fn randperm(stream: &Stream, n: Int) -> Result[(Stream, Tensor), KitError] {
+  if n < 0 { return Error.fail(Error.InvalidArgument, "randperm n must be >= 0") }
+
+  var arr: Array[Int] = []
+
+  for i in 0..n { arr = arr.push(i) }
+
+  var s = *stream
+  var i = n - 1
+
+  while i > 0 {
+    let (next, u) = Streams.between(&s, 0.0, F.fromInt(i + 1))
+
+    s = next
+
+    let jRaw = Option.unwrapOr(F.toInt(F.floor(u)), 0)
+    let j = if jRaw > i { i } else if jRaw < 0 { 0 } else { jRaw }
+    let tmp = arr[i]
+
+    arr[i] = arr[j]
+    arr[j] = tmp
+    i = i - 1
+  }
+
+  var vals: Array[Float64] = []
+
+  for v in arr { vals = vals.push(F.fromInt(v)) }
+
+  let perm = Tensors.fromValues(&vals, &[n], Dtypes.Int64)?
+
+  Ok((s, perm))
+}
+
+/**
+ * Draws uniform random integers in `[low, high)` into a tensor of `shape`.
+ *
+ * @param stream random stream
+ * @param low inclusive lower bound
+ * @param high exclusive upper bound (`> low`)
+ * @param shape target tensor shape
+ * @returns updated stream and `Int64` tensor
+ */
+
+@since("0.1.0")
+export fn randint(stream: &Stream, low: Int, high: Int, shape: &Array[Int]) -> Result[(Stream, Tensor), KitError] {
+  if low >= high { return Error.fail(Error.InvalidArgument, "randint requires low < high") }
+
+  let total = Shape.validate(shape)?
+  let span = F.fromInt(high - low)
+  let (next, draws) = Streams.many(stream, total, |s: &Stream| Streams.between(s, 0.0, span))
+  var vals: Array[Float64] = []
+
+  for u in draws {
+    let off = Option.unwrapOr(F.toInt(F.floor(u)), 0)
+    let clamped = if low + off >= high { high - 1 } else { low + off }
+
+    vals = vals.push(F.fromInt(clamped))
+  }
+
+  let res = Tensors.fromValues(&vals, shape, Dtypes.Int64)?
+
+  Ok((next, res))
+}
+
+/**
+ * Draws `numSamples` indices from rank-1 non-negative weights `weights` (with or without replacement).
+ *
+ * @param stream random stream
+ * @param weights rank-1 non-negative sampling weights
+ * @param numSamples number of samples (`>= 1`)
+ * @param replacement allow repeated draws when `true`
+ * @returns updated stream and rank-1 `Int64` sample tensor
+ */
+
+@since("0.1.0")
+export fn multinomial(stream: &Stream, weights: &Tensor, numSamples: Int, replacement: Bool) -> Result[(Stream, Tensor), KitError] {
+  if Tensors.rank(weights) != 1 || weights.shape[0] < 1 { return Error.fail(Error.ShapeMismatch, "multinomial requires non-empty rank-1 weights") }
+  if numSamples < 1 { return Error.fail(Error.InvalidArgument, "multinomial numSamples must be >= 1") }
+  if !replacement && numSamples > weights.shape[0] {
+    return Error.fail(Error.InvalidArgument, "multinomial without replacement requires numSamples <= weights.length")
+  }
+
+  var w = Tensors.values(weights)
+
+  for v in w {
+    if v < 0.0 { return Error.fail(Error.InvalidArgument, "multinomial weights must be >= 0") }
+  }
+
+  var s = *stream
+  var out: Array[Float64] = []
+
+  for _ in 0..numSamples {
+    var total = 0.0
+
+    for v in w { total = total + v }
+
+    if total <= 0.0 { return Error.fail(Error.InvalidArgument, "multinomial remaining weight sum must be > 0") }
+
+    let (next, u) = Streams.between(&s, 0.0, total)
+
+    s = next
+
+    var cum = 0.0
+    var chosen = w.length() - 1
+
+    for i in 0..w.length() {
+      cum = cum + w[i]
+
+      if u <= cum && w[i] > 0.0 {
+        chosen = i
+        break
+      }
+    }
+
+    out = out.push(F.fromInt(chosen))
+
+    if !replacement { w[chosen] = 0.0 }
+  }
+
+  let res = Tensors.fromValues(&out, &[numSamples], Dtypes.Int64)?
+
+  Ok((s, res))
+}
