@@ -16,10 +16,10 @@ $$
 
 | Tier | Module | Scope |
 |---|---|---|
-| `Storage` | `Tensor` | Packed lane storage, rank/shape metadata, element access |
+| `Storage` | `Tensor`, `Physical` | Packed lane storage, rank/shape metadata, compact native-width physical buffers |
 | `Layout` | `View` | Zero-copy `reshape`, `permute`, `transpose`, `slice`, `expand`, `squeeze` |
 | `Construct` | `Create` | `zeros`, `ones`, `full`, `arange`, `linspace`, random initializers |
 | `Ops` | `Elementwise`, `Reduce`, `Linalg` | Broadcast unary/binary ops, axis reductions, matmul and batched matmul |
-| `Ops` | `Decomp`, `Eigen`, `Signal`, `Stats` | Cholesky, LU, QR, `solve`, `inv`, Jacobi `eigh`, thin `svd`, FFT/STFT/log-mel, quantiles |
+| `Ops` | `Decomp`, `Eigen`, `Signal`, `Stats`, `Indexing` | Cholesky, LU, QR, `solve`, `inv`, Jacobi `eigh`, thin `svd`, FFT/STFT/log-mel, quantiles, `topk`/`cumsum`/`cumprod`/`clamp`/`triu`/`tril`/`scatterAdd` |
 | `Compose` | `Join` | `concat`, `stack`, `split`, `pad`, `indexSelect`, `indexAdd` |
 | `Sparse` | `Csr` | Compressed Sparse Row conversion, `spmv`, `spmm` |

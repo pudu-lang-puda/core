@@ -1,0 +1,225 @@
+/** @Kit.Tensor.Ops.Indexing — topk, cumsum, cumprod, clamp, triu, tril, and scatterAdd tensor operations */
+@since("0.1.0")
+module Kit.Tensor.Ops.Indexing
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.Indexing.TopKResult — selected top-k values and corresponding 0-based indices */
+@since("0.1.0")
+export type TopKResult = { values: Tensor, indices: Tensor }
+
+/**
+ * Clamps every element of `tensor` into `[minVal, maxVal]`.
+ *
+ * @param tensor input tensor
+ * @param minVal inclusive lower bound
+ * @param maxVal inclusive upper bound (`>= minVal`)
+ * @returns clamped tensor of identical shape and dtype
+ */
+
+@since("0.1.0")
+export fn clamp(tensor: &Tensor, minVal: Float64, maxVal: Float64) -> Result[Tensor, KitError] {
+  if minVal > maxVal { return Error.fail(Error.InvalidArgument, "clamp requires minVal <= maxVal") }
+
+  let vals = Tensors.values(tensor)
+  var out: Array[Float64] = []
+
+  for v in vals {
+    let c = if v < minVal { minVal } else if v > maxVal { maxVal } else { v }
+
+    out = out.push(c)
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Computes the inclusive cumulative sum along the last axis of a rank-1 or rank-2 tensor.
+ *
+ * @param tensor rank-1 or rank-2 input tensor
+ * @returns cumulative sum tensor
+ */
+
+@since("0.1.0")
+export fn cumsum(tensor: &Tensor) -> Result[Tensor, KitError] { scanLast(tensor, false) }
+
+/**
+ * Computes the inclusive cumulative product along the last axis of a rank-1 or rank-2 tensor.
+ *
+ * @param tensor rank-1 or rank-2 input tensor
+ * @returns cumulative product tensor
+ */
+
+@since("0.1.0")
+export fn cumprod(tensor: &Tensor) -> Result[Tensor, KitError] { scanLast(tensor, true) }
+
+fn scanLast(tensor: &Tensor, isProd: Bool) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "cumulative scan expects rank 1 or 2") }
+
+  let rows = if r == 1 { 1 } else { tensor.shape[0] }
+  let cols = if r == 1 { tensor.shape[0] } else { tensor.shape[1] }
+  let vals = Tensors.values(tensor)
+  var out: Array[Float64] = []
+
+  for row in 0..rows {
+    var acc = if isProd { 1.0 } else { 0.0 }
+
+    for col in 0..cols {
+      let v = vals[row * cols + col]
+
+      acc = if isProd { acc * v } else { acc + v }
+      out = out.push(acc)
+    }
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Returns the upper triangular part of rank-2 `matrix`, zeroing elements below the `diagonal`-th diagonal.
+ *
+ * @param matrix rank-2 matrix `[rows, cols]`
+ * @param diagonal diagonal offset (`0` = main, `> 0` above, `< 0` below)
+ * @returns upper triangular matrix
+ */
+
+@since("0.1.0")
+export fn triu(matrix: &Tensor, diagonal: Int) -> Result[Tensor, KitError] { triMask(matrix, diagonal, true) }
+
+/**
+ * Returns the lower triangular part of rank-2 `matrix`, zeroing elements above the `diagonal`-th diagonal.
+ *
+ * @param matrix rank-2 matrix `[rows, cols]`
+ * @param diagonal diagonal offset (`0` = main, `> 0` above, `< 0` below)
+ * @returns lower triangular matrix
+ */
+
+@since("0.1.0")
+export fn tril(matrix: &Tensor, diagonal: Int) -> Result[Tensor, KitError] { triMask(matrix, diagonal, false) }
+
+fn triMask(matrix: &Tensor, diagonal: Int, upper: Bool) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "triu/tril requires a rank-2 matrix") }
+
+  let rows = matrix.shape[0]
+  let cols = matrix.shape[1]
+  let vals = Tensors.values(matrix)
+  var out: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols {
+      let keep = if upper { c - r >= diagonal } else { c - r <= diagonal }
+
+      out = out.push(if keep { vals[r * cols + c] } else { 0.0 })
+    }
+  }
+
+  Tensors.fromValues(&out, &matrix.shape, matrix.dtype)
+}
+
+/**
+ * Selects the `k` largest (or smallest when `largest == false`) elements and their 0-based indices
+ * along the last axis of a rank-1 or rank-2 tensor.
+ *
+ * @param tensor rank-1 or rank-2 input tensor
+ * @param k number of elements to select (`1 <= k <= cols`)
+ * @param largest select largest values when `true`, smallest when `false`
+ * @returns `TopKResult` containing `values` and `indices` (`Int64` dtype)
+ */
+
+@since("0.1.0")
+export fn topk(tensor: &Tensor, k: Int, largest: Bool) -> Result[TopKResult, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "topk requires rank 1 or 2") }
+
+  let rows = if r == 1 { 1 } else { tensor.shape[0] }
+  let cols = if r == 1 { tensor.shape[0] } else { tensor.shape[1] }
+
+  if k < 1 || k > cols { return Error.fail(Error.InvalidArgument, "topk k=" + k.toText() + " out of range 1.." + cols.toText()) }
+
+  let vals = Tensors.values(tensor)
+  var outVals: Array[Float64] = []
+  var outIdxs: Array[Float64] = []
+
+  for row in 0..rows {
+    var used: Array[Bool] = []
+
+    for _ in 0..cols { used = used.push(false) }
+
+    for _ in 0..k {
+      var bestIdx = -1
+      var bestVal = 0.0
+
+      for c in 0..cols {
+        if !used[c] {
+          let v = vals[row * cols + c]
+          let better = if bestIdx == -1 { true } else if largest { v > bestVal } else { v < bestVal }
+
+          if better {
+            bestIdx = c
+            bestVal = v
+          }
+        }
+      }
+
+      used[bestIdx] = true
+      outVals = outVals.push(bestVal)
+      outIdxs = outIdxs.push(F.fromInt(bestIdx))
+    }
+  }
+
+  let outShape = if r == 1 { [k] } else { [rows, k] }
+  let vT = Tensors.fromValues(&outVals, &outShape, tensor.dtype)?
+  let iT = Tensors.fromValues(&outIdxs, &outShape, Dtypes.Int64)?
+
+  Ok(TopKResult{values: vT, indices: iT})
+}
+
+/**
+ * Accumulates rows from `src [n, cols]` into `target [rows, cols]` at the 0-based row positions
+ * given by `indices` (length `n`).
+ *
+ * @param target base rank-2 tensor `[rows, cols]`
+ * @param indices row index for each source row
+ * @param src rank-2 source updates `[indices.length(), cols]`
+ * @returns updated tensor with scattered row sums
+ */
+
+@since("0.1.0")
+export fn scatterAdd(target: &Tensor, indices: &Array[Int], src: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(target) != 2 || Tensors.rank(src) != 2 {
+    return Error.fail(Error.ShapeMismatch, "scatterAdd requires rank-2 target and src")
+  }
+
+  let rows = target.shape[0]
+  let cols = target.shape[1]
+
+  if src.shape[0] != indices.length() || src.shape[1] != cols {
+    return Error.fail(Error.ShapeMismatch, "scatterAdd src " + Shape.render(&src.shape) + " incompatible with target " + Shape.render(&target.shape))
+  }
+
+  var out = Tensors.values(target)
+  let sv = Tensors.values(src)
+
+  for i in 0..indices.length() {
+    let dstRow = indices[i]
+
+    if dstRow < 0 || dstRow >= rows { return Error.fail(Error.OutOfBounds, "scatterAdd index " + dstRow.toText() + " out of bounds") }
+
+    for c in 0..cols {
+      let dstOff = dstRow * cols + c
+
+      out[dstOff] = out[dstOff] + sv[i * cols + c]
+    }
+  }
+
+  Tensors.fromValues(&out, &target.shape, target.dtype)
+}

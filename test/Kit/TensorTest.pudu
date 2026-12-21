@@ -18,6 +18,7 @@ import Kit.Tensor.Compose.Join as Join
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Indexing as Indexing
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.Reduce as Reduce
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -39,6 +40,9 @@ type JoinFacts = { joined: Array[Float64], joinedShape: Array[Int], stacked: Arr
 
 /** @Test.Tensor.DispatchFacts — what the default runtime reports and refuses */
 type DispatchFacts = { product: Array[Float64], backends: Int, refused: Bool, workerCodes: Array[Str], workersRefused: Str, workersAccepted: Bool }
+
+/** @Test.Tensor.IndexingFacts — clamp, cumulative scans, triangular masks, topk selection, and scatterAdd */
+type IndexingFacts = { clamped: Array[Float64], cumsum: Array[Float64], cumprod: Array[Float64], triu: Array[Float64], tril: Array[Float64], topkVals: Array[Float64], topkIdxs: Array[Float64], bottomkVals: Array[Float64], scattered: Array[Float64], refusedClamp: Bool, refusedTopk: Bool, refusedScatter: Bool }
 
 /// Whether every element of `found` lies within `tolerance` of `expected`.
 fn allNear(found: &Array[Float64], expected: &Array[Float64], tolerance: Float64) -> Bool {
@@ -256,6 +260,57 @@ fn dispatchSchema() -> Validator.Validator[DispatchFacts] {
     ])
 }
 
+/// Clamp, cumulative scans, triangular masks, topk, and scatterAdd.
+fn indexingFacts() -> IndexingFacts {
+  let m = matrix()
+  let sq = tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], [3, 3])
+  let top = Indexing.topk(&tensor([3.0, 1.0, 9.0, 4.0, 2.0, 8.0, 7.0, 6.0], [2, 4]), 2, true)
+  let (topVals, topIdxs) = match top {
+    case Ok(res) => (Tensors.values(&res.values), Tensors.values(&res.indices))
+    case Err(_) => ([], [])
+  }
+  let bot = Indexing.topk(&tensor([3.0, 1.0, 9.0, 4.0], [4]), 2, false)
+  let botVals = match bot {
+    case Ok(res) => Tensors.values(&res.values)
+    case Err(_) => []
+  }
+  let base = Result.unwrapOr(Create.zeros(&[3, 2], Dtypes.Float64), m)
+  let updates = tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+
+  IndexingFacts {
+    clamped: valuesOf(Indexing.clamp(&tensor([-2.0, 0.5, 4.0], [3]), 0.0, 2.0)),
+    cumsum: valuesOf(Indexing.cumsum(&m)),
+    cumprod: valuesOf(Indexing.cumprod(&tensor([1.0, 2.0, 3.0, 4.0], [4]))),
+    triu: valuesOf(Indexing.triu(&sq, 1)),
+    tril: valuesOf(Indexing.tril(&sq, 0)),
+    topkVals: topVals,
+    topkIdxs: topIdxs,
+    bottomkVals: botVals,
+    scattered: valuesOf(Indexing.scatterAdd(&base, &[0, 2, 0], &updates)),
+    refusedClamp: Result.isErr(&Indexing.clamp(&m, 5.0, 1.0)),
+    refusedTopk: Result.isErr(&Indexing.topk(&m, 9, true)),
+    refusedScatter: Result.isErr(&Indexing.scatterAdd(&base, &[0, 5, 0], &updates))
+  }
+}
+
+/// Rules every indexing fact must satisfy.
+fn indexingSchema() -> Validator.Validator[IndexingFacts] {
+  Rules.schema([
+      Rules.check("clamped", |f: IndexingFacts| f.clamped, |v: Array[Float64]| v == [0.0, 0.5, 2.0], "Clamp", "Elements clamp to the inclusive bounds."),
+      Rules.check("cumsum", |f: IndexingFacts| f.cumsum, |v: Array[Float64]| v == [1.0, 3.0, 6.0, 4.0, 9.0, 15.0], "Cumsum", "Cumulative sums scan each row."),
+      Rules.check("cumprod", |f: IndexingFacts| f.cumprod, |v: Array[Float64]| v == [1.0, 2.0, 6.0, 24.0], "Cumprod", "Cumulative products multiply along the axis."),
+      Rules.check("triu", |f: IndexingFacts| f.triu, |v: Array[Float64]| v == [0.0, 2.0, 3.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0], "Triu", "Upper triangle with diagonal=1 keeps strictly above main."),
+      Rules.check("tril", |f: IndexingFacts| f.tril, |v: Array[Float64]| v == [1.0, 0.0, 0.0, 4.0, 5.0, 0.0, 7.0, 8.0, 9.0], "Tril", "Lower triangle with diagonal=0 keeps main and below."),
+      Rules.check("topkVals", |f: IndexingFacts| f.topkVals, |v: Array[Float64]| v == [9.0, 4.0, 8.0, 7.0], "TopKVals", "Top-k selects the largest values per row in descending order."),
+      Rules.check("topkIdxs", |f: IndexingFacts| f.topkIdxs, |v: Array[Float64]| v == [2.0, 3.0, 1.0, 2.0], "TopKIdxs", "Top-k returns matching 0-based column indices."),
+      Rules.check("bottomkVals", |f: IndexingFacts| f.bottomkVals, |v: Array[Float64]| v == [1.0, 3.0], "BottomK", "Top-k with largest=false selects smallest values ascending."),
+      Rules.check("scattered", |f: IndexingFacts| f.scattered, |v: Array[Float64]| v == [6.0, 8.0, 0.0, 0.0, 3.0, 4.0], "ScatterAdd", "Repeated row indices accumulate updates."),
+      Rules.check("refusedClamp", |f: IndexingFacts| f.refusedClamp, Rules.isTrue, "ClampBounds", "Inverted clamp bounds are refused."),
+      Rules.check("refusedTopk", |f: IndexingFacts| f.refusedTopk, Rules.isTrue, "TopKRange", "Out-of-range k is refused."),
+      Rules.check("refusedScatter", |f: IndexingFacts| f.refusedScatter, Rules.isTrue, "ScatterBounds", "Out-of-bounds scatter indices are refused.")
+    ])
+}
+
 /// Runs the tensor suite.
 fn main() -> Int {
   let checks = Test.suite("Tensor", &[
@@ -263,7 +318,8 @@ fn main() -> Int {
       Test.that("arithmetic broadcasts and reductions follow their axis", Rules.holds(&mathSchema(), mathFacts())),
       Test.that("matrix products agree across kernel paths", Rules.holds(&productSchema(), productFacts())),
       Test.that("joins, splits, pads, and row selection", Rules.holds(&joinSchema(), joinFacts())),
-      Test.that("the runtime dispatches and refuses", Rules.holds(&dispatchSchema(), dispatchFacts()))
+      Test.that("the runtime dispatches and refuses", Rules.holds(&dispatchSchema(), dispatchFacts())),
+      Test.that("clamp, scans, triangular masks, topk, and scatterAdd", Rules.holds(&indexingSchema(), indexingFacts()))
     ])
   let ran = Test.run(&checks)
 
