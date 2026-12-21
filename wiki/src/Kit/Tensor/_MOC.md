@@ -11,6 +11,7 @@ The tensor unit is layered in six tiers, lowest first: Storage, Layout, Construc
 ## Storage
 
 - [[Tensor]]: the strided tensor record over shared packed lanes; rounding on write, layout queries (contiguous, dense, positions), element access, and casts.
+- [[Codec]]: the single table of exact little-endian bit layouts for every storage dtype; `encode` and `decode` on lanes, refusing complex dtypes and 64-bit integers beyond 2^53 on decode.
 
 ## Layout
 
