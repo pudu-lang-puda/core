@@ -16,7 +16,7 @@ $$
 
 | Tier | Module | Scope |
 |---|---|---|
-| `Contracts` | `Backend`, `Precision` | Backend trait (`matmulT`, `rmsNorm`, `swiglu`), capabilities, formal FP64/FP32/FP16/Mixed precision contracts |
+| `Contracts` | `Backend`, `Precision`, `Reference` | Backend trait (`matmulT`, `rmsNorm`, `swiglu`, `rope`, `sdpaCausal`), formal precision contracts, shared CPU reference |
 | `Graph` | `Plan` | Vertical elementwise fusion and peak buffer lifetime estimation |
 | `Memory` | `Pool`, `Residency` | Page-aligned bucketed buffer cache, sync events, device-resident buffer ledger and budget enforcement |
 | `Schemas` | `Pool` | Boundary validation schemas for `PoolConfig` |
