@@ -20,7 +20,7 @@ import Kit.Safetensors.Codec.Archive {NamedTensor}
 import Kit.Safetensors.Format.Header {MetaPair}
 
 const CKPT_PATH: Str = "/tmp/kit_disk_checkpoint.json"
-const ST_PATH: Str = "/tmp/kit_disk_weights.safetensors.json"
+const ST_PATH: Str = "/tmp/kit_disk_weights.safetensors"
 
 fn runDiskWorkflow() -> Result[Str, KitError] {
   let cfg = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 2, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}

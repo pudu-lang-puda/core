@@ -1,19 +1,18 @@
-/** @Kit.Safetensors.Codec.Binary — direct binary Safetensors file reader, IEEE-754 F32/BF16 decoders, and zero-copy lane slice loader */
+/** @Kit.Safetensors.Codec.Binary — direct binary Safetensors file reader and zero-copy lane slice loader */
 @since("0.1.0")
 module Kit.Safetensors.Codec.Binary
 
 import Std.Bytes as Bytes
 import Std.Io as Io
-import Std.Json {Decode, Json}
-import Std.Json as JsonMod
 import Std.Lanes as Lanes
-import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
 import Kit.Safetensors.Format.Header as Headers
 import Kit.Safetensors.Format.Header {TensorEntry}
+import Kit.Tensor.Storage.Codec as Codec
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -65,12 +64,23 @@ export fn sha256FileHex(path: Str) -> Result[Str, KitError] {
 
 @since("0.1.0")
 export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError] {
-  let buf = loadBinaryFile(path)?
-  let total = Bytes.length(&buf)
+  openFrame(&loadBinaryFile(path)?)
+}
+
+/**
+ * Splits complete file contents into the JSON header and the raw data section.
+ *
+ * @param source complete `.safetensors` file contents
+ * @returns `BinarySafetensors` frame or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn openFrame(source: &Bytes) -> Result[BinarySafetensors, KitError] {
+  let total = Bytes.length(source)
 
   if total < 10 { return Error.fail(Error.CorruptArtifact, "safetensors file shorter than 10 bytes") }
 
-  let Ok((rawLen, _rest)) = Bytes.getU64Le(&buf) else {
+  let Ok((rawLen, _rest)) = Bytes.getU64Le(source) else {
     return Error.fail(Error.CorruptArtifact, "failed to read 8-byte safetensors header length")
   }
   let headerLen = Option.unwrapOr(convertInteger[Int](rawLen), -1)
@@ -79,7 +89,7 @@ export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError] 
     return Error.fail(Error.CorruptArtifact, "safetensors header length " + headerLen.toText() + " invalid for file size " + total.toText())
   }
 
-  let headerSlice = Bytes.slice(&buf, 8, 8 + headerLen)
+  let headerSlice = Bytes.slice(source, 8, 8 + headerLen)
   let Ok(headerJson) = Bytes.toText(&headerSlice) else {
     return Error.fail(Error.CorruptArtifact, "safetensors header is not valid UTF-8")
   }
@@ -88,14 +98,13 @@ export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError] 
     return Error.fail(Error.CorruptArtifact, "safetensors header must begin with JSON object")
   }
 
-  let payload = Bytes.slice(&buf, 8 + headerLen, total)
+  let payload = Bytes.slice(source, 8 + headerLen, total)
 
   Ok(BinarySafetensors{headerBytes: headerLen, headerJson: headerJson, payload: payload, totalBytes: total})
 }
 
 /**
- * Parses an upstream binary Safetensors JSON header string into an ordered array of `TensorEntry`
- * metadata records, skipping `"__metadata__"` and validating dtype, shape, and byte-offset bounds.
+ * Parses an interchange JSON header into `TensorEntry` records in header order, skipping metadata.
  *
  * @param headerJson UTF-8 JSON header extracted by `openSafetensorsFile`
  * @returns array of `TensorEntry` records or `CorruptArtifact`
@@ -103,39 +112,11 @@ export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError] 
 
 @since("0.1.0")
 export fn parseHeaderEntries(headerJson: Str) -> Result[Array[TensorEntry], KitError] {
-  let Ok(val) = JsonMod.decode(headerJson) else {
-    return Error.fail(Error.CorruptArtifact, "failed to decode safetensors JSON header")
-  }
-  let Some(pairs) = JsonMod.asObject(&val) else {
-    return Error.fail(Error.CorruptArtifact, "safetensors header must be a JSON object")
-  }
-  var entries: Array[TensorEntry] = []
-
-  for pair in pairs {
-    let name = pair[0]
-
-    if name == "__metadata__" { continue }
-
-    let Some(fields) = JsonMod.asObject(&pair[1]) else {
-      return Error.fail(Error.CorruptArtifact, "tensor header entry `" + name + "` must be an object")
-    }
-    let dtype = reqHeaderStr(&fields, "dtype", name)?
-    let shape = reqHeaderIntList(&fields, "shape", name)?
-    let offsets = reqHeaderIntList(&fields, "data_offsets", name)?
-
-    if offsets.length() != 2 || offsets[0] < 0 || offsets[1] < offsets[0] {
-      return Error.fail(Error.CorruptArtifact, "invalid data_offsets for tensor `" + name + "`")
-    }
-
-    entries = entries.push(TensorEntry{name: name, dtype: dtype, shape: shape, beginOffset: offsets[0], endOffset: offsets[1]})
-  }
-
-  Ok(entries)
+  Ok(Headers.parseHeader(headerJson)?.entries)
 }
 
 /**
- * Extracts and decodes a single named tensor directly from an opened `BinarySafetensors` frame,
- * supporting `F64` (zero-copy), `F32`, `BF16`, and `F16` payloads.
+ * Decodes one tensor of an opened frame; the declared span must match its shape and dtype exactly.
  *
  * @param frame opened binary safetensors frame
  * @param entry parsed tensor metadata entry
@@ -144,29 +125,36 @@ export fn parseHeaderEntries(headerJson: Str) -> Result[Array[TensorEntry], KitE
 
 @since("0.1.0")
 export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) -> Result[Tensor, KitError] {
-  let payloadLen = Bytes.length(&frame.payload)
+  decodeTensor(&frame.payload, entry)
+}
 
-  if entry.beginOffset < 0 || entry.endOffset > payloadLen || entry.endOffset < entry.beginOffset {
+/**
+ * Decodes one tensor from the data section of an archive.
+ *
+ * @param payload data section that `entry` offsets are relative to
+ * @param entry tensor metadata entry
+ * @returns decoded `Tensor`, `OutOfBounds`, `UnsupportedDType`, or `CorruptArtifact`
+ */
+
+@since("0.1.0")
+export fn decodeTensor(payload: &Bytes, entry: &TensorEntry) -> Result[Tensor, KitError] {
+  if entry.beginOffset < 0 || entry.endOffset < entry.beginOffset || entry.endOffset > Bytes.length(payload) {
     return Error.fail(Error.OutOfBounds, "tensor `" + entry.name + "` offsets exceed payload size")
   }
 
-  let Some(dt) = Dtypes.fromInterchange(entry.dtype) else {
+  let Some(dtype) = Dtypes.fromInterchange(entry.dtype) else {
     return Error.fail(Error.UnsupportedDType, "unsupported safetensors dtype `" + entry.dtype + "` for `" + entry.name + "`")
   }
-  let rawSlice = Bytes.slice(&frame.payload, entry.beginOffset, entry.endOffset)
-  let lanes = if entry.dtype == "F64" {
-    loadLanesSlice(&frame.payload, entry.beginOffset, entry.endOffset - entry.beginOffset)?
-  } else if entry.dtype == "F32" {
-    decodeF32Bytes(&rawSlice)?
-  } else if entry.dtype == "BF16" {
-    decodeBf16Bytes(&rawSlice)?
-  } else if entry.dtype == "F16" {
-    decodeF16Bytes(&rawSlice)?
-  } else {
-    return Error.fail(Error.UnsupportedDType, "binary float decoder does not support dtype `" + entry.dtype + "`")
+  let expected = Shape.validate(&entry.shape)? * Dtypes.bytes(dtype)
+
+  if expected != entry.endOffset - entry.beginOffset {
+    return Error.fail(Error.CorruptArtifact, "tensor `" + entry.name + "` of shape " + Shape.render(&entry.shape) + " needs " + expected.toText() + " bytes")
   }
 
-  Ok(Tensors.wrap(lanes, entry.shape, dt))
+  let window = Bytes.slice(payload, entry.beginOffset, entry.endOffset)
+  let lanes = Codec.decode(&window, dtype)?
+
+  Ok(Tensors.wrap(lanes, entry.shape, dtype))
 }
 
 /**
@@ -182,7 +170,11 @@ export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) 
 @since("0.1.0")
 export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Result[Array[(Str, Tensor)], KitError] {
   let frame = openSafetensorsFile(path)?
-  let entries = parseHeaderEntries(frame.headerJson)?
+  let meta = Headers.parseHeader(frame.headerJson)?
+  let entries = meta.entries
+
+  Headers.validateTiling(&entries, Bytes.length(&frame.payload))?
+
   var out: Array[(Str, Tensor)] = []
 
   for entry in entries {
@@ -209,22 +201,7 @@ export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Result[Arra
 
 @since("0.1.0")
 export fn decodeF16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
-  let nBytes = Bytes.length(raw)
-
-  if nBytes % 2 != 0 { return Error.fail(Error.CorruptArtifact, "F16 buffer length must be even") }
-
-  let octets = Bytes.toArray(raw)
-  let count = nBytes / 2
-  var out: Array[Float64] = []
-
-  for i in 0..count {
-    let lo = Option.unwrapOr(convertInteger[Int](octets[i * 2]), 0)
-    let hi = Option.unwrapOr(convertInteger[Int](octets[i * 2 + 1]), 0)
-
-    out = out.push(f16BitsToFloat64(lo + hi * 256))
-  }
-
-  Ok(Lanes.fromArray(&out))
+  Codec.decode(raw, Dtypes.Float16)
 }
 
 /**
@@ -264,23 +241,7 @@ export fn loadLanesSlice(blob: &Bytes, byteOffset: Int, byteLength: Int) -> Resu
 
 @since("0.1.0")
 export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
-  let nBytes = Bytes.length(raw)
-
-  if nBytes % 2 != 0 { return Error.fail(Error.CorruptArtifact, "BF16 buffer length must be even") }
-
-  let octets = Bytes.toArray(raw)
-  let count = nBytes / 2
-  var out: Array[Float64] = []
-
-  for i in 0..count {
-    let lo = Option.unwrapOr(convertInteger[Int](octets[i * 2]), 0)
-    let hi = Option.unwrapOr(convertInteger[Int](octets[i * 2 + 1]), 0)
-    let u16 = lo + hi * 256
-
-    out = out.push(f32BitsToFloat64(u16 * 65536))
-  }
-
-  Ok(Lanes.fromArray(&out))
+  Codec.decode(raw, Dtypes.BFloat16)
 }
 
 /**
@@ -292,134 +253,5 @@ export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
 
 @since("0.1.0")
 export fn decodeF32Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
-  let nBytes = Bytes.length(raw)
-
-  if nBytes % 4 != 0 { return Error.fail(Error.CorruptArtifact, "F32 buffer length must be a multiple of 4") }
-
-  let octets = Bytes.toArray(raw)
-  let count = nBytes / 4
-  var out: Array[Float64] = []
-
-  for i in 0..count {
-    let b0 = Option.unwrapOr(convertInteger[Int](octets[i * 4]), 0)
-    let b1 = Option.unwrapOr(convertInteger[Int](octets[i * 4 + 1]), 0)
-    let b2 = Option.unwrapOr(convertInteger[Int](octets[i * 4 + 2]), 0)
-    let b3 = Option.unwrapOr(convertInteger[Int](octets[i * 4 + 3]), 0)
-    let u32 = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
-
-    out = out.push(f32BitsToFloat64(u32))
-  }
-
-  Ok(Lanes.fromArray(&out))
-}
-
-/// Bit-exact IEEE-754 binary32 (stored in low 32 bits of `u32`) to binary64 conversion using unsigned 64-bit ops.
-fn f32BitsToFloat64(u32: Int) -> Float64 {
-  let signBit = if u32 >= 2147483648 { 1u64 << 63 } else { 0u64 }
-  let remSign = u32 % 2147483648
-  let exp32 = remSign / 8388608
-  let frac32 = remSign % 8388608
-
-  if exp32 == 0 {
-    if frac32 == 0 {
-      return F.fromBits(signBit)
-    }
-
-    var m = frac32
-    var e = -126
-
-    while m < 8388608 {
-      m = m * 2
-      e = e - 1
-    }
-
-    let fracNorm = Option.unwrapOr(convertInteger[UInt64](m - 8388608), 0u64)
-    let exp64 = Option.unwrapOr(convertInteger[UInt64](e + 1023), 0u64)
-
-    return F.fromBits(signBit | (exp64 << 52) | (fracNorm << 29))
-  }
-
-  let frac64 = Option.unwrapOr(convertInteger[UInt64](frac32), 0u64)
-
-  if exp32 == 255 {
-    return F.fromBits(signBit | (2047u64 << 52) | (frac64 << 29))
-  }
-
-  let exp64 = Option.unwrapOr(convertInteger[UInt64](exp32 - 127 + 1023), 0u64)
-
-  F.fromBits(signBit | (exp64 << 52) | (frac64 << 29))
-}
-
-/// Bit-exact IEEE-754 binary16 (stored in low 16 bits of `u16`) to binary64 conversion.
-fn f16BitsToFloat64(u16: Int) -> Float64 {
-  let signBit = if u16 >= 32768 { 1u64 << 63 } else { 0u64 }
-  let remSign = u16 % 32768
-  let exp16 = remSign / 1024
-  let frac16 = remSign % 1024
-
-  if exp16 == 0 {
-    if frac16 == 0 { return F.fromBits(signBit) }
-
-    var m = frac16
-    var e = -14
-
-    while m < 1024 {
-      m = m * 2
-      e = e - 1
-    }
-
-    let fracNorm = Option.unwrapOr(convertInteger[UInt64](m - 1024), 0u64)
-    let exp64 = Option.unwrapOr(convertInteger[UInt64](e + 1023), 0u64)
-
-    return F.fromBits(signBit | (exp64 << 52) | (fracNorm << 42))
-  }
-
-  let frac64 = Option.unwrapOr(convertInteger[UInt64](frac16), 0u64)
-
-  if exp16 == 31 {
-    return F.fromBits(signBit | (2047u64 << 52) | (frac64 << 42))
-  }
-
-  let exp64 = Option.unwrapOr(convertInteger[UInt64](exp16 - 15 + 1023), 0u64)
-
-  F.fromBits(signBit | (exp64 << 52) | (frac64 << 42))
-}
-
-fn findHeaderField(fields: &Array[(Str, Json)], key: Str) -> Option[Json] {
-  for pair in *fields {
-    if pair[0] == key { return Some(pair[1]) }
-  }
-
-  None
-}
-
-fn reqHeaderStr(fields: &Array[(Str, Json)], key: Str, tensorName: Str) -> Result[Str, KitError] {
-  let Some(v) = findHeaderField(fields, key) else {
-    return Error.fail(Error.CorruptArtifact, "missing `" + key + "` for tensor `" + tensorName + "`")
-  }
-  let Ok(s) = Str.decode(&v) else {
-    return Error.fail(Error.CorruptArtifact, "invalid `" + key + "` string for tensor `" + tensorName + "`")
-  }
-
-  Ok(s)
-}
-
-fn reqHeaderIntList(fields: &Array[(Str, Json)], key: Str, tensorName: Str) -> Result[Array[Int], KitError] {
-  let Some(v) = findHeaderField(fields, key) else {
-    return Error.fail(Error.CorruptArtifact, "missing `" + key + "` for tensor `" + tensorName + "`")
-  }
-  let Some(items) = JsonMod.asList(&v) else {
-    return Error.fail(Error.CorruptArtifact, "field `" + key + "` must be an array for tensor `" + tensorName + "`")
-  }
-  var out: Array[Int] = []
-
-  for item in items {
-    let Ok(n) = Int.decode(&item) else {
-      return Error.fail(Error.CorruptArtifact, "non-integer in `" + key + "` for tensor `" + tensorName + "`")
-    }
-
-    out = out.push(n)
-  }
-
-  Ok(out)
+  Codec.decode(raw, Dtypes.Float32)
 }

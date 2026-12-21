@@ -26,6 +26,8 @@ export type BinarySafetensors = { headerBytes: Int, headerJson: Str, payload: By
 
 export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError]
 export fn parseHeaderEntries(headerJson: Str) -> Result[Array[TensorEntry], KitError]
+export fn openFrame(source: &Bytes) -> Result[BinarySafetensors, KitError]
+export fn decodeTensor(payload: &Bytes, entry: &TensorEntry) -> Result[Tensor, KitError]
 export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) -> Result[Tensor, KitError]
 export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Result[Array[(Str, Tensor)], KitError]
 export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
@@ -41,10 +43,13 @@ export fn sha256FileHex(path: Str) -> Result[Str, KitError]
 - `openSafetensorsFile` enforces the 8-byte length prefix, the 100 MB `MAX_HEADER_BYTES` ceiling, non-empty JSON object header (`{`), and payload bounds before returning.
 - `decodeBf16Bytes` requires `raw.length() % 2 == 0`; `decodeF32Bytes` requires `raw.length() % 4 == 0`.
 - `loadLanesSlice` slices `blob` and wraps it zero-copy via `Lanes.fromBytes`, requiring 8-byte alignment and in-bounds range.
+- `openFrame(source)` splits complete file contents into the header and the payload. It applies the same length, header, and bounds checks as `openSafetensorsFile`, so a file read by any path is validated the same way.
+- `decodeTensor(payload, entry)` decodes one tensor from a payload by its declared offsets. Archives and files share this function, so both read a tensor through one code path.
+- Before decoding, the reader verifies that the header offsets tile the data section with no gap and no overlap, and that each tensor's byte span equals its element count times the dtype width. It decodes every dtype that [[src/Kit/Tensor/Storage/Codec]] supports.
 
 ### Linkage
 
-- **Requires:** `Std.Bytes`, `Std.Io`, `Std.Lanes`, `Std.Math.Float`, [[Error]], [[Header]]
+- **Requires:** `Std.Bytes`, `Std.Io`, `Std.Lanes`, `Std.Math.Float`, [[Error]], [[Header]], [[src/Kit/Tensor/Storage/Codec]]
 - **Consumed by:** Pretrained model loaders and qualification tools
 
 ## Algorithm
@@ -79,3 +84,6 @@ DEPTH status DEEP. Eliminates JSON numeric parsing overhead for multi-million-pa
 ## Referenced by
 
 [[Safetensors]]
+[[src/Kit/Tensor/Storage/Codec]]
+[[src/Kit/Safetensors/Codec/Archive]]
+[[test/Kit/StorageCodecTest]]
