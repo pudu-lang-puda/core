@@ -1,4 +1,4 @@
-/** @Tools.QualifyMetalBackend — 9-level Apple Silicon Metal backend qualification (ABI v2, residency, async batching, concurrency, autograd, and full SmolLM2-135M inference) */
+/** @Tools.QualifyMetalBackend — 9-level Apple Silicon Metal backend qualification (native ABI, residency, async batching, concurrency, autograd, LoRA training, and full SmolLM2-135M inference) */
 module QualifyMetalBackend
 
 import Std.Io as Io
@@ -117,7 +117,7 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
   let hw = Metal.hardwareInfo()
   let abiOk = hw.abiVersion == Bridge.EXPECTED_ABI_VERSION && hw.available
 
-  lines = lines.push("=== Pudu Native Metal Compute Backend Qualification (ABI v" + hw.abiVersion.toText() + ") ===")
+  lines = lines.push("=== Pudu Native Metal Compute Backend Qualification (ABI " + hw.abiVersion.toText() + ") ===")
   lines = lines.push("device: available=" + hw.available.toText() + " unified=" + hw.unifiedMemory.toText() + " workingSetMB=" + (hw.workingSetBytes / (1024 * 1024)).toText() + " maxThreads=" + hw.maxThreadsPerGroup.toText())
 
   if !abiOk { return Error.fail(Error.DeviceUnavailable, "Live Metal GPU required for hardware qualification") }
@@ -183,9 +183,15 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
   let ropeCpu = Rope.apply(&ropeIn, &ropeTable, 3)?
   let ropeGpu = Metal.rope(&strictGpu, &ropeIn, 3, 10000.0)?
   let ropeDiff = maxDiff(&ropeGpu, &ropeCpu)
-  let lvl4Ok = addDiff < 1e-5 && geluDiff < 1e-5 && swigluDiff < 1e-5 && smDiff < 1e-5 && rmsDiff < 1e-5 && lnDiff < 1e-5 && redDiff < 1e-5 && mtDiff < 1e-4 && ropeDiff < 1e-5
+  let sdpaQ = View.reshape(&makeMatrix(4, 128, 0.2)?, &[4, 4, 32])?
+  let sdpaK = View.reshape(&makeMatrix(6, 64, 0.4)?, &[6, 2, 32])?
+  let sdpaV = View.reshape(&makeMatrix(6, 64, 0.6)?, &[6, 2, 32])?
+  let sdpaGpu = strictGpu.sdpaCausal(&sdpaQ, &sdpaK, &sdpaV, 2, true)?
+  let sdpaCpu = cpu.sdpaCausal(&sdpaQ, &sdpaK, &sdpaV, 2, true)?
+  let sdpaDiff = maxDiff(&sdpaGpu, &sdpaCpu)
+  let lvl4Ok = addDiff < 1e-5 && geluDiff < 1e-5 && swigluDiff < 1e-5 && smDiff < 1e-5 && rmsDiff < 1e-5 && lnDiff < 1e-5 && redDiff < 1e-5 && mtDiff < 1e-4 && ropeDiff < 1e-5 && sdpaDiff < 1e-5
 
-  lines = lines.push((if lvl4Ok { "[PASS]" } else { "[FAIL]" }) + " L4 OperatorParity: add=" + addDiff.toText() + " gelu=" + geluDiff.toText() + " swiglu=" + swigluDiff.toText() + " sm=" + smDiff.toText() + " rms=" + rmsDiff.toText() + " ln=" + lnDiff.toText() + " red=" + redDiff.toText() + " mt=" + mtDiff.toText() + " rope=" + ropeDiff.toText())
+  lines = lines.push((if lvl4Ok { "[PASS]" } else { "[FAIL]" }) + " L4 OperatorParity: add=" + addDiff.toText() + " gelu=" + geluDiff.toText() + " swiglu=" + swigluDiff.toText() + " sm=" + smDiff.toText() + " rms=" + rmsDiff.toText() + " ln=" + lnDiff.toText() + " red=" + redDiff.toText() + " mt=" + mtDiff.toText() + " rope=" + ropeDiff.toText() + " sdpaGqa=" + sdpaDiff.toText())
 
   // Level 5: Async Command Batching (chained GPU-to-GPU FFN block: rmsNorm -> matmul -> matmul -> swiglu -> matmul -> residual add)
   let bCtx = MtlCtx.create(64 * 1024 * 1024)?
@@ -267,7 +273,7 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
   MtlCtx.destroy(&ctx2)?
   lines = lines.push((if iso1 < 1e-4 && iso2 < 1e-4 { "[PASS]" } else { "[FAIL]" }) + " L6 ConcurrentContexts: ctx1Diff=" + iso1.toText() + " ctx2Diff=" + iso2.toText())
 
-  // Level 7: Autograd Backward Gradient Parity (Linear dX = dY @ W^T, dW = X^T @ dY on Metal vs CPU)
+  // Level 7: Autograd Backward Gradient Parity & GPU LoRA Fine-Tuning Step Verification
   let gx = makeMatrix(8, 32, 0.2)?
   let gw = makeMatrix(32, 16, 0.6)?
   let gdy = makeMatrix(8, 16, 0.9)?
@@ -276,9 +282,42 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
   let gxT = View.t(&gx)?
   let dwGpu = strictGpu.matmul(&gxT, &gdy)?
   let dwCpu = cpu.matmul(&gxT, &gdy)?
-  let gradOk = maxDiff(&dxGpu, &dxCpu) < 1e-4 && maxDiff(&dwGpu, &dwCpu) < 1e-4
+  var loraA = makeMatrix(32, 4, 0.1)?
+  var loraB = makeMatrix(4, 16, 0.05)?
+  let targetY = makeMatrix(8, 16, 0.3)?
+  var loraLoss0 = 0.0
+  var loraLossEnd = 0.0
 
-  lines = lines.push((if gradOk { "[PASS]" } else { "[FAIL]" }) + " L7 AutogradMatmulGrads: dXDiff=" + maxDiff(&dxGpu, &dxCpu).toText() + " dWDiff=" + maxDiff(&dwGpu, &dwCpu).toText())
+  for step in 0..10 {
+    let h = strictGpu.matmul(&gx, &loraA)?
+    let pred = strictGpu.matmul(&h, &loraB)?
+    let diff = strictGpu.binary(Elementwise.Subtract, &pred, &targetY)?
+    let dv = Tensors.values(&diff)
+    var sqSum = 0.0
+
+    for v in dv { sqSum = sqSum + v * v }
+
+    let mse = sqSum / F.fromInt(dv.length())
+
+    if step == 0 { loraLoss0 = mse }
+
+    loraLossEnd = mse
+
+    let hT = View.t(&h)?
+    let gB = strictGpu.matmul(&hT, &diff)?
+    let gH = strictGpu.matmulT(&diff, &loraB)?
+    let gA = strictGpu.matmul(&gxT, &gH)?
+    let stepScale = 0.0001
+    let bScaled = Elementwise.withScalar(Elementwise.Multiply, &gB, stepScale)?
+    let aScaled = Elementwise.withScalar(Elementwise.Multiply, &gA, stepScale)?
+
+    loraB = strictGpu.binary(Elementwise.Subtract, &loraB, &bScaled)?
+    loraA = strictGpu.binary(Elementwise.Subtract, &loraA, &aScaled)?
+  }
+
+  let gradOk = maxDiff(&dxGpu, &dxCpu) < 1e-4 && maxDiff(&dwGpu, &dwCpu) < 1e-4 && loraLossEnd < loraLoss0
+
+  lines = lines.push((if gradOk { "[PASS]" } else { "[FAIL]" }) + " L7 AutogradAndGpuLora: dXDiff=" + maxDiff(&dxGpu, &dxCpu).toText() + " dWDiff=" + maxDiff(&dwGpu, &dwCpu).toText() + " gpuLoraMse=" + loraLoss0.toText() + "->" + loraLossEnd.toText())
 
   // Level 9: Strict mode refuses unsupported compare without CPU fallback
   let strictRefused = Result.isErr(&strictGpu.compare(Elementwise.Greater, &x, &y))
@@ -338,7 +377,7 @@ fn qualifySmolLm2OnMetal(metaPath: Str) -> Result[Str, KitError] {
 
   let decodeMs = elapsedMs(tDecode)
   let tokPerSec = 4000.0 / decodeMs
-  let passed = predNext == meta.refNextToken && mLogits.maxAbsError < 5e-2 && mLogits.cosineSimilarity > 0.99999 && repPrefill.gpuOps > 250 && !Diag.hasFallbacks(&repPrefill)
+  let passed = predNext == meta.refNextToken && mLogits.maxAbsError < 5e-2 && mLogits.cosineSimilarity > 0.99999 && repPrefill.gpuOps > 400 && repPrefill.cpuOps == 0 && !Diag.hasFallbacks(&repPrefill)
 
   Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8 SmolLM2-135M Metal RuntimeForward: load=" + loadMs.toText() + "ms prefill=" + prefillMs.toText() + "ms decode4tok=" + decodeMs.toText() + "ms (" + tokPerSec.toText() + " tok/s) nextTok=" + predNext.toText() + "/" + meta.refNextToken.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " cos=" + mLogits.cosineSimilarity.toText() + " | " + Diag.formatSummary(&repPrefill))
 }

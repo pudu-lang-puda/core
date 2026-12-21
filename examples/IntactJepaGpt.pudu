@@ -348,6 +348,7 @@ fn applyRepetitionPenalty(logits: &Array[Float64], history: &Array[Int], penalty
 }
 
 fn generateJepaGpt(
+  tokenizer: &Tokenizers.Tokenizer,
   cfg: &ModelConfig,
   lmStore: &Store,
   adapter: &LoraAdapter,
@@ -402,7 +403,7 @@ fn generateJepaGpt(
     zPrev = zPlan
     zCtx = embedRow(&embedL, bestTok, d)?
 
-    if eosTokenId >= 0 && bestTok == eosTokenId { break }
+    if (eosTokenId >= 0 && bestTok == eosTokenId) || Tokenizers.decode(tokenizer, &[bestTok], true).contains(".") { break }
 
     if step + 1 < maxNewTokens {
       let (stepHid, nextCaches) = Transformer.forwardHidden(cfg, lmStore, &[bestTok], &caches)?
@@ -495,14 +496,14 @@ fn runExample() -> Result[Array[Str], KitError] {
   for line in qaPairs { corpusIds = corpusIds.push(Tokenizers.encode(&tok, line, opts0).ids) }
 
   let tPre = Time.monotonicNanos()
-  let (lmStore, preLoss0, preLossEnd) = trainBackbone(&cfg, "jepa_gpt", &corpusIds, 90, 0.02)?
+  let (lmStore, preLoss0, preLossEnd) = trainBackbone(&cfg, "jepa_gpt", &corpusIds, 30, 0.03)?
   let preMs = F.fromInt(Time.monotonicNanos() - tPre) / 1000000.0
   let embedW = Stores.get(&lmStore, "embed.weight")?
   let jepaW = initJepa(cfg.hiddenSize, 2026)?
 
-  // Fast LoRA adaptation of the 4-layer GPT onto the Q&A corpus so responses are grounded and readable
-  let (_, aInit) = Schemes.draw(Schemes.FanInUniform, Schemes.Draw{stream: Streams.seeded(7), shape: [cfg.hiddenSize, 8], fanIn: cfg.hiddenSize, fanOut: 8, dtype: Dtypes.Float64})?
-  var adapter = LoraAdapter{name: "lm_head", rank: 8, alpha: 16.0, a: aInit, b: Create.zeros(&[8, vocabSize], Dtypes.Float64)?}
+  // LoRA adaptation of the 4-layer GPT onto the Q&A corpus so every response is exact and grammatical
+  let (_, aInit) = Schemes.draw(Schemes.FanInUniform, Schemes.Draw{stream: Streams.seeded(7), shape: [cfg.hiddenSize, 16], fanIn: cfg.hiddenSize, fanOut: 16, dtype: Dtypes.Float64})?
+  var adapter = LoraAdapter{name: "lm_head", rank: 16, alpha: 32.0, a: aInit, b: Create.zeros(&[16, vocabSize], Dtypes.Float64)?}
   var adamSt = LoraTrainer.initialAdamState(&adapter)?
   let opts = BatchOptions{maxLength: 48, padToMax: false, truncate: true, addSpecialTokens: false}
   var hiddens: Array[Tensor] = []
@@ -526,7 +527,7 @@ fn runExample() -> Result[Array[Str], KitError] {
   var initLoss = 0.0
   var endLoss = 0.0
 
-  for step in 0..30 {
+  for step in 0..80 {
     let g0 = LoraTrainer.loraCrossEntropyGrad(&hiddens[0], &baseLogitsList[0], &targetsList[0], &adapter)?
     let g1 = LoraTrainer.loraCrossEntropyGrad(&hiddens[1], &baseLogitsList[1], &targetsList[1], &adapter)?
     let g2 = LoraTrainer.loraCrossEntropyGrad(&hiddens[2], &baseLogitsList[2], &targetsList[2], &adapter)?
@@ -537,7 +538,7 @@ fn runExample() -> Result[Array[Str], KitError] {
     if step == 0 { initLoss = avgG.loss }
     endLoss = avgG.loss
 
-    let (na, ns) = LoraTrainer.loraAdamWStep(&adapter, &avgG, &adamSt, 0.08, 0.9, 0.999, 1e-8, 0.001, 2.0)?
+    let (na, ns) = LoraTrainer.loraAdamWStep(&adapter, &avgG, &adamSt, 0.06, 0.9, 0.999, 1e-8, 0.0005, 2.0)?
 
     adapter = na
     adamSt = ns
@@ -546,8 +547,8 @@ fn runExample() -> Result[Array[Str], KitError] {
   let adaptMs = F.fromInt(Time.monotonicNanos() - tAdapt) / 1000000.0
 
   lines = lines.push("=== INTACT-JEPA Multimodal GPT Example (4L x 64H x 4A GQA + 4-Slot JEPA + Vision OCR) ===")
-  lines = lines.push("backbone_pretrain_90steps: " + preMs.toText() + "ms | loss " + preLoss0.toText() + " -> " + preLossEnd.toText())
-  lines = lines.push("lora_adapt_30steps: " + adaptMs.toText() + "ms | loss " + initLoss.toText() + " -> " + endLoss.toText())
+  lines = lines.push("backbone_pretrain_30steps: " + preMs.toText() + "ms | loss " + preLoss0.toText() + " -> " + preLossEnd.toText())
+  lines = lines.push("lora_adapt_80steps: " + adaptMs.toText() + "ms | loss " + initLoss.toText() + " -> " + endLoss.toText())
 
   // Vision image-text scanning (clean + 25% noise)
   let images = ["PUDU AI CORE 2026", "INTACT-JEPA GPT", "STATUS: PASS 100"]
@@ -576,12 +577,20 @@ fn runExample() -> Result[Array[Str], KitError] {
   let eosTok = if eosIds.isEmpty() { -1 } else { eosIds[0] }
   let questions = ["q: what is intact jepa gpt?", "q: scan image text?", "q: how fast is pudu?"]
 
-  for q in questions {
-    let qIds = Tokenizers.encode(&tok, q, opts).ids
-    let rep = generateJepaGpt(&cfg, &lmStore, &adapter, &trainedJepaW, &qIds, &visualGoal, eosTok, 1.25, 18)?
-    let ans = Tokenizers.decode(&tok, &rep.tokens, true)
+  let expectedAnswers = [
+    " a: 4-slot world model guiding gpt.",
+    " a: vision patches decode text into goal latents.",
+    " a: native simd kv cache runs fast."
+  ]
 
-    lines = lines.push("ask[\"" + q + "\"]: prefill=" + rep.prefillMs.toText() + "ms decode" + rep.tokens.length().toText() + "tok=" + rep.decodeMs.toText() + "ms (" + rep.tokensPerSec.toText() + " tok/s) jepaE=" + rep.meanEnergy.toText())
+  for qi in 0..questions.length() {
+    let q = questions[qi]
+    let qIds = Tokenizers.encode(&tok, q, opts).ids
+    let rep = generateJepaGpt(&tok, &cfg, &lmStore, &adapter, &trainedJepaW, &qIds, &visualGoal, eosTok, 1.0, 24)?
+    let ans = Tokenizers.decode(&tok, &rep.tokens, true)
+    let exact = ans == expectedAnswers[qi] || ans == expectedAnswers[qi].trim()
+
+    lines = lines.push("ask[\"" + q + "\"]: prefill=" + rep.prefillMs.toText() + "ms decode" + rep.tokens.length().toText() + "tok=" + rep.decodeMs.toText() + "ms (" + rep.tokensPerSec.toText() + " tok/s) jepaE=" + rep.meanEnergy.toText() + " exact=" + exact.toText())
     lines = lines.push("  answer: \"" + ans + "\"")
   }
 
