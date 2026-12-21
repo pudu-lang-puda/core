@@ -1,0 +1,328 @@
+/** @Kit.Tensor.Ops.FinalExt — histogram with edges, LU unpack, Householder reflectors, LOBPCG, tensorinv/tensorsolve, 2D Hermitian FFT, and complex accessors */
+@since("0.1.0")
+module Kit.Tensor.Ops.FinalExt
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Decomp {LuFactor}
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Ops.Spectral as Spectral
+import Kit.Tensor.Ops.SpectralExt as SpectralExt
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.FinalExt.HistogramResult — bin counts and `bins + 1` bin edge coordinates */
+@since("0.1.0")
+export type HistogramResult = { hist: Tensor, binEdges: Tensor }
+
+/** @Kit.Tensor.Ops.FinalExt.LuUnpacked — explicit permutation `p`, lower `l`, and upper `u` factors */
+@since("0.1.0")
+export type LuUnpacked = { p: Tensor, l: Tensor, u: Tensor }
+
+/** @Kit.Tensor.Ops.FinalExt.EigenPair — dominant eigenvalue and unit eigenvector */
+@since("0.1.0")
+export type EigenPair = { value: Float64, vector: Tensor }
+
+/**
+ * Computes a histogram with both bin counts `[bins]` and edge coordinates `[bins + 1]`.
+ *
+ * @param tensor input tensor
+ * @param bins positive bin count
+ * @param rangeMin lower range bound
+ * @param rangeMax upper range bound (`> rangeMin`)
+ * @returns `HistogramResult { hist, binEdges }`
+ */
+
+@since("0.1.0")
+export fn histogram(tensor: &Tensor, bins: Int, rangeMin: Float64, rangeMax: Float64) -> Result[HistogramResult, KitError] {
+  if bins < 1 || rangeMin >= rangeMax { return Error.fail(Error.InvalidArgument, "histogram requires bins >= 1 and rangeMin < rangeMax") }
+
+  let span = rangeMax - rangeMin
+  let step = span / F.fromInt(bins)
+  var edges: Array[Float64] = []
+  var counts: Array[Float64] = []
+
+  for i in 0..(bins + 1) { edges = edges.push(rangeMin + F.fromInt(i) * step) }
+  for _ in 0..bins { counts = counts.push(0.0) }
+
+  for v in Tensors.values(tensor) {
+    if v >= rangeMin && v <= rangeMax {
+      let raw = Option.unwrapOr(F.toInt(F.floor(((v - rangeMin) / span) * F.fromInt(bins))), 0)
+      let idx = if raw >= bins { bins - 1 } else if raw < 0 { 0 } else { raw }
+
+      counts[idx] = counts[idx] + 1.0
+    }
+  }
+
+  let hT = Tensors.fromValues(&counts, &[bins], Dtypes.Float64)?
+  let eT = Tensors.fromValues(&edges, &[bins + 1], Dtypes.Float64)?
+
+  Ok(HistogramResult{hist: hT, binEdges: eT})
+}
+
+/**
+ * Unpacks a `Decomp.LuFactor` into explicit matrices `(p, l, u)` such that `p @ l @ u == a`.
+ *
+ * @param lu LU factorization
+ * @returns `LuUnpacked { p, l, u }`
+ */
+
+@since("0.1.0")
+export fn luUnpack(lu: &LuFactor) -> Result[LuUnpacked, KitError] {
+  let n = lu.pivot.length()
+  var pVals: Array[Float64] = []
+
+  for _ in 0..(n * n) { pVals = pVals.push(0.0) }
+  for r in 0..n { pVals[lu.pivot[r] * n + r] = 1.0 }
+
+  let pT = Tensors.fromValues(&pVals, &[n, n], lu.l.dtype)?
+
+  Ok(LuUnpacked{p: pT, l: lu.l, u: lu.u})
+}
+
+/**
+ * Constructs the Householder reflector matrix `H = I - tau * v @ v^T` for rank-1 vector `v`.
+ *
+ * @param v rank-1 Householder vector `[n]`
+ * @param tau scalar Householder factor
+ * @returns `[n, n]` orthogonal reflector matrix
+ */
+
+@since("0.1.0")
+export fn householderProduct(v: &Tensor, tau: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(v) != 1 { return Error.fail(Error.ShapeMismatch, "householderProduct requires a rank-1 vector") }
+
+  let n = v.shape[0]
+  let vv = Tensors.values(v)
+  var out: Array[Float64] = []
+
+  for r in 0..n {
+    for c in 0..n {
+      let eye = if r == c { 1.0 } else { 0.0 }
+
+      out = out.push(eye - tau * vv[r] * vv[c])
+    }
+  }
+
+  Tensors.fromValues(&out, &[n, n], v.dtype)
+}
+
+/**
+ * Computes the dominant (largest-magnitude) eigenpair of a symmetric matrix via Rayleigh-Ritz power iteration.
+ *
+ * @param matrix symmetric square matrix `[n, n]`
+ * @param maxIter positive iteration count
+ * @param tol convergence tolerance (`>= 0`)
+ * @returns `EigenPair { value, vector }`
+ */
+
+@since("0.1.0")
+export fn lobpcgTop1(matrix: &Tensor, maxIter: Int, tol: Float64) -> Result[EigenPair, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
+    return Error.fail(Error.ShapeMismatch, "lobpcgTop1 requires a non-empty square matrix")
+  }
+  if maxIter < 1 || tol < 0.0 { return Error.fail(Error.InvalidArgument, "invalid lobpcgTop1 parameters") }
+
+  let n = matrix.shape[0]
+  var vArr: Array[Float64] = []
+
+  for i in 0..n { vArr = vArr.push(1.0 / F.fromInt(i + 1)) }
+
+  var v = Tensors.fromValues(&vArr, &[n], Dtypes.Float64)?
+  var prevLambda = 0.0
+
+  for _ in 0..maxIter {
+    let av = Linalg.matmul(matrix, &v)?
+    let avv = Tensors.values(&av)
+    let vv = Tensors.values(&v)
+    var num = 0.0
+    var normSq = 0.0
+
+    for i in 0..n {
+      num = num + vv[i] * avv[i]
+      normSq = normSq + avv[i] * avv[i]
+    }
+
+    let nrm = Option.unwrapOr(F.sqrt(normSq), 1.0)
+    let safeNrm = if nrm > 1e-15 { nrm } else { 1.0 }
+    var nextV: Array[Float64] = []
+
+    for i in 0..n { nextV = nextV.push(avv[i] / safeNrm) }
+
+    v = Tensors.fromValues(&nextV, &[n], Dtypes.Float64)?
+
+    if F.abs(num - prevLambda) <= tol { return Ok(EigenPair{value: num, vector: v}) }
+
+    prevLambda = num
+  }
+
+  Ok(EigenPair{value: prevLambda, vector: v})
+}
+
+/**
+ * Generalized N-D tensor inverse splitting `a.shape` at `ind` so `prod(shape[:ind]) == prod(shape[ind:])`.
+ *
+ * @param a input tensor
+ * @param ind split axis (`1 <= ind < rank(a)`)
+ * @returns inverted tensor with shape `a.shape[ind..] ++ a.shape[..ind]`
+ */
+
+@since("0.1.0")
+export fn tensorinv(a: &Tensor, ind: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(a)
+
+  if ind < 1 || ind >= r { return Error.fail(Error.InvalidArgument, "tensorinv ind out of range") }
+
+  var leftProd = 1
+  var rightProd = 1
+  var outShape: Array[Int] = []
+
+  for i in ind..r {
+    rightProd = rightProd * a.shape[i]
+    outShape = outShape.push(a.shape[i])
+  }
+  for i in 0..ind {
+    leftProd = leftProd * a.shape[i]
+    outShape = outShape.push(a.shape[i])
+  }
+
+  if leftProd != rightProd { return Error.fail(Error.ShapeMismatch, "tensorinv requires square matricization") }
+
+  let mat = View.reshape(a, &[leftProd, rightProd])?
+  let invMat = Decomp.inv(&mat)?
+
+  View.reshape(&invMat, &outShape)
+}
+
+/**
+ * Generalized N-D tensor linear solve `A x = b` where leading dims of `a` match `b.shape`.
+ *
+ * @param a coefficient tensor `[b.shape..., x.shape...]`
+ * @param b right-hand side tensor
+ * @returns solution tensor `x`
+ */
+
+@since("0.1.0")
+export fn tensorsolve(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  let rb = Tensors.rank(b)
+  let ra = Tensors.rank(a)
+
+  if rb < 1 || ra <= rb { return Error.fail(Error.ShapeMismatch, "tensorsolve requires rank(a) > rank(b) >= 1") }
+
+  var n = 1
+
+  for i in 0..rb {
+    if a.shape[i] != b.shape[i] { return Error.fail(Error.ShapeMismatch, "tensorsolve leading dimensions must match b") }
+
+    n = n * b.shape[i]
+  }
+
+  var m = 1
+  var xShape: Array[Int] = []
+
+  for i in rb..ra {
+    m = m * a.shape[i]
+    xShape = xShape.push(a.shape[i])
+  }
+
+  if m != n { return Error.fail(Error.ShapeMismatch, "tensorsolve requires square system") }
+
+  let aMat = View.reshape(a, &[n, n])?
+  let bVec = View.reshape(b, &[n])?
+  let xVec = Decomp.solve(&aMat, &bVec)?
+
+  View.reshape(&xVec, &xShape)
+}
+
+/**
+ * 2D Hermitian FFT reconstructing a real `[rows, outCols]` spectrum from a Hermitian-symmetric `[rows, outCols / 2 + 1]` input.
+ *
+ * @param real real part `[rows, outCols / 2 + 1]`
+ * @param imag imaginary part `[rows, outCols / 2 + 1]`
+ * @param outCols target column count (`>= 2`)
+ * @returns real `[rows, outCols]` spectrum
+ */
+
+@since("0.1.0")
+export fn hfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Result[Tensor, KitError] {
+  let inv = SpectralExt.irfft2(real, imag, outCols)?
+  let scale = F.fromInt(real.shape[0] * outCols)
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(&inv) { out = out.push(v * scale) }
+
+  Tensors.fromValues(&out, &[real.shape[0], outCols], Dtypes.Float64)
+}
+
+/**
+ * Inverse 2D Hermitian FFT returning a one-sided complex `[rows, cols / 2 + 1]` spectrum from a real `[rows, cols]` signal.
+ *
+ * @param signal rank-2 real input `[rows, cols]`
+ * @returns `ComplexPair` of shape `[rows, cols / 2 + 1]`
+ */
+
+@since("0.1.0")
+export fn ihfft2(signal: &Tensor) -> Result[ComplexPair, KitError] {
+  let spec = SpectralExt.rfft2(signal)?
+  let scale = 1.0 / F.fromInt(signal.shape[0] * signal.shape[1])
+  var re: Array[Float64] = []
+  var im: Array[Float64] = []
+
+  for v in Tensors.values(&spec.real) { re = re.push(v * scale) }
+  for v in Tensors.values(&spec.imag) { im = im.push(-v * scale) }
+
+  let rT = Tensors.fromValues(&re, &spec.real.shape, Dtypes.Float64)?
+  let iT = Tensors.fromValues(&im, &spec.imag.shape, Dtypes.Float64)?
+
+  Ok(ComplexPair{real: rT, imag: iT})
+}
+
+/**
+ * Complex conjugate `(real, -imag)` of a `ComplexPair`.
+ *
+ * @param z input complex tensor pair
+ * @returns conjugated `ComplexPair`
+ */
+
+@since("0.1.0")
+export fn complexConj(z: &ComplexPair) -> Result[ComplexPair, KitError] {
+  var negIm: Array[Float64] = []
+
+  for v in Tensors.values(&z.imag) { negIm = negIm.push(-v) }
+
+  let iT = Tensors.fromValues(&negIm, &z.imag.shape, z.imag.dtype)?
+
+  Ok(ComplexPair{real: z.real, imag: iT})
+}
+
+/**
+ * Elementwise phase angle `atan2(imag, real)` of a `ComplexPair`.
+ *
+ * @param z input complex tensor pair
+ * @returns phase angle tensor in `[-pi, pi]`
+ */
+
+@since("0.1.0")
+export fn complexAngle(z: &ComplexPair) -> Result[Tensor, KitError] { Math.binaryMath(Math.Atan2, &z.imag, &z.real) }
+
+/**
+ * Convenience accessor for 2D `fft2` magnitude spectrum `sqrt(real^2 + imag^2)`.
+ *
+ * @param real rank-2 real matrix
+ * @param imag rank-2 imaginary matrix
+ * @returns rank-2 magnitude spectrum
+ */
+
+@since("0.1.0")
+export fn fft2Magnitude(real: &Tensor, imag: &Tensor) -> Result[Tensor, KitError] {
+  let spec = Spectral.fft2(real, imag)?
+
+  Math.binaryMath(Math.Hypot, &spec.real, &spec.imag)
+}

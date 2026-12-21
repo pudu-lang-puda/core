@@ -10,13 +10,16 @@ import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.Layers.ConvExt as ConvExt
 import Kit.Nn.Layers.GridAndPool as GridPool
+import Kit.Nn.Layers.Volumetric3d as Vol3d
 import Kit.Nn.Recurrent.Cells as Cells
 import Kit.Optim.Engine.AdvancedOpt as AdvOpt
 import Kit.Random.Sources.Stream as Streams
+import Kit.Research.Probabilistic.Transforms as ProbTr
 import Kit.Tensor.Compose.ShapeOps as ShapeOps
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Bitwise as Bitwise
 import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.FinalExt as FinalExt
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.LinalgAdv as LinalgAdv
 import Kit.Tensor.Ops.Math as Math
@@ -31,7 +34,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 import PuduLangValidator.Validator as Validator
 
 type Batch3TensorFacts = { bitOk: Bool, tensorOpsOk: Bool, shapeOpsOk: Bool, linalgAdvOk: Bool, spectralExtOk: Bool, sparseOpsOk: Bool }
-type Batch3NnOptFacts = { convExtOk: Bool, advOptOk: Bool, specialExtOk: Bool, gridPoolOk: Bool, cellsOk: Bool }
+type Batch3NnOptFacts = { convExtOk: Bool, advOptOk: Bool, specialExtOk: Bool, gridPoolOk: Bool, cellsOk: Bool, finalExtOk: Bool, vol3dOk: Bool, probTrOk: Bool }
 
 fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Create.scalar(0.0, Dtypes.Float64))
@@ -194,8 +197,39 @@ fn batch3NnOptFacts() -> Batch3NnOptFacts {
     case Err(_) => false
   }
   let cellsOk = rnnH == [1.0, 0.0] && gruH == [0.0, 0.0] && lstmOk
+  let histOk = match FinalExt.histogram(&t([0.1, 0.4, 0.9], [3]), 2, 0.0, 1.0) {
+    case Ok(hr) => Tensors.values(&hr.hist) == [2.0, 1.0] && hr.binEdges.shape == [3]
+    case Err(_) => false
+  }
+  let hh = valsOf(FinalExt.householderProduct(&t([1.0, 0.0], [2]), 2.0))
+  let eigTop = match FinalExt.lobpcgTop1(&t([5.0, 0.0, 0.0, 2.0], [2, 2]), 50, 1e-10) {
+    case Ok(ep) => near(ep.value, 5.0, 1e-6)
+    case Err(_) => false
+  }
+  let tinv = valsOf(FinalExt.tensorinv(&t([2.0, 0.0, 0.0, 4.0], [2, 2]), 1))
+  let tslv = valsOf(FinalExt.tensorsolve(&t([2.0, 0.0, 0.0, 4.0], [2, 2]), &t([6.0, 12.0], [2])))
+  let finalExtOk = histOk && hh == [-1.0, 0.0, 0.0, 1.0] && eigTop && tinv.length() == 4 && near(tinv[0], 0.5, 1e-6) && tslv.length() == 2 && near(tslv[0], 3.0, 1e-6) && near(tslv[1], 3.0, 1e-6)
+  let vol = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [1, 1, 2, 2, 2])
+  let ap3 = valsOf(Vol3d.adaptiveAvgPool3d(&vol, 1, 1, 1))
+  let mp3 = valsOf(Vol3d.adaptiveMaxPool3d(&vol, 1, 1, 1))
+  let mup2 = valsOf(Vol3d.maxUnpool2d(&t([9.0], [1, 1, 1, 1]), &t([3.0], [1, 1, 1, 1]), 2, 2))
+  let vol3dOk = ap3 == [4.5] && mp3 == [8.0] && mup2 == [0.0, 0.0, 0.0, 9.0]
+  let bij = Result.unwrapOr(ProbTr.bijectTo(ProbTr.PositiveConstraint), ProbTr.IdentityTransform)
+  let trY = Result.unwrapOr(ProbTr.forwardTransform(bij, &t([0.0, 1.0], [2])), t([], [0]))
+  let trX = valsOf(ProbTr.inverseTransform(bij, &trY))
+  let ladj = valsOf(ProbTr.logAbsDetJacobian(bij, &t([0.0, 1.0], [2])))
+  let probTrOk = trX.length() == 2 && near(trX[0], 0.0, 1e-9) && near(trX[1], 1.0, 1e-9) && ladj == [0.0, 1.0]
 
-  Batch3NnOptFacts{convExtOk: convExtOk, advOptOk: advOptOk, specialExtOk: specialExtOk, gridPoolOk: gridPoolOk, cellsOk: cellsOk}
+  Batch3NnOptFacts {
+    convExtOk: convExtOk,
+    advOptOk: advOptOk,
+    specialExtOk: specialExtOk,
+    gridPoolOk: gridPoolOk,
+    cellsOk: cellsOk,
+    finalExtOk: finalExtOk,
+    vol3dOk: vol3dOk,
+    probTrOk: probTrOk
+  }
 }
 
 fn batch3TensorSchema() -> Validator.Validator[Batch3TensorFacts] {
@@ -215,7 +249,10 @@ fn batch3NnOptSchema() -> Validator.Validator[Batch3NnOptFacts] {
       Rules.check("advOptOk", |f: Batch3NnOptFacts| f.advOptOk, Rules.isTrue, "AdvancedOpt", "Adadelta, NAdam, Adafactor, SWA, EMA updates hold."),
       Rules.check("specialExtOk", |f: Batch3NnOptFacts| f.specialExtOk, Rules.isTrue, "SpecialExt", "igamma/igammac, mvlgamma, polygamma, nextafter, addbmm hold."),
       Rules.check("gridPoolOk", |f: Batch3NnOptFacts| f.gridPoolOk, Rules.isTrue, "GridAndPool", "affineGrid2d, gridSample2d, lpPool2d, maxUnpool1d, multilabelMarginLoss hold."),
-      Rules.check("cellsOk", |f: Batch3NnOptFacts| f.cellsOk, Rules.isTrue, "RecurrentCells", "rnnCell, gruCell, lstmCell hold.")
+      Rules.check("cellsOk", |f: Batch3NnOptFacts| f.cellsOk, Rules.isTrue, "RecurrentCells", "rnnCell, gruCell, lstmCell hold."),
+      Rules.check("finalExtOk", |f: Batch3NnOptFacts| f.finalExtOk, Rules.isTrue, "FinalExt", "histogram, householderProduct, lobpcgTop1, tensorinv, tensorsolve hold."),
+      Rules.check("vol3dOk", |f: Batch3NnOptFacts| f.vol3dOk, Rules.isTrue, "Volumetric3d", "adaptiveAvgPool3d, adaptiveMaxPool3d, maxUnpool2d hold."),
+      Rules.check("probTrOk", |f: Batch3NnOptFacts| f.probTrOk, Rules.isTrue, "ProbTransforms", "bijectTo, forward/inverseTransform, logAbsDetJacobian hold.")
     ])
 }
 
