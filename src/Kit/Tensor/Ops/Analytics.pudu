@@ -1,0 +1,375 @@
+/** @Kit.Tensor.Ops.Analytics — reductions, cumulative extrema, sorting, histograms, searchsorted, and set queries */
+@since("0.1.0")
+module Kit.Tensor.Ops.Analytics
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Indexing {TopKResult}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Product of all elements in `tensor`.
+ *
+ * @param tensor input tensor
+ * @returns scalar product
+ */
+
+@since("0.1.0")
+export fn prodAll(tensor: &Tensor) -> Float64 {
+  var acc = 1.0
+
+  for v in Tensors.values(tensor) { acc = acc * v }
+
+  acc
+}
+
+/**
+ * Returns `true` if any element is non-zero.
+ *
+ * @param tensor input tensor
+ * @returns boolean disjunction
+ */
+
+@since("0.1.0")
+export fn anyAll(tensor: &Tensor) -> Bool {
+  for v in Tensors.values(tensor) {
+    if v != 0.0 { return true }
+  }
+
+  false
+}
+
+/**
+ * Returns `true` if every element is non-zero.
+ *
+ * @param tensor input tensor
+ * @returns boolean conjunction
+ */
+
+@since("0.1.0")
+export fn allAll(tensor: &Tensor) -> Bool {
+  for v in Tensors.values(tensor) {
+    if v == 0.0 { return false }
+  }
+
+  true
+}
+
+/**
+ * Sum of all non-`NaN` elements in `tensor`.
+ *
+ * @param tensor input tensor
+ * @returns finite sum ignoring `NaN`
+ */
+
+@since("0.1.0")
+export fn nansum(tensor: &Tensor) -> Float64 {
+  var acc = 0.0
+
+  for v in Tensors.values(tensor) {
+    if !F.isNan(v) { acc = acc + v }
+  }
+
+  acc
+}
+
+/**
+ * Arithmetic mean of all non-`NaN` elements in `tensor`.
+ *
+ * @param tensor input tensor
+ * @returns mean ignoring `NaN`, or error if no non-`NaN` elements exist
+ */
+
+@since("0.1.0")
+export fn nanmean(tensor: &Tensor) -> Result[Float64, KitError] {
+  var acc = 0.0
+  var n = 0
+
+  for v in Tensors.values(tensor) {
+    if !F.isNan(v) {
+      acc = acc + v
+      n = n + 1
+    }
+  }
+
+  if n == 0 { return Error.fail(Error.InvalidArgument, "nanmean requires at least one non-NaN element") }
+
+  Ok(acc / F.fromInt(n))
+}
+
+/**
+ * Numerically stable `log(sum(exp(x)))` along the last axis of a rank-1 or rank-2 tensor.
+ *
+ * @param tensor rank-1 or rank-2 input tensor
+ * @returns reduced log-sum-exp tensor
+ */
+
+@since("0.1.0")
+export fn logsumexp(tensor: &Tensor) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "logsumexp requires rank 1 or 2") }
+
+  let rows = if r == 1 { 1 } else { tensor.shape[0] }
+  let cols = if r == 1 { tensor.shape[0] } else { tensor.shape[1] }
+
+  if cols == 0 { return Error.fail(Error.InvalidArgument, "logsumexp requires non-empty last axis") }
+
+  let vals = Tensors.values(tensor)
+  var out: Array[Float64] = []
+
+  for row in 0..rows {
+    let base = row * cols
+    var mx = vals[base]
+
+    for c in 1..cols {
+      let v = vals[base + c]
+
+      if v > mx { mx = v }
+    }
+
+    var sumExp = 0.0
+
+    for c in 0..cols { sumExp = sumExp + F.exp(vals[base + c] - mx) }
+
+    out = out.push(mx + Option.unwrapOr(F.ln(sumExp), 0.0))
+  }
+
+  let outShape = if r == 1 { [1] } else { [rows] }
+
+  Tensors.fromValues(&out, &outShape, tensor.dtype)
+}
+
+/**
+ * Running maximum and 0-based argmax along the last axis of a rank-1 or rank-2 tensor.
+ *
+ * @param tensor rank-1 or rank-2 tensor
+ * @returns `TopKResult` with cumulative maxima and indices
+ */
+
+@since("0.1.0")
+export fn cummax(tensor: &Tensor) -> Result[TopKResult, KitError] { cumExtremum(tensor, true) }
+
+/**
+ * Running minimum and 0-based argmin along the last axis of a rank-1 or rank-2 tensor.
+ *
+ * @param tensor rank-1 or rank-2 tensor
+ * @returns `TopKResult` with cumulative minima and indices
+ */
+
+@since("0.1.0")
+export fn cummin(tensor: &Tensor) -> Result[TopKResult, KitError] { cumExtremum(tensor, false) }
+
+fn cumExtremum(tensor: &Tensor, isMax: Bool) -> Result[TopKResult, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "cummax/cummin requires rank 1 or 2") }
+
+  let rows = if r == 1 { 1 } else { tensor.shape[0] }
+  let cols = if r == 1 { tensor.shape[0] } else { tensor.shape[1] }
+  let vals = Tensors.values(tensor)
+  var outVals: Array[Float64] = []
+  var outIdxs: Array[Float64] = []
+
+  for row in 0..rows {
+    let base = row * cols
+    var bestVal = 0.0
+    var bestIdx = 0
+
+    for c in 0..cols {
+      let v = vals[base + c]
+      let take = if c == 0 { true } else if isMax { v >= bestVal } else { v <= bestVal }
+
+      if take {
+        bestVal = v
+        bestIdx = c
+      }
+
+      outVals = outVals.push(bestVal)
+      outIdxs = outIdxs.push(F.fromInt(bestIdx))
+    }
+  }
+
+  let vT = Tensors.fromValues(&outVals, &tensor.shape, tensor.dtype)?
+  let iT = Tensors.fromValues(&outIdxs, &tensor.shape, Dtypes.Int64)?
+
+  Ok(TopKResult{values: vT, indices: iT})
+}
+
+/**
+ * Computes the `n`-th discrete forward difference along the last axis of a rank-1 or rank-2 tensor.
+ *
+ * @param tensor rank-1 or rank-2 input tensor
+ * @param n difference order (`>= 1`)
+ * @returns differenced tensor with last dimension reduced by `n`
+ */
+
+@since("0.1.0")
+export fn diff(tensor: &Tensor, n: Int) -> Result[Tensor, KitError] {
+  if n < 1 { return Error.fail(Error.InvalidArgument, "diff order n must be >= 1") }
+
+  let r = Tensors.rank(tensor)
+
+  if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "diff requires rank 1 or 2") }
+
+  var cur = *tensor
+
+  for _ in 0..n {
+    let rows = if r == 1 { 1 } else { cur.shape[0] }
+    let cols = if r == 1 { cur.shape[0] } else { cur.shape[1] }
+
+    if cols < 2 { return Error.fail(Error.ShapeMismatch, "diff requires last axis extent >= 2") }
+
+    let vals = Tensors.values(&cur)
+    var out: Array[Float64] = []
+
+    for row in 0..rows {
+      let base = row * cols
+
+      for c in 0..(cols - 1) { out = out.push(vals[base + c + 1] - vals[base + c]) }
+    }
+
+    let nextShape = if r == 1 { [cols - 1] } else { [rows, cols - 1] }
+
+    cur = Tensors.fromValues(&out, &nextShape, tensor.dtype)?
+  }
+
+  Ok(cur)
+}
+
+/**
+ * Sorts elements along the last axis of a rank-1 or rank-2 tensor, returning sorted values and 0-based indices.
+ *
+ * @param tensor rank-1 or rank-2 input tensor
+ * @param descending sort descending when `true`, ascending when `false`
+ * @returns `TopKResult` with sorted `values` and original `indices`
+ */
+
+@since("0.1.0")
+export fn sort(tensor: &Tensor, descending: Bool) -> Result[TopKResult, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "sort requires rank 1 or 2") }
+
+  let rows = if r == 1 { 1 } else { tensor.shape[0] }
+  let cols = if r == 1 { tensor.shape[0] } else { tensor.shape[1] }
+  let vals = Tensors.values(tensor)
+  var outVals: Array[Float64] = []
+  var outIdxs: Array[Float64] = []
+
+  for row in 0..rows {
+    var rowVals: Array[Float64] = []
+    var rowIdxs: Array[Int] = []
+
+    for c in 0..cols {
+      rowVals = rowVals.push(vals[row * cols + c])
+      rowIdxs = rowIdxs.push(c)
+    }
+
+    for i in 1..cols {
+      let keyVal = rowVals[i]
+      let keyIdx = rowIdxs[i]
+      var j = i - 1
+
+      while j >= 0 {
+        let move = if descending { rowVals[j] < keyVal } else { rowVals[j] > keyVal }
+
+        if !move { break }
+
+        rowVals[j + 1] = rowVals[j]
+        rowIdxs[j + 1] = rowIdxs[j]
+        j = j - 1
+      }
+
+      rowVals[j + 1] = keyVal
+      rowIdxs[j + 1] = keyIdx
+    }
+
+    for c in 0..cols {
+      outVals = outVals.push(rowVals[c])
+      outIdxs = outIdxs.push(F.fromInt(rowIdxs[c]))
+    }
+  }
+
+  let vT = Tensors.fromValues(&outVals, &tensor.shape, tensor.dtype)?
+  let iT = Tensors.fromValues(&outIdxs, &tensor.shape, Dtypes.Int64)?
+
+  Ok(TopKResult{values: vT, indices: iT})
+}
+
+/**
+ * Returns the 0-based indices that sort `tensor` along its last axis.
+ *
+ * @param tensor rank-1 or rank-2 tensor
+ * @param descending sort descending when `true`
+ * @returns `Int64` tensor of sort indices
+ */
+
+@since("0.1.0")
+export fn argsort(tensor: &Tensor, descending: Bool) -> Result[Tensor, KitError] {
+  let res = sort(tensor, descending)?
+
+  Ok(res.indices)
+}
+
+/**
+ * Returns the `k`-th smallest value (1-based) and its index along the last axis.
+ *
+ * @param tensor rank-1 or rank-2 tensor
+ * @param k 1-based rank order (`1 <= k <= cols`)
+ * @returns `TopKResult` with shape `[1]` (rank-1) or `[rows]` (rank-2)
+ */
+
+@since("0.1.0")
+export fn kthvalue(tensor: &Tensor, k: Int) -> Result[TopKResult, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "kthvalue requires rank 1 or 2") }
+
+  let rows = if r == 1 { 1 } else { tensor.shape[0] }
+  let cols = if r == 1 { tensor.shape[0] } else { tensor.shape[1] }
+
+  if k < 1 || k > cols { return Error.fail(Error.InvalidArgument, "kthvalue k out of range 1.." + cols.toText()) }
+
+  let sorted = sort(tensor, false)?
+  let sv = Tensors.values(&sorted.values)
+  let si = Tensors.values(&sorted.indices)
+  var vals: Array[Float64] = []
+  var idxs: Array[Float64] = []
+
+  for row in 0..rows {
+    vals = vals.push(sv[row * cols + (k - 1)])
+    idxs = idxs.push(si[row * cols + (k - 1)])
+  }
+
+  let outShape = if r == 1 { [1] } else { [rows] }
+  let vT = Tensors.fromValues(&vals, &outShape, tensor.dtype)?
+  let iT = Tensors.fromValues(&idxs, &outShape, Dtypes.Int64)?
+
+  Ok(TopKResult{values: vT, indices: iT})
+}
+
+/**
+ * Returns the sorted unique elements of `tensor` as a rank-1 tensor.
+ *
+ * @param tensor input tensor
+ * @returns sorted rank-1 tensor of unique values
+ */
+
+@since("0.1.0")
+export fn unique(tensor: &Tensor) -> Result[Tensor, KitError] {
+  let flat = Tensors.fromValues(&Tensors.values(tensor), &[Tensors.count(tensor)], tensor.dtype)?
+  let sorted = sort(&flat, false)?
+  let sv = Tensors.values(&sorted.values)
+  var out: Array[Float64] = []
+
+  for i in 0..sv.length() {
+    if i == 0 || sv[i] != sv[i - 1] { out = out.push(sv[i]) }
+  }
+
+  Tensors.fromValues(&out, &[out.length()], tensor.dtype)
+}

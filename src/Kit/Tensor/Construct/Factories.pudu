@@ -1,0 +1,478 @@
+/** @Kit.Tensor.Construct.Factories — structured tensor constructors: grids, diagonals, spaces, and block matrices */
+@since("0.1.0")
+module Kit.Tensor.Construct.Factories
+
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.Shape as Shape
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Returns a zero-filled tensor with the same shape and dtype as `like`.
+ *
+ * @param like template tensor
+ * @returns zero tensor matching `like`
+ */
+
+@since("0.1.0")
+export fn zerosLike(like: &Tensor) -> Result[Tensor, KitError] { Create.zeros(&like.shape, like.dtype) }
+
+/**
+ * Returns a one-filled tensor with the same shape and dtype as `like`.
+ *
+ * @param like template tensor
+ * @returns one-filled tensor matching `like`
+ */
+
+@since("0.1.0")
+export fn onesLike(like: &Tensor) -> Result[Tensor, KitError] { Create.ones(&like.shape, like.dtype) }
+
+/**
+ * Draws uniform `[0, 1)` samples with the same shape and dtype as `like`.
+ *
+ * @param stream random stream
+ * @param like template tensor
+ * @returns updated stream and random tensor
+ */
+
+@since("0.1.0")
+export fn randLike(stream: &Stream, like: &Tensor) -> Result[(Stream, Tensor), KitError] {
+  Create.uniform(stream, &like.shape, 0.0, 1.0, like.dtype)
+}
+
+/**
+ * Draws standard normal `N(0, 1)` samples with the same shape and dtype as `like`.
+ *
+ * @param stream random stream
+ * @param like template tensor
+ * @returns updated stream and standard normal tensor
+ */
+
+@since("0.1.0")
+export fn randnLike(stream: &Stream, like: &Tensor) -> Result[(Stream, Tensor), KitError] {
+  Create.normal(stream, &like.shape, 0.0, 1.0, like.dtype)
+}
+
+/**
+ * Returns `steps` evenly spaced values over the closed interval `[start, stop]`.
+ *
+ * @param start inclusive lower endpoint
+ * @param stop inclusive upper endpoint
+ * @param steps number of points (`>= 0`)
+ * @param dtype target dtype
+ * @returns rank-1 tensor of length `steps`
+ */
+
+@since("0.1.0")
+export fn linspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> Result[Tensor, KitError] {
+  if steps < 0 { return Error.fail(Error.InvalidArgument, "linspace steps must be non-negative") }
+  if steps == 0 { return Tensors.fromValues(&[], &[0], dtype) }
+  if steps == 1 { return Tensors.fromValues(&[start], &[1], dtype) }
+
+  let delta = (stop - start) / F.fromInt(steps - 1)
+  var vals: Array[Float64] = []
+
+  for i in 0..steps {
+    let v = if i == steps - 1 { stop } else { start + F.fromInt(i) * delta }
+
+    vals = vals.push(v)
+  }
+
+  Tensors.fromValues(&vals, &[steps], dtype)
+}
+
+/**
+ * Returns `steps` points spaced evenly on a logarithmic scale `base ** start` to `base ** stop`.
+ *
+ * @param start starting exponent
+ * @param stop ending exponent
+ * @param steps number of points (`>= 0`)
+ * @param base logarithm base (`> 0`)
+ * @param dtype target dtype
+ * @returns rank-1 tensor of length `steps`
+ */
+
+@since("0.1.0")
+export fn logspace(start: Float64, stop: Float64, steps: Int, base: Float64, dtype: DType) -> Result[Tensor, KitError] {
+  if base <= 0.0 { return Error.fail(Error.InvalidArgument, "logspace base must be positive") }
+
+  let exps = linspace(start, stop, steps, dtype)?
+  let ev = Tensors.values(&exps)
+  var vals: Array[Float64] = []
+
+  for e in ev { vals = vals.push(Option.unwrapOr(F.powf(base, e), 0.0 / 0.0)) }
+
+  Tensors.fromValues(&vals, &[steps], dtype)
+}
+
+/**
+ * Returns `steps` points spaced evenly on a geometric progression from `start` to `stop`.
+ *
+ * @param start non-zero starting value
+ * @param stop non-zero ending value with same sign as `start`
+ * @param steps number of points (`>= 0`)
+ * @param dtype target dtype
+ * @returns rank-1 geometric progression tensor
+ */
+
+@since("0.1.0")
+export fn geomspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> Result[Tensor, KitError] {
+  if start == 0.0 || stop == 0.0 { return Error.fail(Error.InvalidArgument, "geomspace endpoints must be non-zero") }
+  if (start < 0.0 && stop > 0.0) || (start > 0.0 && stop < 0.0) {
+    return Error.fail(Error.InvalidArgument, "geomspace endpoints must share the same sign")
+  }
+
+  let sign = if start < 0.0 { -1.0 } else { 1.0 }
+  let logStart = Option.unwrapOr(F.ln(F.abs(start)), 0.0)
+  let logStop = Option.unwrapOr(F.ln(F.abs(stop)), 0.0)
+  let exps = linspace(logStart, logStop, steps, dtype)?
+  let ev = Tensors.values(&exps)
+  var vals: Array[Float64] = []
+
+  for i in 0..ev.length() {
+    let v = if i == 0 {
+      start
+    } else if i == ev.length() - 1 {
+      stop
+    } else {
+      sign * F.exp(ev[i])
+    }
+
+    vals = vals.push(v)
+  }
+
+  Tensors.fromValues(&vals, &[steps], dtype)
+}
+
+/**
+ * Constructs a rectangular `[rows, cols]` matrix with ones on the main diagonal and zeros elsewhere.
+ *
+ * @param rows number of rows
+ * @param cols number of columns
+ * @param dtype target dtype
+ * @returns identity-diagonal matrix
+ */
+
+@since("0.1.0")
+export fn eyeRect(rows: Int, cols: Int, dtype: DType) -> Result[Tensor, KitError] {
+  let shape = [rows, cols]
+  let _ = Shape.validate(&shape)?
+  var vals: Array[Float64] = []
+
+  for r in 0..rows {
+    for c in 0..cols { vals = vals.push(if r == c { 1.0 } else { 0.0 }) }
+  }
+
+  Ok(Tensors.wrap(Lanes.fromArray(&vals), shape, dtype))
+}
+
+/**
+ * Extracts a diagonal from a rank-2 matrix or embeds a rank-1 vector onto a diagonal matrix.
+ *
+ * @param tensor rank-1 vector or rank-2 matrix
+ * @param diagonal diagonal offset (`0` = main, `> 0` above, `< 0` below)
+ * @returns rank-2 diagonal matrix (for rank-1 input) or rank-1 diagonal vector (for rank-2 input)
+ */
+
+@since("0.1.0")
+export fn diag(tensor: &Tensor, diagonal: Int) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+  let vals = Tensors.values(tensor)
+
+  if r == 1 {
+    let n = tensor.shape[0]
+    let offsetAbs = if diagonal < 0 { -diagonal } else { diagonal }
+    let side = n + offsetAbs
+    var out: Array[Float64] = []
+
+    for row in 0..side {
+      for col in 0..side {
+        let diff = col - row
+        let v = if diff == diagonal {
+          let idx = if diagonal >= 0 { row } else { col }
+
+          vals[idx]
+        } else {
+          0.0
+        }
+
+        out = out.push(v)
+      }
+    }
+
+    return Tensors.fromValues(&out, &[side, side], tensor.dtype)
+  }
+
+  if r == 2 {
+    let rows = tensor.shape[0]
+    let cols = tensor.shape[1]
+    var out: Array[Float64] = []
+
+    for row in 0..rows {
+      let col = row + diagonal
+
+      if col >= 0 && col < cols { out = out.push(vals[row * cols + col]) }
+    }
+
+    return Tensors.fromValues(&out, &[out.length()], tensor.dtype)
+  }
+
+  Error.fail(Error.ShapeMismatch, "diag requires a rank-1 or rank-2 tensor")
+}
+
+/**
+ * Generates a Vandermonde matrix from rank-1 vector `vec`.
+ *
+ * @param vec rank-1 base vector of length `m`
+ * @param nCols number of power columns (`>= 1`)
+ * @param increasing when `true`, powers increase `0 .. nCols - 1`; otherwise decrease
+ * @returns `[m, nCols]` Vandermonde matrix
+ */
+
+@since("0.1.0")
+export fn vander(vec: &Tensor, nCols: Int, increasing: Bool) -> Result[Tensor, KitError] {
+  if Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "vander requires a rank-1 tensor") }
+  if nCols < 1 { return Error.fail(Error.InvalidArgument, "vander nCols must be >= 1") }
+
+  let m = vec.shape[0]
+  let vals = Tensors.values(vec)
+  var out: Array[Float64] = []
+
+  for r in 0..m {
+    let x = vals[r]
+
+    for c in 0..nCols {
+      let exp = if increasing { c } else { nCols - 1 - c }
+
+      out = out.push(Option.unwrapOr(F.powf(x, F.fromInt(exp)), 0.0 / 0.0))
+    }
+  }
+
+  Tensors.fromValues(&out, &[m, nCols], vec.dtype)
+}
+
+/**
+ * Generates 2D coordinate grids from rank-1 vectors `x` and `y`.
+ *
+ * @param x first rank-1 coordinate vector
+ * @param y second rank-1 coordinate vector
+ * @param xyIndexing `true` for Cartesian `(y, x)` shape, `false` for matrix `(x, y)` shape
+ * @returns `(gridX, gridY)` pair of rank-2 coordinate tensors
+ */
+
+@since("0.1.0")
+export fn meshgrid(x: &Tensor, y: &Tensor, xyIndexing: Bool) -> Result[(Tensor, Tensor), KitError] {
+  if Tensors.rank(x) != 1 || Tensors.rank(y) != 1 {
+    return Error.fail(Error.ShapeMismatch, "meshgrid requires rank-1 coordinate tensors")
+  }
+
+  let nx = x.shape[0]
+  let ny = y.shape[0]
+  let xv = Tensors.values(x)
+  let yv = Tensors.values(y)
+  var gx: Array[Float64] = []
+  var gy: Array[Float64] = []
+
+  if xyIndexing {
+    for r in 0..ny {
+      for c in 0..nx {
+        gx = gx.push(xv[c])
+        gy = gy.push(yv[r])
+      }
+    }
+
+    let tx = Tensors.fromValues(&gx, &[ny, nx], x.dtype)?
+    let ty = Tensors.fromValues(&gy, &[ny, nx], y.dtype)?
+
+    return Ok((tx, ty))
+  }
+
+  for r in 0..nx {
+    for c in 0..ny {
+      gx = gx.push(xv[r])
+      gy = gy.push(yv[c])
+    }
+  }
+
+  let tx = Tensors.fromValues(&gx, &[nx, ny], x.dtype)?
+  let ty = Tensors.fromValues(&gy, &[nx, ny], y.dtype)?
+
+  Ok((tx, ty))
+}
+
+/**
+ * Returns `(rowIndices, colIndices)` of the lower-triangular part of a `[rows, cols]` matrix.
+ *
+ * @param rows matrix row count
+ * @param cols matrix column count
+ * @param offset diagonal offset
+ * @returns pair of index arrays
+ */
+
+@since("0.1.0")
+export fn trilIndices(rows: Int, cols: Int, offset: Int) -> Result[(Array[Int], Array[Int]), KitError] {
+  triIndices(rows, cols, offset, false)
+}
+
+/**
+ * Returns `(rowIndices, colIndices)` of the upper-triangular part of a `[rows, cols]` matrix.
+ *
+ * @param rows matrix row count
+ * @param cols matrix column count
+ * @param offset diagonal offset
+ * @returns pair of index arrays
+ */
+
+@since("0.1.0")
+export fn triuIndices(rows: Int, cols: Int, offset: Int) -> Result[(Array[Int], Array[Int]), KitError] {
+  triIndices(rows, cols, offset, true)
+}
+
+fn triIndices(rows: Int, cols: Int, offset: Int, upper: Bool) -> Result[(Array[Int], Array[Int]), KitError] {
+  if rows < 0 || cols < 0 { return Error.fail(Error.InvalidArgument, "matrix dimensions must be non-negative") }
+
+  var rIdx: Array[Int] = []
+  var cIdx: Array[Int] = []
+
+  for r in 0..rows {
+    for c in 0..cols {
+      let keep = if upper { c - r >= offset } else { c - r <= offset }
+
+      if keep {
+        rIdx = rIdx.push(r)
+        cIdx = cIdx.push(c)
+      }
+    }
+  }
+
+  Ok((rIdx, cIdx))
+}
+
+/**
+ * Constructs a block-diagonal rank-2 matrix from an array of rank-2 matrices.
+ *
+ * @param matrices non-empty array of rank-2 tensors
+ * @returns block-diagonal tensor of shape `[sum(rows), sum(cols)]`
+ */
+
+@since("0.1.0")
+export fn blockDiag(matrices: &Array[Tensor]) -> Result[Tensor, KitError] {
+  if matrices.isEmpty() { return Error.fail(Error.InvalidArgument, "blockDiag requires at least one matrix") }
+
+  var totalRows = 0
+  var totalCols = 0
+
+  for m in *matrices {
+    if Tensors.rank(&m) != 2 { return Error.fail(Error.ShapeMismatch, "blockDiag requires rank-2 matrices") }
+
+    totalRows = totalRows + m.shape[0]
+    totalCols = totalCols + m.shape[1]
+  }
+
+  var out: Array[Float64] = []
+
+  for _ in 0..(totalRows * totalCols) { out = out.push(0.0) }
+
+  var rowOff = 0
+  var colOff = 0
+
+  for m in *matrices {
+    let mr = m.shape[0]
+    let mc = m.shape[1]
+    let mv = Tensors.values(&m)
+
+    for r in 0..mr {
+      for c in 0..mc { out[(rowOff + r) * totalCols + (colOff + c)] = mv[r * mc + c] }
+    }
+
+    rowOff = rowOff + mr
+    colOff = colOff + mc
+  }
+
+  Tensors.fromValues(&out, &[totalRows, totalCols], matrices[0].dtype)
+}
+
+/**
+ * Computes the Cartesian product of two rank-1 tensors as a `[len(a) * len(b), 2]` matrix.
+ *
+ * @param a first rank-1 tensor
+ * @param b second rank-1 tensor
+ * @returns pair matrix
+ */
+
+@since("0.1.0")
+export fn cartesianProd(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(a) != 1 || Tensors.rank(b) != 1 {
+    return Error.fail(Error.ShapeMismatch, "cartesianProd requires rank-1 tensors")
+  }
+
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var out: Array[Float64] = []
+
+  for x in av {
+    for y in bv {
+      out = out.push(x)
+      out = out.push(y)
+    }
+  }
+
+  Tensors.fromValues(&out, &[av.length() * bv.length(), 2], a.dtype)
+}
+
+/**
+ * Ensures `tensor` has at least rank 1.
+ *
+ * @param tensor input tensor
+ * @returns rank-1 or higher view
+ */
+
+@since("0.1.0")
+export fn atleast1d(tensor: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) == 0 { return View.reshape(tensor, &[1]) }
+
+  Ok(*tensor)
+}
+
+/**
+ * Ensures `tensor` has at least rank 2.
+ *
+ * @param tensor input tensor
+ * @returns rank-2 or higher view
+ */
+
+@since("0.1.0")
+export fn atleast2d(tensor: &Tensor) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r == 0 { return View.reshape(tensor, &[1, 1]) }
+  if r == 1 { return View.reshape(tensor, &[1, tensor.shape[0]]) }
+
+  Ok(*tensor)
+}
+
+/**
+ * Ensures `tensor` has at least rank 3.
+ *
+ * @param tensor input tensor
+ * @returns rank-3 or higher view
+ */
+
+@since("0.1.0")
+export fn atleast3d(tensor: &Tensor) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(tensor)
+
+  if r == 0 { return View.reshape(tensor, &[1, 1, 1]) }
+  if r == 1 { return View.reshape(tensor, &[1, tensor.shape[0], 1]) }
+  if r == 2 { return View.reshape(tensor, &[tensor.shape[0], tensor.shape[1], 1]) }
+
+  Ok(*tensor)
+}

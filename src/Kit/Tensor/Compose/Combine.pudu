@@ -1,0 +1,411 @@
+/** @Kit.Tensor.Compose.Combine — stacking, masked selection/fill, gather/scatter, Kronecker/cross/inner products, and pairwise distances */
+@since("0.1.0")
+module Kit.Tensor.Compose.Combine
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Construct.Factories as Factories
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * Stacks tensors vertically (row-wise), promoting 1D inputs to `[1, n]`.
+ *
+ * @param tensors non-empty array of tensors
+ * @returns vertically stacked tensor
+ */
+
+@since("0.1.0")
+export fn vstack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
+  if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "vstack requires at least one tensor") }
+
+  var promoted: Array[Tensor] = []
+
+  for t in *tensors { promoted = promoted.push(Factories.atleast2d(&t)?) }
+
+  Join.concat(&promoted, 0)
+}
+
+/**
+ * Stacks tensors horizontally (column-wise); concatenates along axis 0 for 1D inputs or axis 1 for rank >= 2.
+ *
+ * @param tensors non-empty array of tensors
+ * @returns horizontally stacked tensor
+ */
+
+@since("0.1.0")
+export fn hstack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
+  if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "hstack requires at least one tensor") }
+
+  var promoted: Array[Tensor] = []
+
+  for t in *tensors { promoted = promoted.push(Factories.atleast1d(&t)?) }
+
+  let axis = if Tensors.rank(&promoted[0]) == 1 { 0 } else { 1 }
+
+  Join.concat(&promoted, axis)
+}
+
+/**
+ * Stacks tensors depth-wise along axis 2, promoting lower-rank inputs via `atleast3d`.
+ *
+ * @param tensors non-empty array of tensors
+ * @returns depth-stacked tensor
+ */
+
+@since("0.1.0")
+export fn dstack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
+  if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "dstack requires at least one tensor") }
+
+  var promoted: Array[Tensor] = []
+
+  for t in *tensors { promoted = promoted.push(Factories.atleast3d(&t)?) }
+
+  Join.concat(&promoted, 2)
+}
+
+/**
+ * Extracts all elements of `tensor` where the broadcast `mask` is non-zero as a rank-1 tensor.
+ *
+ * @param tensor input tensor
+ * @param mask boolean/numeric mask broadcastable to `tensor.shape`
+ * @returns rank-1 tensor of selected elements
+ */
+
+@since("0.1.0")
+export fn maskedSelect(tensor: &Tensor, mask: &Tensor) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&tensor.shape, &mask.shape)?
+  let tv = Tensors.values(&View.expand(tensor, &target)?)
+  let mv = Tensors.values(&View.expand(mask, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..tv.length() {
+    if mv[i] != 0.0 { out = out.push(tv[i]) }
+  }
+
+  Tensors.fromValues(&out, &[out.length()], tensor.dtype)
+}
+
+/**
+ * Replaces elements of `tensor` where the broadcast `mask` is non-zero with `value`.
+ *
+ * @param tensor input tensor
+ * @param mask boolean/numeric mask broadcastable to `tensor.shape`
+ * @param value replacement scalar
+ * @returns masked tensor
+ */
+
+@since("0.1.0")
+export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Result[Tensor, KitError] {
+  let target = Shape.broadcast(&tensor.shape, &mask.shape)?
+  let tv = Tensors.values(&View.expand(tensor, &target)?)
+  let mv = Tensors.values(&View.expand(mask, &target)?)
+  var out: Array[Float64] = []
+
+  for i in 0..tv.length() { out = out.push(if mv[i] != 0.0 { value } else { tv[i] }) }
+
+  Tensors.fromValues(&out, &target, tensor.dtype)
+}
+
+/**
+ * Gathers elements along `dim` of a rank-2 tensor using integer indices in `indices`.
+ *
+ * @param tensor rank-2 source tensor `[rows, cols]`
+ * @param dim gather axis (`0` or `1`)
+ * @param indices rank-2 index tensor
+ * @returns gathered tensor with `indices.shape`
+ */
+
+@since("0.1.0")
+export fn gather(tensor: &Tensor, dim: Int, indices: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 2 || Tensors.rank(indices) != 2 {
+    return Error.fail(Error.ShapeMismatch, "gather requires rank-2 tensor and indices")
+  }
+
+  let d = Shape.normalizeAxis(dim, 2)?
+  let rows = tensor.shape[0]
+  let cols = tensor.shape[1]
+  let iRows = indices.shape[0]
+  let iCols = indices.shape[1]
+  let tv = Tensors.values(tensor)
+  let iv = Tensors.values(indices)
+  var out: Array[Float64] = []
+
+  for r in 0..iRows {
+    for c in 0..iCols {
+      let idx = Option.unwrapOr(F.toInt(F.trunc(iv[r * iCols + c])), -1)
+      let (sr, sc) = if d == 0 { (idx, c) } else { (r, idx) }
+
+      if sr < 0 || sr >= rows || sc < 0 || sc >= cols {
+        return Error.fail(Error.OutOfBounds, "gather index (" + sr.toText() + ", " + sc.toText() + ") out of bounds")
+      }
+
+      out = out.push(tv[sr * cols + sc])
+    }
+  }
+
+  Tensors.fromValues(&out, &indices.shape, tensor.dtype)
+}
+
+/**
+ * Scatters values from `src` into a copy of `tensor` along `dim` at positions given by `indices`.
+ *
+ * @param tensor rank-2 target tensor `[rows, cols]`
+ * @param dim scatter axis (`0` or `1`)
+ * @param indices rank-2 index tensor matching `src.shape`
+ * @param src rank-2 source values
+ * @returns updated rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn scatter(tensor: &Tensor, dim: Int, indices: &Tensor, src: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 2 || Tensors.rank(indices) != 2 || Tensors.rank(src) != 2 {
+    return Error.fail(Error.ShapeMismatch, "scatter requires rank-2 tensor, indices, and src")
+  }
+  if indices.shape != src.shape { return Error.fail(Error.ShapeMismatch, "scatter indices and src shapes must match") }
+
+  let d = Shape.normalizeAxis(dim, 2)?
+  let rows = tensor.shape[0]
+  let cols = tensor.shape[1]
+  let iRows = indices.shape[0]
+  let iCols = indices.shape[1]
+  var out = Tensors.values(tensor)
+  let iv = Tensors.values(indices)
+  let sv = Tensors.values(src)
+
+  for r in 0..iRows {
+    for c in 0..iCols {
+      let idx = Option.unwrapOr(F.toInt(F.trunc(iv[r * iCols + c])), -1)
+      let (dr, dc) = if d == 0 { (idx, c) } else { (r, idx) }
+
+      if dr < 0 || dr >= rows || dc < 0 || dc >= cols {
+        return Error.fail(Error.OutOfBounds, "scatter index (" + dr.toText() + ", " + dc.toText() + ") out of bounds")
+      }
+
+      out[dr * cols + dc] = sv[r * iCols + c]
+    }
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Computes the Kronecker product of two rank-2 matrices `[m, n]` and `[p, q]` -> `[m * p, n * q]`.
+ *
+ * @param a left rank-2 matrix
+ * @param b right rank-2 matrix
+ * @returns Kronecker product matrix
+ */
+
+@since("0.1.0")
+export fn kron(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  if Tensors.rank(a) != 2 || Tensors.rank(b) != 2 { return Error.fail(Error.ShapeMismatch, "kron requires rank-2 matrices") }
+
+  let m = a.shape[0]
+  let n = a.shape[1]
+  let p = b.shape[0]
+  let q = b.shape[1]
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var out: Array[Float64] = []
+
+  for i in 0..(m * p) {
+    let ai = i / p
+    let bi = i % p
+
+    for j in 0..(n * q) {
+      let aj = j / q
+      let bj = j % q
+
+      out = out.push(av[ai * n + aj] * bv[bi * q + bj])
+    }
+  }
+
+  Tensors.fromValues(&out, &[m * p, n * q], a.dtype)
+}
+
+/**
+ * Computes the 3D vector cross product along the last axis (`extent == 3`).
+ *
+ * @param a rank-1 `[3]` or rank-2 `[n, 3]` tensor
+ * @param b matching shape tensor
+ * @returns cross product tensor
+ */
+
+@since("0.1.0")
+export fn cross(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+  if a.shape != b.shape { return Error.fail(Error.ShapeMismatch, "cross operands must have identical shape") }
+
+  let r = Tensors.rank(a)
+
+  if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "cross requires rank 1 or 2") }
+
+  let lastDim = a.shape[r - 1]
+
+  if lastDim != 3 { return Error.fail(Error.ShapeMismatch, "cross requires last axis extent 3") }
+
+  let rows = if r == 1 { 1 } else { a.shape[0] }
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var out: Array[Float64] = []
+
+  for row in 0..rows {
+    let o = row * 3
+    let ax = av[o]
+    let ay = av[o + 1]
+    let az = av[o + 2]
+    let bx = bv[o]
+    let by = bv[o + 1]
+    let bz = bv[o + 2]
+
+    out = out.push(ay * bz - az * by)
+    out = out.push(az * bx - ax * bz)
+    out = out.push(ax * by - ay * bx)
+  }
+
+  Tensors.fromValues(&out, &a.shape, a.dtype)
+}
+
+/**
+ * Computes the dot product of two rank-1 vectors of equal length.
+ *
+ * @param a first rank-1 vector
+ * @param b second rank-1 vector
+ * @returns scalar dot product
+ */
+
+@since("0.1.0")
+export fn vdot(a: &Tensor, b: &Tensor) -> Result[Float64, KitError] {
+  if Tensors.rank(a) != 1 || Tensors.rank(b) != 1 || a.shape[0] != b.shape[0] {
+    return Error.fail(Error.ShapeMismatch, "vdot requires equal-length rank-1 vectors")
+  }
+
+  let av = Tensors.values(a)
+  let bv = Tensors.values(b)
+  var acc = 0.0
+
+  for i in 0..av.length() { acc = acc + av[i] * bv[i] }
+
+  Ok(acc)
+}
+
+/**
+ * Computes the pairwise `p`-norm distance matrix `[m, n]` between row sets `x1 [m, d]` and `x2 [n, d]`.
+ *
+ * @param x1 first rank-2 point set `[m, d]`
+ * @param x2 second rank-2 point set `[n, d]`
+ * @param p Minkowski norm order (`p >= 1.0`)
+ * @returns `[m, n]` pairwise distance matrix
+ */
+
+@since("0.1.0")
+export fn cdist(x1: &Tensor, x2: &Tensor, p: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(x1) != 2 || Tensors.rank(x2) != 2 || x1.shape[1] != x2.shape[1] {
+    return Error.fail(Error.ShapeMismatch, "cdist requires rank-2 inputs with matching feature dimension")
+  }
+  if p < 1.0 { return Error.fail(Error.InvalidArgument, "cdist requires p >= 1.0") }
+
+  let m = x1.shape[0]
+  let n = x2.shape[0]
+  let d = x1.shape[1]
+  let v1 = Tensors.values(x1)
+  let v2 = Tensors.values(x2)
+  var out: Array[Float64] = []
+
+  for i in 0..m {
+    for j in 0..n {
+      var acc = 0.0
+
+      for k in 0..d {
+        let diff = F.abs(v1[i * d + k] - v2[j * d + k])
+
+        acc = acc + if p == 2.0 { diff * diff } else if p == 1.0 { diff } else { Option.unwrapOr(F.powf(diff, p), 0.0) }
+      }
+
+      let dist = if p == 2.0 { Option.unwrapOr(F.sqrt(acc), 0.0) } else if p == 1.0 { acc } else { Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0) }
+
+      out = out.push(dist)
+    }
+  }
+
+  Tensors.fromValues(&out, &[m, n], x1.dtype)
+}
+
+/**
+ * Computes condensed upper-triangular pairwise `p`-norm distances for `x [m, d]` (`m * (m - 1) / 2` entries).
+ *
+ * @param x rank-2 point set `[m, d]`
+ * @param p Minkowski norm order (`p >= 1.0`)
+ * @returns rank-1 condensed distance vector
+ */
+
+@since("0.1.0")
+export fn pdist(x: &Tensor, p: Float64) -> Result[Tensor, KitError] {
+  let full = cdist(x, x, p)?
+  let m = x.shape[0]
+  let fv = Tensors.values(&full)
+  var out: Array[Float64] = []
+
+  for i in 0..m {
+    for j in (i + 1)..m { out = out.push(fv[i * m + j]) }
+  }
+
+  Tensors.fromValues(&out, &[out.length()], x.dtype)
+}
+
+/**
+ * Contracts the last `dims` axes of `a` with the first `dims` axes of `b` via matrix multiplication.
+ *
+ * @param a left tensor
+ * @param b right tensor
+ * @param dims number of trailing axes of `a` and leading axes of `b` to contract (`>= 1`)
+ * @returns contracted tensor
+ */
+
+@since("0.1.0")
+export fn tensordot(a: &Tensor, b: &Tensor, dims: Int) -> Result[Tensor, KitError] {
+  let ra = Tensors.rank(a)
+  let rb = Tensors.rank(b)
+
+  if dims < 1 || dims > ra || dims > rb { return Error.fail(Error.InvalidArgument, "tensordot dims out of range") }
+
+  var contractSize = 1
+
+  for i in 0..dims {
+    let da = a.shape[ra - dims + i]
+    let db = b.shape[i]
+
+    if da != db { return Error.fail(Error.ShapeMismatch, "tensordot contracted extents do not match") }
+
+    contractSize = contractSize * da
+  }
+
+  var outShape: Array[Int] = []
+  var leftRows = 1
+
+  for i in 0..(ra - dims) {
+    leftRows = leftRows * a.shape[i]
+    outShape = outShape.push(a.shape[i])
+  }
+
+  var rightCols = 1
+
+  for i in dims..rb {
+    rightCols = rightCols * b.shape[i]
+    outShape = outShape.push(b.shape[i])
+  }
+
+  let a2 = View.reshape(a, &[leftRows, contractSize])?
+  let b2 = View.reshape(b, &[contractSize, rightCols])?
+  let prod = Linalg.matmul(&a2, &b2)?
+
+  if outShape.isEmpty() { return View.reshape(&prod, &[]) }
+
+  View.reshape(&prod, &outShape)
+}
