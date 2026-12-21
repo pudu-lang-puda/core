@@ -15,6 +15,6 @@ For a differentiable composition $y = f(x)$, reverse-mode VJP propagates adjoint
 | `Graph` | `Op`, `Tape`, `NodeMeta` | Closed `Op` taxonomy, `Var`, `Node`, `Tape`, `detach`, `NodeMetadata`, `nextFunctions`, `inputGradBuffers`, `enforceGradLayoutPolicy` |
 | `Ops` | `Arith`, `Structure` | Recorded arithmetic, `matmul`, `reshape`, `permute`, `concat`, `sliceAxis`, `gather` |
 | `Rules` | `Backward` | Complete `const RULES` table of differentiable adjoint rules |
-| `Engine` | `Backward`, `Forward`, `Control`, `HigherOrder`, `DualApi`, `ForwardAdApi` | Reverse engine, dual JVP engine, `makeDual`/`unpackDual`/`DualLevelState`/`GradModeState`/`FunctionCtx`/`Variable`, `noGrad`, hooks, rematerialization, custom VJP, `jacobian`, `hessian`, `hvp`, `vjp`, `gradcheck`, `gradgradcheck` |
+| `Engine` | `Backward`, `Forward`, `Control`, `HigherOrder`, `DualApi`, `ForwardAdApi`, `TensorHooks` | Reverse engine, dual JVP engine, `makeDual`/`unpackDual`/`DualLevelState`/`GradModeState`/`FunctionCtx`/`Variable`, post-accumulate gradient hooks, `noGrad`, hooks, rematerialization, custom VJP, `jacobian`, `hessian`, `hvp`, `vjp`, `gradcheck`, `gradgradcheck` |
 | `Composite` | `Functions` | Higher-order differentiable `logSumExp`, `softmax`, `silu`, `gelu` |
 | `Check` | `Gradcheck`, `GradcheckApi`, `Profiler` | Central finite-difference verification, `getNumericalJacobianWrtSpecificInput`, `onceDifferentiable`, event/memory profiler, and trace JSON export |

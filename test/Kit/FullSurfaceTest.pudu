@@ -9,6 +9,7 @@ import Std.Test as Test
 import Kit.Autograd.Check.GradcheckApi as GradApi
 import Kit.Autograd.Check.Profiler as Prof
 import Kit.Autograd.Engine.ForwardAdApi as FwdAd
+import Kit.Autograd.Engine.TensorHooks as THooks
 import Kit.Autograd.Graph.NodeMeta as NodeMeta
 import Kit.Autograd.Graph.Tape as Tape
 import Kit.Autograd.Ops.Arith as AutoArith
@@ -34,6 +35,7 @@ import Kit.Random.Sources.Stream as Streams
 import Kit.Research.Probabilistic.IdentityTransform as IdTr
 import Kit.Tensor.Compose.CompareLogic as Cmp
 import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.BufferInterop as BufInterop
 import Kit.Tensor.Ops.CopyViews as CopyV
 import Kit.Tensor.Ops.MathSurface as MathSurf
 import Kit.Tensor.Ops.QuantSurface as QuantSurf
@@ -76,7 +78,9 @@ type InfraSurfaceFacts = {
   nnHooksOk: Bool,
   optimHooksOk: Bool,
   profilerOk: Bool,
-  schemaParserOk: Bool
+  schemaParserOk: Bool,
+  bufInteropOk: Bool,
+  tensorHooksOk: Bool
 }
 
 fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
@@ -300,6 +304,19 @@ fn infraSurfaceFacts() -> InfraSurfaceFacts {
     case Ok(ps) => ps.name == "kit::add" && ps.overload == "Tensor" && ps.argNames == ["a", "b"]
     case Err(_) => false
   }
+  let cap = BufInterop.DlpackCapsule{values: [1.0, 2.0, 3.0, 4.0], shape: [2, 2], strides: [2, 1], dtype: Dtypes.Float64, byteOffset: 0}
+  let bufInteropOk = match BufInterop.fromDlpack(&cap) {
+    case Ok(dt) => match BufInterop.asSubclass(&dt, "Tagged") {
+      case Ok(tt) => tt.tag == "Tagged" && BufInterop.dataPtr(&dt) == BufInterop.constDataPtr(&dt)
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let (thReg, _) = THooks.registerPostAccumulateGradHook(&THooks.emptyPostAccumulateRegistry(), 1, |g: Tensor| MathSurf.square(&g))
+  let tensorHooksOk = match THooks.runPostAccumulateGradHooks(&thReg, 1, &t([2.0, 3.0], [2])) {
+    case Ok(g2) => Tensors.values(&g2) == [4.0, 9.0] && THooks.formatTimes(&THooks.FormattedTimesMixin{cpuTimeUs: 100, deviceTimeUs: 50, count: 1}).length() > 0
+    case Err(_) => false
+  }
 
   InfraSurfaceFacts {
     copyViewsOk: copyViewsOk,
@@ -308,7 +325,9 @@ fn infraSurfaceFacts() -> InfraSurfaceFacts {
     nnHooksOk: nnHooksOk,
     optimHooksOk: optimHooksOk,
     profilerOk: profilerOk,
-    schemaParserOk: schemaParserOk
+    schemaParserOk: schemaParserOk,
+    bufInteropOk: bufInteropOk,
+    tensorHooksOk: tensorHooksOk
   }
 }
 
@@ -320,7 +339,9 @@ fn infraSurfaceSchema() -> Validator.Validator[InfraSurfaceFacts] {
       Rules.check("nnHooksOk", |f: InfraSurfaceFacts| f.nnHooksOk, Rules.isTrue, "NnHooks", "Module hook register/remove and typeBeforeParametrizations hold."),
       Rules.check("optimHooksOk", |f: InfraSurfaceFacts| f.optimHooksOk, Rules.isTrue, "OptimHooks", "Optimizer hook register/remove holds."),
       Rules.check("profilerOk", |f: InfraSurfaceFacts| f.profilerOk, Rules.isTrue, "Profiler", "recordFunction, keyAverages, selfCpuTimeTotal, and trace export hold."),
-      Rules.check("schemaParserOk", |f: InfraSurfaceFacts| f.schemaParserOk, Rules.isTrue, "SchemaParser", "parseSchema parses operator signatures cleanly.")
+      Rules.check("schemaParserOk", |f: InfraSurfaceFacts| f.schemaParserOk, Rules.isTrue, "SchemaParser", "parseSchema parses operator signatures cleanly."),
+      Rules.check("bufInteropOk", |f: InfraSurfaceFacts| f.bufInteropOk, Rules.isTrue, "BufferInterop", "fromDlpack, asSubclass, dataPtr, and constDataPtr hold."),
+      Rules.check("tensorHooksOk", |f: InfraSurfaceFacts| f.tensorHooksOk, Rules.isTrue, "TensorHooks", "registerPostAccumulateGradHook and formatTimes hold.")
     ])
 }
 
