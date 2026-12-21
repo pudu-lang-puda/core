@@ -1,0 +1,387 @@
+/** @Kit.Nn.Modules.Hooks — functional module lifecycle hook registries, parametrization caching, and pruning removal helpers */
+@since("0.1.0")
+module Kit.Nn.Modules.Hooks
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Autograd.Graph.Tape {Var}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {BiMapper, TryBiMapper, TryMapper}
+import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.State.Parametrize {ParametrizationList}
+import Kit.Nn.State.Parametrize as Parametrize
+import Kit.Nn.State.Store {Store}
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** Closed set of module lifecycle hook points supported by `ModuleHookRegistry`. */
+@since("0.1.0")
+export type HookKind =
+  | ForwardPre
+  | Forward
+  | Backward
+  | FullBackwardPre
+  | FullBackward
+  | BufferRegistration
+  | ParameterRegistration
+  | ModuleRegistration
+derives Show, Ord, Encode, Decode
+
+/** Static metadata describing a `HookKind` variant (`name` and lifecycle `phase`). */
+@since("0.1.0")
+export type HookKindInfo = { name: Str, phase: Str } derives Show, Ord, Encode, Decode
+
+/** Opaque handle identifying a registered hook inside a `ModuleHookRegistry`. */
+@since("0.1.0")
+export type HookHandle = { id: Int, kind: HookKind } derives Show, Ord, Encode, Decode
+
+/** Pair of a registration identifier and its associated hook callback. */
+@since("0.1.0")
+export type HookEntry[H] = { id: Int, hook: H }
+
+/** Payload passed to a forward hook after a module produces its output. */
+@since("0.1.0")
+export type ForwardHookContext = { target: Module, input: Var, output: Var }
+
+/** Payload passed to a full backward hook with both input and output gradients. */
+@since("0.1.0")
+export type BackwardHookContext = { target: Module, gradInputs: Array[Tensor], gradOutputs: Array[Tensor] }
+
+/** Forward pre-hook mapping `(target, input)` to a possibly transformed input variable. */
+@since("0.1.0")
+export type ForwardPreHook = TryBiMapper[Module, Var, Var, KitError]
+
+/** Forward hook mapping `ForwardHookContext` to a possibly transformed output variable. */
+@since("0.1.0")
+export type ForwardHook = TryMapper[ForwardHookContext, Var, KitError]
+
+/** Backward hook mapping `(target, gradOutput)` to a possibly transformed gradient tensor. */
+@since("0.1.0")
+export type BackwardHook = TryBiMapper[Module, Tensor, Tensor, KitError]
+
+/** Full backward pre-hook mapping `(target, gradOutputs)` to possibly transformed output gradients. */
+@since("0.1.0")
+export type FullBackwardPreHook = TryBiMapper[Module, Array[Tensor], Array[Tensor], KitError]
+
+/** Full backward hook mapping `BackwardHookContext` to possibly transformed input gradients. */
+@since("0.1.0")
+export type FullBackwardHook = TryMapper[BackwardHookContext, Array[Tensor], KitError]
+
+/** Buffer-registration hook intercepting `(name, buffer)` before insertion into a module store. */
+@since("0.1.0")
+export type BufferRegistrationHook = TryBiMapper[Str, Tensor, Tensor, KitError]
+
+/** Parameter-registration hook intercepting `(name, parameter)` before insertion into a module store. */
+@since("0.1.0")
+export type ParameterRegistrationHook = TryBiMapper[Str, Tensor, Tensor, KitError]
+
+/** Submodule-registration hook intercepting `(name, submodule)` before attachment to a parent module. */
+@since("0.1.0")
+export type ModuleRegistrationHook = TryBiMapper[Str, Module, Module, KitError]
+
+/** Immutable registry of module lifecycle hooks partitioned by `HookKind`. */
+@since("0.1.0")
+export type ModuleHookRegistry = {
+  nextId: Int,
+  forwardPre: Array[HookEntry[ForwardPreHook]],
+  forward: Array[HookEntry[ForwardHook]],
+  backward: Array[HookEntry[BackwardHook]],
+  fullBackwardPre: Array[HookEntry[FullBackwardPreHook]],
+  fullBackward: Array[HookEntry[FullBackwardHook]],
+  bufferRegistration: Array[HookEntry[BufferRegistrationHook]],
+  parameterRegistration: Array[HookEntry[ParameterRegistrationHook]],
+  moduleRegistration: Array[HookEntry[ModuleRegistrationHook]]
+}
+
+/** Pass-scoped memoization cache for evaluated parametrized tensors. */
+@since("0.1.0")
+export type ParametrizationCache = { active: Bool, entries: Map[Str, Tensor] }
+
+/** Every `HookKind` variant in declaration order. */
+@since("0.1.0")
+export const ALL_HOOK_KINDS: Array[HookKind] = [
+  ForwardPre,
+  Forward,
+  Backward,
+  FullBackwardPre,
+  FullBackward,
+  BufferRegistration,
+  ParameterRegistration,
+  ModuleRegistration
+]
+
+/// Factory table mapping each `HookKind` to its static metadata.
+const HOOK_KINDS: Map[HookKind, HookKindInfo] = mapOf([
+    (ForwardPre, HookKindInfo{name: "forward_pre", phase: "forward"}),
+    (Forward, HookKindInfo{name: "forward", phase: "forward"}),
+    (Backward, HookKindInfo{name: "backward", phase: "backward"}),
+    (FullBackwardPre, HookKindInfo{name: "full_backward_pre", phase: "backward"}),
+    (FullBackward, HookKindInfo{name: "full_backward", phase: "backward"}),
+    (BufferRegistration, HookKindInfo{name: "buffer_registration", phase: "registration"}),
+    (ParameterRegistration, HookKindInfo{name: "parameter_registration", phase: "registration"}),
+    (ModuleRegistration, HookKindInfo{name: "module_registration", phase: "registration"})
+  ])
+
+/// Fallback metadata for an unknown `HookKind`; unreachable while `HOOK_KINDS` is complete.
+const UNKNOWN_HOOK_KIND: HookKindInfo = HookKindInfo{name: "unknown", phase: "unknown"}
+
+/// Factory table mapping each `HookKind` to its registry removal function.
+const HOOK_REMOVERS: Map[HookKind, BiMapper[ModuleHookRegistry, Int, ModuleHookRegistry]] = mapOf([
+    (ForwardPre, removeForwardPre),
+    (Forward, removeForward),
+    (Backward, removeBackward),
+    (FullBackwardPre, removeFullBackwardPre),
+    (FullBackward, removeFullBackward),
+    (BufferRegistration, removeBufferRegistration),
+    (ParameterRegistration, removeParameterRegistration),
+    (ModuleRegistration, removeModuleRegistration)
+  ])
+
+/// Filters `entries`, dropping any hook whose `id` equals `targetId`.
+fn dropById[H](entries: &Array[HookEntry[H]], targetId: Int) -> Array[HookEntry[H]] {
+  var kept: Array[HookEntry[H]] = []
+
+  for entry in *entries {
+    if entry.id != targetId { kept = kept.push(entry) }
+  }
+
+  kept
+}
+
+/// Removes a forward pre-hook with `targetId` from `registry`.
+fn removeForwardPre(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
+  ModuleHookRegistry{..registry, forwardPre: dropById(&registry.forwardPre, targetId)}
+}
+
+/// Removes a forward hook with `targetId` from `registry`.
+fn removeForward(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
+  ModuleHookRegistry{..registry, forward: dropById(&registry.forward, targetId)}
+}
+
+/// Removes a backward hook with `targetId` from `registry`.
+fn removeBackward(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
+  ModuleHookRegistry{..registry, backward: dropById(&registry.backward, targetId)}
+}
+
+/// Removes a full backward pre-hook with `targetId` from `registry`.
+fn removeFullBackwardPre(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
+  ModuleHookRegistry{..registry, fullBackwardPre: dropById(&registry.fullBackwardPre, targetId)}
+}
+
+/// Removes a full backward hook with `targetId` from `registry`.
+fn removeFullBackward(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
+  ModuleHookRegistry{..registry, fullBackward: dropById(&registry.fullBackward, targetId)}
+}
+
+/// Removes a buffer-registration hook with `targetId` from `registry`.
+fn removeBufferRegistration(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
+  ModuleHookRegistry{..registry, bufferRegistration: dropById(&registry.bufferRegistration, targetId)}
+}
+
+/// Removes a parameter-registration hook with `targetId` from `registry`.
+fn removeParameterRegistration(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
+  ModuleHookRegistry{..registry, parameterRegistration: dropById(&registry.parameterRegistration, targetId)}
+}
+
+/// Removes a submodule-registration hook with `targetId` from `registry`.
+fn removeModuleRegistration(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
+  ModuleHookRegistry{..registry, moduleRegistration: dropById(&registry.moduleRegistration, targetId)}
+}
+
+/// Identity remover used as fallback when a `HookKind` lookup misses.
+fn noopRemover(registry: ModuleHookRegistry, _targetId: Int) -> ModuleHookRegistry { registry }
+
+/// Evaluates every transform in `list` sequentially starting from `list.original`.
+fn evaluateParametrization(list: &ParametrizationList) -> Result[Tensor, KitError] {
+  var current = list.original
+
+  for step in list.transforms { current = step(current)? }
+
+  Ok(current)
+}
+
+/** Returns the static `HookKindInfo` metadata for `kind`. */
+@since("0.1.0")
+export fn hookKindInfo(kind: HookKind) -> HookKindInfo { Option.unwrapOr(HOOK_KINDS.get(kind), UNKNOWN_HOOK_KIND) }
+
+/** Returns the canonical lowercase name of `kind`. */
+@since("0.1.0")
+export fn hookKindName(kind: HookKind) -> Str { hookKindInfo(kind).name }
+
+/** Creates an empty `ModuleHookRegistry` with no registered hooks and `nextId` initialized to `1`. */
+@since("0.1.0")
+export fn emptyRegistry() -> ModuleHookRegistry {
+  ModuleHookRegistry {
+    nextId: 1,
+    forwardPre: [],
+    forward: [],
+    backward: [],
+    fullBackwardPre: [],
+    fullBackward: [],
+    bufferRegistration: [],
+    parameterRegistration: [],
+    moduleRegistration: []
+  }
+}
+
+/** Returns the total number of hooks registered across all hook kinds in `registry`. */
+@since("0.1.0")
+export fn hookCount(registry: &ModuleHookRegistry) -> Int {
+  registry.forwardPre.length()
+    + registry.forward.length()
+    + registry.backward.length()
+    + registry.fullBackwardPre.length()
+    + registry.fullBackward.length()
+    + registry.bufferRegistration.length()
+    + registry.parameterRegistration.length()
+    + registry.moduleRegistration.length()
+}
+
+/** Registers a forward pre-hook on `registry`, returning `(updatedRegistry, handle)`. */
+@since("0.1.0")
+export fn registerModuleForwardPreHook(registry: &ModuleHookRegistry, hook: ForwardPreHook) -> (ModuleHookRegistry, HookHandle) {
+  let id = registry.nextId
+  let next = ModuleHookRegistry{..*registry, nextId: id + 1, forwardPre: registry.forwardPre.push(HookEntry{id: id, hook: hook})}
+
+  (next, HookHandle{id: id, kind: ForwardPre})
+}
+
+/** Registers a forward hook on `registry`, returning `(updatedRegistry, handle)`. */
+@since("0.1.0")
+export fn registerModuleForwardHook(registry: &ModuleHookRegistry, hook: ForwardHook) -> (ModuleHookRegistry, HookHandle) {
+  let id = registry.nextId
+  let next = ModuleHookRegistry{..*registry, nextId: id + 1, forward: registry.forward.push(HookEntry{id: id, hook: hook})}
+
+  (next, HookHandle{id: id, kind: Forward})
+}
+
+/** Registers a backward hook on `registry`, returning `(updatedRegistry, handle)`. */
+@since("0.1.0")
+export fn registerModuleBackwardHook(registry: &ModuleHookRegistry, hook: BackwardHook) -> (ModuleHookRegistry, HookHandle) {
+  let id = registry.nextId
+  let next = ModuleHookRegistry{..*registry, nextId: id + 1, backward: registry.backward.push(HookEntry{id: id, hook: hook})}
+
+  (next, HookHandle{id: id, kind: Backward})
+}
+
+/** Registers a full backward pre-hook on `registry`, returning `(updatedRegistry, handle)`. */
+@since("0.1.0")
+export fn registerModuleFullBackwardPreHook(registry: &ModuleHookRegistry, hook: FullBackwardPreHook) -> (ModuleHookRegistry, HookHandle) {
+  let id = registry.nextId
+  let next = ModuleHookRegistry{..*registry, nextId: id + 1, fullBackwardPre: registry.fullBackwardPre.push(HookEntry{id: id, hook: hook})}
+
+  (next, HookHandle{id: id, kind: FullBackwardPre})
+}
+
+/** Registers a full backward hook on `registry`, returning `(updatedRegistry, handle)`. */
+@since("0.1.0")
+export fn registerModuleFullBackwardHook(registry: &ModuleHookRegistry, hook: FullBackwardHook) -> (ModuleHookRegistry, HookHandle) {
+  let id = registry.nextId
+  let next = ModuleHookRegistry{..*registry, nextId: id + 1, fullBackward: registry.fullBackward.push(HookEntry{id: id, hook: hook})}
+
+  (next, HookHandle{id: id, kind: FullBackward})
+}
+
+/** Registers a buffer-registration hook on `registry`, returning `(updatedRegistry, handle)`. */
+@since("0.1.0")
+export fn registerModuleBufferRegistrationHook(registry: &ModuleHookRegistry, hook: BufferRegistrationHook) -> (ModuleHookRegistry, HookHandle) {
+  let id = registry.nextId
+  let next = ModuleHookRegistry{..*registry, nextId: id + 1, bufferRegistration: registry.bufferRegistration.push(HookEntry{id: id, hook: hook})}
+
+  (next, HookHandle{id: id, kind: BufferRegistration})
+}
+
+/** Registers a parameter-registration hook on `registry`, returning `(updatedRegistry, handle)`. */
+@since("0.1.0")
+export fn registerModuleParameterRegistrationHook(registry: &ModuleHookRegistry, hook: ParameterRegistrationHook) -> (ModuleHookRegistry, HookHandle) {
+  let id = registry.nextId
+  let next = ModuleHookRegistry{..*registry, nextId: id + 1, parameterRegistration: registry.parameterRegistration.push(HookEntry{id: id, hook: hook})}
+
+  (next, HookHandle{id: id, kind: ParameterRegistration})
+}
+
+/** Registers a submodule-registration hook on `registry`, returning `(updatedRegistry, handle)`. */
+@since("0.1.0")
+export fn registerModuleModuleRegistrationHook(registry: &ModuleHookRegistry, hook: ModuleRegistrationHook) -> (ModuleHookRegistry, HookHandle) {
+  let id = registry.nextId
+  let next = ModuleHookRegistry{..*registry, nextId: id + 1, moduleRegistration: registry.moduleRegistration.push(HookEntry{id: id, hook: hook})}
+
+  (next, HookHandle{id: id, kind: ModuleRegistration})
+}
+
+/** Removes the hook identified by `handle` from `registry`, preserving the order of remaining hooks. */
+@since("0.1.0")
+export fn removeHook(registry: &ModuleHookRegistry, handle: &HookHandle) -> ModuleHookRegistry {
+  let remover = Option.unwrapOr(HOOK_REMOVERS.get(handle.kind), noopRemover)
+
+  remover(*registry, handle.id)
+}
+
+/** Creates an active, empty `ParametrizationCache` ready to thread through a forward pass. */
+@since("0.1.0")
+export fn emptyCache() -> ParametrizationCache { ParametrizationCache{active: true, entries: mapOf([])} }
+
+/**
+ * Evaluates `list` for parameter `name` within `cache`, reusing any memoized tensor when `cache.active`
+ * is `true` and caching newly evaluated tensors for subsequent lookups in the same pass.
+ *
+ * @param cache  parametrization cache threaded across a forward pass
+ * @param name   parameter key whose parametrized value is requested
+ * @param list   parametrization chain to evaluate on a cache miss
+ * @returns `(updatedCache, tensor)` pair
+ */
+
+@since("0.1.0")
+export fn cached(cache: &ParametrizationCache, name: Str, list: &ParametrizationList) -> Result[(ParametrizationCache, Tensor), KitError] {
+  if !cache.active {
+    let computed = evaluateParametrization(list)?
+
+    return Ok((*cache, computed))
+  }
+
+  if let Some(hit) = cache.entries.get(name) { return Ok((*cache, hit)) }
+
+  let computed = evaluateParametrization(list)?
+  let updated = ParametrizationCache{..*cache, entries: cache.entries.insert(name, computed)}
+
+  Ok((updated, computed))
+}
+
+/**
+ * Returns the base module name or kind string prior to parametrization wrapper naming.
+ * Strips a leading `"Parametrized"` or `"parametrized."` prefix when a non-empty base name follows.
+ *
+ * @param target  module to inspect
+ * @returns base module name before parametrization
+ */
+
+@since("0.1.0")
+export fn typeBeforeParametrizations(target: &Module) -> Str {
+  let label = target.name
+  let pascal = "Parametrized"
+  let dotted = "parametrized."
+
+  if label.startsWith(pascal) && label.length() > pascal.length() {
+    return label.slice(pascal.length(), label.length())
+  }
+  if label.startsWith(dotted) && label.length() > dotted.length() {
+    return label.slice(dotted.length(), label.length())
+  }
+
+  label
+}
+
+/**
+ * Permanently applies and removes the active pruning mask for `name` in `store`,
+ * delegating to `Kit.Nn.State.Parametrize.removePruning`.
+ *
+ * @param store  parameter store containing pruning state for `name`
+ * @param name   pruned parameter key
+ * @returns updated `Store` with permanently pruned weights
+ */
+
+@since("0.1.0")
+export fn remove(store: &Store, name: Str) -> Result[Store, KitError] {
+  Parametrize.removePruning(store, name)
+}

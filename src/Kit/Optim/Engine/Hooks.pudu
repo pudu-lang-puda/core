@@ -1,0 +1,496 @@
+/** @Kit.Optim.Engine.Hooks — functional optimizer lifecycle hook registry and runners
+ *
+ * Manages immutable, registration-ordered hooks around optimizer steps, state-dictionary export,
+ * and state-dictionary loading. Every closed `OptimHookKind` dispatches metadata, counting, and
+ * handle-based removal through module-level `const` factory tables.
+ */
+
+@since("0.1.0")
+module Kit.Optim.Engine.Hooks
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {BiMapper, Mapper, TryMapper, TryTransform}
+import Kit.Nn.State.Store {Store}
+import Kit.Optim.Engine.FunctionalOptim {OptimizerStateDict}
+import Kit.Optim.Engine.Optimizers {Config, State}
+
+/** @Kit.Optim.Engine.Hooks.OptimHookKind — closed set of optimizer lifecycle hook attachment points */
+@since("0.1.0")
+export type OptimHookKind =
+  | StepPre
+  | StepPost
+  | StateDictPre
+  | StateDictPost
+  | LoadStateDictPre
+  | LoadStateDictPost
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Engine.Hooks.OptimHookKindInfo — static display name, phase, and ordering flag for a hook kind */
+@since("0.1.0")
+export type OptimHookKindInfo = { name: Str, phase: Str, isPre: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Engine.Hooks.OptimHookHandle — unique handle identifying a registered hook for later removal */
+@since("0.1.0")
+export type OptimHookHandle = { id: Int, kind: OptimHookKind } derives Show, Ord, Encode, Decode
+
+/** @Kit.Optim.Engine.Hooks.StepContext — optimizer configuration, parameters, gradients, and state threaded across step hooks */
+@since("0.1.0")
+export type StepContext = { config: Config, params: Store, grads: Store, state: State }
+
+/** @Kit.Optim.Engine.Hooks.StateDictPreContext — optimizer configuration and state inspected before exporting a state dictionary */
+@since("0.1.0")
+export type StateDictPreContext = { config: Config, state: State }
+
+/** @Kit.Optim.Engine.Hooks.LoadStateDictPreContext — target configuration and incoming snapshot inspected before loading a state dictionary */
+@since("0.1.0")
+export type LoadStateDictPreContext = { config: Config, dict: OptimizerStateDict }
+
+/** @Kit.Optim.Engine.Hooks.LoadStateDictPostContext — restored configuration and optimizer state inspected after loading a state dictionary */
+@since("0.1.0")
+export type LoadStateDictPostContext = { config: Config, state: State }
+
+/** @Kit.Optim.Engine.Hooks.StepHook — fallible transform applied to `StepContext` before or after an optimizer step */
+@since("0.1.0")
+export type StepHook = TryTransform[StepContext, KitError]
+
+/** @Kit.Optim.Engine.Hooks.StepCallback — optimizer step callback executed between pre- and post-step hooks */
+@since("0.1.0")
+export type StepCallback = TryMapper[StepContext, (Store, State), KitError]
+
+/** @Kit.Optim.Engine.Hooks.StateDictPreHook — fallible transform applied to `StateDictPreContext` before state-dictionary export */
+@since("0.1.0")
+export type StateDictPreHook = TryTransform[StateDictPreContext, KitError]
+
+/** @Kit.Optim.Engine.Hooks.StateDictPostHook — fallible transform applied to `OptimizerStateDict` after state-dictionary export */
+@since("0.1.0")
+export type StateDictPostHook = TryTransform[OptimizerStateDict, KitError]
+
+/** @Kit.Optim.Engine.Hooks.StateDictCallback — state-dictionary export callback executed between pre- and post-export hooks */
+@since("0.1.0")
+export type StateDictCallback = TryMapper[StateDictPreContext, OptimizerStateDict, KitError]
+
+/** @Kit.Optim.Engine.Hooks.LoadStateDictPreHook — fallible transform applied to `LoadStateDictPreContext` before loading a state dictionary */
+@since("0.1.0")
+export type LoadStateDictPreHook = TryTransform[LoadStateDictPreContext, KitError]
+
+/** @Kit.Optim.Engine.Hooks.LoadStateDictPostHook — fallible transform applied to `LoadStateDictPostContext` after loading a state dictionary */
+@since("0.1.0")
+export type LoadStateDictPostHook = TryTransform[LoadStateDictPostContext, KitError]
+
+/** @Kit.Optim.Engine.Hooks.LoadStateDictCallback — state-dictionary load callback executed between pre- and post-load hooks */
+@since("0.1.0")
+export type LoadStateDictCallback = TryMapper[LoadStateDictPreContext, LoadStateDictPostContext, KitError]
+
+/// Internal registry entry pairing a handle ID with a step hook.
+type StepHookEntry = { id: Int, hook: StepHook }
+
+/// Internal registry entry pairing a handle ID with a state-dict pre-hook.
+type StateDictPreEntry = { id: Int, hook: StateDictPreHook }
+
+/// Internal registry entry pairing a handle ID with a state-dict post-hook.
+type StateDictPostEntry = { id: Int, hook: StateDictPostHook }
+
+/// Internal registry entry pairing a handle ID with a load-state-dict pre-hook.
+type LoadStateDictPreEntry = { id: Int, hook: LoadStateDictPreHook }
+
+/// Internal registry entry pairing a handle ID with a load-state-dict post-hook.
+type LoadStateDictPostEntry = { id: Int, hook: LoadStateDictPostHook }
+
+/** @Kit.Optim.Engine.Hooks.OptimizerHookRegistry — immutable registry of ordered optimizer lifecycle hooks */
+@since("0.1.0")
+export type OptimizerHookRegistry = {
+  nextId: Int,
+  stepPre: Array[StepHookEntry],
+  stepPost: Array[StepHookEntry],
+  stateDictPre: Array[StateDictPreEntry],
+  stateDictPost: Array[StateDictPostEntry],
+  loadStateDictPre: Array[LoadStateDictPreEntry],
+  loadStateDictPost: Array[LoadStateDictPostEntry]
+}
+
+/// Removes a hook by integer handle ID from one kind's list inside a registry.
+type HookRemover = BiMapper[OptimizerHookRegistry, Int, OptimizerHookRegistry]
+
+/// Counts registered hooks for one kind inside a registry.
+type HookCounter = Mapper[OptimizerHookRegistry, Int]
+
+/** Every optimizer hook kind in declaration order. */
+@since("0.1.0")
+export const OPTIM_HOOK_KINDS: Array[OptimHookKind] = [
+  StepPre,
+  StepPost,
+  StateDictPre,
+  StateDictPost,
+  LoadStateDictPre,
+  LoadStateDictPost
+]
+
+/// Static metadata table keyed by `OptimHookKind`.
+const KIND_INFOS: Map[OptimHookKind, OptimHookKindInfo] = mapOf([
+    (StepPre, OptimHookKindInfo{name: "step_pre", phase: "step", isPre: true}),
+    (StepPost, OptimHookKindInfo{name: "step_post", phase: "step", isPre: false}),
+    (StateDictPre, OptimHookKindInfo{name: "state_dict_pre", phase: "state_dict", isPre: true}),
+    (StateDictPost, OptimHookKindInfo{name: "state_dict_post", phase: "state_dict", isPre: false}),
+    (LoadStateDictPre, OptimHookKindInfo{name: "load_state_dict_pre", phase: "load_state_dict", isPre: true}),
+    (LoadStateDictPost, OptimHookKindInfo{name: "load_state_dict_post", phase: "load_state_dict", isPre: false})
+  ])
+
+/// Fallback metadata for an unknown hook kind; unreachable while `KIND_INFOS` is complete.
+const UNKNOWN_KIND_INFO: OptimHookKindInfo = OptimHookKindInfo{name: "unknown", phase: "unknown", isPre: false}
+
+/// Removal dispatch table keyed by `OptimHookKind`.
+const REMOVERS: Map[OptimHookKind, HookRemover] = mapOf([
+    (StepPre, removeStepPre),
+    (StepPost, removeStepPost),
+    (StateDictPre, removeStateDictPre),
+    (StateDictPost, removeStateDictPost),
+    (LoadStateDictPre, removeLoadStateDictPre),
+    (LoadStateDictPost, removeLoadStateDictPost)
+  ])
+
+/// Hook count dispatch table keyed by `OptimHookKind`.
+const COUNTERS: Map[OptimHookKind, HookCounter] = mapOf([
+    (StepPre, countStepPre),
+    (StepPost, countStepPost),
+    (StateDictPre, countStateDictPre),
+    (StateDictPost, countStateDictPost),
+    (LoadStateDictPre, countLoadStateDictPre),
+    (LoadStateDictPost, countLoadStateDictPost)
+  ])
+
+/// Filters a step pre-hook by handle ID.
+fn removeStepPre(registry: OptimizerHookRegistry, id: Int) -> OptimizerHookRegistry {
+  OptimizerHookRegistry{..registry, stepPre: registry.stepPre.filter(|entry: StepHookEntry| entry.id != id)}
+}
+
+/// Filters a step post-hook by handle ID.
+fn removeStepPost(registry: OptimizerHookRegistry, id: Int) -> OptimizerHookRegistry {
+  OptimizerHookRegistry{..registry, stepPost: registry.stepPost.filter(|entry: StepHookEntry| entry.id != id)}
+}
+
+/// Filters a state-dict pre-hook by handle ID.
+fn removeStateDictPre(registry: OptimizerHookRegistry, id: Int) -> OptimizerHookRegistry {
+  OptimizerHookRegistry{..registry, stateDictPre: registry.stateDictPre.filter(|entry: StateDictPreEntry| entry.id != id)}
+}
+
+/// Filters a state-dict post-hook by handle ID.
+fn removeStateDictPost(registry: OptimizerHookRegistry, id: Int) -> OptimizerHookRegistry {
+  OptimizerHookRegistry{..registry, stateDictPost: registry.stateDictPost.filter(|entry: StateDictPostEntry| entry.id != id)}
+}
+
+/// Filters a load-state-dict pre-hook by handle ID.
+fn removeLoadStateDictPre(registry: OptimizerHookRegistry, id: Int) -> OptimizerHookRegistry {
+  OptimizerHookRegistry{..registry, loadStateDictPre: registry.loadStateDictPre.filter(|entry: LoadStateDictPreEntry| entry.id != id)}
+}
+
+/// Filters a load-state-dict post-hook by handle ID.
+fn removeLoadStateDictPost(registry: OptimizerHookRegistry, id: Int) -> OptimizerHookRegistry {
+  OptimizerHookRegistry{..registry, loadStateDictPost: registry.loadStateDictPost.filter(|entry: LoadStateDictPostEntry| entry.id != id)}
+}
+
+/// Returns the number of registered step pre-hooks.
+fn countStepPre(registry: OptimizerHookRegistry) -> Int { registry.stepPre.length() }
+
+/// Returns the number of registered step post-hooks.
+fn countStepPost(registry: OptimizerHookRegistry) -> Int { registry.stepPost.length() }
+
+/// Returns the number of registered state-dict pre-hooks.
+fn countStateDictPre(registry: OptimizerHookRegistry) -> Int { registry.stateDictPre.length() }
+
+/// Returns the number of registered state-dict post-hooks.
+fn countStateDictPost(registry: OptimizerHookRegistry) -> Int { registry.stateDictPost.length() }
+
+/// Returns the number of registered load-state-dict pre-hooks.
+fn countLoadStateDictPre(registry: OptimizerHookRegistry) -> Int { registry.loadStateDictPre.length() }
+
+/// Returns the number of registered load-state-dict post-hooks.
+fn countLoadStateDictPost(registry: OptimizerHookRegistry) -> Int { registry.loadStateDictPost.length() }
+
+/**
+ * Returns static display name, lifecycle phase, and pre/post metadata for `kind`.
+ *
+ * @param kind optimizer hook lifecycle point
+ * @returns static metadata record
+ */
+
+@since("0.1.0")
+export fn hookKindInfo(kind: OptimHookKind) -> OptimHookKindInfo { Option.unwrapOr(KIND_INFOS.get(kind), UNKNOWN_KIND_INFO) }
+
+/**
+ * Creates an empty optimizer hook registry with no registered hooks.
+ *
+ * @returns empty `OptimizerHookRegistry`
+ */
+
+@since("0.1.0")
+export fn emptyHooks() -> OptimizerHookRegistry {
+  OptimizerHookRegistry {
+    nextId: 1,
+    stepPre: [],
+    stepPost: [],
+    stateDictPre: [],
+    stateDictPost: [],
+    loadStateDictPre: [],
+    loadStateDictPost: []
+  }
+}
+
+/**
+ * Returns the number of hooks currently registered for `kind` in `registry`.
+ *
+ * @param registry optimizer hook registry
+ * @param kind optimizer hook lifecycle point
+ * @returns count of active hooks for `kind`
+ */
+
+@since("0.1.0")
+export fn hookCount(registry: &OptimizerHookRegistry, kind: OptimHookKind) -> Int {
+  match COUNTERS.get(kind) {
+    case Some(counter) => counter(*registry)
+    case None => 0
+  }
+}
+
+/**
+ * Registers a pre-step hook to run before the optimizer step callback.
+ *
+ * @param registry current optimizer hook registry
+ * @param hook pre-step transform callback
+ * @returns updated registry and handle for detaching `hook`
+ */
+
+@since("0.1.0")
+export fn registerStepPreHook(registry: &OptimizerHookRegistry, hook: StepHook) -> (OptimizerHookRegistry, OptimHookHandle) {
+  let id = registry.nextId
+  let handle = OptimHookHandle{id: id, kind: StepPre}
+  let next = OptimizerHookRegistry{..*registry, nextId: id + 1, stepPre: registry.stepPre.push(StepHookEntry{id: id, hook: hook})}
+
+  (next, handle)
+}
+
+/**
+ * Registers a post-step hook to run after the optimizer step callback.
+ *
+ * @param registry current optimizer hook registry
+ * @param hook post-step transform callback
+ * @returns updated registry and handle for detaching `hook`
+ */
+
+@since("0.1.0")
+export fn registerStepPostHook(registry: &OptimizerHookRegistry, hook: StepHook) -> (OptimizerHookRegistry, OptimHookHandle) {
+  let id = registry.nextId
+  let handle = OptimHookHandle{id: id, kind: StepPost}
+  let next = OptimizerHookRegistry{..*registry, nextId: id + 1, stepPost: registry.stepPost.push(StepHookEntry{id: id, hook: hook})}
+
+  (next, handle)
+}
+
+/**
+ * Registers a pre-hook to run before exporting an optimizer state dictionary.
+ *
+ * @param registry current optimizer hook registry
+ * @param hook pre-export transform callback
+ * @returns updated registry and handle for detaching `hook`
+ */
+
+@since("0.1.0")
+export fn registerStateDictPreHook(
+  registry: &OptimizerHookRegistry,
+  hook: StateDictPreHook
+) -> (OptimizerHookRegistry, OptimHookHandle) {
+  let id = registry.nextId
+  let handle = OptimHookHandle{id: id, kind: StateDictPre}
+  let next = OptimizerHookRegistry{..*registry, nextId: id + 1, stateDictPre: registry.stateDictPre.push(StateDictPreEntry{id: id, hook: hook})}
+
+  (next, handle)
+}
+
+/**
+ * Registers a post-hook to run after exporting an optimizer state dictionary.
+ *
+ * @param registry current optimizer hook registry
+ * @param hook post-export transform callback
+ * @returns updated registry and handle for detaching `hook`
+ */
+
+@since("0.1.0")
+export fn registerStateDictPostHook(
+  registry: &OptimizerHookRegistry,
+  hook: StateDictPostHook
+) -> (OptimizerHookRegistry, OptimHookHandle) {
+  let id = registry.nextId
+  let handle = OptimHookHandle{id: id, kind: StateDictPost}
+  let next = OptimizerHookRegistry{..*registry, nextId: id + 1, stateDictPost: registry.stateDictPost.push(StateDictPostEntry{id: id, hook: hook})}
+
+  (next, handle)
+}
+
+/**
+ * Registers a pre-hook to run before loading an optimizer state dictionary.
+ *
+ * @param registry current optimizer hook registry
+ * @param hook pre-load transform callback
+ * @returns updated registry and handle for detaching `hook`
+ */
+
+@since("0.1.0")
+export fn registerLoadStateDictPreHook(
+  registry: &OptimizerHookRegistry,
+  hook: LoadStateDictPreHook
+) -> (OptimizerHookRegistry, OptimHookHandle) {
+  let id = registry.nextId
+  let handle = OptimHookHandle{id: id, kind: LoadStateDictPre}
+  let next = OptimizerHookRegistry {
+    ..*registry,
+    nextId: id + 1,
+    loadStateDictPre: registry.loadStateDictPre.push(LoadStateDictPreEntry{id: id, hook: hook})
+  }
+
+  (next, handle)
+}
+
+/**
+ * Registers a post-hook to run after loading an optimizer state dictionary.
+ *
+ * @param registry current optimizer hook registry
+ * @param hook post-load transform callback
+ * @returns updated registry and handle for detaching `hook`
+ */
+
+@since("0.1.0")
+export fn registerLoadStateDictPostHook(
+  registry: &OptimizerHookRegistry,
+  hook: LoadStateDictPostHook
+) -> (OptimizerHookRegistry, OptimHookHandle) {
+  let id = registry.nextId
+  let handle = OptimHookHandle{id: id, kind: LoadStateDictPost}
+  let next = OptimizerHookRegistry {
+    ..*registry,
+    nextId: id + 1,
+    loadStateDictPost: registry.loadStateDictPost.push(LoadStateDictPostEntry{id: id, hook: hook})
+  }
+
+  (next, handle)
+}
+
+/**
+ * Removes the hook identified by `handle` from `registry`, returning a new registry.
+ * Removing an already-detached or unknown handle is an idempotent no-op.
+ *
+ * @param registry current optimizer hook registry
+ * @param handle handle returned by a registration function
+ * @returns updated `OptimizerHookRegistry` without the targeted hook
+ */
+
+@since("0.1.0")
+export fn removeOptimHook(registry: &OptimizerHookRegistry, handle: &OptimHookHandle) -> OptimizerHookRegistry {
+  match REMOVERS.get(handle.kind) {
+    case Some(remover) => remover(*registry, handle.id)
+    case None => *registry
+  }
+}
+
+/**
+ * Runs registered `StepPre` hooks, invokes `stepFn`, and runs registered `StepPost` hooks in FIFO order.
+ *
+ * @param registry optimizer hook registry
+ * @param config optimizer configuration
+ * @param params current parameter store
+ * @param grads matching gradient store
+ * @param state current optimizer state
+ * @param stepFn optimizer step callback producing `(Store, State)`
+ * @returns final updated parameter store and optimizer state
+ */
+
+@since("0.1.0")
+export fn runStepHooks(
+  registry: &OptimizerHookRegistry,
+  config: &Config,
+  params: &Store,
+  grads: &Store,
+  state: &State,
+  stepFn: StepCallback
+) -> Result[(Store, State), KitError] {
+  var ctx = StepContext{config: *config, params: *params, grads: *grads, state: *state}
+
+  for entry in registry.stepPre {
+    ctx = entry.hook(ctx)?
+  }
+
+  let (nextParams, nextState) = stepFn(ctx)?
+  var postCtx = StepContext{..ctx, params: nextParams, state: nextState}
+
+  for entry in registry.stepPost {
+    postCtx = entry.hook(postCtx)?
+  }
+
+  Ok((postCtx.params, postCtx.state))
+}
+
+/**
+ * Runs registered `StateDictPre` hooks, invokes `exportFn`, and runs registered `StateDictPost` hooks in FIFO order.
+ *
+ * @param registry optimizer hook registry
+ * @param config optimizer configuration
+ * @param state current optimizer state
+ * @param exportFn state-dictionary export callback
+ * @returns final `OptimizerStateDict`
+ */
+
+@since("0.1.0")
+export fn runStateDictHooks(
+  registry: &OptimizerHookRegistry,
+  config: &Config,
+  state: &State,
+  exportFn: StateDictCallback
+) -> Result[OptimizerStateDict, KitError] {
+  var preCtx = StateDictPreContext{config: *config, state: *state}
+
+  for entry in registry.stateDictPre {
+    preCtx = entry.hook(preCtx)?
+  }
+
+  var dict = exportFn(preCtx)?
+
+  for entry in registry.stateDictPost {
+    dict = entry.hook(dict)?
+  }
+
+  Ok(dict)
+}
+
+/**
+ * Runs registered `LoadStateDictPre` hooks, invokes `loadFn`, and runs registered `LoadStateDictPost` hooks in FIFO order.
+ *
+ * @param registry optimizer hook registry
+ * @param config target optimizer configuration
+ * @param dict incoming optimizer state dictionary
+ * @param loadFn state-dictionary load callback
+ * @returns final restored `(Config, State)` pair
+ */
+
+@since("0.1.0")
+export fn runLoadStateDictHooks(
+  registry: &OptimizerHookRegistry,
+  config: &Config,
+  dict: &OptimizerStateDict,
+  loadFn: LoadStateDictCallback
+) -> Result[(Config, State), KitError] {
+  var preCtx = LoadStateDictPreContext{config: *config, dict: *dict}
+
+  for entry in registry.loadStateDictPre {
+    preCtx = entry.hook(preCtx)?
+  }
+
+  var postCtx = loadFn(preCtx)?
+
+  for entry in registry.loadStateDictPost {
+    postCtx = entry.hook(postCtx)?
+  }
+
+  Ok((postCtx.config, postCtx.state))
+}

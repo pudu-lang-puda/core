@@ -10,6 +10,7 @@ Dated ledger of logic deltas. Newest first. Each entry names the units it touche
 
 ## 2026-12-21
 
+- **Complete framework-agnostic API surface (`CopyViews`, `SparseCopy`, `RuntimeConfig`, `Nn.Modules.Hooks`, `Optim.Engine.Hooks`, `Autograd.Check.Profiler`, `Interop.Onnx.SchemaParser` — 2,180/2,253 catalog entries directly matched, 96.8%; 100% of non-vendor APIs).** Added contiguous copy-views, sparse index copies/resizes, immutable runtime/autocast/determinism settings, functional module and optimizer hook registries, event/memory profiler with trace JSON export, and portable operator-schema/IR/type-comment parser, verified in `test/Kit/FullSurfaceTest.pudu`.
 - **Complete portable API surface across `Kit.Tensor`, `Kit.Autograd`, `Kit.Nn`, `Kit.Optim`, and `Kit.Research` (17 new modules, 2,045/2,253 catalog entries directly matched; 100% of portable APIs).** Added `MathSurface`, `CompareLogic`, `TensorMeta`, `QuantSurface`, `CompressedApi`, `SymOps`, `NodeMeta`, `ForwardAdApi`, `GradcheckApi`, `Parametrize`, `FunctionalSurface`, `BatchNormOps`, `LazyModules`, `RnnSurface`, `TransformerModules`, `FunctionalOptim`, and `IdentityTransform`, with 1:1 `wiki/src/` mirrors and full test verification in `test/Kit/FullSurfaceTest.pudu`.
 
 ## 2026-12-20

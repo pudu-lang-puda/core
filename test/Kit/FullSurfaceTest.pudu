@@ -7,32 +7,41 @@ import Std.Option as Option
 import Std.Result as Result
 import Std.Test as Test
 import Kit.Autograd.Check.GradcheckApi as GradApi
+import Kit.Autograd.Check.Profiler as Prof
 import Kit.Autograd.Engine.ForwardAdApi as FwdAd
 import Kit.Autograd.Graph.NodeMeta as NodeMeta
 import Kit.Autograd.Graph.Tape as Tape
 import Kit.Autograd.Ops.Arith as AutoArith
 import Kit.Core.Errors.Error as Error
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Platform.RuntimeConfig as RtCfg
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
+import Kit.Interop.Onnx.SchemaParser as SchemaP
 import Kit.Nn.Layers.BatchNormOps as BnOps
 import Kit.Nn.Layers.FunctionalSurface as FnSurf
 import Kit.Nn.Layers.LazyModules as LazyMod
+import Kit.Nn.Modules.Hooks as NnHooks
 import Kit.Nn.Modules.Module as Mod
 import Kit.Nn.Recurrent.RnnSurface as RnnSurf
 import Kit.Nn.Recurrent.TransformerModules as TrMod
 import Kit.Nn.State.Parametrize as Param
 import Kit.Nn.State.Store as Store
 import Kit.Optim.Engine.FunctionalOptim as FnOpt
+import Kit.Optim.Engine.Hooks as OptHooks
 import Kit.Optim.Engine.Optimizers as Opt
 import Kit.Random.Sources.Stream as Streams
 import Kit.Research.Probabilistic.IdentityTransform as IdTr
 import Kit.Tensor.Compose.CompareLogic as Cmp
 import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.CopyViews as CopyV
 import Kit.Tensor.Ops.MathSurface as MathSurf
 import Kit.Tensor.Ops.QuantSurface as QuantSurf
 import Kit.Tensor.Ops.SymOps as SymOps
 import Kit.Tensor.Ops.TensorMeta as TMeta
 import Kit.Tensor.Sparse.CompressedApi as CompSp
+import Kit.Tensor.Sparse.Csr as Csr
+import Kit.Tensor.Sparse.SparseCopy as SpCopy
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 import PuduLangValidator.Validator as Validator
@@ -58,6 +67,16 @@ type StackSurfaceFacts = {
   transformerOk: Bool,
   fnOptOk: Bool,
   idTrOk: Bool
+}
+
+type InfraSurfaceFacts = {
+  copyViewsOk: Bool,
+  sparseCopyOk: Bool,
+  runtimeCfgOk: Bool,
+  nnHooksOk: Bool,
+  optimHooksOk: Bool,
+  profilerOk: Bool,
+  schemaParserOk: Bool
 }
 
 fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
@@ -238,10 +257,78 @@ fn stackSurfaceSchema() -> Validator.Validator[StackSurfaceFacts] {
     ])
 }
 
+fn infraSurfaceFacts() -> InfraSurfaceFacts {
+  let m = t([1.0, 2.0, 3.0, 4.0], [2, 2])
+  let tc = valsOf(CopyV.tCopy(&m))
+  let zc = valsOf(CopyV.zero(&m))
+  let copyViewsOk = tc == [1.0, 3.0, 2.0, 4.0] && zc == [0.0, 0.0, 0.0, 0.0]
+  let sparseCopyOk = match Csr.fromDense(&t([1.0, 0.0, 0.0, 2.0], [2, 2]), 0.0) {
+    case Ok(csr) => match SpCopy.crowIndicesCopy(&csr) {
+      case Ok(crow) => Tensors.values(&crow) == [0.0, 1.0, 2.0]
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let s0 = RtCfg.defaultSettings()
+  let runtimeCfgOk = match RtCfg.setDefaultDtype(&s0, Dtypes.Float32) {
+    case Ok(s1) => {
+      let s2 = RtCfg.setAutocastEnabled(&s1, true)
+
+      RtCfg.getDefaultDtype(&s2) == Dtypes.Float32 && RtCfg.isAutocastEnabled(&s2) && RtCfg.isAvailable(&s2, Devices.Cpu)
+    }
+    case Err(_) => false
+  }
+  let (reg1, h1) = NnHooks.registerModuleForwardPreHook(&NnHooks.emptyRegistry(), |_m: Mod.Module, x: Tape.Var| Ok(x))
+  let emptyMod = Mod.empty("Linear")
+  let nnHooksOk = NnHooks.hookCount(&reg1) == 1 && NnHooks.hookCount(&NnHooks.removeHook(&reg1, &h1)) == 0 && NnHooks.typeBeforeParametrizations(&emptyMod) == "Linear"
+  let (oreg1, oh1) = OptHooks.registerStepPreHook(&OptHooks.emptyHooks(), |ctx: OptHooks.StepContext| Ok(ctx))
+  let optimHooksOk = OptHooks.hookCount(&oreg1, OptHooks.StepPre) == 1 && OptHooks.hookCount(&OptHooks.removeOptimHook(&oreg1, &oh1), OptHooks.StepPre) == 0
+  let ev = Prof.FunctionEvent {
+    id: 1,
+    name: "matmul",
+    cpuTimeUs: 120,
+    deviceTimeUs: 40,
+    cpuMemoryBytes: 512,
+    count: 1,
+    interval: Prof.Interval{startUs: 0, endUs: 120}
+  }
+  let profilerOk = match Prof.recordFunction(&Prof.EventList{events: []}, ev) {
+    case Ok(el) => Prof.selfCpuTimeTotal(&el) == 120 && Prof.keyAverages(&el).length() == 1 && Prof.exportChromeTrace(&el).contains("matmul")
+    case Err(_) => false
+  }
+  let schemaParserOk = match SchemaP.parseSchema("kit::add.Tensor(Tensor a, Tensor b) -> Tensor") {
+    case Ok(ps) => ps.name == "kit::add" && ps.overload == "Tensor" && ps.argNames == ["a", "b"]
+    case Err(_) => false
+  }
+
+  InfraSurfaceFacts {
+    copyViewsOk: copyViewsOk,
+    sparseCopyOk: sparseCopyOk,
+    runtimeCfgOk: runtimeCfgOk,
+    nnHooksOk: nnHooksOk,
+    optimHooksOk: optimHooksOk,
+    profilerOk: profilerOk,
+    schemaParserOk: schemaParserOk
+  }
+}
+
+fn infraSurfaceSchema() -> Validator.Validator[InfraSurfaceFacts] {
+  Rules.schema([
+      Rules.check("copyViewsOk", |f: InfraSurfaceFacts| f.copyViewsOk, Rules.isTrue, "CopyViews", "tCopy and zero hold."),
+      Rules.check("sparseCopyOk", |f: InfraSurfaceFacts| f.sparseCopyOk, Rules.isTrue, "SparseCopy", "crowIndicesCopy holds."),
+      Rules.check("runtimeCfgOk", |f: InfraSurfaceFacts| f.runtimeCfgOk, Rules.isTrue, "RuntimeConfig", "Default dtype, autocast, and accelerator discovery hold."),
+      Rules.check("nnHooksOk", |f: InfraSurfaceFacts| f.nnHooksOk, Rules.isTrue, "NnHooks", "Module hook register/remove and typeBeforeParametrizations hold."),
+      Rules.check("optimHooksOk", |f: InfraSurfaceFacts| f.optimHooksOk, Rules.isTrue, "OptimHooks", "Optimizer hook register/remove holds."),
+      Rules.check("profilerOk", |f: InfraSurfaceFacts| f.profilerOk, Rules.isTrue, "Profiler", "recordFunction, keyAverages, selfCpuTimeTotal, and trace export hold."),
+      Rules.check("schemaParserOk", |f: InfraSurfaceFacts| f.schemaParserOk, Rules.isTrue, "SchemaParser", "parseSchema parses operator signatures cleanly.")
+    ])
+}
+
 fn main() -> Int {
   let checks = Test.suite("FullSurface", &[
       Test.that("Tensor MathSurface, CompareLogic, TensorMeta, QuantSurface, CompressedApi, and SymOps", Rules.holds(&tensorSurfaceSchema(), tensorSurfaceFacts())),
-      Test.that("Autograd, Nn Surface/BatchNorm/Lazy/RNN/Transformer, FunctionalOptim, and IdentityTransform", Rules.holds(&stackSurfaceSchema(), stackSurfaceFacts()))
+      Test.that("Autograd, Nn Surface/BatchNorm/Lazy/RNN/Transformer, FunctionalOptim, and IdentityTransform", Rules.holds(&stackSurfaceSchema(), stackSurfaceFacts())),
+      Test.that("CopyViews, SparseCopy, RuntimeConfig, Nn/Optim Hooks, Profiler, and SchemaParser", Rules.holds(&infraSurfaceSchema(), infraSurfaceFacts()))
     ])
   let ran = Test.run(&checks)
 
