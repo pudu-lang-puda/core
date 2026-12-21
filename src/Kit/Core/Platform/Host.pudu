@@ -1,0 +1,198 @@
+/** @Kit.Core.Platform.Host — runtime OS, CPU architecture, SIMD feature, and portable path utilities across macOS, Linux, and Windows */
+@since("0.1.0")
+module Kit.Core.Platform.Host
+
+import Std.Arch as Arch
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Os as Os
+import Std.Result as Result
+import Std.Show {Show}
+
+/** @Kit.Core.Platform.Host.HostOs — closed taxonomy of supported host operating systems */
+@since("0.1.0")
+export type HostOs =
+  | Linux
+  | Darwin
+  | Windows
+  | FreeBsd
+  | OpenBsd
+  | NetBsd
+  | Unknown
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Core.Platform.Host.OsSpec — platform conventions for one `HostOs` variant */
+@since("0.1.0")
+export type OsSpec = {
+  name: Str,
+  pathSep: Str,
+  dylibPrefix: Str,
+  dylibExt: Str,
+  exeExt: Str,
+  isPosix: Bool,
+  supportsMetal: Bool
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Core.Platform.Host.HostInfo — immutable snapshot of the running host OS, CPU, and SIMD capabilities */
+@since("0.1.0")
+export type HostInfo = {
+  os: HostOs,
+  osName: Str,
+  arch: Str,
+  pointerWidth: Int,
+  littleEndian: Bool,
+  cacheLineBytes: Int,
+  pageSize: Int,
+  cpuCount: Int,
+  hasNeon: Bool,
+  hasAvx2: Bool,
+  hasSse42: Bool,
+  dylibExt: Str,
+  pathSep: Str
+} derives Show, Ord, Encode, Decode
+
+/// Const factory table mapping every `HostOs` variant to its platform conventions.
+const OS_SPECS: Map[HostOs, OsSpec] = mapOf([
+    (Linux, OsSpec{name: "linux", pathSep: "/", dylibPrefix: "lib", dylibExt: ".so", exeExt: "", isPosix: true, supportsMetal: false}),
+    (Darwin, OsSpec{name: "darwin", pathSep: "/", dylibPrefix: "lib", dylibExt: ".dylib", exeExt: "", isPosix: true, supportsMetal: true}),
+    (Windows, OsSpec{name: "windows", pathSep: "\\", dylibPrefix: "", dylibExt: ".dll", exeExt: ".exe", isPosix: false, supportsMetal: false}),
+    (FreeBsd, OsSpec{name: "freebsd", pathSep: "/", dylibPrefix: "lib", dylibExt: ".so", exeExt: "", isPosix: true, supportsMetal: false}),
+    (OpenBsd, OsSpec{name: "openbsd", pathSep: "/", dylibPrefix: "lib", dylibExt: ".so", exeExt: "", isPosix: true, supportsMetal: false}),
+    (NetBsd, OsSpec{name: "netbsd", pathSep: "/", dylibPrefix: "lib", dylibExt: ".so", exeExt: "", isPosix: true, supportsMetal: false}),
+    (Unknown, OsSpec{name: "unknown", pathSep: "/", dylibPrefix: "lib", dylibExt: ".so", exeExt: "", isPosix: false, supportsMetal: false})
+  ])
+
+const UNKNOWN_SPEC: OsSpec = OsSpec{name: "unknown", pathSep: "/", dylibPrefix: "lib", dylibExt: ".so", exeExt: "", isPosix: false, supportsMetal: false}
+
+/// Maps `Std.Os.osName()` strings onto `HostOs` without a match ladder.
+const OS_BY_NAME: Map[Str, HostOs] = mapOf([
+    ("linux", Linux),
+    ("darwin", Darwin),
+    ("windows", Windows),
+    ("freebsd", FreeBsd),
+    ("openbsd", OpenBsd),
+    ("netbsd", NetBsd)
+  ])
+
+/**
+ * Returns the platform conventions (`OsSpec`) for `os`.
+ *
+ * @param os host operating system variant
+ * @returns platform conventions record
+ */
+
+@since("0.1.0")
+export fn osSpec(os: HostOs) -> OsSpec { Option.unwrapOr(OS_SPECS.get(os), UNKNOWN_SPEC) }
+
+/**
+ * Detects the running host operating system at runtime.
+ *
+ * @returns detected `HostOs`
+ */
+
+@since("0.1.0")
+export fn currentOs() -> HostOs { Option.unwrapOr(OS_BY_NAME.get(Os.osName()), Unknown) }
+
+/**
+ * Returns `true` when the host supports Apple Metal GPU execution (`Darwin`).
+ *
+ * @returns whether Metal is supported on this host OS
+ */
+
+@since("0.1.0")
+export fn supportsMetalHost() -> Bool { osSpec(currentOs()).supportsMetal }
+
+/**
+ * Returns `true` when the host follows POSIX filesystem and process conventions.
+ *
+ * @returns whether the host OS is POSIX
+ */
+
+@since("0.1.0")
+export fn isPosixHost() -> Bool { osSpec(currentOs()).isPosix }
+
+/**
+ * Returns a recommended worker thread count for CPU tensor workloads across all OSes.
+ *
+ * @returns positive thread count (`>= 1`)
+ */
+
+@since("0.1.0")
+export fn recommendedCpuThreads() -> Int {
+  let detected = Result.unwrapOr(Os.cpuCount(), 4)
+
+  if detected < 1 { 1 } else if detected > 256 { 256 } else { detected }
+}
+
+/**
+ * Probes the running host OS, CPU architecture, page/cache geometry, and SIMD instruction sets.
+ *
+ * @returns immutable `HostInfo` snapshot
+ */
+
+@since("0.1.0")
+export fn detectHost() -> HostInfo {
+  let os = currentOs()
+  let spec = osSpec(os)
+  let feats = Arch.detectFeatures()
+
+  HostInfo {
+    os: os,
+    osName: spec.name,
+    arch: Arch.archName(),
+    pointerWidth: Arch.pointerWidth(),
+    littleEndian: Arch.isLittleEndian(),
+    cacheLineBytes: Arch.cacheLineSize(),
+    pageSize: Result.unwrapOr(Os.pageSize(), 4096),
+    cpuCount: recommendedCpuThreads(),
+    hasNeon: feats.neon,
+    hasAvx2: feats.avx2,
+    hasSse42: feats.sse42,
+    dylibExt: spec.dylibExt,
+    pathSep: spec.pathSep
+  }
+}
+
+/**
+ * Formats the platform-native shared library filename for `baseName` on `os`.
+ *
+ * @param os target operating system
+ * @param baseName library stem without prefix or extension (e.g. `"kit_metal"`)
+ * @returns shared library filename (e.g. `"libkit_metal.dylib"`, `"libkit_metal.so"`, `"kit_metal.dll"`)
+ */
+
+@since("0.1.0")
+export fn sharedLibName(os: HostOs, baseName: Str) -> Str {
+  let spec = osSpec(os)
+
+  spec.dylibPrefix + baseName + spec.dylibExt
+}
+
+/**
+ * Normalizes path separators to POSIX forward slashes (`"/"`) for portable key and manifest comparisons.
+ *
+ * @param path raw filesystem path
+ * @returns normalized path using `"/"`
+ */
+
+@since("0.1.0")
+export fn normalizePath(path: Str) -> Str { path.replace("\\", "/") }
+
+/**
+ * Joins `dir` and `child` using a single forward slash separator without duplicating trailing slashes.
+ *
+ * @param dir base directory path
+ * @param child relative child segment
+ * @returns joined portable path
+ */
+
+@since("0.1.0")
+export fn joinPath(dir: Str, child: Str) -> Str {
+  let d = normalizePath(dir)
+  let c = normalizePath(child)
+
+  if d.isEmpty() { return c }
+  if c.isEmpty() { return d }
+  if d.endsWith("/") { d + c } else { d + "/" + c }
+}

@@ -10,7 +10,9 @@ export fn sources(directory: Str) -> Array[Str] {
 
   match Io.listPaths(directory) {
     case Ok(paths) => {
-      for path in paths.sortBy(|left: Str, right: Str| left < right) {
+      for rawPath in paths.sortBy(|left: Str, right: Str| left < right) {
+        let path = rawPath.replace("\\", "/")
+
         if path.endsWith(".pudu") {
           found = found.push(path)
         } else if !path.contains(".") {
@@ -30,7 +32,7 @@ export fn read(path: Str, text: Str) -> Option[Source] {
   var imports: Array[(Str, Int)] = []
   var line = 0
 
-  for raw in text.split("\n") {
+  for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
     line = line + 1
 
     let trimmed = raw.trim()

@@ -10,6 +10,7 @@ import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {Callback, CallbackOf, Mapper, Predicate, Reducer, Transform, TryBiMapper, TryMapper, TryTransform}
 import Kit.Core.Functions.Combinators as Comb
 import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Platform.Host as Host
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Core.Validation.Rules as Rules
@@ -55,7 +56,8 @@ type FunctionsFacts = {
   anyBig: Bool,
   zipped: Array[Int],
   tryComposedOk: Int,
-  partitionOk: Bool
+  partitionOk: Bool,
+  hostOk: Bool
 }
 
 /// Whether `found` lies within `tolerance` of `expected`.
@@ -278,6 +280,14 @@ fn functionsFacts() -> FunctionsFacts {
       let (evens, odds) = Comb.partitionBy(&nums, isEven)
 
       evens == [2, 4] && odds == [1, 3, 5]
+    },
+    hostOk: {
+      let info = Host.detectHost()
+      let winSpec = Host.osSpec(Host.Windows)
+      let linSpec = Host.osSpec(Host.Linux)
+      let macSpec = Host.osSpec(Host.Darwin)
+
+      !info.osName.isEmpty() && info.cpuCount >= 1 && info.pageSize >= 4096 && winSpec.dylibExt == ".dll" && linSpec.dylibExt == ".so" && macSpec.dylibExt == ".dylib" && Host.sharedLibName(Host.Windows, "kit") == "kit.dll" && Host.sharedLibName(Host.Linux, "kit") == "libkit.so" && Host.sharedLibName(Host.Darwin, "kit") == "libkit.dylib" && Host.joinPath("a\\b\\", "c\\d") == "a/b/c/d"
     }
   }
 }
@@ -306,7 +316,8 @@ fn functionsSchema() -> Validator.Validator[FunctionsFacts] {
       Rules.check("anyBig", |f: FunctionsFacts| f.anyBig, Rules.isFalse, "AnyMatch", "anyMatch checks existential truth."),
       Rules.check("zipped", |f: FunctionsFacts| f.zipped, |v: Array[Int]| v == [11, 22, 33], "ZipWith", "zipWith combines pairs in order."),
       Rules.check("tryComposedOk", |f: FunctionsFacts| f.tryComposedOk, |v: Int| v == 13, "TryCompose", "tryCompose chains fallible mappers."),
-      Rules.check("partitionOk", |f: FunctionsFacts| f.partitionOk, Rules.isTrue, "PartitionBy", "partitionBy splits matching and non-matching items.")
+      Rules.check("partitionOk", |f: FunctionsFacts| f.partitionOk, Rules.isTrue, "PartitionBy", "partitionBy splits matching and non-matching items."),
+      Rules.check("hostOk", |f: FunctionsFacts| f.hostOk, Rules.isTrue, "Host", "Cross-platform Host OS/CPU probing, dylib naming, and path normalization hold.")
     ])
 }
 

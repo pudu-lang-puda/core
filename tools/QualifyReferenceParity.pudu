@@ -2,6 +2,7 @@
 @since("0.1.0")
 module QualifyReferenceParity
 
+import Std.Env as Env
 import Std.Io as Io
 import Std.Json {Decode}
 import Std.Json as Json
@@ -14,6 +15,7 @@ import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Host as Host
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Checkpoint.Verify as CkptVerify
 import Kit.Models.Config.Parser as Parser
@@ -43,7 +45,8 @@ type AutogradRef = {
 } derives Decode
 
 fn verifyConfigsAndChecksums() -> Result[Bool, KitError] {
-  let base = "/Users/chrismperez/Desktop/models/"
+  let rawBase = Env.variableOr("KIT_MODELS_DIR", "models")
+  let base = Host.normalizePath(rawBase) + "/"
   let bertCfg = Parser.loadBertConfigFile(base + "bert_uncased_L-2_H-128_A-2/config.json")?
   let mobCfg = Parser.loadMobileNetConfigFile(base + "mobilenet_v2_1.0_224/config.json")?
   let prepCfg = Parser.loadImagePreprocessFile(base + "mobilenet_v2_1.0_224/preprocessor_config.json")?
