@@ -1,0 +1,29 @@
+/** @Site.Brand.Palette — the brand colours, the only place a brand hex value is written for generated artwork */
+module Site.Brand.Palette
+
+/// The dark tile, at its top edge.
+export const TILE_TOP: Str = "#151A21"
+
+/// The dark tile, at its bottom edge.
+export const TILE_BOTTOM: Str = "#0B0E12"
+
+/// Grid lines on the tile.
+export const GRID: Str = "#1C232C"
+
+/// The bowl of the P, where its gradient starts.
+export const BOWL_LIGHT: Str = "#5BC266"
+
+/// The bowl of the P, where its gradient ends.
+export const BOWL_DARK: Str = "#3E9E4A"
+
+/// The three lanes of the stem.
+export const LANE: Str = "#DCF98C"
+
+/// The lanes on a light ground, as the organization banner draws them.
+export const LANE_ON_LIGHT: Str = "#B5DF6C"
+
+/// The words and the line beneath them, on a dark ground and on a light one.
+export const WORDS_ON_DARK: Str = "#FFFFFF"
+export const LINE_ON_DARK: Str = "#C9D3DC"
+export const WORDS_ON_LIGHT: Str = "#151A21"
+export const LINE_ON_LIGHT: Str = "#47525E"

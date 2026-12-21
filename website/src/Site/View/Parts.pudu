@@ -1,0 +1,113 @@
+/** @Site.View.Parts — the small components every view is built from */
+module Site.View.Parts
+
+import Std.Html as H
+import Std.Html {Html}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Site.Catalog.Kind as Kind
+import Site.Types {Table}
+
+/** @Site.View.Parts.Weight — how strongly a button asks to be pressed */
+export type Weight = Solid | Outline | Dark derives Show, Ord
+
+/// The class of each button weight, prebuilt.
+const BUTTONS: Table[Weight, Str] = mapOf([(Solid, "button is-solid"), (Outline, "button is-outline"), (Dark, "button is-dark")])
+
+/// The glass every search field shows.
+export const SEARCH_ICON: Str = "<svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M6.5 1a5.5 5.5 0 0 1 4.38 8.82l3.65 3.65-1.06 1.06-3.65-3.65A5.5 5.5 0 1 1 6.5 1zm0 1.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8z\"/></svg>"
+
+/// The letter tile of a kind. The words beside it say the same, so it is not read aloud.
+export fn tile(kind: Str) -> Html { H.element("span", &[("class", "tile is-" + kind), ("aria-hidden", "true")], &[H.text(Kind.named(kind).mark)]) }
+
+/// What an entry is and where it is declared, as one phrase.
+export fn placed(kind: Str, owner: Str) -> Str { if owner.isEmpty() { Kind.named(kind).label } else { Kind.named(kind).label + " in " + owner } }
+
+/// An element that holds only text.
+export fn words(name: Str, className: Str, content: Str) -> Html {
+  let attributes: Array[(Str, Str)] = if className.isEmpty() { [] } else { [("class", className)] }
+
+  H.element(name, &attributes, &[H.text(content)])
+}
+
+/// A box with a class.
+export fn box(name: Str, className: Str, children: Array[Html]) -> Html { H.element(name, &[("class", className)], &children) }
+
+/// A heading with the paragraph that introduces its section.
+export fn opening(title: Str, lead: Str) -> Html { box("div", "opening", [words("h2", "", title), H.tag("p", &[prose(lead)])]) }
+
+/// A link holding text.
+export fn link(href: Str, className: Str, label: Str) -> Html {
+  let named: Array[(Str, Str)] = if className.isEmpty() { [("href", href)] } else { [("class", className), ("href", href)] }
+
+  H.element("a", &(if href.startsWith("https://") { named.push(("rel", "external noopener")) } else { named }), &[H.text(label)])
+}
+
+/// A link drawn as a button.
+export fn button(href: Str, weight: Weight, label: Str) -> Html {
+  match BUTTONS.get(weight) {
+    case Some(className) => link(href, className, label)
+    case None => link(href, "button", label)
+  }
+}
+
+/// Text whose backquoted runs show as code; everything is escaped.
+export fn prose(content: Str) -> Html {
+  let pieces = content.split("`")
+
+  if pieces.length() < 3 { return H.text(content) }
+
+  var built: Array[Html] = []
+  var quoted = false
+
+  for piece in pieces {
+    built = built.push(if quoted { words("code", "", piece) } else { H.text(piece) })
+    quoted = !quoted
+  }
+
+  H.fragment(&built)
+}
+
+/// Where the first of `sought` stands in a lowered text at or after `from`, with its length; the
+/// longest one when several start there. No word is there when the length is zero.
+fn nextOf(lowered: Str, sought: &Array[Str], from: Int) -> (Int, Int) {
+  let rest = lowered.drop(from)
+  var at = lowered.length()
+  var length = 0
+
+  for word in *sought {
+    let found = rest.indexOf(word)
+
+    if !word.isEmpty() && found >= 0 && (from + found < at || (from + found == at && word.length() > length)) {
+      at = from + found
+      length = word.length()
+    }
+  }
+
+  (at, length)
+}
+
+/// Text with every occurrence of the lowered `sought` marked; everything is escaped. A text that
+/// changes its length when lowered is shown unmarked, because its positions would not agree.
+export fn marked(content: Str, sought: &Array[Str]) -> Html {
+  let lowered = content.toLower()
+
+  if sought.isEmpty() || lowered.length() != content.length() { return H.text(content) }
+
+  var built: Array[Html] = []
+  var from = 0
+
+  while from < content.length() {
+    let (at, length) = nextOf(lowered, sought, from)
+
+    if length == 0 { break }
+    if at > from { built = built.push(H.text(content.slice(from, at))) }
+
+    built = built.push(H.tag("mark", &[H.text(content.slice(at, at + length))]))
+    from = at + length
+  }
+
+  if from < content.length() { built = built.push(H.text(content.drop(from))) }
+
+  H.fragment(&built)
+}

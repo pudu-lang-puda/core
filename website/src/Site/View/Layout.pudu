@@ -1,0 +1,293 @@
+/** @Site.View.Layout — the document every page is written in: head, masthead, content, footer
+ *
+ * Addresses in the frame start at the site's root, so one masthead serves every folder. The parts
+ * that never change are rendered once.
+ */
+
+module Site.View.Layout
+
+import Std.Html.Build {Building}
+import Std.Html.Build as H
+import Std.Html as Html
+import Site.Assets as Assets
+import Site.Assets {Bundle}
+import Site.Catalog.Kind {DeclKind}
+import Site.Catalog.Kind as Kind
+import Site.Constants as Constants
+import Site.Seo as Seo
+import Site.Types {Link}
+import Site.View.Parts as Parts
+
+/** @Site.View.Layout.Site — what every page of one build shares; `verification` is empty when no search console asked for one */
+export type Site = { url: Str, year: Str, verification: Str, assets: Bundle }
+
+/** @Site.View.Layout.Menu — a menu of the masthead and the start of the paths that belong to it; one with a single link is that link */
+type Menu = { key: Str, label: Str, paths: Array[Str], links: Array[Link] }
+
+const MENUS: Array[Menu] = [
+  Menu {
+    key: "learn",
+    label: "Learn",
+    paths: ["/learn/"],
+    links: [
+      Link{label: "Get started", href: "/learn/get-started"},
+      Link{label: "Tensors", href: "/learn/tensors"},
+      Link{label: "Differentiation", href: "/learn/differentiation"},
+      Link{label: "Training", href: "/learn/training"},
+      Link{label: "Inference", href: "/learn/inference"},
+      Link{label: "All guides", href: "/learn/"}
+    ]
+  },
+  Menu {
+    key: "projects",
+    label: "Projects",
+    paths: [],
+    links: [
+      Link{label: "PUDA core", href: Constants.REPOSITORY_URL},
+      Link{label: "Tensor", href: "/api/tensor/"},
+      Link{label: "Autograd", href: "/api/autograd/"},
+      Link{label: "Neural networks", href: "/api/nn/"},
+      Link{label: "Optimizers", href: "/api/optim/"},
+      Link{label: "Data", href: "/api/data/"},
+      Link{label: "Tokenizers", href: "/api/tokenizers/"},
+      Link{label: "Safetensors", href: "/api/safetensors/"},
+      Link{label: "Quantization", href: "/api/quantization/"},
+      Link{label: "Models", href: "/api/models/"},
+      Link{label: "Training", href: "/api/training/"},
+      Link{label: "Inference", href: "/api/inference/"},
+      Link{label: "Fine-tuning", href: "/api/peft/"},
+      Link{label: "Distributed", href: "/api/distributed/"},
+      Link{label: "Metal backend", href: "/api/compute-metal/"},
+      Link{label: "All projects", href: "/reference"}
+    ]
+  },
+  Menu {
+    key: "docs",
+    label: "Docs",
+    paths: ["/reference", "/api/", "/explore"],
+    links: [
+      Link{label: "API reference", href: "/reference"},
+      Link{label: "API explorer", href: "/explore"},
+      Link{label: "Architecture", href: "/learn/architecture"},
+      Link{label: "Backends", href: "/learn/backends"},
+      Link{label: "Measurements", href: "/learn/measurements"},
+      Link{label: "Limitations", href: "/learn/limitations"}
+    ]
+  },
+  Menu{key: "blog", label: "Blog", paths: ["/blog/"], links: [Link{label: "Blog", href: "/blog/"}]},
+  Menu {
+    key: "community",
+    label: "Community",
+    paths: ["/community/"],
+    links: [
+      Link{label: "Take part", href: "/community/"},
+      Link{label: "Contributing", href: "/community/contributing"},
+      Link{label: "Security", href: "/community/security"},
+      Link{label: "Code of conduct", href: "/community/conduct"},
+      Link{label: "Issues on GitHub", href: Constants.REPOSITORY_URL + "/issues"}
+    ]
+  },
+  Menu {
+    key: "foundation",
+    label: "Foundation",
+    paths: ["/foundation/"],
+    links: [Link{label: "About", href: "/foundation/"}, Link{label: "Project status", href: "/foundation/status"}, Link{label: "Brand", href: "/foundation/brand"}]
+  }
+]
+
+const FOOTER_COLUMNS: Array[(Str, Array[Link])] = [
+  ("Learn", [Link{label: "Get started", href: "/learn/get-started"}, Link{label: "Guides", href: "/learn/"}, Link{label: "Measurements", href: "/learn/measurements"}]),
+  ("Docs", [Link{label: "API reference", href: "/reference"}, Link{label: "API explorer", href: "/explore"}, Link{label: "Architecture", href: "/learn/architecture"}, Link{label: "Limitations", href: "/learn/limitations"}]),
+  ("Project", [Link{label: "GitHub", href: Constants.ORGANIZATION_URL}, Link{label: "Blog", href: "/blog/"}, Link{label: "Take part", href: "/community/"}, Link{label: "Security", href: "/community/security"}, Link{label: "About", href: "/foundation/"}])
+]
+
+const CLOSE_ICON: Str = "<svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"m3.3 2.2 4.7 4.7 4.7-4.7 1.1 1.1L9.1 8l4.7 4.7-1.1 1.1L8 9.1l-4.7 4.7-1.1-1.1L6.9 8 2.2 3.3z\"/></svg>"
+const TOP_ICON: Str = "<svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"m8 3.4 5.5 5.5-1.1 1.1L8.8 6.4V14H7.2V6.4L3.6 10 2.5 8.9z\"/></svg>"
+const THEME_ICON: Str = "<svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm0 1.5v11a5.5 5.5 0 0 1 0-11z\"/></svg>"
+const MENU_ICON: Str = "<svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M1 3h14v1.5H1zm0 4.25h14v1.5H1zM1 11.5h14V13H1z\"/></svg>"
+
+/// A menu with more links than this is set in two columns.
+const LONG: Int = 8
+
+/// A link to a page or, marked as such, to another site.
+fn anchor(link: &Link) -> H.Node {
+  let node = H.a().href(link.href).says(link.label)
+
+  if link.href.startsWith("https://") { node.rel("external noopener") } else { node }
+}
+
+/// A list of links.
+fn listed(links: &Array[Link]) -> H.Node { H.ul().holding(links.map(|link: Link| H.li().holding([anchor(&link)]))) }
+
+/// The menu a path belongs to, or an empty key.
+fn section(path: Str) -> Str {
+  let held = MENUS.filter(|menu: Menu| !menu.paths.filter(|start: Str| path.startsWith(start)).isEmpty())
+
+  if held.isEmpty() { "" } else { held[0].key }
+}
+
+fn menuNode(menu: &Menu, current: Str) -> H.Node {
+  let id = "menu-" + menu.key
+  let item = H.li().class(if menu.key == current { "menu is-current" } else { "menu" })
+
+  if menu.links.length() == 1 { return item.holding([anchor(&menu.links[0])]) }
+
+  let links = listed(&menu.links).id(id)
+
+  item.holding([
+      H.button().kind("button").at("aria-expanded", "false").at("aria-controls", id).says(menu.label),
+      if menu.links.length() > LONG { links.class("is-long") } else { links }
+    ])
+}
+
+/// The button that opens the menus where the window is too narrow for them.
+fn menuToggle() -> H.Node { H.button().kind("button").class("tool menu-toggle").data("panel", "menus").at("aria-controls", "menus").at("aria-expanded", "false").label("Menu").raw(MENU_ICON) }
+
+fn masthead(current: Str, version: Str) -> H.Node {
+  H.header().class("masthead").holding([
+      H.div().class("masthead-inner wrap").holding([
+          H.a().class("brand").href("/").holding([H.img().src(Assets.versioned(Constants.LOCKUP_PATH, version)).alt(Constants.SITE_NAME).at("width", "136").at("height", "40")]),
+          H.nav().id("menus").label("Main").holding([H.ul().class("menus").holding(MENUS.map(|menu: Menu| menuNode(&menu, current)))]),
+          H.div().class("tools").holding([
+              H.form().class("find").action(Constants.EXPLORER_PATH).method("get").role("search").holding([
+                  H.input().kind("search").name("q").label("Search the API").placeholder("Search the API").at("autocomplete", "off").at("maxlength", "80"),
+                  H.button().submit().label("Search").raw(Parts.SEARCH_ICON)
+                ]),
+              H.button().kind("button").class("find-open").label("Search").at("aria-haspopup", "dialog").at("aria-controls", "search-dialog").holding([H.span().class("find-icon").raw(Parts.SEARCH_ICON), H.span().class("find-label").says("Search"), H.tag("kbd").at("aria-hidden", "true").says("/")]),
+              H.button().kind("button").class("tool theme").label("Switch between light and dark").raw(THEME_ICON),
+              menuToggle()
+            ])
+        ])
+    ])
+}
+
+/// Places to go before anything is typed, each with what is found there.
+const STARTS: Array[(Link, Str)] = [
+  (Link{label: "Get started", href: "/learn/get-started"}, "Install from source and run a first program"),
+  (Link{label: "API reference", href: "/reference"}, "Every unit, module, and declaration"),
+  (Link{label: "Guides", href: "/learn/"}, "Tensors, gradients, training, and inference"),
+  (Link{label: "Blog", href: "/blog/"}, "News and measurements")
+]
+
+/// Names worth trying, for someone who does not know what to type.
+const TRIES: Array[Str] = ["matmul", "AdamW", "Tokenizer", "softmax"]
+
+/// The kinds a search is narrowed to most often. The explorer offers every kind.
+const SCOPES: Array[DeclKind] = [Kind.Function, Kind.Record, Kind.Module, Kind.Guide, Kind.Article]
+
+/// A button that narrows the search to one kind, or to all of them when the key is empty.
+fn narrowing(key: Str, label: Str) -> H.Node { H.button().kind("button").data("kind", key).at("aria-pressed", if key.isEmpty() { "true" } else { "false" }).says(label) }
+
+/// What the dialog shows before anything is typed.
+fn starts() -> H.Node {
+  H.div().class("search-start").holding([
+      H.h2().says("Go to"),
+      H.ul().holding(STARTS.map(|start: (Link, Str)| H.li().holding([H.a().href(start[0].href).holding([H.strong().says(start[0].label), H.span().says(start[1])])]))),
+      H.h2().says("Try a search"),
+      H.p().class("tries").holding(TRIES.map(|word: Str| H.a().href(Constants.EXPLORER_PATH + "?q=" + word).data("try", word).says(word)))
+    ])
+}
+
+/// The search dialog. Its form asks the explorer, so it answers even when the script that lists
+/// matches while someone types cannot run.
+fn search(assets: &Bundle) -> H.Node {
+  let field = H.input().id("search-q").kind("search").name("q").label("Search the API, the guides, and the blog").placeholder("Search the API, guides, and blog").at("autocomplete", "off").at("autocapitalize", "none").at("spellcheck", "false").at("enterkeyhint", "search").at("maxlength", "80").at("role", "combobox").at("aria-autocomplete", "list").at("aria-expanded", "false").at("aria-controls", "search-answer")
+
+  H.dialog().id("search-dialog").class("search").label("Search").data("load", assets.search.join(" ")).holding([
+      H.form().class("search-form").action(Constants.EXPLORER_PATH).method("get").holding([
+          H.span().class("find-icon").raw(Parts.SEARCH_ICON),
+          field,
+          H.input().kind("hidden").name("kind").flag("disabled"),
+          H.button().kind("button").class("search-close").label("Close search").holding([H.tag("kbd").says("Esc"), H.span().raw(CLOSE_ICON)])
+        ]),
+      H.div().class("scopes").at("role", "group").label("Kind").holding([narrowing("", "All")].concat(SCOPES.map(|kind: DeclKind| narrowing(Kind.info(kind).key, Kind.info(kind).plural)))),
+      starts(),
+      H.div().id("search-answer").class("search-answer").flag("hidden"),
+      H.p().class("search-keys").at("aria-hidden", "true").holding([H.tag("kbd").says("↑"), H.tag("kbd").says("↓"), H.words(" to move "), H.tag("kbd").says("Enter"), H.words(" to open")])
+    ])
+}
+
+/// The icons, the manifest, and the colour a browser takes for its own bars.
+fn icons() -> Array[H.Node] {
+  [
+    H.link().rel("icon").at("sizes", "48x48").href(Constants.FAVICON_PATH),
+    H.link().rel("icon").at("type", "image/svg+xml").at("sizes", "any").href(Constants.ICON_PATH),
+    H.link().rel("apple-touch-icon").href(Constants.TOUCH_ICON_PATH),
+    H.link().rel("manifest").href(Constants.MANIFEST_PATH),
+    H.meta().name("theme-color").at("content", Constants.THEME_COLOR)
+  ]
+}
+
+fn footer(site: &Site) -> H.Node {
+  H.footer().class("footer").holding([
+      H.div().class("wrap").holding([
+          H.div().class("footer-columns").holding([
+              H.div().class("footer-about").holding([
+                  H.img().src(Assets.versioned(Constants.LOCKUP_PATH, site.assets.version)).alt("").at("width", "170").at("height", "50").at("loading", "lazy"),
+                  H.p().says("Open machine learning packages for the Pudu language.")
+                ])
+            ].concat(FOOTER_COLUMNS.map(|column: (Str, Array[Link])| H.nav().label(column[0]).holding([H.h2().says(column[0]), listed(&column[1])])))),
+          H.div().class("footer-base").holding([
+              H.p().says("© ").holding([H.time().at("datetime", site.year).data("year", "").says(site.year)]).says(" " + Constants.SITE_NAME),
+              H.p().says("Open source under the ").holding([H.a().href(Constants.LICENSE_URL).rel("external noopener license").says("Apache License 2.0")])
+            ])
+        ])
+    ])
+}
+
+/** @Site.View.Layout.Frame — how a page asks to be framed
+ *
+ * The class tells the stylesheet what kind of page it is; the preloads are images its opening needs.
+ */
+
+export type Frame = { className: Str, preloads: Array[Str] }
+
+/// The proof of ownership a search console looks for on the home page.
+fn verified(site: &Site, path: Str) -> Array[H.Node] { if path == "/" && !site.verification.isEmpty() { [H.meta().name("google-site-verification").at("content", site.verification)] } else { [] } }
+
+/// The document of a page.
+export fn page(site: &Site, facts: &Seo.Facts, frame: &Frame, content: Html.Html) -> Html.Html {
+  let assets = site.assets
+
+  H.html().lang("en").holding([
+      H.head().holding([
+          H.meta().at("charset", "utf-8"),
+          H.meta().name("viewport").at("content", "width=device-width, initial-scale=1, viewport-fit=cover"),
+          H.script().raw(assets.theme),
+          H.link().rel("preload").href(Assets.versioned(Constants.FONT_PATH, assets.version)).at("as", "font").at("type", "font/woff2").at("crossorigin", "anonymous")
+        ].concat(frame.preloads.map(|path: Str| H.link().rel("preload").href(Assets.versioned(path, assets.version)).at("as", "image"))).concat([
+            H.link().rel("stylesheet").href(assets.style),
+            H.script().src(assets.script).flag("defer")
+          ]).concat(icons()).concat(verified(site, facts.path)).concat(Seo.head(site.url, facts))),
+      H.body().id("page-top").class(frame.className).holding([
+          H.a().class("skip").href("#main-start").says("Skip to content"),
+          masthead(section(facts.path), assets.version),
+          H.main().id("main-start").at("tabindex", "-1").holds(content),
+          footer(site),
+          H.a().class("to-top").href("#page-top").label("Back to top").raw(TOP_ICON),
+          search(&assets)
+        ])
+    ]).html()
+}
+
+/// The clean address of a local link: no `.html`, and a folder for its index.
+export fn clean(target: Str) -> Str {
+  if target.startsWith("https://") || target.startsWith("http://") || target.startsWith("mailto:") { return target }
+
+  let parts = target.split("#")
+  let path = parts[0]
+  let bare = if path == "index.html" { "./" } else if path.endsWith("/index.html") { path.take(path.length() - 10) } else if path.endsWith(".html") { path.take(path.length() - 5) } else { path }
+
+  if parts.length() < 2 { bare } else { bare + "#" + parts[1] }
+}
+
+/// Markup with every link address cleaned.
+export fn cleaned(markup: Str) -> Str {
+  let pieces = markup.split(" href=\"")
+
+  pieces.slice(0, 1).concat(pieces.slice(1, pieces.length()).map(fn(piece: Str) -> Str {
+        let end = piece.indexOf("\"")
+
+        if end < 0 { piece } else { clean(piece.take(end)) + piece.drop(end) }
+      })).join(" href=\"")
+}

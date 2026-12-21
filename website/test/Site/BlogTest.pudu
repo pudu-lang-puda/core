@@ -1,0 +1,95 @@
+/** @Site.BlogTest — a post is read whole or refused, posts are ordered, and the index, the page, and the feed say the same */
+module BlogTest
+
+import Std.Html as H
+import Std.Json as JsonText
+import Std.Test as Test
+import PuduLangValidator.Validator as Validator
+import Rules as Rules
+import Site.Blog.Post {Draft, Post}
+import Site.Blog.Post as Posts
+import Site.Publish.Posts as Feed
+import Site.Seo as Seo
+import Site.Types {Link}
+import Site.View.Blog as Blog
+
+/** @Site.BlogTest.ReadFacts — a post read from its draft, and the drafts that are refused */
+type ReadFacts = { date: Str, day: Str, minutes: Int, refused: Array[Bool], order: Array[Str] }
+
+/** @Site.BlogTest.ShownFacts — the markup, the feed, and the structured data of the fixture posts */
+type ShownFacts = { index: Str, page: Str, feed: Str, structured: Str }
+
+const DRAFT: Draft = Draft{path: "/blog/a", title: "A & <b>", summary: "About it", author: "PUDA Foundation", category: "engineering", date: "2026-02-03", body: "<p>One two</p><p>three</p>"}
+
+/// Whether a draft is refused.
+fn refused(draft: Draft) -> Bool {
+  match Posts.read(&draft) {
+    case Ok(_) => false
+    case Err(_) => true
+  }
+}
+
+/// Posts of three days, the oldest first.
+fn posts() -> Array[Post] {
+  var found: Array[Post] = []
+
+  for (path, date) in [("/blog/a", "2026-02-03"), ("/blog/b", "2026-12-21"), ("/blog/c", "2026-03-01")] {
+    match Posts.read(&Draft{..DRAFT, path: path, date: date}) {
+      case Ok(post) => { found = found.push(post) }
+      case Err(_) => {}
+    }
+  }
+
+  Posts.newest(&found)
+}
+
+fn readFacts() -> ReadFacts {
+  let ordered = posts()
+  let oldest = ordered[2]
+
+  ReadFacts {
+    date: Posts.dateOf(&oldest),
+    day: Posts.dayOf(&oldest),
+    minutes: oldest.minutes,
+    refused: [Draft{..DRAFT, date: "2026-02-30"}, Draft{..DRAFT, date: "soon"}, Draft{..DRAFT, category: "news"}, Draft{..DRAFT, author: ""}, Draft{..DRAFT, summary: ""}, DRAFT].map(refused),
+    order: ordered.map(|post: Post| post.path)
+  }
+}
+
+fn shownFacts() -> ShownFacts {
+  let ordered = posts()
+  let trail = [Link{label: "Home", href: "/"}]
+
+  ShownFacts {
+    index: H.render(&Blog.index(&ordered, "1")),
+    page: H.render(&Blog.page(&Blog.Reading{post: ordered[1], trail: trail, sections: [], newer: Some(Link{label: "B", href: "/blog/b"}), older: None, editUrl: ""})),
+    feed: Feed.feed("https://example.org", &ordered),
+    structured: JsonText.encode(&Seo.posting("https://example.org", &ordered[0], &trail))
+  }
+}
+
+fn readSchema() -> Validator.Validator[ReadFacts] {
+  Rules.schema([
+      Rules.check("date", |f: ReadFacts| f.date, |v: Str| v == "February 3, 2026", "PostDate", "The date is written out."),
+      Rules.check("day", |f: ReadFacts| f.day, |v: Str| v == "2026-02-03", "PostDay", "The day survives being read."),
+      Rules.check("minutes", |f: ReadFacts| f.minutes, |v: Int| v == 1, "PostMinutes", "The shortest post takes a minute."),
+      Rules.check("refused", |f: ReadFacts| f.refused, |v: Array[Bool]| v == [true, true, true, true, true, false], "PostRefused", "A post without a real date, a known category, an author, or a description is refused."),
+      Rules.check("order", |f: ReadFacts| f.order, |v: Array[Str]| v == ["/blog/b", "/blog/c", "/blog/a"], "PostOrder", "The newest post is first.")
+    ])
+}
+
+fn shownSchema() -> Validator.Validator[ShownFacts] {
+  Rules.schema([
+      Rules.check("index", |f: ShownFacts| f.index, |v: Str| v.split("is-first").length() == 2 && v.contains("A &amp; &lt;b&gt;") && v.contains("lockup-dark.svg"), "BlogIndex", "One card leads, titles are escaped, and the banner carries the logo."),
+      Rules.check("page", |f: ShownFacts| f.page, |v: Str| v.split("<h1").length() == 2 && v.contains("href=\"/blog/b\"") && !v.contains("Older"), "BlogPage", "A post has one title and only the neighbours it has."),
+      Rules.check("feed", |f: ShownFacts| f.feed, |v: Str| v.contains("<updated>2026-12-21T00:00:00Z</updated>") && v.contains("https://example.org/blog/a") && !v.contains("<b>"), "BlogFeed", "The feed is as new as its newest post and escapes titles."),
+      Rules.check("structured", |f: ShownFacts| f.structured, |v: Str| v.contains("BlogPosting") && v.contains("\"datePublished\":\"2026-12-21T00:00:00Z\""), "BlogStructured", "Search engines are told what a post is and when it was published.")
+    ])
+}
+
+fn main() -> Int {
+  Rules.report(&Test.suite("Blog", &[
+        Test.that("posts are read whole or refused", Rules.holds(&readSchema(), readFacts())),
+        Test.that("the index, the page, and the feed agree", Rules.holds(&shownSchema(), shownFacts()))
+      ]))
+}

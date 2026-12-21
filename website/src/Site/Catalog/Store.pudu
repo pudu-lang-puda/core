@@ -1,0 +1,44 @@
+/** @Site.Catalog.Store — the catalogue as one text: two lines of names, then one line for each entry */
+module Site.Catalog.Store
+
+import Site.Catalog.Entry as Entries
+import Site.Catalog.Entry {Entry}
+import Site.Catalog.Words as Words
+
+/** @Site.Catalog.Store.Store — the unit names, the words names are made of with frequent ones first, and the entry lines */
+export type Store = { units: Array[Str], vocabulary: Array[Str], lines: Array[Str] }
+
+/// Shortest word worth correcting towards.
+const WORD_LENGTH: Int = 3
+
+/// The distinct words of every name, the most frequent first.
+fn vocabulary(entries: &Array[Entry]) -> Array[Str] {
+  var counts: Map[Str, Int] = mapOf([])
+
+  for entry in *entries {
+    for word in Words.of(entry.name) {
+      if word.length() >= WORD_LENGTH {
+        let seen = match counts.get(word) {
+          case Some(count) => count
+          case None => 0
+        }
+
+        counts = counts.insert(word, seen + 1)
+      }
+    }
+  }
+
+  counts.entries().sortBy(|left: (Str, Int), right: (Str, Int)| left[1] > right[1]).map(|held: (Str, Int)| held[0])
+}
+
+/// The text of a catalogue. It has no line break at its end, which would count as an entry.
+export fn write(units: &Array[Str], entries: &Array[Entry]) -> Str { [units.join("\t"), vocabulary(entries).join("\t")].concat(entries.map(|entry: Entry| Entries.encode(&entry))).join("\n") }
+
+/// The catalogue a text holds, or none when a line of names is missing.
+export fn read(text: &Str) -> Option[Store] {
+  let lines = text.split("\n")
+
+  if lines.length() < 2 { return None }
+
+  Some(Store{units: lines[0].split("\t"), vocabulary: lines[1].split("\t"), lines: lines.slice(2, lines.length())})
+}

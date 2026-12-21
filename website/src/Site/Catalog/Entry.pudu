@@ -1,0 +1,82 @@
+/** @Site.Catalog.Entry — one catalogue line, written once by the publisher and read on every request */
+module Site.Catalog.Entry
+
+import Site.Catalog.Words as Words
+
+/** @Site.Catalog.Entry.Entry — a declaration or an article with the address it is read at */
+export type Entry = { kind: Str, unit: Str, name: Str, owner: Str, href: Str, summary: Str }
+
+/// Fields of a line, in order: the lowered text a search reads, then kind, unit, name, owner, href,
+/// and summary. The first one costs bytes in the catalogue and saves lowering every line on every request.
+const FIELDS: Int = 7
+
+/// What parts the name and its words from the rest of the searched text; no name holds two spaces.
+const NAME_END: Str = "  "
+
+/// Longest summary a line carries; the page itself holds the rest.
+const SUMMARY_LIMIT: Int = 180
+
+/// Text with every tab and line break turned into a space, so it can never end a field early.
+fn plain(written: Str) -> Str { written.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim() }
+
+/// A summary cut at a word boundary.
+fn brief(written: Str) -> Str {
+  let held = plain(written)
+
+  if held.length() <= SUMMARY_LIMIT { return held }
+
+  var kept = ""
+
+  for word in held.split(" ") {
+    if kept.length() + word.length() + 1 > SUMMARY_LIMIT { break }
+
+    kept = if kept.isEmpty() { word } else { kept + " " + word }
+  }
+
+  kept + "…"
+}
+
+/// The text a search reads. Every word of the name follows a space and is followed by one, so a
+/// plain text search tells a whole word from the start of one and from the middle of one.
+fn searched(entry: &Entry, summary: Str) -> Str {
+  let name = plain(entry.name)
+  let words = Words.of(name)
+  let apart = if words.length() < 2 { "" } else { " " + words.join(" ") }
+
+  " " + name.toLower() + apart + NAME_END + [plain(entry.owner), summary, plain(entry.unit)].join(" ").toLower()
+}
+
+/// The line of an entry, without its line break.
+export fn encode(entry: &Entry) -> Str {
+  let summary = brief(entry.summary)
+
+  [searched(entry, summary), plain(entry.kind), plain(entry.unit), plain(entry.name), plain(entry.owner), plain(entry.href), summary].join("\t")
+}
+
+/// The part of a line that holds the name and its words, with the space on either side.
+export fn named(line: Str) -> Str { line.take(line.indexOf(NAME_END) + 1) }
+
+/// The part of a line a search reads.
+export fn text(line: Str) -> Str { line.take(line.indexOf("\t")) }
+
+/// Whether a line is of a kind and a unit; empty text restricts nothing.
+export fn belongs(line: Str, kind: Str, unit: Str) -> Bool {
+  if kind.isEmpty() && unit.isEmpty() { return true }
+
+  let wanted = if unit.isEmpty() { "\t" + kind + "\t" } else { "\t" + unit + "\t" }
+
+  if !line.contains(wanted) { return false }
+
+  let parts = line.split("\t")
+
+  parts.length() == FIELDS && (kind.isEmpty() || parts[1] == kind) && (unit.isEmpty() || parts[2] == unit)
+}
+
+/// The entry a line holds; a line with another number of fields holds none.
+export fn decode(line: Str) -> Option[Entry] {
+  let parts = line.split("\t")
+
+  if parts.length() != FIELDS { return None }
+
+  Some(Entry{kind: parts[1], unit: parts[2], name: parts[3], owner: parts[4], href: parts[5], summary: parts[6]})
+}

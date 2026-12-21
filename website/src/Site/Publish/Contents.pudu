@@ -1,0 +1,63 @@
+/** @Site.Publish.Contents — the tables of contents, and the way from the home page to each page they list */
+module Site.Publish.Contents
+
+import Std.Option as Option
+import Std.Path as Path
+import PuduLangDocgen.Build.Site {Book}
+import PuduLangDocgen as Docgen
+import Site.Facts.Units {Unit}
+import Site.Facts.Units as Units
+import Site.Types {Link}
+import Site.View.Article as Article
+import Site.View.Layout as Layout
+
+/// Where every trail starts, and where the trail to a declaration goes next.
+export const HOME: Link = Link{label: "Home", href: "/"}
+const REFERENCE: Link = Link{label: "API reference", href: "/reference"}
+
+/// Folders of articles the catalogue lists, with the names of their contents.
+export const GUIDES: Map[Str, Str] = mapOf([("learn/", "Learn"), ("community/", "Community"), ("foundation/", "Foundation")])
+
+/// The folder of a published path, with its closing slash.
+export fn folderOf(path: Str) -> Str {
+  let folder = Path.directoryOf(path)
+
+  if folder.isEmpty() || folder == "." { "" } else { folder + "/" }
+}
+
+/** @Site.Publish.Contents.Contents — a table of contents: its name, where it starts, and its entries */
+export type Contents = { heading: Link, above: Array[Link], items: Array[Docgen.TocItem], entries: Array[Article.Entry] }
+
+/// The contents as an article shows them.
+fn shown(items: &Array[Docgen.TocItem]) -> Array[Article.Entry] { items.map(|item: Docgen.TocItem| Article.Entry{title: item.title, path: if item.href.isEmpty() { "" } else { "/" + Layout.clean(item.href) }, entries: shown(&item.children)}) }
+
+/// Every table of contents by the folder it governs.
+export fn shelves(books: &Array[Book], units: &Array[Unit]) -> Map[Str, Contents] {
+  let prefixes = mapOf(units.map(|unit: Unit| (Units.folder(&unit) + "/", unit.prefix)))
+  var result: Array[(Str, Contents)] = []
+
+  for book in *books {
+    let folder = folderOf(book.output)
+    let reference = prefixes.get(folder)
+    let title = Option.unwrapOr(reference, Option.unwrapOr(GUIDES.get(folder), ""))
+    let above = [HOME].concat(if reference == None { [] } else { [REFERENCE] })
+
+    if !title.isEmpty() { result = result.push((folder, Contents{heading: Link{label: title, href: "/" + folder}, above: above, items: book.items, entries: Article.unwrapped(shown(&book.items))})) }
+  }
+
+  mapOf(result)
+}
+
+/// A neighbour in reading order, with its address.
+export fn neighbour(item: Option[Docgen.TocItem]) -> Option[Link] {
+  let found = item?
+
+  Some(Link{label: found.title, href: "/" + Layout.clean(found.href)})
+}
+
+/// The names and addresses that lead to a page.
+export fn trailOf(contents: &Contents, page: &Docgen.Page) -> Array[Link] {
+  let shelf = contents.above.push(contents.heading)
+
+  if page.path.endsWith("/index.html") { shelf } else { shelf.push(Link{label: page.title, href: "/" + Layout.clean(page.path)}) }
+}

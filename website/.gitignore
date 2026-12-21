@@ -1,0 +1,9 @@
+_site/
+.docgen/
+.wrangler/
+.build/
+deps/
+
+# Written by Publish.pudu from site.json and ../units.toml.
+pages/
+docgen.json

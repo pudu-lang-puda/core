@@ -1,0 +1,275 @@
+/** @Website.Publish — builds the published site and the catalogue the edge program reads
+ *
+ * The units come from ../units.toml, the settings from site.json, and the declarations from the
+ * package's sources. Run it from the folder this file is in. `SITE_URL` names the address the site
+ * is served at; without it the pages carry no canonical address, and neither a sitemap nor a feed is
+ * written. `SITE_VERIFICATION` is the token a search console gives the owner of the site.
+ */
+
+module Publish
+
+import Std.Bytes as Bytes
+import Std.Crypto as Crypto
+import Std.Env as Env
+import Std.Html as H
+import Std.Io as Io
+import Std.Json as JsonText
+import Std.Path as Path
+import PuduLangDocgen.Build as Build
+import PuduLangDocgen as Docgen
+import PuduLangDocgen.Docset as Docset
+import PuduLangDocgen.Docset.Publish as Files
+import Site.Assets as Assets
+import Site.Blog.Post {Post}
+import Site.Blog.Post as Posts
+import Site.Catalog.Entry {Entry}
+import Site.Catalog.Kind as Kind
+import Site.Catalog.Store as Stores
+import Site.Constants as Constants
+import Site.Facts.Units {Layer, Unit}
+import Site.Facts.Units as Units
+import Site.Publish.Contents as Shelves
+import Site.Publish.Declarations as Declarations
+import Site.Publish.Documents as Documents
+import Site.Publish.Posts as Feed
+import Site.Seo as Seo
+import Site.View.Blog as Blog
+import Site.View.Home as Home
+import Site.View.Layout as Layout
+import Site.View.Reference as Reference
+import Site.View.Shell as Shell
+import Site.View.Unit as Overview
+
+const MANIFEST: Str = "../units.toml"
+const SETTINGS: Str = "site.json"
+const CONFIGURATION: Str = "docgen.json"
+const CATALOGUE: Str = ".build/catalogue.tsv"
+
+/// The edge program, built before this one runs.
+const PROGRAM: Str = ".build/edge.wasm"
+
+/// The icons browsers ask for at the root, and where they are kept.
+const ICON_FOLDER: Str = "icons"
+const ICONS: Array[Str] = [Constants.FAVICON_PATH, Constants.ICON_PATH, Constants.TOUCH_ICON_PATH, Constants.SMALL_ICON_PATH, Constants.LARGE_ICON_PATH]
+
+/// The folder the unit overviews are written to as content, before their bodies are drawn.
+const PAGES: Str = "pages"
+
+/// The stylesheets, in the order they apply.
+const SHEETS: Array[Str] = ["assets/1-base.css", "assets/2-frame.css", "assets/3-article.css", "assets/4-views.css", "assets/5-blog.css", "assets/7-search.css", "assets/6-touch.css"]
+
+/// The scripts every page runs, and the ones the search dialog's worker does.
+const SCRIPTS: Array[Str] = ["assets/site.js", "assets/dialog.js"]
+const WORKER: Array[Str] = ["edge/program.mjs", "assets/search.js"]
+const THEME: Str = "assets/theme.js"
+
+/// Response headers of the published files, with a place for the inline script's allowance.
+const HEADERS: Str = "edge/_headers"
+
+/// Pages the edge host completes for each request.
+const SHELLS: Array[Str] = ["explore.html", Documents.MISSING]
+
+/// Which links a browser may load ahead of a click.
+const PREFETCH: Str = "assets/links.json"
+
+/// The index other documentation sites resolve this one's names with.
+const REFERENCES: Str = "xrefmap.yml"
+
+/// The bodies drawn before the pages are built, by the page they belong to.
+fn drawn(layers: &Array[Layer], units: &Array[Declarations.Documented]) -> Map[Str, Str] {
+  var bodies = [("reference.html", H.render(&Reference.page(layers)))]
+
+  for path in SHELLS { bodies = bodies.push((path, Shell.slot())) }
+  for held in *units { bodies = bodies.push((Units.href(&held.unit), H.render(&Overview.page(&held.unit, held.area, &Declarations.modulesOf(&held))))) }
+
+  mapOf(bodies)
+}
+
+/// The digest that stands for every file of `public/`.
+fn versionOf(resources: &Array[Docgen.Resource]) -> Str { Assets.nameOf(resources.map(|held: Docgen.Resource| held.path + Bytes.encodeHex(&Crypto.sha3_256(&held.content))).join("\n")) }
+
+/// A file read and named by its content.
+fn asset(name: Str, extension: Str, content: Bytes) -> Docgen.Resource { Docgen.Resource{path: "assets/" + name + "." + Bytes.encodeHex(&Crypto.sha3_256(&content)).take(12) + "." + extension, content: content} }
+
+/// A file's bytes, or why they cannot be read.
+fn bytesOf(path: Str) -> Result[Bytes, Str] {
+  match Io.readAllBytes(path) {
+    case Ok(content) => Ok(content)
+    case Err(_) => Err(path + " cannot be read")
+  }
+}
+
+/// Files read one after another.
+fn readAll(paths: &Array[Str]) -> Result[Array[Str], Str] {
+  var found: Array[Str] = []
+
+  for path in *paths { found = found.push(Io.read(path)?) }
+
+  Ok(found)
+}
+
+/// What the search dialog loads: the edge program, the catalogue, and the worker that runs one over the other.
+fn searching() -> Result[Array[Docgen.Resource], Str] {
+  let program = asset("program", "wasm", bytesOf(PROGRAM)?)
+  let catalogue = asset("catalogue", "txt", bytesOf(CATALOGUE)?)
+  let worker = asset("search", "js", Bytes.fromText(readAll(&WORKER)?.join("\n")))
+
+  Ok([worker, program, catalogue])
+}
+
+/// The icons at the root of the site.
+fn icons() -> Result[Array[Docgen.Resource], Str] {
+  var found: Array[Docgen.Resource] = []
+
+  for path in ICONS { found = found.push(Docgen.Resource{path: path.drop(1), content: bytesOf(ICON_FOLDER + path)?}) }
+
+  Ok(found)
+}
+
+/// The day a page changed, where a post says so. The index of the blog changes with its newest post.
+fn changed(path: Str, posts: &Array[Post]) -> Str {
+  let own = posts.filter(|post: Post| post.path == path || path == "/blog/")
+
+  if own.isEmpty() { "" } else { Posts.dayOf(&own[0]) }
+}
+
+/// The files that need to know where the site is served.
+fn addressed(address: Str, pages: &Array[Docgen.Page], posts: &Array[Post]) -> Array[Docgen.Artifact] {
+  if address.isEmpty() { return [] }
+
+  let listed = pages.filter(|page: Docgen.Page| page.path != Documents.MISSING).map(|page: Docgen.Page| Seo.Listed{path: Documents.addressOf(&page), changed: changed(Documents.addressOf(&page), posts)})
+
+  [Docgen.Artifact{path: "sitemap.xml", content: Seo.sitemap(address, &listed)}, Docgen.Artifact{path: Blog.FEED.drop(1), content: Feed.feed(address, posts)}]
+}
+
+/** @Website.Publish.Setting — what the build is told from outside; empty text for what it is not told */
+type Setting = { address: Str, year: Str, verification: Str }
+
+/// The plan with this program's documents, assets, and headers in place of the generator's.
+fn planned(built: &Build.Built, pages: &Array[Docgen.Page], posts: &Array[Post], units: &Array[Unit], setting: &Setting) -> Result[Docgen.Plan, Str] {
+  let version = versionOf(&built.plan.resources)
+  let style = Assets.style(&readAll(&SHEETS)?, version)
+  let script = readAll(&SCRIPTS)?.join("\n")
+  let theme = Io.read(THEME)?.trim()
+  let loaded = searching()?
+  let bundle = Assets.Bundle{style: "/assets/site." + Assets.nameOf(style) + ".css", script: "/assets/site." + Assets.nameOf(script) + ".js", theme: theme, version: version, search: loaded.map(|held: Docgen.Resource| "/" + held.path)}
+  let library = Documents.Library{site: Layout.Site{url: setting.address, year: setting.year, verification: setting.verification, assets: bundle}, shelves: Shelves.shelves(&built.books, units), posts: *posts}
+  let files = [
+    Docgen.Artifact{path: bundle.style.drop(1), content: style},
+    Docgen.Artifact{path: bundle.script.drop(1), content: script},
+    Docgen.Artifact{path: "_headers", content: Io.read(HEADERS)?.replace("\{\{theme\}\}", Assets.allowance(theme))},
+    Docgen.Artifact{path: "links.json", content: Io.read(PREFETCH)?},
+    Docgen.Artifact{path: Constants.MANIFEST_PATH.drop(1), content: Seo.manifest()},
+    Docgen.Artifact{path: "robots.txt", content: Seo.robots(setting.address)}
+  ]
+  let kept = built.plan.artifacts.filter(|artifact: Docgen.Artifact| artifact.path == REFERENCES)
+  let documents = pages.map(|page: Docgen.Page| Documents.document(&page, &library))
+
+  Ok(Docgen.Plan{..built.plan, artifacts: documents.concat(files).concat(addressed(setting.address, pages, posts)).concat(kept), resources: built.plan.resources.concat(loaded).concat(icons()?)})
+}
+
+/// The catalogue entries of the published guides and posts.
+fn articles(pages: &Array[Docgen.Page]) -> Array[Entry] {
+  var found: Array[Entry] = []
+
+  for page in *pages {
+    let kind = if Feed.isPost(&page) { Some(Kind.Article) } else if page.kind == "article" && Shelves.GUIDES.get(Shelves.folderOf(page.path)) != None { Some(Kind.Guide) } else { None }
+
+    match kind {
+      case Some(known) => { found = found.push(Entry{kind: Kind.info(known).key, unit: "", name: page.title, owner: "", href: Layout.clean(page.path), summary: page.summary}) }
+      case None => {}
+    }
+  }
+
+  found
+}
+
+/// The refusal of a page that should hold the slot and does not.
+fn slotless(plan: &Docgen.Plan) -> Array[Str] {
+  SHELLS.filter(|path: Str| plan.artifacts.filter(|artifact: Docgen.Artifact| artifact.path == path && Shell.holds(&artifact.content)).isEmpty())
+}
+
+/// Entries of a kind the catalogue does not know, which facets could never show.
+fn unknown(found: &Array[Entry]) -> Array[Str] { found.filter(|entry: Entry| Kind.parse(entry.kind) == None).map(|entry: Entry| entry.kind + " " + entry.name) }
+
+/// Findings as text, one to a line.
+fn told(found: &Array[Docgen.Diagnostic]) -> Str { found.map(|held: Docgen.Diagnostic| held.path + ":" + held.line.toText() + ": " + held.code + " " + held.message).join("\n") }
+
+/// Replaces a file, making its folder first.
+fn place(path: Str, content: Str) -> Result[(), Str] {
+  match Files.place(path, content) {
+    case Ok(_) => Ok(())
+    case Err(problems) => Err(told(&problems))
+  }
+}
+
+/// Builds everything, or answers why it could not.
+fn publish(address: Str, verification: Str) -> Result[Str, Str] {
+  let layers = Units.parse(Io.read(MANIFEST)?)?
+  let units = Units.all(&layers)
+  let settings = match JsonText.decode(Io.read(SETTINGS)?) {
+    case Ok(found) => found
+    case Err(problem) => { return Err(SETTINGS + ": " + JsonText.explain(&problem)) }
+  }
+
+  place(CONFIGURATION, JsonText.encodePretty(&Declarations.configuration(&settings, &units)) + "\n")?
+
+  for unit in units { place(PAGES + "/" + Units.folder(&unit) + "/index.md", Declarations.stub(&unit))? }
+
+  let loaded = match Docset.load(CONFIGURATION, &Docset.options()) {
+    case Ok(found) => found
+    case Err(problems) => { return Err(told(&problems)) }
+  }
+  let declared = Declarations.documented(&layers, &loaded.input)
+  let bodies = drawn(&layers, &declared)
+  let built = match Build.site(&loaded.input, &Build.Extensions{pages: [|page: Docgen.Page| Documents.completed(page, &bodies)], artifacts: []}) {
+    case Ok(found) => found
+    case Err(problems) => { return Err(told(&problems)) }
+  }
+  let posts = Feed.read(&built.pages)?
+  let pages = built.pages.map(|page: Docgen.Page| if page.path == "index.html" { Docgen.Page{..page, body: H.render(&Home.page(&posts)), headings: [], links: []} } else if page.path == Feed.INDEX { Docgen.Page{..page, body: H.render(&Blog.index(&posts, versionOf(&built.plan.resources)))} } else { page })
+  var listed: Array[Entry] = []
+
+  for held in declared { listed = listed.concat(Declarations.entries(&held)) }
+
+  listed = listed.concat(articles(&pages))
+
+  let strange = unknown(&listed)
+
+  if !strange.isEmpty() { return Err("the catalogue has no kind for " + strange.join(", ")) }
+
+  // The plan carries the catalogue to browsers, so it is written first.
+  place(CATALOGUE, Stores.write(&units.map(|unit: Unit| unit.name), &listed))?
+
+  let plan = planned(&built, &pages, &posts, &units, &Setting{address: address, year: loaded.input.today.take(4), verification: verification})?
+  let empty = slotless(&plan)
+
+  if !empty.isEmpty() { return Err("no slot for the edge host in " + empty.join(", ")) }
+
+  match Files.publish(Path.join(loaded.base, loaded.input.config.output), &plan, Path.join(loaded.base, ".docgen/build.json"), false) {
+    case Ok(report) => {
+      let notes = told(&loaded.diagnostics.concat(report.diagnostics))
+
+      Ok((if notes.isEmpty() { "" } else { notes + "\n" }) + "published " + built.pages.length().toText() + " pages and " + listed.length().toText() + " catalogue entries")
+    }
+    case Err(problems) => Err(told(&problems))
+  }
+}
+
+/// An address without its closing slash.
+fn unslashed(address: Str) -> Str { if address.endsWith("/") { address.take(address.length() - 1) } else { address } }
+
+fn main() -> Int {
+  match publish(unslashed(Env.variableOr("SITE_URL", "")), Env.variableOr("SITE_VERIFICATION", "")) {
+    case Ok(report) => {
+      let _ = Io.writeLine(report)
+
+      0
+    }
+    case Err(problem) => {
+      let _ = Io.writeErrorLine("Publish.pudu: " + problem)
+
+      1
+    }
+  }
+}

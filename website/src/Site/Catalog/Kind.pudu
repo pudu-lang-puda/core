@@ -1,0 +1,51 @@
+/** @Site.Catalog.Kind — the closed set of things the catalogue lists, and the facts each kind shows as */
+module Site.Catalog.Kind
+
+import Std.Order {Ord}
+import Std.Show {Show}
+import Site.Types {Table}
+
+/** @Site.Catalog.Kind.DeclKind — what a catalogue entry is */
+export type DeclKind = Module | Function | Constant | Record | Union | Alias | Opaque | Trait | Guide | Article derives Show, Ord
+
+/** @Site.Catalog.Kind.KindInfo — the stable key and the names of a kind, and the letter its tile shows */
+export type KindInfo = { key: Str, label: Str, plural: Str, mark: Str }
+
+/// Every kind, in the order facets show them.
+export const ALL_KINDS: Array[DeclKind] = [Module, Function, Record, Union, Alias, Opaque, Trait, Constant, Guide, Article]
+
+/// The facts of each kind, prebuilt.
+const KINDS: Table[DeclKind, KindInfo] = mapOf([
+    (Module, KindInfo{key: "module", label: "Module", plural: "Modules", mark: "M"}),
+    (Function, KindInfo{key: "function", label: "Function", plural: "Functions", mark: "ƒ"}),
+    (Record, KindInfo{key: "record", label: "Record", plural: "Records", mark: "R"}),
+    (Union, KindInfo{key: "union", label: "Union", plural: "Unions", mark: "U"}),
+    (Alias, KindInfo{key: "alias", label: "Alias", plural: "Aliases", mark: "A"}),
+    (Opaque, KindInfo{key: "opaque", label: "Opaque type", plural: "Opaque types", mark: "O"}),
+    (Trait, KindInfo{key: "trait", label: "Trait", plural: "Traits", mark: "T"}),
+    (Constant, KindInfo{key: "constant", label: "Constant", plural: "Constants", mark: "C"}),
+    (Guide, KindInfo{key: "guide", label: "Guide", plural: "Guides", mark: "G"}),
+    (Article, KindInfo{key: "article", label: "Blog post", plural: "Blog posts", mark: "B"})
+  ])
+
+/// Kinds by their stable key.
+const BY_KEY: Map[Str, DeclKind] = mapOf(ALL_KINDS.map(|kind: DeclKind| (info(kind).key, kind)))
+
+/// The facts of a kind.
+export fn info(kind: DeclKind) -> KindInfo {
+  match KINDS.get(kind) {
+    case Some(found) => found
+    case None => KindInfo{key: "", label: "", plural: "", mark: ""}
+  }
+}
+
+/// The kind a stable key names, if any.
+export fn parse(key: Str) -> Option[DeclKind] { BY_KEY.get(key) }
+
+/// The facts a stable key stands for; a key no kind has is shown as itself.
+export fn named(key: Str) -> KindInfo {
+  match parse(key) {
+    case Some(kind) => info(kind)
+    case None => KindInfo{key: key, label: key, plural: key, mark: ""}
+  }
+}

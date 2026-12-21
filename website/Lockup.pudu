@@ -1,0 +1,26 @@
+/** @Website.Lockup — writes the organization's mark and the "PUDA Foundation" lockups into the site template */
+module Lockup
+
+import Std.Io as Io
+import Site.Brand.Mark as Mark
+
+/// The folder published as `public/`, and the one published at the root.
+const OUT: Str = "template/public/"
+const ICONS: Str = "icons/"
+
+/// Writes every brand file, stopping at the first that cannot be written.
+fn main() -> Int {
+  let files = [(OUT + "mark.svg", Mark.mark()), (ICONS + "icon.svg", Mark.icon()), (OUT + "lockup-dark.svg", Mark.lockup(Mark.OnDark)), (OUT + "lockup-light.svg", Mark.lockup(Mark.OnLight))]
+
+  for (name, drawing) in files {
+    match Io.write(name, drawing) {
+      case Ok(_) => {}
+      case Err(problem) => {
+        let _ = Io.writeErrorLine("Lockup.pudu: " + problem)
+        return 1
+      }
+    }
+  }
+
+  0
+}

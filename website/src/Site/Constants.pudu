@@ -1,0 +1,32 @@
+/** @Site.Constants — names and addresses more than one view uses */
+module Site.Constants
+
+export const SITE_NAME: Str = "PUDA Foundation"
+
+export const SITE_DESCRIPTION: Str = "Native machine learning, written in Pudu: tensors, differentiation, neural networks, training, and inference in one open package."
+
+export const ORGANIZATION_URL: Str = "https://github.com/pudu-lang-puda"
+
+/// The repository the package is developed in.
+export const REPOSITORY_URL: Str = "https://github.com/pudu-lang-puda/core"
+
+export const LICENSE_URL: Str = "https://www.apache.org/licenses/LICENSE-2.0"
+
+/// The colour a browser gives its own frame: the masthead's.
+export const THEME_COLOR: Str = "#262626"
+
+/// Icons keep their addresses for good: browsers and search engines ask for them without reading a page.
+export const FAVICON_PATH: Str = "/favicon.ico"
+export const ICON_PATH: Str = "/icon.svg"
+export const TOUCH_ICON_PATH: Str = "/apple-touch-icon.png"
+export const SMALL_ICON_PATH: Str = "/icon-192.png"
+export const LARGE_ICON_PATH: Str = "/icon-512.png"
+export const MANIFEST_PATH: Str = "/site.webmanifest"
+
+export const SOCIAL_IMAGE_PATH: Str = "/public/share.png"
+export const LOCKUP_PATH: Str = "/public/lockup-dark.svg"
+export const FONT_PATH: Str = "/public/fonts/montserrat.woff2"
+export const HERO_PATH: Str = "/public/position-encoding.png"
+
+/// Where the API explorer answers.
+export const EXPLORER_PATH: Str = "/explore"

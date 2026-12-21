@@ -1,0 +1,17 @@
+/* Under a finger every control that stands on its own is at least 44 pixels high. */
+@media (pointer: coarse) {
+  .brand { padding: 7px 0; }
+  .more, .feed { display: inline-block; padding: 12px 0; }
+  .button.is-quiet { padding: 12px 18px; }
+  .copy { min-height: 44px; padding: 8px 14px; opacity: 1; }
+  .code-header { padding: 14px 18px 8px; }
+  .result a { padding: 10px 0; }
+  .units a { display: inline-block; padding: 9px 0; }
+  .footer li a, .footer-base a { display: inline-block; padding: 11px 0; }
+  .sections a, .contents li a, .contents a, .contents summary, .facet a { padding-top: 12px; padding-bottom: 12px; }
+  .sections p a, .modules a, .trail a { display: inline-block; padding: 11px 0; }
+  .trail { margin-top: -11px; margin-bottom: 14px; }
+  .trail ol { align-items: center; }
+}
+@media (pointer: coarse) and (max-width: 760px) { .brand { padding: 4px 0; } }
+@media (pointer: coarse) and (max-width: 340px) { .brand { padding: 7px 0; } }
