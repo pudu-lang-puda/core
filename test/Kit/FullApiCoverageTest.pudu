@@ -5,14 +5,17 @@ import Std.Io as Io
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
+import Kit.Autograd.Engine.HigherOrder as HigherOrder
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.Layers.ConvExt as ConvExt
+import Kit.Nn.Layers.DropoutExt as DropExt
 import Kit.Nn.Layers.GridAndPool as GridPool
 import Kit.Nn.Layers.Volumetric3d as Vol3d
 import Kit.Nn.Recurrent.Cells as Cells
 import Kit.Optim.Engine.AdvancedOpt as AdvOpt
+import Kit.Optim.Engine.SecondOrder as SecondOrd
 import Kit.Random.Sources.Stream as Streams
 import Kit.Research.Probabilistic.Transforms as ProbTr
 import Kit.Tensor.Compose.ShapeOps as ShapeOps
@@ -22,9 +25,11 @@ import Kit.Tensor.Ops.Decomp as Decomp
 import Kit.Tensor.Ops.FinalExt as FinalExt
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.LinalgAdv as LinalgAdv
+import Kit.Tensor.Ops.LinalgComplete as LinalgComp
 import Kit.Tensor.Ops.Math as Math
 import Kit.Tensor.Ops.Signal as Signal
 import Kit.Tensor.Ops.SpecialExt as SpecialExt
+import Kit.Tensor.Ops.Spectral3d as Spec3d
 import Kit.Tensor.Ops.SpectralExt as SpectralExt
 import Kit.Tensor.Ops.TensorOps as TensorOps
 import Kit.Tensor.Sparse.Csr as Csr
@@ -35,6 +40,7 @@ import PuduLangValidator.Validator as Validator
 
 type Batch3TensorFacts = { bitOk: Bool, tensorOpsOk: Bool, shapeOpsOk: Bool, linalgAdvOk: Bool, spectralExtOk: Bool, sparseOpsOk: Bool }
 type Batch3NnOptFacts = { convExtOk: Bool, advOptOk: Bool, specialExtOk: Bool, gridPoolOk: Bool, cellsOk: Bool, finalExtOk: Bool, vol3dOk: Bool, probTrOk: Bool }
+type Batch4Facts = { ldlEigOk: Bool, spec3dSobolOk: Bool, higherOrderOk: Bool, secondOrderOk: Bool, dropExtOk: Bool }
 
 fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Create.scalar(0.0, Dtypes.Float64))
@@ -256,10 +262,87 @@ fn batch3NnOptSchema() -> Validator.Validator[Batch3NnOptFacts] {
     ])
 }
 
+fn quadFn(x: &Tensor) -> Result[Float64, Error.KitError] {
+  let v = Tensors.values(x)
+
+  Ok(v[0] * v[0] + 2.0 * v[1] * v[1])
+}
+
+fn vecFn(x: &Tensor) -> Result[Tensor, Error.KitError] {
+  let v = Tensors.values(x)
+
+  Tensors.fromValues(&[2.0 * v[0] + v[1], 3.0 * v[1]], &[2], Dtypes.Float64)
+}
+
+fn batch4Facts() -> Batch4Facts {
+  let sym = t([4.0, 2.0, 2.0, 5.0], [2, 2])
+  let ldlOk = match LinalgComp.ldlFactor(&sym) {
+    case Ok(f) => match LinalgComp.ldlSolve(&t([8.0, 12.0], [2, 1]), &f) {
+      case Ok(x) => near(Tensors.values(&x)[0], 1.0, 1e-6) && near(Tensors.values(&x)[1], 2.0, 1e-6)
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let ev = valsOf(LinalgComp.eigvals(&t([3.0, 0.0, 0.0, 7.0], [2, 2]), 5))
+  let tk = valsOf(LinalgComp.take(&t([10.0, 20.0, 30.0], [3]), &[2, 0]))
+  let sr = valsOf(LinalgComp.scatterReduce(&t([1.0, 1.0, 1.0, 1.0], [2, 2]), &[0], &t([5.0, 7.0], [1, 2]), TensorOps.SumMode))
+  let ldlEigOk = ldlOk && ev.length() == 2 && near(ev[0], 3.0, 1e-6) && tk == [30.0, 10.0] && sr == [6.0, 8.0, 1.0, 1.0]
+  let volR = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [2, 2, 2])
+  let volI = Result.unwrapOr(Create.zeros(&[2, 2, 2], Dtypes.Float64), volR)
+  let fft3Ok = match Spec3d.fftn3d(&volR, &volI) {
+    case Ok(sp) => match Spec3d.ifftn3d(&sp.real, &sp.imag) {
+      case Ok(rec) => Result.unwrapOr(Math.allclose(&rec.real, &volR, 1e-5, 1e-5), false)
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let sob = Result.unwrapOr(Spec3d.sobolSequence(4, 3), t([], [0]))
+  let spec3dSobolOk = fft3Ok && sob.shape == [4, 3]
+  let x0 = t([1.0, 2.0], [2])
+  let jac = valsOf(HigherOrder.jacobian(vecFn, &x0, 1e-5))
+  let hv = valsOf(HigherOrder.hvp(quadFn, &x0, &t([1.0, 1.0], [2]), 1e-4))
+  let ggOk = Result.unwrapOr(HigherOrder.gradgradcheck(quadFn, &x0, &t([2.0, 0.0, 0.0, 4.0], [2, 2]), 1e-4, 1e-4), false)
+  let higherOrderOk = jac.length() == 4 && near(jac[0], 2.0, 1e-5) && near(jac[3], 3.0, 1e-5) && hv.length() == 2 && near(hv[0], 2.0, 1e-3) && near(hv[1], 4.0, 1e-3) && ggOk
+  let p0 = t([2.0, -2.0], [2])
+  let g0 = t([1.0, -1.0], [2])
+  let lbf0 = SecondOrd.lbfgsInit(&p0)
+  let lbfOk = match SecondOrd.lbfgsStep(&p0, &g0, &lbf0, 0.5, 5) {
+    case Ok((p1, st1)) => match SecondOrd.lbfgsStep(&p1, &t([0.5, -0.5], [2]), &st1, 0.5, 5) {
+      case Ok((p2, _)) => Tensors.values(&p2)[0] < Tensors.values(&p1)[0]
+      case Err(_) => false
+    }
+    case Err(_) => false
+  }
+  let asgdOk = match SecondOrd.asgdStep(&p0, &g0, &SecondOrd.AsgdState{ax: p0, step: 0, mu: 1.0}, 0.1, 1e-4, 0.75, 0.0) {
+    case Ok((np, st)) => st.step == 1 && Tensors.values(&np)[0] < 2.0
+    case Err(_) => false
+  }
+  let secondOrderOk = lbfOk && asgdOk && near(SecondOrd.lambdaLr(0.1, |s: &Int| 1.0 / F.fromInt(*s + 1), 1), 0.05, 1e-12)
+  let stream = Streams.seeded(5)
+  let (_, d2) = Result.unwrapOr(DropExt.dropout2d(&stream, &t([1.0, 2.0, 3.0, 4.0], [1, 1, 2, 2]), 0.5, false), (stream, t([], [0])))
+  let (_, ad) = Result.unwrapOr(DropExt.alphaDropout(&stream, &t([1.0, 2.0], [2]), 0.2, false), (stream, t([], [0])))
+  let lp3 = valsOf(DropExt.lpPool3d(&t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [1, 1, 2, 2, 2]), 2.0, 2, 2, 2, 1))
+  let mu3 = valsOf(DropExt.maxUnpool3d(&t([7.0], [1, 1, 1, 1, 1]), &t([5.0], [1, 1, 1, 1, 1]), 2, 2, 2))
+  let dropExtOk = Tensors.values(&d2) == [1.0, 2.0, 3.0, 4.0] && Tensors.values(&ad) == [1.0, 2.0] && lp3.length() == 1 && mu3.length() == 8 && mu3[5] == 7.0
+
+  Batch4Facts{ldlEigOk: ldlEigOk, spec3dSobolOk: spec3dSobolOk, higherOrderOk: higherOrderOk, secondOrderOk: secondOrderOk, dropExtOk: dropExtOk}
+}
+
+fn batch4Schema() -> Validator.Validator[Batch4Facts] {
+  Rules.schema([
+      Rules.check("ldlEigOk", |f: Batch4Facts| f.ldlEigOk, Rules.isTrue, "LinalgComplete", "ldlFactor/ldlSolve, eigvals, take, scatterReduce hold."),
+      Rules.check("spec3dSobolOk", |f: Batch4Facts| f.spec3dSobolOk, Rules.isTrue, "Spectral3d", "fftn3d/ifftn3d and sobolSequence hold."),
+      Rules.check("higherOrderOk", |f: Batch4Facts| f.higherOrderOk, Rules.isTrue, "HigherOrder", "jacobian, hvp, gradgradcheck hold."),
+      Rules.check("secondOrderOk", |f: Batch4Facts| f.secondOrderOk, Rules.isTrue, "SecondOrder", "L-BFGS two-loop, ASGD, lambdaLr hold."),
+      Rules.check("dropExtOk", |f: Batch4Facts| f.dropExtOk, Rules.isTrue, "DropoutExt", "dropout2d, alphaDropout, lpPool3d, maxUnpool3d hold.")
+    ])
+}
+
 fn main() -> Int {
   let checks = Test.suite("FullApiCoverage", &[
       Test.that("Bitwise, TensorOps, ShapeOps, LinalgAdv, SpectralExt, and SparseOps", Rules.holds(&batch3TensorSchema(), batch3TensorFacts())),
-      Test.that("ConvExt, AdvancedOpt, SpecialExt, GridAndPool, and Cells", Rules.holds(&batch3NnOptSchema(), batch3NnOptFacts()))
+      Test.that("ConvExt, AdvancedOpt, SpecialExt, GridAndPool, and Cells", Rules.holds(&batch3NnOptSchema(), batch3NnOptFacts())),
+      Test.that("LinalgComplete, Spectral3d, HigherOrder, SecondOrder, and DropoutExt", Rules.holds(&batch4Schema(), batch4Facts()))
     ])
   let ran = Test.run(&checks)
 

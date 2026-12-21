@@ -19,4 +19,4 @@ $$
 | `Schedule` | `Rates`, `Advanced` | Constant, step, multi-step, polynomial, OneCycle, cosine warm restarts, cyclic, linear decay, and `ReduceLROnPlateau` |
 | `Clipping` | `Gradients` | Global-norm, per-tensor-norm, and element-value gradient clipping |
 | `Groups` | `Parameters` | Per-group hyperparameter overrides and validation |
-| `Engine` | `Optimizers`, `Muon`, `AdvancedOpt` | SGD, Momentum, Adagrad, RMSprop, Adam, AdamW, Adamax, RAdam, NAdam, Adadelta, Rprop, Adafactor, Lion, LAMB, Muon, SWA, and EMA |
+| `Engine` | `Optimizers`, `Muon`, `AdvancedOpt`, `SecondOrder` | SGD, Momentum, Adagrad, RMSprop, Adam, AdamW, Adamax, RAdam, NAdam, Adadelta, Rprop, Adafactor, L-BFGS, ASGD, Lion, LAMB, Muon, SWA, and EMA |

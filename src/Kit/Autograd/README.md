@@ -15,6 +15,6 @@ For a differentiable composition $y = f(x)$, reverse-mode VJP propagates adjoint
 | `Graph` | `Op`, `Tape` | Closed `Op` taxonomy, `Var`, `Node`, `Tape`, `detach` |
 | `Ops` | `Arith`, `Structure` | Recorded arithmetic, `matmul`, `reshape`, `permute`, `concat`, `sliceAxis`, `gather` |
 | `Rules` | `Backward` | Complete `const RULES` table of differentiable adjoint rules |
-| `Engine` | `Backward`, `Forward`, `Control` | Reverse engine, dual JVP engine, `noGrad`, hooks, rematerialization, custom VJP |
+| `Engine` | `Backward`, `Forward`, `Control`, `HigherOrder` | Reverse engine, dual JVP engine, `noGrad`, hooks, rematerialization, custom VJP, `jacobian`, `hessian`, `hvp`, `vhp`, `vjp`, `gradgradcheck` |
 | `Composite` | `Functions` | Higher-order differentiable `logSumExp`, `softmax`, `silu`, `gelu` |
 | `Check` | `Gradcheck` | Central finite-difference verification in `binary64` |

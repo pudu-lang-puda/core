@@ -1,0 +1,325 @@
+/** @Kit.Tensor.Ops.LinalgComplete — LDL^T factorization/solve, QR eigvals, take/put/indexFill/indexPut, and scatterReduce */
+@since("0.1.0")
+module Kit.Tensor.Ops.LinalgComplete
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.LinalgExt as LinalgExt
+import Kit.Tensor.Ops.TensorOps {ReduceMode}
+import Kit.Tensor.Ops.TensorOps as TensorOps
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.LinalgComplete.LdlFactor — symmetric `A = L @ diag(d) @ L^T` factorization */
+@since("0.1.0")
+export type LdlFactor = { l: Tensor, d: Tensor }
+
+/**
+ * Symmetric `L D L^T` factorization of a non-singular symmetric matrix `[n, n]`.
+ *
+ * @param matrix symmetric square matrix `[n, n]`
+ * @returns `LdlFactor { l, d }` with unit lower-triangular `l` and diagonal vector `d`
+ */
+
+@since("0.1.0")
+export fn ldlFactor(matrix: &Tensor) -> Result[LdlFactor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
+    return Error.fail(Error.ShapeMismatch, "ldlFactor requires a non-empty square matrix")
+  }
+
+  let n = matrix.shape[0]
+  let a = Tensors.values(matrix)
+  var l: Array[Float64] = []
+  var d: Array[Float64] = []
+
+  for r in 0..n {
+    d = d.push(0.0)
+
+    for c in 0..n { l = l.push(if r == c { 1.0 } else { 0.0 }) }
+  }
+
+  for j in 0..n {
+    var sumD = 0.0
+
+    for k in 0..j { sumD = sumD + l[j * n + k] * l[j * n + k] * d[k] }
+
+    let dj = a[j * n + j] - sumD
+
+    if F.abs(dj) < 1e-14 { return Error.fail(Error.InvalidArgument, "ldlFactor encountered zero pivot") }
+
+    d[j] = dj
+
+    for i in (j + 1)..n {
+      var sumL = 0.0
+
+      for k in 0..j { sumL = sumL + l[i * n + k] * l[j * n + k] * d[k] }
+
+      l[i * n + j] = (a[i * n + j] - sumL) / dj
+    }
+  }
+
+  let lT = Tensors.fromValues(&l, &[n, n], Dtypes.Float64)?
+  let dT = Tensors.fromValues(&d, &[n], Dtypes.Float64)?
+
+  Ok(LdlFactor{l: lT, d: dT})
+}
+
+/**
+ * Solves `L D L^T X = B` using a precomputed `LdlFactor`.
+ *
+ * @param b right-hand side `[n, k]`
+ * @param factor `LdlFactor` from `ldlFactor`
+ * @returns solution matrix `X [n, k]`
+ */
+
+@since("0.1.0")
+export fn ldlSolve(b: &Tensor, factor: &LdlFactor) -> Result[Tensor, KitError] {
+  let y = LinalgExt.solveTriangular(&factor.l, b, false)?
+  let n = y.shape[0]
+  let k = y.shape[1]
+  let yv = Tensors.values(&y)
+  let dv = Tensors.values(&factor.d)
+  var z: Array[Float64] = []
+
+  for r in 0..n {
+    for c in 0..k { z = z.push(yv[r * k + c] / dv[r]) }
+  }
+
+  let zT = Tensors.fromValues(&z, &[n, k], Dtypes.Float64)?
+  let lv = Tensors.values(&factor.l)
+  var ltVals: Array[Float64] = []
+
+  for r in 0..n {
+    for c in 0..n { ltVals = ltVals.push(lv[c * n + r]) }
+  }
+
+  let lT = Tensors.fromValues(&ltVals, &[n, n], Dtypes.Float64)?
+
+  LinalgExt.solveTriangular(&lT, &zT, true)
+}
+
+/**
+ * Approximates real eigenvalues of a square matrix `[n, n]` via QR iteration (`A_{k+1} = R_k Q_k`).
+ *
+ * @param matrix square matrix `[n, n]`
+ * @param maxIter positive QR iteration count
+ * @returns rank-1 tensor of diagonal Schur / real eigenvalue estimates
+ */
+
+@since("0.1.0")
+export fn eigvals(matrix: &Tensor, maxIter: Int) -> Result[Tensor, KitError] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || maxIter < 1 {
+    return Error.fail(Error.InvalidArgument, "eigvals requires square matrix and maxIter >= 1")
+  }
+
+  let n = matrix.shape[0]
+  var ak = *matrix
+
+  for _ in 0..maxIter {
+    let qr = Decomp.qr(&ak)?
+
+    ak = Linalg.matmul(&qr.r, &qr.q)?
+  }
+
+  let av = Tensors.values(&ak)
+  var out: Array[Float64] = []
+
+  for i in 0..n { out = out.push(av[i * n + i]) }
+
+  Tensors.fromValues(&out, &[n], Dtypes.Float64)
+}
+
+/**
+ * Extracts elements at 0-based flat positions `flatIndices` as a rank-1 tensor.
+ *
+ * @param tensor input tensor
+ * @param flatIndices array of 0-based flat indices
+ * @returns rank-1 gathered tensor
+ */
+
+@since("0.1.0")
+export fn take(tensor: &Tensor, flatIndices: &Array[Int]) -> Result[Tensor, KitError] {
+  let vals = Tensors.values(tensor)
+  let n = vals.length()
+  var out: Array[Float64] = []
+
+  for idx in *flatIndices {
+    let pos = if idx < 0 { idx + n } else { idx }
+
+    if pos < 0 || pos >= n { return Error.fail(Error.OutOfBounds, "take index out of bounds") }
+
+    out = out.push(vals[pos])
+  }
+
+  Tensors.fromValues(&out, &[out.length()], tensor.dtype)
+}
+
+/**
+ * Writes `values` into a copy of `tensor` at 0-based flat positions `flatIndices`.
+ *
+ * @param tensor base tensor
+ * @param flatIndices flat destination positions
+ * @param values replacement values matching `flatIndices.length()`
+ * @returns updated tensor of identical shape
+ */
+
+@since("0.1.0")
+export fn put(tensor: &Tensor, flatIndices: &Array[Int], values: &Array[Float64]) -> Result[Tensor, KitError] {
+  if flatIndices.length() != values.length() { return Error.fail(Error.ShapeMismatch, "put indices and values length mismatch") }
+
+  var out = Tensors.values(tensor)
+  let n = out.length()
+
+  for i in 0..flatIndices.length() {
+    let pos = if flatIndices[i] < 0 { flatIndices[i] + n } else { flatIndices[i] }
+
+    if pos < 0 || pos >= n { return Error.fail(Error.OutOfBounds, "put index out of bounds") }
+
+    out[pos] = values[i]
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Fills selected rows or columns of a rank-2 tensor along `dim` with `value`.
+ *
+ * @param tensor rank-2 tensor `[rows, cols]`
+ * @param dim axis (`0` for rows, `1` for cols)
+ * @param indices positions along `dim` to fill
+ * @param value scalar fill value
+ * @returns updated rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn indexFill(tensor: &Tensor, dim: Int, indices: &Array[Int], value: Float64) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "indexFill requires a rank-2 tensor") }
+
+  let d = Shape.normalizeAxis(dim, 2)?
+  let rows = tensor.shape[0]
+  let cols = tensor.shape[1]
+  var out = Tensors.values(tensor)
+
+  if d == 0 {
+    for r in *indices {
+      if r < 0 || r >= rows { return Error.fail(Error.OutOfBounds, "indexFill row index out of bounds") }
+
+      for c in 0..cols { out[r * cols + c] = value }
+    }
+  } else {
+    for c in *indices {
+      if c < 0 || c >= cols { return Error.fail(Error.OutOfBounds, "indexFill col index out of bounds") }
+
+      for r in 0..rows { out[r * cols + c] = value }
+    }
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Writes `values` into a rank-2 tensor at `(rowIndices[i], colIndices[i])` pairs (accumulating when `accumulate == true`).
+ *
+ * @param tensor rank-2 target tensor
+ * @param rowIndices row coordinates
+ * @param colIndices column coordinates
+ * @param values scalar values to write
+ * @param accumulate adds to existing entries when `true`, overwrites when `false`
+ * @returns updated rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn indexPut(
+  tensor: &Tensor,
+  rowIndices: &Array[Int],
+  colIndices: &Array[Int],
+  values: &Array[Float64],
+  accumulate: Bool
+) -> Result[Tensor, KitError] {
+  if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "indexPut requires a rank-2 tensor") }
+  if rowIndices.length() != colIndices.length() || rowIndices.length() != values.length() {
+    return Error.fail(Error.ShapeMismatch, "indexPut coordinate and value lengths must match")
+  }
+
+  let rows = tensor.shape[0]
+  let cols = tensor.shape[1]
+  var out = Tensors.values(tensor)
+
+  for i in 0..values.length() {
+    let r = rowIndices[i]
+    let c = colIndices[i]
+
+    if r < 0 || r >= rows || c < 0 || c >= cols { return Error.fail(Error.OutOfBounds, "indexPut coordinate out of bounds") }
+
+    let off = r * cols + c
+
+    out[off] = if accumulate { out[off] + values[i] } else { values[i] }
+  }
+
+  Tensors.fromValues(&out, &tensor.shape, tensor.dtype)
+}
+
+/**
+ * Scatters rows of `src [k, cols]` into `target [rows, cols]` at row positions `indices` using `mode`.
+ *
+ * @param target base rank-2 tensor `[rows, cols]`
+ * @param indices destination row indices (length `k`)
+ * @param src rank-2 source tensor `[k, cols]`
+ * @param mode reduction mode (`SumMode`, `ProdMode`, `MeanMode`, `MaxMode`, `MinMode`)
+ * @returns reduced rank-2 tensor
+ */
+
+@since("0.1.0")
+export fn scatterReduce(target: &Tensor, indices: &Array[Int], src: &Tensor, mode: ReduceMode) -> Result[Tensor, KitError] {
+  if Tensors.rank(target) != 2 || Tensors.rank(src) != 2 || src.shape[0] != indices.length() || src.shape[1] != target.shape[1] {
+    return Error.fail(Error.ShapeMismatch, "scatterReduce shape mismatch")
+  }
+
+  let rows = target.shape[0]
+  let cols = target.shape[1]
+  var out = Tensors.values(target)
+  let sv = Tensors.values(src)
+  var counts: Array[Int] = []
+
+  for _ in 0..rows { counts = counts.push(1) }
+
+  for i in 0..indices.length() {
+    let dst = indices[i]
+
+    if dst < 0 || dst >= rows { return Error.fail(Error.OutOfBounds, "scatterReduce index out of bounds") }
+
+    counts[dst] = counts[dst] + 1
+
+    for c in 0..cols {
+      let off = dst * cols + c
+      let v = sv[i * cols + c]
+      let cur = out[off]
+
+      out[off] = if mode == TensorOps.SumMode || mode == TensorOps.MeanMode {
+        cur + v
+      } else if mode == TensorOps.ProdMode {
+        cur * v
+      } else if mode == TensorOps.MaxMode {
+        if v > cur { v } else { cur }
+      } else {
+        if v < cur { v } else { cur }
+      }
+    }
+  }
+
+  if mode == TensorOps.MeanMode {
+    for r in 0..rows {
+      let cnt = F.fromInt(counts[r])
+
+      for c in 0..cols { out[r * cols + c] = out[r * cols + c] / cnt }
+    }
+  }
+
+  Tensors.fromValues(&out, &target.shape, target.dtype)
+}
