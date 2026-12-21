@@ -24,6 +24,7 @@ import Kit.Metal.Backend.Metal as Metal
 import Kit.Models.Config.Spec {ModelConfig}
 import Kit.Models.Config.Spec as Spec
 import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Physical as Physical
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 import PuduLangValidator.Validator as Validator
@@ -42,6 +43,15 @@ type ResidencyFacts = {
   releaseReclaims: Bool,
   doubleReleaseRefused: Bool,
   activeAfterRelease: Int
+}
+
+type PhysicalFacts = {
+  f32Ratio: Float64,
+  bf16Ratio: Float64,
+  f16Ratio: Float64,
+  i8Ratio: Float64,
+  f32RoundTripErr: Float64,
+  i8Exact: Bool
 }
 
 type RuntimeFacts = {
@@ -182,13 +192,48 @@ fn runtimeSchema() -> Validator.Validator[RuntimeFacts] {
     ])
 }
 
+fn runPhysicalScenario() -> Result[PhysicalFacts, KitError] {
+  let f32T = Tensors.fromValues(&[1.5, -2.25, 0.0, 3.75], &[2, 2], Dtypes.Float32)?
+  let bf16T = Tensors.fromValues(&[1.5, -2.0, 0.5, 4.0], &[2, 2], Dtypes.BFloat16)?
+  let f16T = Tensors.fromValues(&[1.5, -2.0, 0.5, 4.0], &[2, 2], Dtypes.Float16)?
+  let i8T = Tensors.fromValues(&[-128.0, -1.0, 0.0, 127.0], &[4], Dtypes.Int8)?
+  let p32 = Physical.pack(&f32T)?
+  let pBf16 = Physical.pack(&bf16T)?
+  let pF16 = Physical.pack(&f16T)?
+  let pI8 = Physical.pack(&i8T)?
+  let u32 = Physical.unpack(&p32)?
+  let uI8 = Physical.unpack(&pI8)?
+
+  Ok(PhysicalFacts {
+      f32Ratio: Physical.compressionRatio(&p32),
+      bf16Ratio: Physical.compressionRatio(&pBf16),
+      f16Ratio: Physical.compressionRatio(&pF16),
+      i8Ratio: Physical.compressionRatio(&pI8),
+      f32RoundTripErr: maxDiff(&f32T, &u32),
+      i8Exact: maxDiff(&i8T, &uI8) == 0.0
+    })
+}
+
+fn physicalSchema() -> Validator.Validator[PhysicalFacts] {
+  Rules.schema([
+      Rules.check("f32Ratio", |f: PhysicalFacts| f.f32Ratio, |v: Float64| F.abs(v - 2.0) < 1e-9, "F32Ratio", "Float32 physical storage is 2x denser than 64-bit lanes."),
+      Rules.check("bf16Ratio", |f: PhysicalFacts| f.bf16Ratio, |v: Float64| F.abs(v - 4.0) < 1e-9, "Bf16Ratio", "BFloat16 physical storage is 4x denser than 64-bit lanes."),
+      Rules.check("f16Ratio", |f: PhysicalFacts| f.f16Ratio, |v: Float64| F.abs(v - 4.0) < 1e-9, "F16Ratio", "Float16 physical storage is 4x denser than 64-bit lanes."),
+      Rules.check("i8Ratio", |f: PhysicalFacts| f.i8Ratio, |v: Float64| F.abs(v - 8.0) < 1e-9, "I8Ratio", "Int8 physical storage is 8x denser than 64-bit lanes."),
+      Rules.check("f32Rt", |f: PhysicalFacts| f.f32RoundTripErr, |v: Float64| v < 1e-6, "F32Rt", "Float32 pack/unpack round-trips within 1e-6."),
+      Rules.check("i8Exact", |f: PhysicalFacts| f.i8Exact, Rules.isTrue, "I8Exact", "Int8 pack/unpack round-trips exactly.")
+    ])
+}
+
 fn main() -> Int {
   let resFacts = Result.unwrapOr(runResidencyScenario(), ResidencyFacts{budgetEnforced: false, peakCorrect: false, releaseReclaims: false, doubleReleaseRefused: false, activeAfterRelease: -1})
   let rtFacts = Result.unwrapOr(runRuntimeScenario(), RuntimeFacts{strictRefusesCompare: false, diagCountsOk: false, explainDirectOk: false, transformerParity: 1e9, transformerGpuOps: 0, matmulTParity: 1e9})
+  let physFacts = Result.unwrapOr(runPhysicalScenario(), PhysicalFacts{f32Ratio: 0.0, bf16Ratio: 0.0, f16Ratio: 0.0, i8Ratio: 0.0, f32RoundTripErr: 1e9, i8Exact: false})
   let checks = Test.suite("MetalBackend", &[
       Test.that("precision contracts and ABI error tables distinguish FP64, FP32, and FP16 paths", Rules.holds(&contractSchema(), contractFacts())),
       Test.that("residency ledger enforces memory budgets and prevents double release", Rules.holds(&residencySchema(), resFacts)),
-      Test.that("strict Metal dispatch and RuntimeForward Transformer deliver full parity", Rules.holds(&runtimeSchema(), rtFacts))
+      Test.that("strict Metal dispatch and RuntimeForward Transformer deliver full parity", Rules.holds(&runtimeSchema(), rtFacts)),
+      Test.that("compact PhysicalBuffer packs and unpacks native dtype widths", Rules.holds(&physicalSchema(), physFacts))
     ])
   let ran = Test.run(&checks)
 

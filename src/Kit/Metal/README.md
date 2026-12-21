@@ -17,4 +17,4 @@ Build the native macOS FFI library with `bash native/metal/build.sh`.
 | `Config` | `Options` | Metal threadgroup, unified-memory budget, and precision options |
 | `Schemas` | `Options` | Boundary validation schemas for `MetalOptions` |
 | `Shaders` | `Library` | Embedded Metal Shading Language (MSL) compute kernel library |
-| `Backend` | `Bridge`, `Context`, `Metal` | Native `foreign` FFI, thread-safe execution contexts, async command batching, resident GPU buffers, strict `Backend` |
+| `Backend` | `Bridge`, `Context`, `Session`, `Metal` | Native `foreign` FFI, thread-safe execution contexts, managed model residency sessions, async batching, strict `Backend` |

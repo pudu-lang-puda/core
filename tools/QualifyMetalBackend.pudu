@@ -21,6 +21,7 @@ import Kit.Cpu.Backend.Cpu as Cpu
 import Kit.Metal.Backend.Bridge as Bridge
 import Kit.Metal.Backend.Context as MtlCtx
 import Kit.Metal.Backend.Metal as Metal
+import Kit.Metal.Backend.Session as MtlSession
 import Kit.Models.Config.Spec as Spec
 import Kit.Nn.State.Store as Stores
 import Kit.Safetensors.Codec.Binary as BinSt
@@ -406,10 +407,22 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
 
   lines = lines.push((if gradOk { "[PASS]" } else { "[FAIL]" }) + " L7 AutogradAndGpuLora: dXDiff=" + maxDiff(&dxGpu, &dxCpu).toText() + " dWDiff=" + maxDiff(&dwGpu, &dwCpu).toText() + " gpuLoraMse=" + loraLoss0.toText() + "->" + loraLossEnd.toText())
 
-  // Level 9: Strict mode refuses unsupported compare without CPU fallback
+  // Level 9: Strict mode + Managed ModelSession load/reuse/unload lifecycle
   let strictRefused = Result.isErr(&strictGpu.compare(Elementwise.Greater, &x, &y))
+  let sess0 = MtlSession.create("qual-session", 4 * 1024 * 1024, true)?
+  let sessW = makeMatrix(64, 32, 0.4)?
+  let sessIn = makeMatrix(4, 64, 0.2)?
+  let sess1 = MtlSession.uploadWeight(&sess0, "proj.weight", &sessW)?
+  let sessOut = MtlSession.matmulWeight(&sess1, "proj.weight", &sessIn, false)?
+  let sessRef = cpu.matmul(&sessIn, &sessW)?
+  let sessDiff = maxDiff(&sessOut, &sessRef)
+  let sessBytes = MtlSession.residentBytes(&sess1)
 
-  lines = lines.push((if strictRefused { "[PASS]" } else { "[FAIL]" }) + " L9 StrictDispatch: unsupportedCompareRefused=" + strictRefused.toText())
+  MtlSession.unload(&sess1)?
+
+  let lvl9Ok = strictRefused && sessDiff < 1e-2 && sessBytes > 0
+
+  lines = lines.push((if lvl9Ok { "[PASS]" } else { "[FAIL]" }) + " L9 StrictAndModelSession: compareRefused=" + strictRefused.toText() + " sessionFp16Diff=" + sessDiff.toText() + " residentBytes=" + sessBytes.toText())
   Ok(lines)
 }
 
