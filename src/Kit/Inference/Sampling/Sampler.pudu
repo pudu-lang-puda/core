@@ -36,15 +36,26 @@ export fn sampleNext(
 
   if vocab == 0 { return Error.fail(Error.InvalidArgument, "sampler requires non-empty logits") }
 
+  for v in *rawLogits {
+    if v != v { return Error.fail(Error.InvalidArgument, "sampler logits must not contain NaN") }
+  }
+
   var logits = applyRepetitionPenalty(rawLogits, history, config.repetitionPenalty)
 
-  if !allowedTokens.isEmpty() { logits = applyAllowedMask(&logits, allowedTokens) }
+  if !allowedTokens.isEmpty() {
+    if !hasInBoundsToken(allowedTokens, vocab) {
+      return Error.fail(Error.InvalidArgument, "allowedTokens contains no token IDs within vocabulary bounds")
+    }
+
+    logits = applyAllowedMask(&logits, allowedTokens)
+  }
 
   if config.strategy == GenCfg.Greedy || config.temperature == 0.0 {
     return Ok((*stream, argmaxIndex(&logits)))
   }
 
-  let scaled = logits.map(|v: Float64| if v <= -1e29 { v } else { v / config.temperature })
+  let negInf = -1.0 / 0.0
+  let scaled = logits.map(|v: Float64| if v == negInf { v } else { v / config.temperature })
   var candidates = sortCandidatesDesc(&scaled)
 
   if config.topK > 0 && config.topK < candidates.length() {
@@ -111,11 +122,20 @@ fn applyRepetitionPenalty(raw: &Array[Float64], history: &Array[Int], penalty: F
   out
 }
 
+fn hasInBoundsToken(allowed: &Array[Int], vocab: Int) -> Bool {
+  for tok in *allowed {
+    if tok >= 0 && tok < vocab { return true }
+  }
+
+  false
+}
+
 fn applyAllowedMask(logits: &Array[Float64], allowed: &Array[Int]) -> Array[Float64] {
+  let negInf = -1.0 / 0.0
   var out: Array[Float64] = []
 
   for i in 0..logits.length() {
-    let val = if allowed.contains(i) { logits[i] } else { -1e30 }
+    let val = if allowed.contains(i) { logits[i] } else { negInf }
 
     out = out.push(val)
   }
@@ -124,27 +144,29 @@ fn applyAllowedMask(logits: &Array[Float64], allowed: &Array[Int]) -> Array[Floa
 }
 
 fn argmaxIndex(logits: &Array[Float64]) -> Int {
-  var bestIdx = 0
-  var bestVal = logits[0]
+  let negInf = -1.0 / 0.0
+  var bestIdx = -1
+  var bestVal = negInf
 
-  for i in 1..logits.length() {
-    if logits[i] > bestVal {
+  for i in 0..logits.length() {
+    if bestIdx == -1 || logits[i] > bestVal {
       bestVal = logits[i]
       bestIdx = i
     }
   }
 
-  bestIdx
+  if bestIdx < 0 { 0 } else { bestIdx }
 }
 
 fn sortCandidatesDesc(logits: &Array[Float64]) -> Array[Candidate] {
+  let negInf = -1.0 / 0.0
   var arr: Array[Candidate] = []
 
   for i in 0..logits.length() {
-    if logits[i] > -1e29 { arr = arr.push(Candidate{id: i, score: logits[i]}) }
+    if logits[i] > negInf { arr = arr.push(Candidate{id: i, score: logits[i]}) }
   }
 
-  if arr.isEmpty() { return [Candidate{id: 0, score: logits[0]}] }
+  if arr.isEmpty() { return [Candidate{id: argmaxIndex(logits), score: logits[argmaxIndex(logits)]}] }
 
   for i in 1..arr.length() {
     let key = arr[i]

@@ -2,6 +2,7 @@
 @since("0.1.0")
 module Kit.Tokenizers.Text.Preprocess
 
+import Std.Bytes as Bytes
 import Std.Json {Decode, Encode}
 import Std.Map as Map
 import Std.Option as Option
@@ -116,15 +117,29 @@ fn splitWhitespace(text: Str) -> Array[Str] {
   out
 }
 
-/// Splits on whitespace and prefixes every non-initial piece with `BYTE_SPACE` (`Ġ`).
+/// Splits on whitespace, prefixes non-initial pieces with a leading space, and maps every UTF-8 byte
+/// through the reversible 256-entry `BYTE_UNICODE` table so non-ASCII text produces byte symbols.
 fn splitByteLevel(text: Str) -> Array[Str] {
   let words = splitWhitespace(text)
   var out: Array[Str] = []
 
   for i in 0..words.length() {
-    let piece = if i == 0 { words[i] } else { BYTE_SPACE + words[i] }
+    let raw = if i == 0 { words[i] } else { " " + words[i] }
 
-    out = out.push(piece)
+    out = out.push(encodeUtf8Bytes(raw))
+  }
+
+  out
+}
+
+fn encodeUtf8Bytes(text: Str) -> Str {
+  let raw = Bytes.fromText(text)
+  var out = ""
+
+  for octet in Bytes.toArray(&raw) {
+    let b = Option.unwrapOr(convertInteger[Int](octet), 0)
+
+    out = out + BYTE_UNICODE[b]
   }
 
   out

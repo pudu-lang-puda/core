@@ -120,34 +120,41 @@ export fn resumeFit(
 ) -> Result[TrainResult, KitError] {
   let cfg = TrainerSchemas.enforceConfig(config)?
   var params = *initialParams
+  var bestParams = *initialParams
   var optState = *initialOptState
   var scaler = *initialScaler
   var earlyStop = Hooks.initialEarlyStop()
   var history: Array[EpochLog] = []
   var globalStep = startStep
+  let batchesPerEpoch = trainBatches.length()
+  let epochSeedStride = if batchesPerEpoch > 0 { batchesPerEpoch + 1 } else { 1 }
 
   for localEpoch in 0..cfg.epochs {
     let epoch = startEpoch + localEpoch
     var epochLossSum = 0.0
-    var epochBatches = 0
+    var epochSamples = 0
     var accumGrads: Option[Store] = None
     var accumCount = 0
+    var groupStart = 0
     var lastLr = optConfig.hyper.learningRate
     var lastGradNorm = 0.0
 
-    for bIdx in 0..trainBatches.length() {
+    for bIdx in 0..batchesPerEpoch {
       let batch = trainBatches[bIdx]
+      let batchWeight = batchSampleCount(&batch)
+      let remaining = batchesPerEpoch - groupStart
+      let groupSize = if remaining < cfg.gradAccumSteps { remaining } else { cfg.gradAccumSteps }
       let (t0, bound) = Stores.bind(&Tapes.empty(), &params)
       let (t1, xVar) = Tapes.constant(&t0, batch.features)
       let (t2, yVar) = Tapes.constant(&t1, batch.labels)
-      let (pass, pred) = Modules.forward(model, &t2, &bound, Modules.TRAINING, cfg.seed + epoch * 1000 + bIdx, &xVar)?
+      let (pass, pred) = Modules.forward(model, &t2, &bound, Modules.TRAINING, cfg.seed + epoch * epochSeedStride + bIdx, &xVar)?
       let (tLoss, rawLoss) = lossFn(LossInput{tape: pass.tape, prediction: pred, target: yVar})?
       let scalarLoss = Tensors.item(&rawLoss.value)?
 
-      epochLossSum = epochLossSum + scalarLoss
-      epochBatches = epochBatches + 1
+      epochLossSum = epochLossSum + scalarLoss * F.fromInt(batchWeight)
+      epochSamples = epochSamples + batchWeight
 
-      let (tScaled, scaledLoss) = Arith.scale(&tLoss, &rawLoss, scaler.scale / F.fromInt(cfg.gradAccumSteps))?
+      let (tScaled, scaledLoss) = Arith.scale(&tLoss, &rawLoss, scaler.scale / F.fromInt(groupSize))?
       let (_, grads) = Backward.backward(&tScaled, &scaledLoss)?
       let stepGrads = Stores.gradientsOf(&grads, &bound, &params)?
 
@@ -155,7 +162,7 @@ export fn resumeFit(
       accumCount = accumCount + 1
       params = Modules.commit(&pass, &params)?
 
-      let isLastBatch = bIdx + 1 == trainBatches.length()
+      let isLastBatch = bIdx + 1 == batchesPerEpoch
 
       if accumCount >= cfg.gradAccumSteps || isLastBatch {
         if let Some(gathered) = accumGrads {
@@ -183,16 +190,21 @@ export fn resumeFit(
 
         accumGrads = None
         accumCount = 0
+        groupStart = bIdx + 1
       }
     }
 
-    let trainLoss = if epochBatches == 0 { 0.0 } else { epochLossSum / F.fromInt(epochBatches) }
+    let trainLoss = if epochSamples == 0 { 0.0 } else { epochLossSum / F.fromInt(epochSamples) }
     let valLoss = if valBatches.isEmpty() { trainLoss } else { evaluate(model, &params, valBatches, lossFn)? }
 
     history = history.push(EpochLog{epoch: epoch, trainLoss: trainLoss, valLoss: valLoss, learningRate: lastLr, gradNorm: lastGradNorm, step: globalStep})
     earlyStop = Hooks.checkEarlyStop(&earlyStop, valLoss, cfg.earlyStopPatience, cfg.earlyStopMinDelta)
 
-    if earlyStop.stopped { break }
+    if earlyStop.badEpochs == 0 { bestParams = params }
+    if earlyStop.stopped {
+      params = bestParams
+      break
+    }
   }
 
   Ok(TrainResult{params: params, optState: optState, scaler: scaler, history: history, stoppedEarly: earlyStop.stopped, finalStep: globalStep})
@@ -213,8 +225,10 @@ export fn evaluate(model: &Module, params: &Store, batches: &Array[Batch], lossF
   if batches.isEmpty() { return Ok(0.0) }
 
   var total = 0.0
+  var totalSamples = 0
 
   for batch in *batches {
+    let batchWeight = batchSampleCount(&batch)
     let baseTape = Tapes.empty()
     let (_, lossVal) = Control.noGrad(&baseTape, |t: Tape| {
         let (t0, bound) = Stores.bind(&t, params)
@@ -227,10 +241,15 @@ export fn evaluate(model: &Module, params: &Store, batches: &Array[Batch], lossF
         Ok((tLoss, val))
       })?
 
-    total = total + lossVal
+    total = total + lossVal * F.fromInt(batchWeight)
+    totalSamples = totalSamples + batchWeight
   }
 
-  Ok(total / F.fromInt(batches.length()))
+  Ok(if totalSamples == 0 { 0.0 } else { total / F.fromInt(totalSamples) })
+}
+
+fn batchSampleCount(batch: &Batch) -> Int {
+  if batch.features.shape.isEmpty() { 1 } else if batch.features.shape[0] > 0 { batch.features.shape[0] } else { 1 }
 }
 
 fn mergeGrads(existing: &Option[Store], incoming: &Store) -> Result[Store, KitError] {

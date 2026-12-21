@@ -42,6 +42,12 @@ export type GgufHeader = { version: Int, tensorCount: Int, metadataKvCount: Int,
 export fn inspectHeader(bytes: &Array[Int]) -> Result[GgufHeader, KitError] {
   if bytes.length() < 24 { return Error.fail(Error.CorruptArtifact, "GGUF header shorter than 24 bytes") }
 
+  for i in 0..24 {
+    if bytes[i] < 0 || bytes[i] > 255 {
+      return Error.fail(Error.InvalidArgument, "GGUF header byte out of range 0..255 at index " + i.toText())
+    }
+  }
+
   let magicOk = bytes[0] == 71 && bytes[1] == 71 && bytes[2] == 85 && bytes[3] == 70
 
   if !magicOk { return Error.fail(Error.CorruptArtifact, "invalid GGUF magic bytes") }
@@ -52,12 +58,8 @@ export fn inspectHeader(bytes: &Array[Int]) -> Result[GgufHeader, KitError] {
     return Error.fail(Error.CorruptArtifact, "unsupported GGUF version " + version.toText())
   }
 
-  let tensorCount = readU32Le(bytes, 8)
-  let kvCount = readU32Le(bytes, 16)
-
-  if tensorCount < 0 || kvCount < 0 {
-    return Error.fail(Error.CorruptArtifact, "negative GGUF tensor or metadata count")
-  }
+  let tensorCount = readU64Le(bytes, 8)?
+  let kvCount = readU64Le(bytes, 16)?
 
   Ok(GgufHeader{version: version, tensorCount: tensorCount, metadataKvCount: kvCount, alignment: DEFAULT_ALIGNMENT})
 }
@@ -81,9 +83,12 @@ export fn dequantizeQ4_0(scale: Float64, packedBytes: &Array[Int]) -> Result[Arr
   var hiHalf: Array[Float64] = []
 
   for byte in *packedBytes {
-    let clamped = byte % 256
-    let q0 = clamped % 16
-    let q1 = clamped / 16
+    if byte < 0 || byte > 255 {
+      return Error.fail(Error.InvalidArgument, "Q4_0 byte out of range 0..255: " + byte.toText())
+    }
+
+    let q0 = byte % 16
+    let q1 = byte / 16
 
     loHalf = loHalf.push(scale * F.fromInt(q0 - 8))
     hiHalf = hiHalf.push(scale * F.fromInt(q1 - 8))
@@ -94,4 +99,21 @@ export fn dequantizeQ4_0(scale: Float64, packedBytes: &Array[Int]) -> Result[Arr
 
 fn readU32Le(bytes: &Array[Int], offset: Int) -> Int {
   bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536 + bytes[offset + 3] * 16777216
+}
+
+/// Reads an 8-byte little-endian unsigned 64-bit count, refusing high-bit values that overflow signed 64-bit `Int`.
+fn readU64Le(bytes: &Array[Int], offset: Int) -> Result[Int, KitError] {
+  if bytes[offset + 7] >= 128 {
+    return Error.fail(Error.CorruptArtifact, "GGUF u64 count overflows signed 64-bit Int")
+  }
+
+  var value = 0
+  var factor = 1
+
+  for i in 0..8 {
+    value = value + bytes[offset + i] * factor
+    if i < 7 { factor = factor * 256 }
+  }
+
+  Ok(value)
 }

@@ -158,6 +158,12 @@ export fn putFeatures(
     if !F.isFinite(v) { return Error.fail(Error.InvalidArgument, "feature values must be finite") }
   }
 
+  if let Some(existing) = Map.get(&store.entries, entityId) {
+    if version <= existing.version {
+      return Error.fail(Error.InvalidArgument, "putFeatures refuses version regression: " + version.toText() + " <= " + existing.version.toText())
+    }
+  }
+
   let nextEntries = Map.insert(&store.entries, entityId, FeatureEntry{entityId: entityId, version: version, values: values})
 
   Ok(FeatureStore{entries: nextEntries})

@@ -36,7 +36,7 @@ fn runInferenceScenario() -> Result[InferenceFacts, KitError] {
   let prompt = [1, 2, 3, 4]
   let greedyCfg = GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 4}
   let greedyRes = Generator.generate(&cfg, &weights, &prompt, greedyCfg, &[], |tok: Int| tok >= 0)?
-  let specRes = Generator.speculativeDecode(&cfg, &weights, &cfg, &draftWeights, &prompt, 4, 2)?
+  let specRes = Generator.speculativeDecode(&cfg, &weights, &cfg, &draftWeights, &prompt, 4, 2, -1)?
   let allowed = [5, 7]
   let sampleCfg = GenerationConfig{..GenCfg.GREEDY_DEFAULT, strategy: GenCfg.Sample, maxNewTokens: 3, temperature: 0.8, topK: 2, topP: 0.9, repetitionPenalty: 1.2, seed: 7}
   let constrained = Generator.generate(&cfg, &weights, &prompt, sampleCfg, &allowed, |tok: Int| tok >= 0)?

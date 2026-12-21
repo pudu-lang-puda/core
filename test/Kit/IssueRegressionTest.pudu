@@ -1,0 +1,206 @@
+/** @Test.Kit.IssueRegressionTest — regression tests for inference, data, tokenizer, GGUF, training, collectives, and autograd fixes */
+module IssueRegressionTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tape
+import Kit.Autograd.Ops.Arith as AgArith
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Formats.Parse as Parse
+import Kit.Data.Loader.Dataset as Datasets
+import Kit.Data.Loader.Dataset {Sample}
+import Kit.Data.Pipeline.Engineering as Eng
+import Kit.Data.Schemas.Loader {LoaderConfig}
+import Kit.Distributed.Collectives.Comm as Comm
+import Kit.Distributed.Config.Topology as Topo
+import Kit.Inference.Cache.Prefix as PrefixCache
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Engine.Generator as Generator
+import Kit.Inference.Sampling.Sampler as Sampler
+import Kit.Interop.Gguf.Format as Gguf
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Models.Subword {VocabSpec}
+import Kit.Tokenizers.Pipeline.Tokenizer {BatchOptions}
+import Kit.Tokenizers.Pipeline.Tokenizer as Tokenizers
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+import PuduLangValidator.Validator as Validator
+
+type Batch1Facts = {
+  eosBeamMatchesGreedy: Bool,
+  eosSpecMatchesGreedy: Bool,
+  splitNonEmpty: Bool,
+  epochShuffleDiffers: Bool,
+  featureRegressionRefused: Bool,
+  utf8ChecksumDiffers: Bool,
+  truncationKeepsEos: Bool,
+  byteLevelEncodesUtf8: Bool,
+  ggufBadByteRefused: Bool,
+  ggufU64HeaderRead: Bool,
+  samplerOutOfBoundsRefused: Bool,
+  samplerNanRefused: Bool,
+  prefixCollisionRejected: Bool,
+  ringMaxCorrect: Bool,
+  powZeroNegIsInf: Bool,
+  powZeroExpGradZero: Bool,
+  csvQuotedCorrect: Bool
+}
+
+fn runBatch1() -> Result[Batch1Facts, KitError] {
+  // #5: EOS stopping parity across generate, beamSearch, and speculativeDecode.
+  let cfg = ModelConfig{family: Spec.Llama, vocabSize: 12, hiddenSize: 8, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+  let weights = Transformer.initWeights(cfg, 99)?
+  let prompt = [1, 2, 3, 4]
+  let firstStep = Generator.generate(&cfg, &weights, &prompt, GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 1}, &[], |_t: Int| true)?
+  let eosId = firstStep.tokens[0]
+  let greedyEos = Generator.generate(&cfg, &weights, &prompt, GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 5, eosTokenId: eosId}, &[], |_t: Int| true)?
+  let beamEos = Generator.beamSearch(&cfg, &weights, &prompt, GenerationConfig{..GenCfg.GREEDY_DEFAULT, strategy: GenCfg.BeamSearch, maxNewTokens: 5, beamWidth: 1, eosTokenId: eosId})?
+  let specEos = Generator.speculativeDecode(&cfg, &weights, &cfg, &weights, &prompt, 5, 2, eosId)?
+
+  // #6: Dataset.split non-empty, epoch-varying batches, feature version regression, UTF-8 FNV64.
+  var samples: Array[Sample] = []
+
+  for i in 0..6 {
+    let f = Tensors.fromValues(&[F.fromInt(i)], &[1], Dtypes.Float64)?
+    let l = Tensors.fromValues(&[F.fromInt(i)], &[1], Dtypes.Float64)?
+
+    samples = samples.push(Sample{features: f, label: l})
+  }
+
+  let smallDs = Datasets.fromSamples(samples.slice(0, 3))
+  let (trainSplit, valSplit) = Datasets.split(&smallDs, 0.1, 42)?
+  let fullDs = Datasets.fromSamples(samples)
+  let loaderCfg = LoaderConfig{batchSize: 2, shuffle: true, dropLast: false, seed: 7}
+  let ep0 = Datasets.batchesForEpoch(&fullDs, loaderCfg, 0)?
+  let ep1 = Datasets.batchesForEpoch(&fullDs, loaderCfg, 1)?
+  let ep0Vals = Tensors.values(&ep0[0].features)
+  let ep1Vals = Tensors.values(&ep1[0].features)
+  let fs0 = Eng.emptyFeatureStore()
+  let fs1 = Eng.putFeatures(&fs0, "user-1", 5, [1.0, 2.0])?
+  let regressed = Eng.putFeatures(&fs1, "user-1", 2, [3.0, 4.0])
+  let h1 = Parse.checksumFnv64("é")
+  let h2 = Parse.checksumFnv64("ñ")
+
+  // #7: Tokenizer truncation preserves EOS; ByteLevel encodes UTF-8 bytes.
+  let vocab = VocabSpec {
+    kind: Subword.Bpe,
+    tokens: ["<unk>", "<pad>", "<bos>", "<eos>", "a", "b", "c", "d", "e"],
+    merges: [],
+    scores: [],
+    unkToken: "<unk>",
+    padToken: "<pad>",
+    bosToken: "<bos>",
+    eosToken: "<eos>",
+    continuationPrefix: ""
+  }
+  let tok = Tokenizers.create(vocab, [], Preprocess.Whitespace)?
+  let enc = Tokenizers.encode(&tok, "abcde", BatchOptions{maxLength: 4, padToMax: false, truncate: true, addSpecialTokens: true})
+  let bytePieces = Preprocess.pretokenize(Preprocess.ByteLevel, "café")
+
+  // #8: GGUF byte validation and 64-bit header counts.
+  let badGguf = Gguf.inspectHeader(&[71, 71, 85, 70, 3, 0, 0, 0, 300, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  let bigGguf = Gguf.inspectHeader(&[71, 71, 85, 70, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0])?
+
+  // #15: Sampler refuses out-of-bounds allowedTokens and NaN logits.
+  let stream = Streams.seeded(1)
+  let oobSample = Sampler.sampleNext(&[0.1, 0.2, 0.3], &[], &[7], &GenCfg.GREEDY_DEFAULT, &stream)
+  let nanVal = 0.0 / 0.0
+  let nanSample = Sampler.sampleNext(&[0.1, nanVal, 0.3], &[], &[], &GenCfg.GREEDY_DEFAULT, &stream)
+
+  // #16: Prefix cache rejects hash collision with different tokens.
+  let pc0 = PrefixCache.create(2, 4)?
+  let (pc1, _) = PrefixCache.lookupAndInsert(&pc0, &[10, 40])
+  let (_, collidingHits) = PrefixCache.lookupAndInsert(&pc1, &[11, 9])
+
+  // #17: Ring AllReduce Max computes elementwise maximum.
+  let r0 = Tensors.fromValues(&[1.0, 5.0, 2.0], &[3], Dtypes.Float64)?
+  let r1 = Tensors.fromValues(&[4.0, 2.0, 3.0], &[3], Dtypes.Float64)?
+  let ringMax = Comm.ringAllReduce(Topo.Max, &[r0, r1])?
+  let maxVals = Tensors.values(&ringMax[0])
+
+  // #18: pow(0, -0.5) is +Inf; d/dx(x^0) at 0 is 0.
+  let zTensor = Tensors.fromValues(&[0.0], &[1], Dtypes.Float64)?
+  let negHalf = Tensors.fromValues(&[-0.5], &[1], Dtypes.Float64)?
+  let powRes = Elementwise.binary(Elementwise.Power, &zTensor, &negHalf)?
+  let powVal = Tensors.values(&powRes)[0]
+  let t0 = Tape.empty()
+  let (t1, xVar) = Tape.leaf(&t0, zTensor)
+  let (t2, yVar) = AgArith.power(&t1, &xVar, 0.0)?
+  let (_, grads) = Backward.backward(&t2, &yVar)?
+  let dx0 = match Backward.gradOf(&grads, &xVar) {
+    case Some(g) => Tensors.values(&g.value)[0]
+    case None => 999.0
+  }
+
+  // #19: RFC-4180 CSV parser handles quoted commas, escaped quotes, and embedded newlines.
+  let csv = Parse.parseCsv("name,note\n\"Ada, L.\",\"said \"\"hi\"\"\nline2\"", true)
+  let csvOk = csv.headers == ["name", "note"] && csv.rows.length() == 1 && csv.rows[0] == ["Ada, L.", "said \"hi\"\nline2"]
+
+  Ok(Batch1Facts {
+      eosBeamMatchesGreedy: beamEos == greedyEos.tokens && beamEos == [eosId],
+      eosSpecMatchesGreedy: specEos.tokens == greedyEos.tokens && specEos.tokens == [eosId],
+      splitNonEmpty: Datasets.length(&trainSplit) == 1 && Datasets.length(&valSplit) == 2,
+      epochShuffleDiffers: ep0Vals != ep1Vals,
+      featureRegressionRefused: Result.isErr(&regressed),
+      utf8ChecksumDiffers: h1 != h2,
+      truncationKeepsEos: enc.ids.length() == 4 && enc.ids[0] == 2 && enc.ids[3] == 3,
+      byteLevelEncodesUtf8: bytePieces.length() == 1 && bytePieces[0] == "cafÃ©",
+      ggufBadByteRefused: Result.isErr(&badGguf),
+      ggufU64HeaderRead: bigGguf.tensorCount == 4294967297 && bigGguf.metadataKvCount == 2,
+      samplerOutOfBoundsRefused: Result.isErr(&oobSample),
+      samplerNanRefused: Result.isErr(&nanSample),
+      prefixCollisionRejected: collidingHits == 0,
+      ringMaxCorrect: maxVals == [4.0, 5.0, 3.0],
+      powZeroNegIsInf: !F.isFinite(powVal) && powVal > 0.0,
+      powZeroExpGradZero: dx0 == 0.0,
+      csvQuotedCorrect: csvOk
+    })
+}
+
+fn batch1Schema() -> Validator.Validator[Batch1Facts] {
+  Rules.schema([
+      Rules.check("eosBeam", |f: Batch1Facts| f.eosBeamMatchesGreedy, Rules.isTrue, "EosBeam", "beamSearch stops on eosTokenId."),
+      Rules.check("eosSpec", |f: Batch1Facts| f.eosSpecMatchesGreedy, Rules.isTrue, "EosSpec", "speculativeDecode stops on eosTokenId."),
+      Rules.check("split", |f: Batch1Facts| f.splitNonEmpty, Rules.isTrue, "Split", "split keeps both train and val non-empty."),
+      Rules.check("epochShuffle", |f: Batch1Facts| f.epochShuffleDiffers, Rules.isTrue, "EpochShuffle", "batchesForEpoch varies shuffle order across epochs."),
+      Rules.check("featureRegress", |f: Batch1Facts| f.featureRegressionRefused, Rules.isTrue, "FeatureRegress", "putFeatures refuses version regressions."),
+      Rules.check("utf8Hash", |f: Batch1Facts| f.utf8ChecksumDiffers, Rules.isTrue, "Utf8Hash", "checksumFnv64 distinguishes non-ASCII UTF-8 strings."),
+      Rules.check("truncEos", |f: Batch1Facts| f.truncationKeepsEos, Rules.isTrue, "TruncEos", "Tokenizer.encode preserves EOS under truncation."),
+      Rules.check("byteLevel", |f: Batch1Facts| f.byteLevelEncodesUtf8, Rules.isTrue, "ByteLevel", "ByteLevel pre-tokenizer encodes UTF-8 bytes."),
+      Rules.check("ggufByte", |f: Batch1Facts| f.ggufBadByteRefused, Rules.isTrue, "GgufByte", "GGUF refuses out-of-range byte values."),
+      Rules.check("ggufU64", |f: Batch1Facts| f.ggufU64HeaderRead, Rules.isTrue, "GgufU64", "GGUF reads full 64-bit header counts."),
+      Rules.check("samplerOob", |f: Batch1Facts| f.samplerOutOfBoundsRefused, Rules.isTrue, "SamplerOob", "Sampler refuses out-of-bounds allowedTokens."),
+      Rules.check("samplerNan", |f: Batch1Facts| f.samplerNanRefused, Rules.isTrue, "SamplerNan", "Sampler refuses NaN logits."),
+      Rules.check("prefixColl", |f: Batch1Facts| f.prefixCollisionRejected, Rules.isTrue, "PrefixColl", "PrefixCache rejects hash-colliding distinct blocks."),
+      Rules.check("ringMax", |f: Batch1Facts| f.ringMaxCorrect, Rules.isTrue, "RingMax", "ringAllReduce(Max) computes elementwise max."),
+      Rules.check("powInf", |f: Batch1Facts| f.powZeroNegIsInf, Rules.isTrue, "PowInf", "0^-0.5 returns +Infinity."),
+      Rules.check("powGrad0", |f: Batch1Facts| f.powZeroExpGradZero, Rules.isTrue, "PowGrad0", "d/dx(x^0) at 0 is 0."),
+      Rules.check("csv", |f: Batch1Facts| f.csvQuotedCorrect, Rules.isTrue, "Csv", "parseCsv handles quoted commas, escaped quotes, and newlines.")
+    ])
+}
+
+fn main() -> Int {
+  let fallback = Batch1Facts{eosBeamMatchesGreedy: false, eosSpecMatchesGreedy: false, splitNonEmpty: false, epochShuffleDiffers: false, featureRegressionRefused: false, utf8ChecksumDiffers: false, truncationKeepsEos: false, byteLevelEncodesUtf8: false, ggufBadByteRefused: false, ggufU64HeaderRead: false, samplerOutOfBoundsRefused: false, samplerNanRefused: false, prefixCollisionRejected: false, ringMaxCorrect: false, powZeroNegIsInf: false, powZeroExpGradZero: false, csvQuotedCorrect: false}
+  let facts = Result.unwrapOr(runBatch1(), fallback)
+  let checks = Test.suite("IssueRegression", &[
+      Test.that("Batch 1 issue regressions hold", Rules.holds(&batch1Schema(), facts))
+    ])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

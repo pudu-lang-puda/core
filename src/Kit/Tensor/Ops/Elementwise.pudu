@@ -303,6 +303,8 @@ fn minimumPair(a: Float64, b: Float64) -> Float64 {
 
 /// `a` raised to `b`; NaN where the real power is undefined.
 fn powerPair(a: Float64, b: Float64) -> Float64 {
+  if a == 0.0 && b < 0.0 { return 1.0 / 0.0 }
+
   match F.powf(a, b) {
     case Some(found) => found
     case None => 0.0 / 0.0

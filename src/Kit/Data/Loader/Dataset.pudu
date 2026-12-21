@@ -201,7 +201,13 @@ export fn split(dataset: &Dataset, trainRatio: Float64, seed: Int) -> Result[(Da
 
   let shuffled = shuffle(dataset, seed)
   let n = shuffled.indices.length()
-  let cut = clampInt(F.floor(F.fromInt(n) * trainRatio), n)
+  var cut = clampInt(F.floor(F.fromInt(n) * trainRatio), n)
+
+  if n >= 2 {
+    if cut < 1 { cut = 1 }
+    if cut >= n { cut = n - 1 }
+  }
+
   let train = Dataset{..shuffled, indices: shuffled.indices.slice(0, cut)}
   let val = Dataset{..shuffled, indices: shuffled.indices.slice(cut, n)}
 
@@ -224,7 +230,7 @@ export fn take(dataset: &Dataset, count: Int) -> Dataset {
 }
 
 /**
- * Collates `dataset` into stacked `Batch` values according to `config`.
+ * Collates `dataset` into stacked `Batch` values according to `config` for epoch `0`.
  *
  * @param dataset source dataset
  * @param config validated loader configuration
@@ -233,8 +239,24 @@ export fn take(dataset: &Dataset, count: Int) -> Dataset {
 
 @since("0.1.0")
 export fn batches(dataset: &Dataset, config: LoaderConfig) -> Result[Array[Batch], KitError] {
+  batchesForEpoch(dataset, config, 0)
+}
+
+/**
+ * Collates `dataset` into stacked `Batch` values according to `config`, advancing the shuffle
+ * stream deterministically per `epoch` so multi-epoch training does not repeat identical orders.
+ *
+ * @param dataset source dataset
+ * @param config validated loader configuration
+ * @param epoch zero-based epoch index
+ * @returns ordered array of stacked batches
+ */
+
+@since("0.1.0")
+export fn batchesForEpoch(dataset: &Dataset, config: LoaderConfig, epoch: Int) -> Result[Array[Batch], KitError] {
   let cfg = LoaderSchemas.enforceLoaderConfig(config)?
-  let ordered = if cfg.shuffle { shuffle(dataset, cfg.seed) } else { *dataset }
+  let epochSeed = cfg.seed + epoch * 1000003
+  let ordered = if cfg.shuffle { shuffle(dataset, epochSeed) } else { *dataset }
   let total = ordered.indices.length()
   var out: Array[Batch] = []
   var cursor = 0

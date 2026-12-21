@@ -13,8 +13,8 @@ tags: [module, inference, kv-cache, prefix-cache]
 > `@Kit.Inference.Cache.Prefix`: block-hashed LRU prefix cache with chained block hashes and bounded capacity eviction.
 
 ## Grill Log
-- **Q:** Are partial trailing blocks inserted into the prefix cache?
-  **A:** No; only full blocks of `blockSize` tokens are hashed and cached with parent hash chaining. _Rationale:_ guarantees exact prefix-block reuse across requests. _Rejected:_ caching partial blocks. **RESOLVED**
+- **Q:** Are partial trailing blocks inserted into the prefix cache, and how are hash collisions handled?
+  **A:** Only full blocks of `blockSize` tokens are hashed and cached with parent hash chaining, and `CachedBlock` stores the exact `tokens: Array[Int]` so hits verify `hash`, `parentHash`, and `tokens` equality. _Rationale:_ prevents false prefix hits on hash collisions. _Rejected:_ hash-only equality checks or caching partial blocks. **RESOLVED**
 
 ## Referenced by
-[[src/Kit/Inference/Engine/Generator]] · [[test/Kit/InferenceTest]]
+[[src/Kit/Inference/Engine/Generator]] · [[test/Kit/InferenceTest]] · [[test/Kit/IssueRegressionTest]]

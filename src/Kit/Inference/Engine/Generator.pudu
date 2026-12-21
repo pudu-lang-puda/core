@@ -108,12 +108,24 @@ export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[
 
   let prefill = Transformer.forward(modelCfg, weights, promptIds, &[])?
   let firstLogProbs = Sampler.logProbs(&lastRowLogits(&prefill.logits))
-  var beams = expandTop(&Beam{tokens: [], score: 0.0, caches: prefill.caches}, &firstLogProbs, cfg.beamWidth)
+  let initial = expandTop(&Beam{tokens: [], score: 0.0, caches: prefill.caches}, &firstLogProbs, cfg.beamWidth)
+  var active: Array[Beam] = []
+  var finished: Array[Beam] = []
+
+  for beam in initial {
+    if isFinishedBeam(&beam, cfg.eosTokenId) {
+      finished = finished.push(beam)
+    } else {
+      active = active.push(beam)
+    }
+  }
 
   for _ in 1..cfg.maxNewTokens {
+    if active.isEmpty() { break }
+
     var candidates: Array[Beam] = []
 
-    for beam in beams {
+    for beam in active {
       let lastTok = beam.tokens[beam.tokens.length() - 1]
       let step = Transformer.forward(modelCfg, weights, &[lastTok], &beam.caches)?
       let lp = Sampler.logProbs(&lastRowLogits(&step.logits))
@@ -122,15 +134,30 @@ export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[
       candidates = candidates.concat(expanded)
     }
 
-    beams = keepTopBeams(&candidates, cfg.beamWidth)
+    let top = keepTopBeams(&candidates, cfg.beamWidth)
+    var nextActive: Array[Beam] = []
+
+    for beam in top {
+      if isFinishedBeam(&beam, cfg.eosTokenId) {
+        finished = finished.push(beam)
+      } else {
+        nextActive = nextActive.push(beam)
+      }
+    }
+
+    active = nextActive
   }
 
-  Ok(beams[0].tokens)
+  let allBeams = finished.concat(active)
+  let best = keepTopBeams(&allBeams, 1)
+
+  Ok(best[0].tokens)
 }
 
 /**
  * Runs greedy speculative decoding: draft proposes `draftSteps` tokens, target verifies them in one
  * batched forward pass, accepting the longest matching prefix plus the target's correction token.
+ * Stops early when `eosTokenId >= 0` and the emitted token equals `eosTokenId`.
  *
  * @param targetCfg target model config
  * @param targetWeights target model weights
@@ -139,6 +166,7 @@ export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[
  * @param promptIds input prompt IDs
  * @param maxNewTokens maximum tokens to emit
  * @param draftSteps number of draft tokens proposed per verification round
+ * @param eosTokenId end-of-sequence token ID (`-1` disables early stopping)
  * @returns `GenerationResult` with exact target-greedy parity and accepted draft count
  */
 
@@ -150,7 +178,8 @@ export fn speculativeDecode(
   draftWeights: &Store,
   promptIds: &Array[Int],
   maxNewTokens: Int,
-  draftSteps: Int
+  draftSteps: Int,
+  eosTokenId: Int
 ) -> Result[GenerationResult, KitError] {
   if promptIds.isEmpty() || maxNewTokens <= 0 || draftSteps <= 0 {
     return Error.fail(Error.InvalidArgument, "speculativeDecode requires non-empty prompt and positive limits")
@@ -159,8 +188,9 @@ export fn speculativeDecode(
   var fullSeq = *promptIds
   var generated: Array[Int] = []
   var accepted = 0
+  var hitEos = false
 
-  while generated.length() < maxNewTokens {
+  while generated.length() < maxNewTokens && !hitEos {
     let remaining = maxNewTokens - generated.length()
     let k = if draftSteps < remaining { draftSteps } else { remaining }
     var draftSeq = fullSeq
@@ -189,27 +219,38 @@ export fn speculativeDecode(
         generated = generated.push(targetTok)
         fullSeq = fullSeq.push(targetTok)
         accepted = accepted + 1
+        if eosTokenId >= 0 && targetTok == eosTokenId {
+          hitEos = true
+          allMatched = false
+          break
+        }
       } else {
         generated = generated.push(targetTok)
         fullSeq = fullSeq.push(targetTok)
+        if eosTokenId >= 0 && targetTok == eosTokenId { hitEos = true }
         allMatched = false
         break
       }
     }
 
-    if allMatched && generated.length() < maxNewTokens {
+    if allMatched && !hitEos && generated.length() < maxNewTokens {
       let bonusStart = (basePos + k) * vocab
       let bonusRow = allLogits.slice(bonusStart, bonusStart + vocab)
       let bonusTok = argmax(&bonusRow)
 
       generated = generated.push(bonusTok)
       fullSeq = fullSeq.push(bonusTok)
+      if eosTokenId >= 0 && bonusTok == eosTokenId { hitEos = true }
     }
   }
 
   let metrics = GenerationMetrics{promptTokens: promptIds.length(), generatedTokens: generated.length(), speculativeAccepted: accepted}
 
   Ok(GenerationResult{tokens: generated, metrics: metrics, cancelled: false})
+}
+
+fn isFinishedBeam(beam: &Beam, eosTokenId: Int) -> Bool {
+  eosTokenId >= 0 && !beam.tokens.isEmpty() && beam.tokens[beam.tokens.length() - 1] == eosTokenId
 }
 
 fn lastRowLogits(logits: &Tensors.Tensor) -> Array[Float64] {

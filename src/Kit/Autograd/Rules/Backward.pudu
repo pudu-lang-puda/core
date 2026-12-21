@@ -122,9 +122,18 @@ fn scaleRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 /// Gradient of a shift: unchanged.
 fn shiftRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Ok((request.tape, [request.grad])) }
 
-/// Gradient of a constant power: `g * p * x^(p - 1)`.
+/// Gradient of a constant power: `g * p * x^(p - 1)`, with `0` for `p = 0` and `g` for `p = 1`.
 fn powerRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
   let exponent = request.node.params.scalar
+
+  if exponent == 0.0 {
+    let zeroVal = Create.zeros(&request.node.inputs[0].value.shape, request.node.inputs[0].value.dtype)?
+    let (next, zeroVar) = Tapes.constant(&request.tape, zeroVal)
+
+    return Ok((next, [zeroVar]))
+  }
+  if exponent == 1.0 { return Ok((request.tape, [request.grad])) }
+
   let (first, lowered) = Arith.power(&request.tape, &request.node.inputs[0], exponent - 1.0)?
   let (second, product) = Arith.multiply(&first, &request.grad, &lowered)?
 

@@ -5,7 +5,7 @@ module Kit.Distributed.Collectives.Comm
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Functions.Callback {Combine, Mapper}
 import Kit.Distributed.Config.Topology {ReduceOp}
 import Kit.Distributed.Config.Topology as Topo
 import Kit.Tensor.Compose.Join as Join
@@ -18,6 +18,13 @@ const REDUCERS: Map[ReduceOp, Mapper[Array[Tensor], Result[Tensor, KitError]]] =
     (Topo.Sum, reduceSum),
     (Topo.Mean, reduceMean),
     (Topo.Max, reduceMax)
+  ])
+
+/// Const factory table dispatching each `ReduceOp` to its scalar ring-reduction combiner.
+const RING_COMBINERS: Map[ReduceOp, Combine[Float64]] = mapOf([
+    (Topo.Sum, combineAdd),
+    (Topo.Mean, combineAdd),
+    (Topo.Max, combineMax)
   ])
 
 /**
@@ -95,6 +102,11 @@ export fn ringAllReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Result[Arr
   let p = rankTensors.length()
 
   if p == 0 { return Error.fail(Error.InvalidArgument, "ringAllReduce requires at least one rank tensor") }
+
+  let Some(combine) = RING_COMBINERS.get(op) else {
+    return Error.fail(Error.UnsupportedOperation, "ringAllReduce has no combiner for reduce op")
+  }
+
   if p == 1 { return Ok(*rankTensors) }
 
   let shape = rankTensors[0].shape
@@ -121,7 +133,7 @@ export fn ringAllReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Result[Arr
       let end = if start + chunkSize < n { start + chunkSize } else { n }
 
       for i in start..end {
-        nextBuffers[rank][i] = buffers[rank][i] + buffers[prevRank][i]
+        nextBuffers[rank][i] = combine(buffers[rank][i], buffers[prevRank][i])
       }
     }
 
@@ -180,4 +192,10 @@ fn reduceMax(tensors: Array[Tensor]) -> Result[Tensor, KitError] {
   for i in 1..tensors.length() { acc = Elementwise.binary(Elementwise.Maximum, &acc, &tensors[i])? }
 
   Ok(acc)
+}
+
+fn combineAdd(a: Float64, b: Float64) -> Float64 { a + b }
+
+fn combineMax(a: Float64, b: Float64) -> Float64 {
+  if F.isNan(a) || F.isNan(b) { 0.0 / 0.0 } else if a >= b { a } else { b }
 }

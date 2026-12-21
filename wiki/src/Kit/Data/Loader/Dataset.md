@@ -13,12 +13,12 @@ tags: [module, data, dataset, dataloader, preprocessing]
 > `@Kit.Data.Loader.Dataset`: index-view datasets, seeded Fisher-Yates shuffle, train/val split, batch collation, and image preprocessing.
 
 ## Interface
-- `Sample`, `Dataset`, `Batch`.
-- `fromSamples`, `length`, `get`, `shuffle`, `split`, `take`, `skip`, `batches`, `normalizeImage`, `horizontalFlip`.
+- `Sample`, `Dataset`, `Batch`, `StreamingDataset`.
+- `fromSamples`, `length`, `get`, `shuffle`, `filter`, `split`, `take`, `batches`, `batchesForEpoch`, `streamFrom`, `streamNext`, `normalizeImage`, `horizontalFlip`.
 
 ## Grill Log
-- **Q:** How do `shuffle`, `split`, `take`, and `skip` avoid copying underlying sample tensors?
-  **A:** `Dataset` keeps `samples` immutable and transforms only the lightweight `indices: Array[Int]` view table. _Rationale:_ O(N) integer swaps instead of tensor copies. _Rejected:_ copying tensor arrays on every epoch shuffle. **RESOLVED**
+- **Q:** How do `shuffle`, `split`, `take`, and `batchesForEpoch` avoid copying underlying sample tensors and prevent empty splits or repeated epoch shuffles?
+  **A:** `Dataset` keeps `samples` immutable and transforms only `indices: Array[Int]`; `split` clamps the cut to `[1, n - 1]` when `n >= 2`; `batchesForEpoch` mixes `epoch` into the shuffle seed so each epoch produces a distinct permutation. _Rationale:_ O(N) integer swaps with non-empty splits and epoch-varying shuffle order. _Rejected:_ copying tensor arrays or reusing epoch-0 shuffle order. **RESOLVED**
 
 ## Referenced by
-[[src/Kit/Data/_MOC]] · [[test/Kit/DataTokenizersTest]]
+[[src/Kit/Data/_MOC]] · [[test/Kit/DataTokenizersTest]] · [[test/Kit/IssueRegressionTest]]
