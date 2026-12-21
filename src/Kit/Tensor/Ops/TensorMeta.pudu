@@ -1,0 +1,487 @@
+/** @Kit.Tensor.Ops.TensorMeta — tensor construction shorthands, dtype casts, complex helpers, layout introspection, deterministic RNG, and Sobol sequences */
+@since("0.1.0")
+module Kit.Tensor.Ops.TensorMeta
+
+import Std.Json {Decode, Encode}
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.TensorMeta.Generator — deterministic PRNG handle wrapping a `Stream` and its initial seed
+ *
+ * @field stream current SplitMix64 stream state
+ * @field seed   initial integer seed used to construct or reseed this generator
+ */
+
+@since("0.1.0")
+export type Generator = { stream: Stream, seed: Int }
+
+/** @Kit.Tensor.Ops.TensorMeta.Event — lightweight execution timing marker
+ *
+ * @field id        caller-assigned event identifier
+ * @field recorded  whether the event has been recorded on a timeline
+ * @field elapsedMs recorded elapsed duration in milliseconds
+ */
+
+@since("0.1.0")
+export type Event = { id: Int, recorded: Bool, elapsedMs: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Tensor.Ops.TensorMeta.SobolEngine — pure value-semantic state for Sobol quasi-random sequences
+ *
+ * @field dimension number of output coordinates (`1..=16`)
+ * @field drawn     count of points already generated from this engine
+ * @field scramble  whether per-dimension XOR digital shifting is enabled
+ * @field seed      seed controlling digital shift masks when `scramble` is true
+ */
+
+@since("0.1.0")
+export type SobolEngine = { dimension: Int, drawn: Int, scramble: Bool, seed: Int } derives Show, Ord, Encode, Decode
+
+/// Bit width for Sobol direction numbers (30-bit unsigned precision).
+const SOBOL_BITS: Int = 30
+
+/// Normalization factor `1 / 2^30`.
+const SOBOL_INV_SCALE: Float64 = 9.313225746154785e-10
+
+/// Maximum supported Sobol dimension.
+const SOBOL_MAX_DIM: Int = 16
+
+/// Primitive polynomial degrees for Sobol dimensions 1..=15 (dimension 0 is van der Corput).
+const SOBOL_DEGS: Array[Int] = [1, 2, 3, 3, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6]
+
+/// Primitive polynomial coefficient masks (excluding leading and constant 1 bits) for dimensions 1..=15.
+const SOBOL_POLYS: Array[Int] = [0, 1, 1, 2, 1, 4, 2, 4, 7, 11, 13, 14, 1, 13, 16]
+
+/** Builds a row-major tensor from `values`, `dims`, and `dtype`. */
+@since("0.1.0")
+export fn asTensor(values: &Array[Float64], dims: &Array[Int], dtype: DType) -> Result[Tensor, KitError] {
+  Tensors.fromValues(values, dims, dtype)
+}
+
+/** Builds a row-major tensor from `values`, `dims`, and `dtype` (array-conversion alias). */
+@since("0.1.0")
+export fn asarray(values: &Array[Float64], dims: &Array[Int], dtype: DType) -> Result[Tensor, KitError] {
+  Tensors.fromValues(values, dims, dtype)
+}
+
+/** Allocates a zero-initialized tensor with logical `dims` whose physical memory strides follow `physicalLayout`. */
+@since("0.1.0")
+export fn emptyPermuted(dims: &Array[Int], physicalLayout: &Array[Int], dtype: DType) -> Result[Tensor, KitError] {
+  let total = Shape.validate(dims)?
+  let r = dims.length()
+
+  if physicalLayout.length() != r {
+    return Error.fail(Error.InvalidArgument, "emptyPermuted physicalLayout length must match rank")
+  }
+
+  var seen: Set[Int] = #{}
+  var physShape: Array[Int] = []
+
+  for axis in physicalLayout {
+    if axis < 0 || axis >= r || axis in seen {
+      return Error.fail(Error.InvalidArgument, "emptyPermuted physicalLayout must be a valid permutation of 0..rank")
+    }
+    seen = seen.insert(axis)
+    physShape = physShape.push(dims[axis])
+  }
+
+  let physStrides = Shape.rowMajor(&physShape)
+  var logicalStrides: Array[Int] = []
+
+  for _ in 0..r { logicalStrides = logicalStrides.push(0) }
+  for i in 0..r { logicalStrides[physicalLayout[i]] = physStrides[i] }
+
+  var zeros: Array[Float64] = []
+
+  for _ in 0..total { zeros = zeros.push(0.0) }
+
+  Ok(Tensor{data: Lanes.fromArray(&zeros), dtype: dtype, shape: *dims, strides: logicalStrides, offset: 0, device: Devices.CPU})
+}
+
+/** Allocates a zero-initialized tensor with explicit `dims` and non-negative `strides` extents. */
+@since("0.1.0")
+export fn emptyStrided(dims: &Array[Int], strides: &Array[Int], dtype: DType) -> Result[Tensor, KitError] {
+  let total = Shape.validate(dims)?
+
+  if dims.length() != strides.length() {
+    return Error.fail(Error.InvalidArgument, "emptyStrided dims and strides must have identical rank")
+  }
+
+  var maxPos = 0
+
+  for i in 0..dims.length() {
+    if strides[i] < 0 { return Error.fail(Error.InvalidArgument, "emptyStrided strides must be non-negative") }
+    if dims[i] > 1 { maxPos = maxPos + (dims[i] - 1) * strides[i] }
+  }
+
+  let storageLen = if total == 0 { 0 } else { maxPos + 1 }
+  var zeros: Array[Float64] = []
+
+  for _ in 0..storageLen { zeros = zeros.push(0.0) }
+
+  Ok(Tensor{data: Lanes.fromArray(&zeros), dtype: dtype, shape: *dims, strides: *strides, offset: 0, device: Devices.CPU})
+}
+
+/** Allocates a zero-initialized tensor of `dims` preserving `like`'s dtype and device. */
+@since("0.1.0")
+export fn newEmpty(like: &Tensor, dims: &Array[Int]) -> Result[Tensor, KitError] {
+  let base = Create.zeros(dims, like.dtype)?
+
+  Ok(Tensor{..base, device: like.device})
+}
+
+/** Casts `x` to `BFloat16`. */
+@since("0.1.0")
+export fn bfloat16(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.BFloat16) }
+
+/** Casts `x` to `Bool`. */
+@since("0.1.0")
+export fn toBool(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Bool) }
+
+/** Casts `x` to `Float32`. */
+@since("0.1.0")
+export fn toFloat(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Float32) }
+
+/** Casts `x` to `Int32`. */
+@since("0.1.0")
+export fn toInt(x: &Tensor) -> Tensor { Tensors.cast(x, Dtypes.Int32) }
+
+/** Constructs a `ComplexPair` from equal-shape `real` and `imag` component tensors. */
+@since("0.1.0")
+export fn complex(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
+  if real.shape != imag.shape {
+    return Error.fail(Error.ShapeMismatch, "complex requires matching real and imag shapes")
+  }
+
+  Ok(ComplexPair{real: *real, imag: *imag})
+}
+
+/** Materializes the physical complex conjugate `(real, -imag)` of `pair`. */
+@since("0.1.0")
+export fn conjPhysical(pair: &ComplexPair) -> Result[ComplexPair, KitError] {
+  if pair.real.shape != pair.imag.shape {
+    return Error.fail(Error.ShapeMismatch, "conjPhysical requires matching real and imag shapes")
+  }
+
+  let negImag = Elementwise.unary(Elementwise.Negate, &pair.imag)?
+
+  Ok(ComplexPair{real: Tensors.contiguous(&pair.real), imag: negImag})
+}
+
+/** Resolves any conjugation metadata by returning contiguous materialized components of `pair`. */
+@since("0.1.0")
+export fn resolveConj(pair: &ComplexPair) -> Result[ComplexPair, KitError] {
+  if pair.real.shape != pair.imag.shape {
+    return Error.fail(Error.ShapeMismatch, "resolveConj requires matching real and imag shapes")
+  }
+
+  Ok(ComplexPair{real: Tensors.contiguous(&pair.real), imag: Tensors.contiguous(&pair.imag)})
+}
+
+/** Resolves any lazy negation metadata by returning a contiguous materialized tensor. */
+@since("0.1.0")
+export fn resolveNeg(x: &Tensor) -> Tensor { Tensors.contiguous(x) }
+
+/** Returns `true` when `x` carries a lazy conjugation flag (always `false` in the eager runtime). */
+@since("0.1.0")
+export fn isConj(x: &Tensor) -> Bool {
+  let _ = x.offset
+
+  false
+}
+
+/** Returns `true` when `x` carries a lazy negation flag (always `false` in the eager runtime). */
+@since("0.1.0")
+export fn isNeg(x: &Tensor) -> Bool {
+  let _ = x.offset
+
+  false
+}
+
+/** Returns `true` when `x` has well-formed tensor metadata (`shape.length() == strides.length()`). */
+@since("0.1.0")
+export fn isTensor(x: &Tensor) -> Bool { x.shape.length() == x.strides.length() }
+
+/** Returns `true` when `x` is backed by valid lane storage. */
+@since("0.1.0")
+export fn isStorage(x: &Tensor) -> Bool { Lanes.count(&x.data) >= 0 }
+
+/** Returns `true` for raw tensor values (which carry no autograd history). */
+@since("0.1.0")
+export fn isLeaf(x: &Tensor) -> Bool {
+  let _ = x.offset
+
+  true
+}
+
+/** Returns `false` because dense `Tensor` values always hold materialized storage. */
+@since("0.1.0")
+export fn isMeta(x: &Tensor) -> Bool {
+  let _ = x.offset
+
+  false
+}
+
+/** Returns `false` because host `Lanes` buffers use standard pageable memory. */
+@since("0.1.0")
+export fn isPinned(x: &Tensor) -> Bool {
+  let _ = x.offset
+
+  false
+}
+
+/** Returns `false` for unquantized dense tensors (quantized values use `QuantizedTensor`). */
+@since("0.1.0")
+export fn isQuantized(x: &Tensor) -> Bool {
+  let _ = x.offset
+
+  false
+}
+
+/** Returns `false` because value-semantic `Lanes` do not expose inter-process shared memory. */
+@since("0.1.0")
+export fn isShared(x: &Tensor) -> Bool {
+  let _ = x.offset
+
+  false
+}
+
+/** Returns `true` for plain tensors without an attached differentiation tape. */
+@since("0.1.0")
+export fn isInference(x: &Tensor) -> Bool {
+  let _ = x.offset
+
+  true
+}
+
+/** Returns `-1` when `x` resides on CPU, or the non-negative accelerator device ordinal otherwise. */
+@since("0.1.0")
+export fn getDevice(x: &Tensor) -> Int {
+  if x.device.kind == Devices.Cpu { -1 } else { x.device.ordinal }
+}
+
+/** Returns the dimension ordering from outermost (largest stride) to innermost (smallest stride). */
+@since("0.1.0")
+export fn dimOrder(x: &Tensor) -> Array[Int] {
+  let r = Tensors.rank(x)
+  var order = (0..r).toArray()
+
+  for i in 0..r {
+    for j in (i + 1)..r {
+      let a = order[i]
+      let b = order[j]
+
+      if x.strides[b] > x.strides[a] || (x.strides[b] == x.strides[a] && b < a) {
+        order[i] = b
+        order[j] = a
+      }
+    }
+  }
+
+  order
+}
+
+/** Returns the shape extents of `x`. */
+@since("0.1.0")
+export fn shape(x: &Tensor) -> Array[Int] { x.shape }
+
+/** Returns the extent of `x` along `dim` (accepting negative axes). */
+@since("0.1.0")
+export fn size(x: &Tensor, dim: Int) -> Result[Int, KitError] { Tensors.extent(x, dim) }
+
+/** Returns the element stride of `x` along `dim` (accepting negative axes). */
+@since("0.1.0")
+export fn stride(x: &Tensor, dim: Int) -> Result[Int, KitError] {
+  let axis = Shape.normalizeAxis(dim, Tensors.rank(x))?
+
+  Ok(x.strides[axis])
+}
+
+/** Returns the backing storage offset of `x`'s first element. */
+@since("0.1.0")
+export fn storageOffset(x: &Tensor) -> Int { x.offset }
+
+/** Returns a reshaped view of contiguous `x` with `target` extents, refusing non-contiguous inputs. */
+@since("0.1.0")
+export fn view(x: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError] {
+  if !Tensors.isContiguous(x) {
+    return Error.fail(Error.InvalidArgument, "view requires a contiguous tensor")
+  }
+
+  View.reshape(x, target)
+}
+
+/** Returns a contiguous host copy of `x` suitable for transfer. */
+@since("0.1.0")
+export fn pinMemory(x: &Tensor) -> Tensor { Tensors.contiguous(x) }
+
+/** Returns a rank-2 `Int64` tensor `[rank, nnz]` holding the coordinates of every non-zero element in `x`. */
+@since("0.1.0")
+export fn indices(x: &Tensor) -> Result[Tensor, KitError] {
+  let r = Tensors.rank(x)
+
+  if r < 1 { return Error.fail(Error.ShapeMismatch, "indices requires rank >= 1") }
+
+  let vals = Tensors.values(x)
+  let strides = Shape.rowMajor(&x.shape)
+  var coordsPerAxis: Array[Array[Float64]] = []
+
+  for _ in 0..r { coordsPerAxis = coordsPerAxis.push([]) }
+
+  var nnz = 0
+
+  for flat in 0..vals.length() {
+    if vals[flat] != 0.0 {
+      var rem = flat
+
+      for a in 0..r {
+        let coord = rem / strides[a]
+
+        rem = rem % strides[a]
+        coordsPerAxis[a] = coordsPerAxis[a].push(F.fromInt(coord))
+      }
+      nnz = nnz + 1
+    }
+  }
+
+  var flatOut: Array[Float64] = []
+
+  for a in 0..r {
+    for c in coordsPerAxis[a] { flatOut = flatOut.push(c) }
+  }
+
+  Tensors.fromValues(&flatOut, &[r, nnz], Dtypes.Int64)
+}
+
+/** Constructs a deterministic `Generator` seeded with `seedValue`. */
+@since("0.1.0")
+export fn manualSeed(seedValue: Int) -> Generator {
+  Generator{stream: Streams.seeded(seedValue), seed: seedValue}
+}
+
+/** Returns the initial seed associated with `gen`. */
+@since("0.1.0")
+export fn initialSeed(gen: &Generator) -> Int { gen.seed }
+
+/** Derives a fresh deterministic seed from `gen`, returning the reseeded generator and the new seed. */
+@since("0.1.0")
+export fn seed(gen: &Generator) -> (Generator, Int) {
+  let (_, bits) = Streams.nextBits(&gen.stream)
+  let fresh = Option.unwrapOr(convertInteger[Int](bits >> 1), 0)
+
+  (Generator{stream: Streams.seeded(fresh), seed: fresh}, fresh)
+}
+
+/** Snapshots the internal 64-bit SplitMix64 state of `gen`. */
+@since("0.1.0")
+export fn getRngState(gen: &Generator) -> UInt64 { gen.stream.state }
+
+/** Restores `gen` to a previously snapshotted 64-bit SplitMix64 state. */
+@since("0.1.0")
+export fn setRngState(gen: &Generator, state: UInt64) -> Generator {
+  Generator{stream: Stream{state: state}, seed: gen.seed}
+}
+
+/** Constructs a validated `SobolEngine` for `dimension` in `1..=16`. */
+@since("0.1.0")
+export fn sobolEngine(dimension: Int, scramble: Bool, seedValue: Int) -> Result[SobolEngine, KitError] {
+  if dimension < 1 || dimension > SOBOL_MAX_DIM {
+    return Error.fail(Error.InvalidArgument, "sobolEngine dimension must be in 1..=" + SOBOL_MAX_DIM.toText())
+  }
+
+  Ok(SobolEngine{dimension: dimension, drawn: 0, scramble: scramble, seed: seedValue})
+}
+
+/** Draws `n` quasi-random Sobol points in `[0, 1)^dimension` as a `[n, dimension]` `Float64` tensor. */
+@since("0.1.0")
+export fn sobolDraw(engine: &SobolEngine, n: Int) -> Result[(SobolEngine, Tensor), KitError] {
+  if n < 0 { return Error.fail(Error.InvalidArgument, "sobolDraw count n must be non-negative") }
+
+  let dim = engine.dimension
+  var dirTable: Array[Array[UInt64]] = []
+  var shifts: Array[UInt64] = []
+  var sStream = Streams.seeded(engine.seed)
+
+  for d in 0..dim {
+    dirTable = dirTable.push(sobolDirections(d))
+    if engine.scramble {
+      let (nextS, bits) = Streams.nextBits(&sStream)
+
+      sStream = nextS
+      shifts = shifts.push(bits >> 34)
+    } else {
+      shifts = shifts.push(0u64)
+    }
+  }
+
+  var out: Array[Float64] = []
+
+  for step in 0..n {
+    let idx = engine.drawn + step + 1
+    let gray = idx ^ (idx >> 1)
+
+    for d in 0..dim {
+      var acc = shifts[d]
+      var g = gray
+      var bit = 0
+
+      while g > 0 && bit < SOBOL_BITS {
+        if g % 2 == 1 { acc = acc ^ dirTable[d][bit] }
+        g = g >> 1
+        bit = bit + 1
+      }
+
+      let whole = Option.unwrapOr(convertInteger[Int](acc), 0)
+
+      out = out.push(F.fromInt(whole) * SOBOL_INV_SCALE)
+    }
+  }
+
+  let tensor = Tensors.fromValues(&out, &[n, dim], Dtypes.Float64)?
+
+  Ok((SobolEngine{..*engine, drawn: engine.drawn + n}, tensor))
+}
+
+/// Computes the 30 direction numbers for Sobol dimension `d`.
+fn sobolDirections(d: Int) -> Array[UInt64] {
+  var v: Array[UInt64] = []
+
+  if d == 0 {
+    for i in 0..SOBOL_BITS { v = v.push(1u64 << (SOBOL_BITS - 1 - i)) }
+
+    return v
+  }
+
+  let deg = SOBOL_DEGS[d - 1]
+  let poly = SOBOL_POLYS[d - 1]
+
+  for i in 0..deg { v = v.push(1u64 << (SOBOL_BITS - 1 - i)) }
+
+  for i in deg..SOBOL_BITS {
+    var nextV = v[i - deg] ^ (v[i - deg] >> deg)
+
+    for k in 1..deg {
+      if ((poly >> (deg - 1 - k)) % 2) == 1 { nextV = nextV ^ v[i - k] }
+    }
+
+    v = v.push(nextV)
+  }
+
+  v
+}

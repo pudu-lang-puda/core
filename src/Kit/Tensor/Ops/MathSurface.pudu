@@ -1,0 +1,185 @@
+/** @Kit.Tensor.Ops.MathSurface — direct elementwise trigonometric, hyperbolic, rounding, special, and binary math functions */
+@since("0.1.0")
+module Kit.Tensor.Ops.MathSurface
+
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Ops.Special as Special
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** Elementwise absolute value `|x|`. */
+@since("0.1.0")
+export fn absolute(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Absolute, x) }
+
+/** Elementwise inverse cosine `acos(x)`. */
+@since("0.1.0")
+export fn acos(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Acos, x) }
+
+/** Elementwise inverse hyperbolic cosine `acosh(x)`. */
+@since("0.1.0")
+export fn acosh(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Acosh, x) }
+
+/** Elementwise inverse sine `asin(x)`. */
+@since("0.1.0")
+export fn asin(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Asin, x) }
+
+/** Elementwise inverse hyperbolic sine `asinh(x)`. */
+@since("0.1.0")
+export fn asinh(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Asinh, x) }
+
+/** Elementwise inverse tangent `atan(x)`. */
+@since("0.1.0")
+export fn atan(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Atan, x) }
+
+/** Elementwise two-argument inverse tangent `atan2(y, x)` with broadcasting. */
+@since("0.1.0")
+export fn atan2(y: &Tensor, x: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.Atan2, y, x) }
+
+/** Elementwise inverse hyperbolic tangent `atanh(x)`. */
+@since("0.1.0")
+export fn atanh(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Atanh, x) }
+
+/** Elementwise ceiling `ceil(x)`. */
+@since("0.1.0")
+export fn ceil(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Ceil, x) }
+
+/** Elementwise floor `floor(x)`. */
+@since("0.1.0")
+export fn floor(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Floor, x) }
+
+/** Elementwise truncation toward zero `trunc(x)`. */
+@since("0.1.0")
+export fn trunc(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Trunc, x) }
+
+/** Elementwise fractional part `x - trunc(x)`. */
+@since("0.1.0")
+export fn frac(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Frac, x) }
+
+/** Elementwise hyperbolic cosine `cosh(x)`. */
+@since("0.1.0")
+export fn cosh(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Cosh, x) }
+
+/** Elementwise hyperbolic sine `sinh(x)`. */
+@since("0.1.0")
+export fn sinh(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Sinh, x) }
+
+/** Elementwise tangent `tan(x)`. */
+@since("0.1.0")
+export fn tan(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Tan, x) }
+
+/** Elementwise Gauss error function `erf(x)`. */
+@since("0.1.0")
+export fn erf(x: &Tensor) -> Result[Tensor, KitError] { Special.specialUnary(Special.Erf, x) }
+
+/** Elementwise complementary error function `1 - erf(x)`. */
+@since("0.1.0")
+export fn erfc(x: &Tensor) -> Result[Tensor, KitError] { Special.specialUnary(Special.Erfc, x) }
+
+/** Elementwise inverse error function `erfinv(x)`. */
+@since("0.1.0")
+export fn erfinv(x: &Tensor) -> Result[Tensor, KitError] { Special.specialUnary(Special.Erfinv, x) }
+
+/** Elementwise base-2 exponential `2^x`. */
+@since("0.1.0")
+export fn exp2(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Exp2, x) }
+
+/** Elementwise `exp(x) - 1` accurate near zero. */
+@since("0.1.0")
+export fn expm1(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Expm1, x) }
+
+/** Elementwise `ln(1 + x)` accurate near zero. */
+@since("0.1.0")
+export fn log1p(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Log1p, x) }
+
+/** Elementwise base-2 logarithm `log2(x)`. */
+@since("0.1.0")
+export fn log2(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Log2, x) }
+
+/** Elementwise base-10 logarithm `log10(x)`. */
+@since("0.1.0")
+export fn log10(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Log10, x) }
+
+/** Elementwise `ln(exp(a) + exp(b))` with broadcasting. */
+@since("0.1.0")
+export fn logaddexp(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Special.specialBinary(Special.Logaddexp, a, b) }
+
+/** Elementwise `log2(2^a + 2^b)` with broadcasting. */
+@since("0.1.0")
+export fn logaddexp2(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Special.specialBinary(Special.Logaddexp2, a, b) }
+
+/** Elementwise natural logarithm of the absolute value of the gamma function. */
+@since("0.1.0")
+export fn lgamma(x: &Tensor) -> Result[Tensor, KitError] { Special.specialUnary(Special.Lgamma, x) }
+
+/** Elementwise logarithmic derivative of the gamma function `psi(x)`. */
+@since("0.1.0")
+export fn digamma(x: &Tensor) -> Result[Tensor, KitError] { Special.specialUnary(Special.Digamma, x) }
+
+/** Elementwise modified Bessel function of the first kind of order zero `I_0(x)`. */
+@since("0.1.0")
+export fn i0(x: &Tensor) -> Result[Tensor, KitError] { Special.specialUnary(Special.I0, x) }
+
+/** Elementwise logit transform `ln(p / (1 - p))`. */
+@since("0.1.0")
+export fn logit(x: &Tensor) -> Result[Tensor, KitError] { Special.specialUnary(Special.Logit, x) }
+
+/** Elementwise reciprocal `1 / x`. */
+@since("0.1.0")
+export fn reciprocal(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Reciprocal, x) }
+
+/** Elementwise floor-division remainder `a - floor(a / b) * b` with broadcasting. */
+@since("0.1.0")
+export fn remainder(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.Remainder, a, b) }
+
+/** Elementwise truncated-division remainder `a - trunc(a / b) * b` with broadcasting. */
+@since("0.1.0")
+export fn fmod(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.Fmod, a, b) }
+
+/** Elementwise magnitude of `a` with the sign of `b`, with broadcasting. */
+@since("0.1.0")
+export fn copysign(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.Copysign, a, b) }
+
+/** Elementwise hypotenuse `sqrt(a^2 + b^2)` with broadcasting. */
+@since("0.1.0")
+export fn hypot(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.Hypot, a, b) }
+
+/** Elementwise Heaviside step function using `values` where `input == 0`, with broadcasting. */
+@since("0.1.0")
+export fn heaviside(input: &Tensor, values: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.Heaviside, input, values) }
+
+/** Elementwise normalized sinc function `sin(pi * x) / (pi * x)`. */
+@since("0.1.0")
+export fn sinc(x: &Tensor) -> Result[Tensor, KitError] { Special.specialUnary(Special.Sinc, x) }
+
+/** Elementwise square `x * x`. */
+@since("0.1.0")
+export fn square(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Square, x) }
+
+/** Elementwise sign in `{-1, 0, 1}`, propagating NaN. */
+@since("0.1.0")
+export fn sign(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Sign, x) }
+
+/** Elementwise sign-bit indicator (`1.0` when negative, `0.0` otherwise). */
+@since("0.1.0")
+export fn signbit(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Signbit, x) }
+
+/** Elementwise `x * ln(y)` returning `0` when `x == 0` and `y` is not NaN, with broadcasting. */
+@since("0.1.0")
+export fn xlogy(x: &Tensor, y: &Tensor) -> Result[Tensor, KitError] { Special.specialBinary(Special.Xlogy, x, y) }
+
+/** Elementwise maximum ignoring NaN when the other operand is finite, with broadcasting. */
+@since("0.1.0")
+export fn fmax(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.Fmax, a, b) }
+
+/** Elementwise minimum ignoring NaN when the other operand is finite, with broadcasting. */
+@since("0.1.0")
+export fn fmin(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.Fmin, a, b) }
+
+/** Elementwise maximum propagating NaN, with broadcasting. */
+@since("0.1.0")
+export fn maximum(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.binary(Elementwise.Maximum, a, b) }
+
+/** Elementwise minimum propagating NaN, with broadcasting. */
+@since("0.1.0")
+export fn minimum(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.binary(Elementwise.Minimum, a, b) }

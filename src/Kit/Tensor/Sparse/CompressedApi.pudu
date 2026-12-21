@@ -1,0 +1,207 @@
+/** @Kit.Tensor.Sparse.CompressedApi — unified compressed sparse layout constructor and sparse-support finite-difference gradcheck */
+@since("0.1.0")
+module Kit.Tensor.Sparse.CompressedApi
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Functions.Callback {TryProjection}
+import Kit.Core.Types.DType {DType}
+import Kit.Tensor.Sparse.Csr as Csr
+import Kit.Tensor.Sparse.Csr {CsrMatrix}
+import Kit.Tensor.Sparse.Formats as Formats
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Sparse.CompressedApi.CompressedLayout — closed set of 2D compressed sparse storage layouts */
+@since("0.1.0")
+export type CompressedLayout =
+  | CrowCol
+  | CcolRow
+  | BlockRow
+  | BlockCol
+derives Show, Ord, Encode, Decode
+
+/// Layout behavior descriptors resolved via `LAYOUT_SPECS`.
+type LayoutSpec = { rowCompressed: Bool, blocked: Bool }
+
+/// Const factory table mapping every `CompressedLayout` to its axis and block semantics.
+const LAYOUT_SPECS: Map[CompressedLayout, LayoutSpec] = mapOf([
+    (CrowCol, LayoutSpec{rowCompressed: true, blocked: false}),
+    (CcolRow, LayoutSpec{rowCompressed: false, blocked: false}),
+    (BlockRow, LayoutSpec{rowCompressed: true, blocked: true}),
+    (BlockCol, LayoutSpec{rowCompressed: false, blocked: true})
+  ])
+
+/// Looks up the descriptor for `layout` from `LAYOUT_SPECS`.
+fn layoutSpec(layout: CompressedLayout) -> Result[LayoutSpec, KitError] {
+  match LAYOUT_SPECS.get(layout) {
+    case Some(spec) => Ok(spec)
+    case None => Error.fail(Error.UnsupportedOperation, "unknown compressed sparse layout")
+  }
+}
+
+/**
+ * Validates compressed sparse pointers, plain indices, and block/scalar values for any `CompressedLayout`
+ * (`CrowCol`, `CcolRow`, `BlockRow`, `BlockCol`) and returns its materialized dense `[rows, cols]` tensor.
+ *
+ * @param layout compressed sparse layout variant
+ * @param compressedIndices compressed pointer offsets of length `nOuter + 1`
+ * @param plainIndices uncompressed block/element indices of length `nBlocks`
+ * @param values stored scalar or row-major block entries (`nBlocks * effBlockR * effBlockC`)
+ * @param rows total dense row count (`>= 0`)
+ * @param cols total dense column count (`>= 0`)
+ * @param blockR block height (used when `layout` is `BlockRow` or `BlockCol`)
+ * @param blockC block width (used when `layout` is `BlockRow` or `BlockCol`)
+ * @param dtype target element dtype
+ * @returns validated dense `[rows, cols]` projection tensor
+ */
+
+@since("0.1.0")
+export fn sparseCompressedTensor(layout: CompressedLayout, compressedIndices: &Array[Int], plainIndices: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, blockR: Int, blockC: Int, dtype: DType) -> Result[Tensor, KitError] {
+  if rows < 0 || cols < 0 {
+    return Error.fail(Error.InvalidArgument, "sparseCompressedTensor dimensions must be non-negative")
+  }
+
+  let spec = layoutSpec(layout)?
+  let effBr = if spec.blocked { blockR } else { 1 }
+  let effBc = if spec.blocked { blockC } else { 1 }
+
+  if effBr < 1 || effBc < 1 {
+    return Error.fail(Error.InvalidArgument, "sparseCompressedTensor block dimensions must be >= 1")
+  }
+  if rows % effBr != 0 || cols % effBc != 0 {
+    return Error.fail(Error.ShapeMismatch, "sparseCompressedTensor dimensions must be divisible by block dimensions")
+  }
+
+  let nBr = rows / effBr
+  let nBc = cols / effBc
+  let nOuter = if spec.rowCompressed { nBr } else { nBc }
+  let nInner = if spec.rowCompressed { nBc } else { nBr }
+
+  if compressedIndices.length() != nOuter + 1 {
+    return Error.fail(Error.InvalidArgument, "sparseCompressedTensor compressedIndices length must equal outer blocks + 1")
+  }
+
+  let nBlocks = plainIndices.length()
+  let blockArea = effBr * effBc
+
+  if values.length() != nBlocks * blockArea {
+    return Error.fail(Error.InvalidArgument, "sparseCompressedTensor values length must equal nBlocks * blockR * blockC")
+  }
+  if compressedIndices[0] != 0 || compressedIndices[nOuter] != nBlocks {
+    return Error.fail(Error.InvalidArgument, "sparseCompressedTensor pointers must start at 0 and end at nBlocks")
+  }
+
+  for o in 0..nOuter {
+    if compressedIndices[o] > compressedIndices[o + 1] {
+      return Error.fail(Error.InvalidArgument, "sparseCompressedTensor compressedIndices must be non-decreasing")
+    }
+  }
+
+  var dense: Array[Float64] = []
+
+  for _ in 0..(rows * cols) { dense = dense.push(0.0) }
+
+  for o in 0..nOuter {
+    let start = compressedIndices[o]
+    let stop = compressedIndices[o + 1]
+
+    for blk in start..stop {
+      let innerIdx = plainIndices[blk]
+
+      if innerIdx < 0 || innerIdx >= nInner {
+        return Error.fail(Error.OutOfBounds, "sparseCompressedTensor plain index out of bounds")
+      }
+
+      let br = if spec.rowCompressed { o } else { innerIdx }
+      let bc = if spec.rowCompressed { innerIdx } else { o }
+      let valBase = blk * blockArea
+
+      for dr in 0..effBr {
+        let rPos = br * effBr + dr
+
+        for dc in 0..effBc {
+          let cPos = bc * effBc + dc
+
+          dense[rPos * cols + cPos] = values[valBase + dr * effBc + dc]
+        }
+      }
+    }
+  }
+
+  Tensors.fromValues(&dense, &[rows, cols], dtype)
+}
+
+/// Sums every element of `tensor` into a scalar objective value.
+fn sumAll(tensor: &Tensor) -> Float64 {
+  var acc = 0.0
+
+  for v in Tensors.values(tensor) { acc = acc + v }
+
+  acc
+}
+
+/**
+ * Verifies an analytic gradient against central finite differences of `sum(f(x))` strictly on the
+ * non-zero support of `sparseInput`.
+ *
+ * @param f fallible tensor-to-tensor function under test
+ * @param sparseInput validated CSR sparse input matrix
+ * @param analyticGrad dense `[rows, cols]` analytic gradient tensor
+ * @param eps positive finite perturbation step size
+ * @param atol non-negative absolute tolerance
+ * @param rtol non-negative relative tolerance
+ * @returns `Ok(true)` if all non-zero coordinates agree within `atol + rtol * |ana|`, `Ok(false)` otherwise
+ */
+
+@since("0.1.0")
+export fn asSparseGradcheck(f: TryProjection[Tensor, Tensor, KitError], sparseInput: &CsrMatrix, analyticGrad: &Tensor, eps: Float64, atol: Float64, rtol: Float64) -> Result[Bool, KitError] {
+  let _ = Formats.checkSparseInvariants(sparseInput)?
+
+  if !F.isFinite(eps) || eps <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "asSparseGradcheck eps must be finite and positive")
+  }
+  if !F.isFinite(atol) || atol < 0.0 || !F.isFinite(rtol) || rtol < 0.0 {
+    return Error.fail(Error.InvalidArgument, "asSparseGradcheck tolerances must be finite and non-negative")
+  }
+
+  let base = Csr.toDense(sparseInput)?
+
+  if analyticGrad.shape != base.shape {
+    return Error.fail(Error.ShapeMismatch, "asSparseGradcheck analyticGrad shape must match sparseInput shape")
+  }
+
+  let baseVals = Tensors.values(&base)
+  let anaVals = Tensors.values(analyticGrad)
+  let cols = sparseInput.cols
+
+  for r in 0..sparseInput.rows {
+    let start = sparseInput.rowPtrs[r]
+    let stop = sparseInput.rowPtrs[r + 1]
+
+    for idx in start..stop {
+      let c = sparseInput.colIndices[idx]
+      let flat = r * cols + c
+      var plusVals = baseVals
+      var minusVals = baseVals
+
+      plusVals[flat] = plusVals[flat] + eps
+      minusVals[flat] = minusVals[flat] - eps
+
+      let yPlus = f(&Tensors.fromValues(&plusVals, &base.shape, base.dtype)?)?
+      let yMinus = f(&Tensors.fromValues(&minusVals, &base.shape, base.dtype)?)?
+      let numGrad = (sumAll(&yPlus) - sumAll(&yMinus)) / (2.0 * eps)
+      let anaGrad = anaVals[flat]
+      let diff = F.abs(numGrad - anaGrad)
+      let limit = atol + rtol * F.abs(anaGrad)
+
+      if diff > limit || F.isNan(diff) { return Ok(false) }
+    }
+  }
+
+  Ok(true)
+}

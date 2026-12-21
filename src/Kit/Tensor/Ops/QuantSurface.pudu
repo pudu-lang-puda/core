@@ -1,0 +1,480 @@
+/** @Kit.Tensor.Ops.QuantSurface — affine per-tensor and per-channel quantization, fake-quant observers, quantized accessors, and quantized pooling/batchnorm */
+@since("0.1.0")
+module Kit.Tensor.Ops.QuantSurface
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.QuantSurface.QuantizedTensor — integer-coded tensor paired with affine quantization parameters
+ *
+ * @field intValues  integer tensor holding quantized codes
+ * @field scale      per-tensor scale (or channel-0 scale when `perChannel` is true)
+ * @field zeroPoint  per-tensor zero point (or channel-0 zero point when `perChannel` is true)
+ * @field perChannel whether per-channel parameters along `axis` govern dequantization
+ * @field axis       channel axis when `perChannel` is true
+ * @field scales     per-channel positive scale vector
+ * @field zeroPoints per-channel integer zero-point vector
+ */
+
+@since("0.1.0")
+export type QuantizedTensor = {
+  intValues: Tensor,
+  scale: Float64,
+  zeroPoint: Int,
+  perChannel: Bool,
+  axis: Int,
+  scales: Array[Float64],
+  zeroPoints: Array[Int]
+}
+
+/// Inclusive integer code range `[qMin, qMax]` for a quantized storage dtype.
+type QRange = { qMin: Int, qMax: Int }
+
+/// Const factory table mapping supported quantized integer dtypes to their code bounds.
+const Q_BOUNDS: Map[DType, QRange] = mapOf([
+    (Dtypes.Int8, QRange{qMin: -128, qMax: 127}),
+    (Dtypes.UInt8, QRange{qMin: 0, qMax: 255}),
+    (Dtypes.Int16, QRange{qMin: -32768, qMax: 32767}),
+    (Dtypes.Int32, QRange{qMin: -2147483648, qMax: 2147483647})
+  ])
+
+/// Minimum non-zero scale floor preventing division by zero on constant tensors.
+const MIN_SCALE: Float64 = 1e-12
+
+/// Resolves integer quantization bounds for `dtype`, refusing unsupported dtypes.
+fn resolveBounds(dtype: DType) -> Result[QRange, KitError] {
+  match Q_BOUNDS.get(dtype) {
+    case Some(bounds) => Ok(bounds)
+    case None => Error.fail(Error.InvalidArgument, "unsupported quantized dtype " + Dtypes.name(dtype))
+  }
+}
+
+/// Clamps integer `q` into `[qMin, qMax]`.
+fn clampInt(q: Int, qMin: Int, qMax: Int) -> Int {
+  if q < qMin { qMin } else if q > qMax { qMax } else { q }
+}
+
+/// Quantizes a single scalar `v` with affine `(scale, zeroPoint)` clamped to `[qMin, qMax]`.
+fn quantizeScalar(v: Float64, scale: Float64, zeroPoint: Int, qMin: Int, qMax: Int) -> Int {
+  clampInt(Option.unwrapOr(F.toInt(F.round(v / scale)), 0) + zeroPoint, qMin, qMax)
+}
+
+/// Computes affine `(scale, zeroPoint)` mapping `[minVal, maxVal]` onto `[qMin, qMax]`.
+fn affineParams(minVal: Float64, maxVal: Float64, qMin: Int, qMax: Int) -> (Float64, Int) {
+  let lo = if minVal > 0.0 { 0.0 } else { minVal }
+  let hi = if maxVal < 0.0 { 0.0 } else { maxVal }
+  let rawScale = (hi - lo) / F.fromInt(qMax - qMin)
+  let scale = if rawScale < MIN_SCALE { MIN_SCALE } else { rawScale }
+  let rawZp = Option.unwrapOr(F.toInt(F.round(F.fromInt(qMin) - lo / scale)), qMin)
+
+  (scale, clampInt(rawZp, qMin, qMax))
+}
+
+/// Validates per-channel axis, scale/zero-point lengths, and scale positivity, returning `(resolvedAxis, channels, innerStride)`.
+fn validatePerChannel(x: &Tensor, scales: &Array[Float64], zeroPoints: &Array[Int], axis: Int) -> Result[(Int, Int, Int), KitError] {
+  let r = Tensors.rank(x)
+
+  if r < 1 { return Error.fail(Error.ShapeMismatch, "per-channel quantization requires rank >= 1") }
+
+  let resolved = Shape.normalizeAxis(axis, r)?
+  let channels = x.shape[resolved]
+
+  if scales.length() != channels || zeroPoints.length() != channels {
+    return Error.fail(Error.ShapeMismatch, "per-channel scales and zeroPoints must match channel extent")
+  }
+
+  for s in scales {
+    if !F.isFinite(s) || s <= 0.0 {
+      return Error.fail(Error.InvalidArgument, "per-channel scales must be finite and positive")
+    }
+  }
+
+  var inner = 1
+
+  for i in (resolved + 1)..r { inner = inner * x.shape[i] }
+
+  Ok((resolved, channels, inner))
+}
+
+/** Quantizes `x` per-tensor using affine mapping `clamp(round(x / scale) + zeroPoint, qMin, qMax)`. */
+@since("0.1.0")
+export fn quantizePerTensor(x: &Tensor, scale: Float64, zeroPoint: Int, dtype: DType) -> Result[QuantizedTensor, KitError] {
+  if !F.isFinite(scale) || scale <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "quantizePerTensor scale must be finite and positive")
+  }
+
+  let bounds = resolveBounds(dtype)?
+  var qVals: Array[Float64] = []
+
+  for v in Tensors.values(x) { qVals = qVals.push(F.fromInt(quantizeScalar(v, scale, zeroPoint, bounds.qMin, bounds.qMax))) }
+
+  let intT = Tensors.fromValues(&qVals, &x.shape, dtype)?
+
+  Ok(QuantizedTensor{intValues: intT, scale: scale, zeroPoint: zeroPoint, perChannel: false, axis: 0, scales: [scale], zeroPoints: [zeroPoint]})
+}
+
+/** Dynamically computes affine `(scale, zeroPoint)` from `x`'s range and quantizes `x`. */
+@since("0.1.0")
+export fn quantizePerTensorDynamic(x: &Tensor, dtype: DType, reduceRange: Bool) -> Result[QuantizedTensor, KitError] {
+  let bounds = resolveBounds(dtype)?
+  let qMin = if reduceRange { bounds.qMin / 2 } else { bounds.qMin }
+  let qMax = if reduceRange { bounds.qMax / 2 } else { bounds.qMax }
+  let vals = Tensors.values(x)
+  var lo = 0.0
+  var hi = 0.0
+
+  if vals.length() > 0 {
+    lo = vals[0]
+    hi = vals[0]
+    for v in vals {
+      if v < lo { lo = v }
+      if v > hi { hi = v }
+    }
+  }
+
+  let (scale, zp) = affineParams(lo, hi, qMin, qMax)
+
+  quantizePerTensor(x, scale, zp, dtype)
+}
+
+/** Quantizes `x` per-channel along `axis` using channel-wise `scales` and `zeroPoints`. */
+@since("0.1.0")
+export fn quantizePerChannel(x: &Tensor, scales: &Array[Float64], zeroPoints: &Array[Int], axis: Int, dtype: DType) -> Result[QuantizedTensor, KitError] {
+  let (resolved, channels, inner) = validatePerChannel(x, scales, zeroPoints, axis)?
+  let bounds = resolveBounds(dtype)?
+  let vals = Tensors.values(x)
+  var qVals: Array[Float64] = []
+
+  for flat in 0..vals.length() {
+    let ch = (flat / inner) % channels
+
+    qVals = qVals.push(F.fromInt(quantizeScalar(vals[flat], scales[ch], zeroPoints[ch], bounds.qMin, bounds.qMax)))
+  }
+
+  let intT = Tensors.fromValues(&qVals, &x.shape, dtype)?
+  let leadScale = if channels > 0 { scales[0] } else { 1.0 }
+  let leadZp = if channels > 0 { zeroPoints[0] } else { 0 }
+
+  Ok(QuantizedTensor{intValues: intT, scale: leadScale, zeroPoint: leadZp, perChannel: true, axis: resolved, scales: *scales, zeroPoints: *zeroPoints})
+}
+
+/** Simulates per-tensor affine quantize-dequantize in floating point within `[quantMin, quantMax]`. */
+@since("0.1.0")
+export fn fakeQuantizePerTensorAffine(x: &Tensor, scale: Float64, zeroPoint: Int, quantMin: Int, quantMax: Int) -> Result[Tensor, KitError] {
+  if !F.isFinite(scale) || scale <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "fakeQuantizePerTensorAffine scale must be finite and positive")
+  }
+  if quantMin > quantMax {
+    return Error.fail(Error.InvalidArgument, "fakeQuantizePerTensorAffine requires quantMin <= quantMax")
+  }
+
+  var out: Array[Float64] = []
+
+  for v in Tensors.values(x) {
+    out = out.push(F.fromInt(quantizeScalar(v, scale, zeroPoint, quantMin, quantMax) - zeroPoint) * scale)
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/** Simulates per-channel affine quantize-dequantize along `axis` within `[quantMin, quantMax]`. */
+@since("0.1.0")
+export fn fakeQuantizePerChannelAffine(x: &Tensor, scales: &Array[Float64], zeroPoints: &Array[Int], axis: Int, quantMin: Int, quantMax: Int) -> Result[Tensor, KitError] {
+  if quantMin > quantMax {
+    return Error.fail(Error.InvalidArgument, "fakeQuantizePerChannelAffine requires quantMin <= quantMax")
+  }
+
+  let (_, channels, inner) = validatePerChannel(x, scales, zeroPoints, axis)?
+  let vals = Tensors.values(x)
+  var out: Array[Float64] = []
+
+  for flat in 0..vals.length() {
+    let ch = (flat / inner) % channels
+    let q = quantizeScalar(vals[flat], scales[ch], zeroPoints[ch], quantMin, quantMax)
+
+    out = out.push(F.fromInt(q - zeroPoints[ch]) * scales[ch])
+  }
+
+  Tensors.fromValues(&out, &x.shape, x.dtype)
+}
+
+/** Fused moving-average min/max observer update and per-tensor affine fake quantization. */
+@since("0.1.0")
+export fn fusedMovingAvgObsFakeQuant(x: &Tensor, runningMin: Float64, runningMax: Float64, averagingConst: Float64, quantMin: Int, quantMax: Int) -> Result[(Tensor, Float64, Float64), KitError] {
+  if !F.isFinite(averagingConst) || averagingConst < 0.0 || averagingConst > 1.0 {
+    return Error.fail(Error.InvalidArgument, "fusedMovingAvgObsFakeQuant averagingConst must be in [0, 1]")
+  }
+  if quantMin >= quantMax {
+    return Error.fail(Error.InvalidArgument, "fusedMovingAvgObsFakeQuant requires quantMin < quantMax")
+  }
+
+  let vals = Tensors.values(x)
+
+  if vals.length() == 0 {
+    return Error.fail(Error.InvalidArgument, "fusedMovingAvgObsFakeQuant requires a non-empty tensor")
+  }
+
+  var xMin = vals[0]
+  var xMax = vals[0]
+
+  for v in vals {
+    if v < xMin { xMin = v }
+    if v > xMax { xMax = v }
+  }
+
+  let uninit = runningMin > runningMax
+  let newMin = if uninit { xMin } else { (1.0 - averagingConst) * runningMin + averagingConst * xMin }
+  let newMax = if uninit { xMax } else { (1.0 - averagingConst) * runningMax + averagingConst * xMax }
+  let (scale, zp) = affineParams(newMin, newMax, quantMin, quantMax)
+  let fq = fakeQuantizePerTensorAffine(x, scale, zp, quantMin, quantMax)?
+
+  Ok((fq, newMin, newMax))
+}
+
+/** Selects optimal affine `(scale, zeroPoint)` parameters for `x` over `bitWidth`-bit unsigned codes. */
+@since("0.1.0")
+export fn chooseQparamsOptimized(x: &Tensor, numel: Int, nBins: Int, ratio: Float64, bitWidth: Int) -> Result[(Float64, Int), KitError] {
+  if numel < 0 || nBins < 1 {
+    return Error.fail(Error.InvalidArgument, "chooseQparamsOptimized requires numel >= 0 and nBins >= 1")
+  }
+  if !F.isFinite(ratio) || ratio <= 0.0 || ratio > 1.0 {
+    return Error.fail(Error.InvalidArgument, "chooseQparamsOptimized ratio must be in (0, 1]")
+  }
+  if bitWidth < 2 || bitWidth > 16 {
+    return Error.fail(Error.InvalidArgument, "chooseQparamsOptimized bitWidth must be in 2..=16")
+  }
+
+  let vals = Tensors.values(x)
+  let limit = if numel == 0 || numel > vals.length() { vals.length() } else { numel }
+  var lo = 0.0
+  var hi = 0.0
+
+  if limit > 0 {
+    lo = vals[0]
+    hi = vals[0]
+    for i in 0..limit {
+      let v = vals[i]
+
+      if v < lo { lo = v }
+      if v > hi { hi = v }
+    }
+  }
+
+  let mid = 0.5 * (lo + hi)
+  let half = 0.5 * (hi - lo) * ratio
+  var qMax = 1
+
+  for _ in 0..bitWidth { qMax = qMax * 2 }
+
+  Ok(affineParams(mid - half, mid + half, 0, qMax - 1))
+}
+
+/** Returns the underlying integer code tensor of `q`. */
+@since("0.1.0")
+export fn intRepr(q: &QuantizedTensor) -> Tensor { q.intValues }
+
+/** Returns the per-tensor quantization scale of `q`. */
+@since("0.1.0")
+export fn qScale(q: &QuantizedTensor) -> Float64 { q.scale }
+
+/** Returns the per-tensor quantization zero point of `q`. */
+@since("0.1.0")
+export fn qZeroPoint(q: &QuantizedTensor) -> Int { q.zeroPoint }
+
+/** Returns the per-channel quantization axis of `q`. */
+@since("0.1.0")
+export fn qPerChannelAxis(q: &QuantizedTensor) -> Int { q.axis }
+
+/** Returns the per-channel scale vector of `q`. */
+@since("0.1.0")
+export fn qPerChannelScales(q: &QuantizedTensor) -> Array[Float64] { q.scales }
+
+/** Returns the per-channel zero-point vector of `q`. */
+@since("0.1.0")
+export fn qPerChannelZeroPoints(q: &QuantizedTensor) -> Array[Int] { q.zeroPoints }
+
+/** Allocates a zero-initialized `QuantizedTensor` of `shape`, `scale`, `zeroPoint`, and `dtype`. */
+@since("0.1.0")
+export fn emptyQuantized(shape: &Array[Int], scale: Float64, zeroPoint: Int, dtype: DType) -> Result[QuantizedTensor, KitError] {
+  if !F.isFinite(scale) || scale <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "emptyQuantized scale must be finite and positive")
+  }
+
+  let _ = resolveBounds(dtype)?
+  let zeros = Create.zeros(shape, dtype)?
+
+  Ok(QuantizedTensor{intValues: zeros, scale: scale, zeroPoint: zeroPoint, perChannel: false, axis: 0, scales: [scale], zeroPoints: [zeroPoint]})
+}
+
+/** Applies channel-wise batch normalization to `[N, C, ...]` `qx` and requantizes to `(outScale, outZeroPoint)`. */
+@since("0.1.0")
+export fn quantizedBatchNorm(qx: &QuantizedTensor, weight: &Tensor, bias: &Tensor, mean: &Tensor, variance: &Tensor, eps: Float64, outScale: Float64, outZeroPoint: Int) -> Result[QuantizedTensor, KitError] {
+  let r = Tensors.rank(&qx.intValues)
+
+  if r < 2 { return Error.fail(Error.ShapeMismatch, "quantizedBatchNorm requires rank >= 2") }
+  if !F.isFinite(eps) || eps <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "quantizedBatchNorm eps must be finite and positive")
+  }
+
+  let channels = qx.intValues.shape[1]
+
+  if Tensors.count(weight) != channels || Tensors.count(bias) != channels || Tensors.count(mean) != channels || Tensors.count(variance) != channels {
+    return Error.fail(Error.ShapeMismatch, "quantizedBatchNorm parameter lengths must match channel count")
+  }
+
+  var spatial = 1
+
+  for i in 2..r { spatial = spatial * qx.intValues.shape[i] }
+
+  let wv = Tensors.values(weight)
+  let bv = Tensors.values(bias)
+  let mv = Tensors.values(mean)
+  let vv = Tensors.values(variance)
+  let qv = Tensors.values(&qx.intValues)
+  var deq: Array[Float64] = []
+
+  for flat in 0..qv.length() {
+    let ch = (flat / spatial) % channels
+    let sc = if qx.perChannel && qx.axis == 1 { qx.scales[ch] } else { qx.scale }
+    let zp = if qx.perChannel && qx.axis == 1 { qx.zeroPoints[ch] } else { qx.zeroPoint }
+    let xReal = (qv[flat] - F.fromInt(zp)) * sc
+    let invStd = 1.0 / Option.unwrapOr(F.sqrt(vv[ch] + eps), 1.0)
+
+    deq = deq.push((xReal - mv[ch]) * invStd * wv[ch] + bv[ch])
+  }
+
+  let realOut = Tensors.fromValues(&deq, &qx.intValues.shape, Dtypes.Float64)?
+
+  quantizePerTensor(&realOut, outScale, outZeroPoint, qx.intValues.dtype)
+}
+
+/// Shared 3D integer-code max pooling kernel reused by 1D, 2D, and 3D quantized max-pooling ops.
+fn maxPool3dCore(qx: &QuantizedTensor, dims: &Array[Int], kernel: &Array[Int], stride: &Array[Int], pad: &Array[Int], outShape: &Array[Int]) -> Result[QuantizedTensor, KitError] {
+  let n = dims[0]
+  let c = dims[1]
+  let dIn = dims[2]
+  let hIn = dims[3]
+  let wIn = dims[4]
+  let dOut = (dIn + 2 * pad[0] - kernel[0]) / stride[0] + 1
+  let hOut = (hIn + 2 * pad[1] - kernel[1]) / stride[1] + 1
+  let wOut = (wIn + 2 * pad[2] - kernel[2]) / stride[2] + 1
+
+  if dOut < 1 || hOut < 1 || wOut < 1 {
+    return Error.fail(Error.ShapeMismatch, "quantizedMaxPool output spatial extents must be >= 1")
+  }
+
+  let vals = Tensors.values(&qx.intValues)
+  let hwIn = hIn * wIn
+  var out: Array[Float64] = []
+
+  for b in 0..n {
+    for ch in 0..c {
+      let base = (b * c + ch) * dIn * hwIn
+
+      for od in 0..dOut {
+        for oh in 0..hOut {
+          for ow in 0..wOut {
+            out = out.push(poolWindowMax(&vals, base, dIn, hIn, wIn, od * stride[0] - pad[0], oh * stride[1] - pad[1], ow * stride[2] - pad[2], kernel))
+          }
+        }
+      }
+    }
+  }
+
+  let pooled = Tensors.fromValues(&out, outShape, qx.intValues.dtype)?
+
+  Ok(QuantizedTensor{..*qx, intValues: pooled})
+}
+
+/// Computes the maximum integer code inside one 3D pooling window.
+fn poolWindowMax(vals: &Array[Float64], base: Int, dIn: Int, hIn: Int, wIn: Int, d0: Int, h0: Int, w0: Int, kernel: &Array[Int]) -> Float64 {
+  let hwIn = hIn * wIn
+  var best = -1e308
+  var found = false
+
+  for kd in 0..kernel[0] {
+    let id = d0 + kd
+
+    if id >= 0 && id < dIn {
+      for kh in 0..kernel[1] {
+        let ih = h0 + kh
+
+        if ih >= 0 && ih < hIn {
+          for kw in 0..kernel[2] {
+            let iw = w0 + kw
+
+            if iw >= 0 && iw < wIn {
+              let v = vals[base + id * hwIn + ih * wIn + iw]
+
+              if !found || v > best {
+                best = v
+                found = true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if found { best } else { 0.0 }
+}
+
+/** Applies 1D max pooling directly on integer codes of `[N, C, L]` `QuantizedTensor`. */
+@since("0.1.0")
+export fn quantizedMaxPool1d(qx: &QuantizedTensor, kernelSize: Int, stride: Int, padding: Int) -> Result[QuantizedTensor, KitError] {
+  if Tensors.rank(&qx.intValues) != 3 {
+    return Error.fail(Error.ShapeMismatch, "quantizedMaxPool1d requires rank-3 [N, C, L] tensor")
+  }
+  if kernelSize < 1 || stride < 1 || padding < 0 {
+    return Error.fail(Error.InvalidArgument, "quantizedMaxPool1d requires positive kernel/stride and non-negative padding")
+  }
+
+  let s = qx.intValues.shape
+  let lOut = (s[2] + 2 * padding - kernelSize) / stride + 1
+
+  maxPool3dCore(qx, &[s[0], s[1], 1, 1, s[2]], &[1, 1, kernelSize], &[1, 1, stride], &[0, 0, padding], &[s[0], s[1], lOut])
+}
+
+/** Applies 2D max pooling directly on integer codes of `[N, C, H, W]` `QuantizedTensor`. */
+@since("0.1.0")
+export fn quantizedMaxPool2d(qx: &QuantizedTensor, kernelH: Int, kernelW: Int, strideH: Int, strideW: Int, padH: Int, padW: Int) -> Result[QuantizedTensor, KitError] {
+  if Tensors.rank(&qx.intValues) != 4 {
+    return Error.fail(Error.ShapeMismatch, "quantizedMaxPool2d requires rank-4 [N, C, H, W] tensor")
+  }
+  if kernelH < 1 || kernelW < 1 || strideH < 1 || strideW < 1 || padH < 0 || padW < 0 {
+    return Error.fail(Error.InvalidArgument, "quantizedMaxPool2d requires positive kernel/stride and non-negative padding")
+  }
+
+  let s = qx.intValues.shape
+  let hOut = (s[2] + 2 * padH - kernelH) / strideH + 1
+  let wOut = (s[3] + 2 * padW - kernelW) / strideW + 1
+
+  maxPool3dCore(qx, &[s[0], s[1], 1, s[2], s[3]], &[1, kernelH, kernelW], &[1, strideH, strideW], &[0, padH, padW], &[s[0], s[1], hOut, wOut])
+}
+
+/** Applies 3D max pooling directly on integer codes of `[N, C, D, H, W]` `QuantizedTensor`. */
+@since("0.1.0")
+export fn quantizedMaxPool3d(qx: &QuantizedTensor, kernelD: Int, kernelH: Int, kernelW: Int, strideD: Int, strideH: Int, strideW: Int, padD: Int, padH: Int, padW: Int) -> Result[QuantizedTensor, KitError] {
+  if Tensors.rank(&qx.intValues) != 5 {
+    return Error.fail(Error.ShapeMismatch, "quantizedMaxPool3d requires rank-5 [N, C, D, H, W] tensor")
+  }
+  if kernelD < 1 || kernelH < 1 || kernelW < 1 || strideD < 1 || strideH < 1 || strideW < 1 || padD < 0 || padH < 0 || padW < 0 {
+    return Error.fail(Error.InvalidArgument, "quantizedMaxPool3d requires positive kernel/stride and non-negative padding")
+  }
+
+  let s = qx.intValues.shape
+  let dOut = (s[2] + 2 * padD - kernelD) / strideD + 1
+  let hOut = (s[3] + 2 * padH - kernelH) / strideH + 1
+  let wOut = (s[4] + 2 * padW - kernelW) / strideW + 1
+
+  maxPool3dCore(qx, &[s[0], s[1], s[2], s[3], s[4]], &[kernelD, kernelH, kernelW], &[strideD, strideH, strideW], &[padD, padH, padW], &[s[0], s[1], dOut, hOut, wOut])
+}
