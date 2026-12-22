@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Ops.Linalg as Linalg
@@ -132,7 +133,7 @@ export fn instanceNorm2d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
         vSum = vSum + d * d
       }
 
-      let invStd = 1.0 / Option.unwrapOr(F.sqrt(vSum / F.fromInt(hw) + eps), 1.0)
+      let invStd = 1.0 / Elementary.sqrt(vSum / F.fromInt(hw) + eps)
 
       for p in 0..hw { out = out.push((vals[off + p] - mean) * invStd) }
     }
@@ -305,10 +306,10 @@ export fn pairwiseDistance(x1: &Tensor, x2: &Tensor, p: Float64, eps: Float64) -
     for c in 0..d {
       let diff = F.abs(v1[r * d + c] - v2[r * d + c] + eps)
 
-      acc = acc + if p == 2.0 { diff * diff } else if p == 1.0 { diff } else { Option.unwrapOr(F.powf(diff, p), 0.0) }
+      acc = acc + if p == 2.0 { diff * diff } else if p == 1.0 { diff } else { Elementary.power(diff, p) }
     }
 
-    let dist = if p == 2.0 { Option.unwrapOr(F.sqrt(acc), 0.0) } else if p == 1.0 { acc } else { Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0) }
+    let dist = if p == 2.0 { Elementary.sqrt(acc) } else if p == 1.0 { acc } else { Elementary.power(acc, 1.0 / p) }
 
     out = out.push(dist)
   }

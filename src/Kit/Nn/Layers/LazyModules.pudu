@@ -362,7 +362,8 @@ export fn syncBatchNormForward(
 ) -> Fallible[Tensor] {
   let stats = match (*meanAll, *invstdAll) {
     case (Some(mAll), Some(iAll)) => BatchNormOps.batchNormGatherStats(input, &mAll, &iAll, runningMean, runningVar, layer.momentum, layer.eps, workerCount)?
-    case _ => BatchNormOps.batchNormStats(input, layer.eps)?
+    case (None, None) => BatchNormOps.batchNormStats(input, layer.eps)?
+    case _ => { return Error.fail(Error.InvalidArgument, "SyncBatchNorm needs gathered means and gathered deviations together") }
   }
 
   BatchNormOps.batchNormElemt(input, weight, bias, &stats.mean, &stats.invstd, layer.eps)

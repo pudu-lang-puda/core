@@ -22,6 +22,10 @@ Remaining portable tensor, linear-algebra, and spectral utilities: `histogram` w
 - The earlier stopping test compared successive values. It stopped at once when the first estimate was zero, because the comparison was relative to that zero. The residual test replaces it.
 - Two eigenvalues of equal size and opposite sign leave the iteration without a limit, so the call is refused at `maxIter` with `ResourceExhausted`.
 
+### Governance
+
+- The total norm reads `Elementary.sqrt`, so an undefined element gives an undefined norm.
+
 ## Grill Log
 
 - **Q**: Why does `tensorinv` reshape to `[leftProd, rightProd]` before calling `Decomp.inv`?

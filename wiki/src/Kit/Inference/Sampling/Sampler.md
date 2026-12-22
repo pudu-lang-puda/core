@@ -16,6 +16,10 @@ tags: [module, inference, sampling]
 
 The allowed-token mask is applied in one pass over the vocabulary, and tokens outside the allowed list receive no probability. Candidates with probability are sorted best first, with equal scores ordered by lower ID. When no permitted token has probability, `sampleNext` refuses with `InvalidArgument` instead of choosing one.
 
+### Governance
+
+- `logProbs` reads `Elementary.logSumExp`, so an undefined logit gives undefined log-probabilities for every token.
+
 ## Grill Log
 - **Q:** How are structured-output token constraints applied?
   **A:** When `allowedTokens` is non-empty, every logit outside `allowedTokens` is set to negative infinity before softmax/sampling, and the allowed logits keep their values. The mask is one linear pass. _Rationale:_ guarantees grammar-valid token emission. _Rejected:_ post-hoc rejection sampling. **RESOLVED**

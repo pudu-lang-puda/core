@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Decomp as Decomp
@@ -254,7 +255,7 @@ export fn matrixNorm(matrix: &Tensor, kind: MatrixNormKind) -> Fallible[Float64]
 
       for r in 0..rows { colSum = colSum + F.abs(vals[r * cols + c]) }
 
-      if colSum > best { best = colSum }
+      best = Elementary.larger(best, colSum)
     }
 
     return Ok(best)
@@ -267,7 +268,7 @@ export fn matrixNorm(matrix: &Tensor, kind: MatrixNormKind) -> Fallible[Float64]
 
     for c in 0..cols { rowSum = rowSum + F.abs(vals[r * cols + c]) }
 
-    if rowSum > best { best = rowSum }
+    best = Elementary.larger(best, rowSum)
   }
 
   Ok(best)

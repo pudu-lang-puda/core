@@ -11,6 +11,7 @@ import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Projection}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Scale as Scale
@@ -442,7 +443,7 @@ fn lengthOf(v: &Array[Float64]) -> Float64 {
 
   for x in *v { total = total + x * x }
 
-  Option.unwrapOr(F.sqrt(total), 0.0)
+  Elementary.sqrt(total)
 }
 
 /// Allocates a float array of `count` copies of `value`.
@@ -461,7 +462,7 @@ fn l1Norm(data: &Lanes.Lanes) -> Float64 { Lanes.sum(&Lanes.abs(data)) }
 fn l2Norm(data: &Lanes.Lanes) -> Float64 {
   let sumSq = Option.unwrapOr(Lanes.dot(data, data), 0.0)
 
-  Option.unwrapOr(F.sqrt(sumSq), 0.0)
+  Elementary.sqrt(sumSq)
 }
 
 /// Infinity (maximum magnitude) norm over packed lanes.
@@ -470,7 +471,7 @@ fn infNorm(data: &Lanes.Lanes) -> Float64 {
   var best = 0.0
 
   for value in magnitudes {
-    if value > best { best = value }
+    best = Elementary.larger(best, value)
   }
 
   best

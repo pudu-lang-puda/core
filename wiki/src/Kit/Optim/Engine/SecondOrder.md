@@ -19,6 +19,7 @@ Two-loop recursion L-BFGS quasi-Newton optimizer, Polyak-Ruppert Averaged SGD (`
 
 - `asgdStep` first shrinks the parameter by `1 - lambd * eta`, then moves against the gradient by `eta`.
 - `lr` must be finite and positive; `lambd`, `alpha`, and `t0` must be finite and non-negative. Any other value is refused with `InvalidArgument`.
+- `lbfgsStep` refuses a state whose tensors have another shape than the parameter. The refusal is an `InvalidArgument` or `ShapeMismatch` error whose message names the shape.
 
 ## Grill Log
 
@@ -35,5 +36,6 @@ Two-loop recursion L-BFGS quasi-Newton optimizer, Polyak-Ruppert Averaged SGD (`
 ## Referenced by
 
 - [[src/Kit/Optim/README]]
+- [[test/Kit/OptimizerReferenceTest]]
 - [[test/Kit/TrainingSemanticsTest]]
 - [[test/Kit/UndefinedArgumentTest]]

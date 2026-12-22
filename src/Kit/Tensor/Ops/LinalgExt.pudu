@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Layout.View as View
@@ -294,7 +295,7 @@ export fn vectorNorm(tensor: &Tensor, ord: Float64) -> Fallible[Float64] {
     for v in vals {
       let a = F.abs(v)
 
-      if a > mx { mx = a }
+      mx = Elementary.larger(mx, a)
     }
 
     return Ok(mx)
@@ -305,11 +306,11 @@ export fn vectorNorm(tensor: &Tensor, ord: Float64) -> Fallible[Float64] {
   for v in vals {
     let a = F.abs(v)
 
-    acc = acc + if ord == 2.0 { a * a } else if ord == 1.0 { a } else { Option.unwrapOr(F.powf(a, ord), 0.0) }
+    acc = acc + if ord == 2.0 { a * a } else if ord == 1.0 { a } else { Elementary.power(a, ord) }
   }
 
-  if ord == 2.0 { return Ok(Option.unwrapOr(F.sqrt(acc), 0.0)) }
+  if ord == 2.0 { return Ok(Elementary.sqrt(acc)) }
   if ord == 1.0 { return Ok(acc) }
 
-  Ok(Option.unwrapOr(F.powf(acc, 1.0 / ord), 0.0))
+  Ok(Elementary.power(acc, 1.0 / ord))
 }

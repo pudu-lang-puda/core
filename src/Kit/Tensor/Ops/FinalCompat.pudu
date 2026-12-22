@@ -7,6 +7,7 @@ import Std.Option as Option
 import Kit.Core.Errors.Error {AttemptOn, Fallible}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Functions.Callback {Projection}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -94,7 +95,7 @@ export fn normExceptDim(tensor: &Tensor, dim: Int) -> Fallible[Tensor] {
 
   var norms: Array[Float64] = []
 
-  for s in acc { norms = norms.push(Option.unwrapOr(F.sqrt(s), 0.0)) }
+  for s in acc { norms = norms.push(Elementary.sqrt(s)) }
 
   Tensors.fromValues(&norms, &[extent], tensor.dtype)
 }

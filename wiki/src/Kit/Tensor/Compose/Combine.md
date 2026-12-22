@@ -17,6 +17,10 @@ Higher-order tensor composition, masked selection and fill, 2D gather/scatter, K
 - `kron`, `cross`, `vdot`
 - `cdist`, `pdist`, `tensordot`
 
+### Governance
+
+- Distances read `Elementary.sqrt` and `Elementary.power`, so an undefined element gives an undefined distance.
+
 ## Grill Log
 
 - **Q**: Why does `tensordot` lower to `Linalg.matmul`?

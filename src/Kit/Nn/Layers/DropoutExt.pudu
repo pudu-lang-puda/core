@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -159,12 +160,12 @@ export fn lpPool3d(x: &Tensor, p: Float64, kD: Int, kH: Int, kW: Int, stride: In
                 for kw in 0..kW {
                   let v = F.abs(vals[off + ((od * stride + kd) * h + (oh * stride + kh)) * w + (ow * stride + kw)])
 
-                  acc = acc + Option.unwrapOr(F.powf(v, p), 0.0)
+                  acc = acc + Elementary.power(v, p)
                 }
               }
             }
 
-            out = out.push(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+            out = out.push(Elementary.power(acc, 1.0 / p))
           }
         }
       }

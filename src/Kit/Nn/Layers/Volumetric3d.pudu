@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -116,7 +117,7 @@ export fn adaptiveMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Fall
                 for iw in w0..w1 {
                   let v = vals[volOff + (id * inH + ih) * inW + iw]
 
-                  if v > best { best = v }
+                  best = Elementary.larger(best, v)
                 }
               }
             }

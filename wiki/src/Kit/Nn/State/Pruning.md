@@ -24,6 +24,10 @@ Unstructured magnitude and random pruning, structured row-wise $L_p$ pruning, cu
 - `foldNorm` is the one fusion path. It refuses a weight with fewer than two axes, and a non-positive or NaN `eps`, with `InvalidArgument`. It refuses a bias, mean, variance, scale, or shift whose shape is not `[out]`, with `ShapeMismatch`. It refuses a running variance whose sum with `eps` is not positive, and the message names the negative variance.
 - `l1Unstructured` and `lnStructured` pass their masks to `customFromMask`, which refuses a mask whose shape differs from the parameter with `ShapeMismatch`.
 
+### Governance
+
+- Row norms read `Elementary.power`, so an undefined weight gives an undefined norm.
+
 ## Grill Log
 
 - **Q**: Why place pruning and BN weight fusion in the `State` tier?

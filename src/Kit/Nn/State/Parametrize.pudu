@@ -3,10 +3,10 @@
 module Kit.Nn.State.Parametrize
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Functions.Combinators as Combinators
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Pruning as Pruning
@@ -108,7 +108,7 @@ fn normalizeVec(values: &Array[Float64], eps: Float64) -> Array[Float64] {
 
   for v in *values { sq = sq + v * v }
 
-  let denom = Option.unwrapOr(F.sqrt(sq), 0.0)
+  let denom = Elementary.sqrt(sq)
   let safe = if denom > eps { denom } else { eps }
   var out: Array[Float64] = []
 

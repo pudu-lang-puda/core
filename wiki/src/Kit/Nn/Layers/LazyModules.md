@@ -23,6 +23,10 @@ Deferred-initialization layer descriptors and materializers (`LazyModuleMixin`, 
 - `BCELoss`, `CrossEntropyLoss`, `KLDivLoss`, `bceLossForward`, `crossEntropyLossForward`, `klDivLossForward`
 - `BasePruningMethod`, `applyPruningMethod`
 
+## Governance
+
+- `syncBatchNormForward` refuses gathered means without gathered deviations, and gathered deviations without gathered means.
+
 ## Grill Log
 
 - **Q**: How do lazy layer descriptors defer parameter allocation while keeping forward execution pure and deterministic?

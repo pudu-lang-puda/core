@@ -4,6 +4,7 @@ module Kit.Inference.Sampling.Sampler
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Inference.Config.Generation as GenCfg
 import Kit.Inference.Config.Generation {GenerationConfig}
 import Kit.Random.Sources.Stream {Drawn, Stream}
@@ -90,20 +91,7 @@ export fn sampleNext(
 export fn logProbs(logits: &Array[Float64]) -> Array[Float64] {
   if logits.isEmpty() { return [] }
 
-  var peak = logits[0]
-
-  for v in *logits {
-    if v > peak { peak = v }
-  }
-
-  var sumExp = 0.0
-
-  for v in *logits { sumExp = sumExp + F.exp(v - peak) }
-
-  let logZ = match F.ln(sumExp) {
-    case Some(l) => peak + l
-    case None => peak
-  }
+  let logZ = Elementary.logSumExp(logits, 0, logits.length())
 
   logits.map(|v: Float64| v - logZ)
 }

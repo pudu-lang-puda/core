@@ -40,6 +40,8 @@ export fn argmin(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
 - `quantile` refuses `q` outside `[0, 1]`.
 - `quantile` and `median` answer NaN when any value is NaN.
 
+- `std` reads `Elementary.sqrt`, so an undefined variance gives an undefined standard deviation.
+
 ### Linkage
 
 - **Requires:** `Std.Lanes`, `Std.Math.Float`, `Kit.Core.Errors.Error`, `Kit.Core.Types.DType`, `Kit.Core.Types.Shape`, `Kit.Tensor.Storage.Tensor`, [[src/Kit/Tensor/Ops/Order]], [[src/Kit/Tensor/Ops/Reduce]].

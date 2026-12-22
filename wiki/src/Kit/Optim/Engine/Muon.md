@@ -27,6 +27,10 @@ tags: [module, optim, muon, newton-schulz, orthogonalization]
 - `newtonSchulz`
 - `apply`
 
+### Governance
+
+- The norm in the Newton-Schulz step reads `Elementary.sqrt`, so an undefined gradient gives an undefined norm.
+
 ## Grill Log
 - **Q:** Why use 5-step quintic Newton-Schulz (`a=3.4445, b=-4.7750, c=2.0315`) instead of full SVD per step?
   **A:** Five matrix-multiplication iterations equalize singular values to `~1.0` using pure GEMMs with zero eigensolver overhead, while tracking only one momentum buffer per parameter (half the optimizer state of AdamW). For rank-1 parameters (norms/biases), Muon falls back cleanly to standard decoupled momentum updates. _Rationale:_ frontier-scale sample efficiency and 50% optimizer memory reduction. _Rejected:_ running full SVD on every parameter at every step. **RESOLVED**

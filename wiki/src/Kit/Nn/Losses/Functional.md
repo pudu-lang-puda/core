@@ -18,6 +18,9 @@ Stateless tensor-level loss functions covering smooth L1, negative log-likelihoo
 
 - `nllLoss` refuses a class target that is not an integer, or is NaN, with `InvalidArgument`; an integer outside the classes stays `OutOfBounds`.
 
+- The hinge terms of `hingeEmbeddingLoss` and `marginRankingLoss` read `Elementary.larger`, so an undefined element keeps an undefined term and loss.
+- The log terms read `Kit.Core.Numeric.Elementary`, so an undefined value stays undefined instead of becoming a finite log.
+
 ## Grill Log
 
 - **Q**: Why expose stateless tensor losses alongside tape-recorded `Autograd` losses?

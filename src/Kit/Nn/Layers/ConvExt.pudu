@@ -3,7 +3,6 @@
 module Kit.Nn.Layers.ConvExt
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Numeric.Elementary as Elementary
@@ -188,7 +187,7 @@ export fn adaptiveMaxPool1d(x: &Tensor, outLen: Int) -> Fallible[Tensor] {
         var best = vals[off + s]
 
         for i in s..e {
-          if vals[off + i] > best { best = vals[off + i] }
+          best = Elementary.larger(best, vals[off + i])
         }
 
         out = out.push(best)
@@ -230,9 +229,9 @@ export fn lpPool1d(x: &Tensor, p: Float64, kernel: Int, stride: Int) -> Fallible
         let s = o * stride
         var acc = 0.0
 
-        for ki in 0..kernel { acc = acc + Option.unwrapOr(F.powf(F.abs(vals[off + s + ki]), p), 0.0) }
+        for ki in 0..kernel { acc = acc + Elementary.power(F.abs(vals[off + s + ki]), p) }
 
-        out = out.push(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+        out = out.push(Elementary.power(acc, 1.0 / p))
       }
     }
   }

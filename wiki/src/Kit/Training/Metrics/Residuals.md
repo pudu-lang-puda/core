@@ -44,6 +44,8 @@ export fn determination(seen: &Residuals) -> Fallible[Float64]
 - `rootMeanSquared` is the square root of the mean squared error, in the unit of the target.
 - `determination` is one minus the sum of squared errors over the sum of squared distances of the targets from their mean. It is negative when the mean predicts better than the model. It is refused with `InvalidArgument` when the targets do not vary.
 
+- The root-mean-square reads `Elementary.sqrt`, so an undefined residual gives an undefined value.
+
 ### Linkage
 
 - **Requires:** [[Float]], [[Option]], [[Error]], [[Json]], [[Order]], [[Show]].

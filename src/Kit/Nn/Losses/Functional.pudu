@@ -10,8 +10,6 @@ import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
-fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
-
 /**
  * Smooth L1 loss (Huber-like transition at `beta > 0`): `0.5 * d^2 / beta` for `|d| < beta`, `|d| - 0.5 * beta` otherwise.
  *
@@ -100,7 +98,7 @@ export fn poissonNllLoss(input: &Tensor, target: &Tensor, logInput: Bool, eps: F
   var sum = 0.0
 
   for i in 0..iv.length() {
-    let term = if logInput { F.exp(iv[i]) - tv[i] * iv[i] } else { iv[i] - tv[i] * lnSafe(iv[i] + eps) }
+    let term = if logInput { F.exp(iv[i]) - tv[i] * iv[i] } else { iv[i] - tv[i] * Elementary.log(iv[i] + eps) }
 
     sum = sum + term
   }
@@ -134,10 +132,10 @@ export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, ep
   var sum = 0.0
 
   for i in 0..iv.length() {
-    let v = if vv[i] > eps { vv[i] } else { eps }
+    let v = Elementary.larger(eps, vv[i])
     let d = iv[i] - tv[i]
 
-    sum = sum + 0.5 * (lnSafe(v) + d * d / v)
+    sum = sum + 0.5 * (Elementary.log(v) + d * d / v)
   }
 
   Ok(sum / F.fromInt(iv.length()))
@@ -167,7 +165,7 @@ export fn hingeEmbeddingLoss(input: &Tensor, target: &Tensor, margin: Float64) -
     let term = if tv[i] >= 0.0 { iv[i] } else {
       let rem = margin - iv[i]
 
-      if rem > 0.0 { rem } else { 0.0 }
+      Elementary.larger(0.0, rem)
     }
 
     sum = sum + term
@@ -201,7 +199,7 @@ export fn marginRankingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float6
   for i in 0..v1.length() {
     let v = -vy[i] * (v1[i] - v2[i]) + margin
 
-    if v > 0.0 { sum = sum + v }
+    sum = sum + Elementary.larger(0.0, v)
   }
 
   Ok(sum / F.fromInt(v1.length()))
@@ -268,10 +266,10 @@ export fn focalLoss(logits: &Tensor, targets: &Tensor, alpha: Float64, gamma: Fl
     }
     let pt = if y >= 0.5 { p } else { 1.0 - p }
     let a = if y >= 0.5 { alpha } else { 1.0 - alpha }
-    let ptSafe = if pt > 1e-12 { pt } else { 1e-12 }
-    let modFactor = Option.unwrapOr(F.powf(1.0 - ptSafe, gamma), 1.0)
+    let ptSafe = Elementary.larger(1e-12, pt)
+    let modFactor = Elementary.power(1.0 - ptSafe, gamma)
 
-    sum = sum - a * modFactor * lnSafe(ptSafe)
+    sum = sum - a * modFactor * Elementary.log(ptSafe)
   }
 
   Ok(sum / F.fromInt(lv.length()))

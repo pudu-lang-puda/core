@@ -66,6 +66,8 @@ export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Fallible[Co
 - **Requires:** `Std.Lanes` (packed storage), [[Device]], [[DType]], [[Error]], [[Precision]] (rounding on write), [[Shape]] (validation, row-major strides, rendering)
 - **Consumed by:** [[View]], [[Create]], [[Elementwise]], [[Reduce]], [[Linalg]], [[Join]]
 
+- `complexMul` refuses real and imaginary parts of differing shapes.
+
 ## Algorithm
 
 1. **Construct from values.** `fromValues` validates the shape, checks that the element count matches, rounds every element onto the dtype, packs the result into lanes, and wraps it.

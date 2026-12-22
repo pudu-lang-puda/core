@@ -4,12 +4,12 @@ module Kit.Apps.Retrieval.VectorStore
 
 import Std.Json {Decode, Encode}
 import Std.Math.Float as F
-import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Numeric.Elementary as Elementary
 
 /** @Kit.Apps.Retrieval.VectorStore.MetricKind — closed set of vector similarity metrics */
 @since("0.1.0")
@@ -134,7 +134,7 @@ fn cosineScore(pair: ScorePair) -> Float64 {
     nb = nb + pair.b[i] * pair.b[i]
   }
 
-  let denom = Option.unwrapOr(F.sqrt(na), 0.0) * Option.unwrapOr(F.sqrt(nb), 0.0)
+  let denom = Elementary.sqrt(na) * Elementary.sqrt(nb)
 
   if denom == 0.0 { 0.0 } else { dot / denom }
 }
@@ -148,5 +148,5 @@ fn negL2Score(pair: ScorePair) -> Float64 {
     sq = sq + d * d
   }
 
-  -Option.unwrapOr(F.sqrt(sq), 0.0)
+  -Elementary.sqrt(sq)
 }

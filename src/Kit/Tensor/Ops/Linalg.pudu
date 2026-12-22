@@ -14,6 +14,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -322,7 +323,7 @@ fn softmaxLastAxis(tensor: &Tensor, takeLog: Bool) -> Fallible[Tensor] {
     let total = Lanes.sum(&eRow)
 
     if takeLog {
-      let logSum = Option.unwrapOr(F.ln(total), 0.0)
+      let logSum = Elementary.log(total)
 
       outRows = outRows.push(Lanes.addScalar(&shiftedRows[r], -logSum))
     } else {

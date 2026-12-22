@@ -7,6 +7,7 @@ import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Combine}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -106,7 +107,7 @@ export fn ldexp(input: &Tensor, other: &Tensor) -> Fallible[Tensor] {
   let ov = Tensors.values(&View.expand(other, &target)?)
   var out: Array[Float64] = []
 
-  for i in 0..iv.length() { out = out.push(iv[i] * Option.unwrapOr(F.powf(2.0, ov[i]), 0.0)) }
+  for i in 0..iv.length() { out = out.push(iv[i] * Elementary.power(2.0, ov[i])) }
 
   Tensors.fromValues(&out, &target, Dtypes.Float64)
 }
@@ -239,10 +240,10 @@ export fn renorm(matrix: &Tensor, p: Float64, maxNorm: Float64) -> Fallible[Tens
     for c in 0..cols {
       let a = F.abs(vals[r * cols + c])
 
-      acc = acc + if p == 2.0 { a * a } else if p == 1.0 { a } else { Option.unwrapOr(F.powf(a, p), 0.0) }
+      acc = acc + if p == 2.0 { a * a } else if p == 1.0 { a } else { Elementary.power(a, p) }
     }
 
-    let nrm = if p == 2.0 { Option.unwrapOr(F.sqrt(acc), 0.0) } else if p == 1.0 { acc } else { Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0) }
+    let nrm = if p == 2.0 { Elementary.sqrt(acc) } else if p == 1.0 { acc } else { Elementary.power(acc, 1.0 / p) }
     let scale = if nrm > maxNorm { maxNorm / (nrm + 1e-12) } else { 1.0 }
 
     for c in 0..cols { out = out.push(vals[r * cols + c] * scale) }

@@ -16,6 +16,10 @@ Parameter flattening/unflattening (`parametersToVector`, `vectorToParameters`), 
 - `randomStructured` fixes the number of pruned rows by `Pruning.pruneCount` on the amount, not by the draws, and refuses a matrix that is not rank 2.
 - `fuseConvBnWeights` refuses a kernel that is not rank 4, then calls `Pruning.foldNorm`, so its statistics checks are the same as for a Linear fusion.
 
+### Governance
+
+- Norms read `Elementary.sqrt` and `Elementary.power`, so an undefined gradient gives an undefined norm.
+
 ## Grill Log
 
 - **Q**: Why place `padSequence` and `parametersToVector` in `Kit.Nn.State.Utils`?

@@ -27,6 +27,10 @@ Unified record-configured learning-rate schedule surface delegating to `Kit.Opti
 - `ReduceLROnPlateau`, `reduceLrOnPlateau`, `reduceLrOnPlateauInit`
 - `SWALR`, `swaLr`
 
+## Governance
+
+- `sequentialLr` refuses milestones that do not rise. Each milestone must be greater than the one before it, and the refusal is an `InvalidArgument` or `ShapeMismatch` error whose message names `milestones`.
+
 ## Grill Log
 
 - **Q**: Why represent each schedule as a typed configuration record paired with a pure evaluation function instead of duplicating schedule formulas?
@@ -37,3 +41,4 @@ Unified record-configured learning-rate schedule surface delegating to `Kit.Opti
 ## Referenced by
 
 - [[src/Kit/Optim/README]]
+- [[test/Kit/OptimizerReferenceTest]]

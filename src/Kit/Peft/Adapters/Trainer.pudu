@@ -7,6 +7,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Peft.Adapters.Lora {LoraAdapter}
 import Kit.Tensor.Construct.Create as Create
@@ -55,7 +56,7 @@ export fn loraLinearGrad(input: &Tensor, dOut: &Tensor, adapter: &LoraAdapter) -
   let gbL = Tensors.lanes(&gradB)
   let sqNorm = Option.unwrapOr(Lanes.dot(&gaL, &gaL), 0.0) + Option.unwrapOr(Lanes.dot(&gbL, &gbL), 0.0)
 
-  Ok((LoraGrad{loss: 0.0, gradA: gradA, gradB: gradB, gradNorm: Option.unwrapOr(F.sqrt(sqNorm), 0.0)}, dInputLora))
+  Ok((LoraGrad{loss: 0.0, gradA: gradA, gradB: gradB, gradNorm: Elementary.sqrt(sqNorm)}, dInputLora))
 }
 
 /**
@@ -118,7 +119,7 @@ export fn loraCrossEntropyGrad(
     let expLanes = Lanes.fromArray(&expArr)
     let sumExp = Lanes.sum(&expLanes)
     let targetShift = shiftedArr[target]
-    let logSum = Option.unwrapOr(F.ln(sumExp), 0.0)
+    let logSum = Elementary.log(sumExp)
 
     lossSum = lossSum + (logSum - targetShift)
 
@@ -140,7 +141,7 @@ export fn loraCrossEntropyGrad(
   let gaL = Tensors.lanes(&gradA)
   let gbL = Tensors.lanes(&gradB)
   let sqNorm = Option.unwrapOr(Lanes.dot(&gaL, &gaL), 0.0) + Option.unwrapOr(Lanes.dot(&gbL, &gbL), 0.0)
-  let gradNorm = Option.unwrapOr(F.sqrt(sqNorm), 0.0)
+  let gradNorm = Elementary.sqrt(sqNorm)
 
   Ok(LoraGrad{loss: lossSum * invT, gradA: gradA, gradB: gradB, gradNorm: gradNorm})
 }
@@ -161,7 +162,7 @@ export fn accumulateLoraGrads(accum: &LoraGrad, incoming: &LoraGrad) -> Fallible
   let gbL = Tensors.lanes(&gradB)
   let sqNorm = Option.unwrapOr(Lanes.dot(&gaL, &gaL), 0.0) + Option.unwrapOr(Lanes.dot(&gbL, &gbL), 0.0)
 
-  Ok(LoraGrad{loss: accum.loss + incoming.loss, gradA: gradA, gradB: gradB, gradNorm: Option.unwrapOr(F.sqrt(sqNorm), 0.0)})
+  Ok(LoraGrad{loss: accum.loss + incoming.loss, gradA: gradA, gradB: gradB, gradNorm: Elementary.sqrt(sqNorm)})
 }
 
 /**

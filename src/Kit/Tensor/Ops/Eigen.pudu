@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -330,7 +331,7 @@ fn dotOf(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
 }
 
 /// Euclidean length.
-fn lengthOf(v: &Array[Float64]) -> Float64 { Option.unwrapOr(F.sqrt(dotOf(v, v)), 0.0) }
+fn lengthOf(v: &Array[Float64]) -> Float64 { Elementary.sqrt(dotOf(v, v)) }
 
 /// The `n` by `n` identity, row-major.
 fn identityFlat(n: Int) -> Array[Float64] {

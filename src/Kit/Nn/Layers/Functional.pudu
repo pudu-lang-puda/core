@@ -409,7 +409,7 @@ export fn cosineSimilarity(x1: &Tensor, x2: &Tensor, eps: Float64) -> Fallible[T
       n2 = n2 + b * b
     }
 
-    let denom = Option.unwrapOr(F.sqrt(n1 * n2), 0.0)
+    let denom = Elementary.sqrt(n1 * n2)
     let safeDenom = if denom > eps { denom } else { eps }
 
     out = out.push(dot / safeDenom)

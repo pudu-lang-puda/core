@@ -3,9 +3,9 @@
 module Kit.Nn.Layers.BatchNormOps
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -106,7 +106,7 @@ export fn batchNormStats(input: &Tensor, eps: Float64) -> Fallible[BatchNormStat
   let (means, vars) = channelMoments(input, n, c, spatial)
   var invs: Array[Float64] = []
 
-  for ci in 0..c { invs = invs.push(1.0 / Option.unwrapOr(F.sqrt(vars[ci] + eps), 1.0)) }
+  for ci in 0..c { invs = invs.push(1.0 / Elementary.sqrt(vars[ci] + eps)) }
 
   let meanT = Tensors.fromValues(&means, &[c], input.dtype)?
   let invT = Tensors.fromValues(&invs, &[c], input.dtype)?
@@ -232,7 +232,7 @@ export fn batchNormGatherStatsWithCounts(
     let varG = weightedVar / totalCount
 
     globalMean = globalMean.push(mu)
-    globalInv = globalInv.push(1.0 / Option.unwrapOr(F.sqrt(varG + eps), 1.0))
+    globalInv = globalInv.push(1.0 / Elementary.sqrt(varG + eps))
   }
 
   let meanT = Tensors.fromValues(&globalMean, &[c], input.dtype)?

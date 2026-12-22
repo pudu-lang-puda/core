@@ -38,6 +38,8 @@ export fn logSoftmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
 - The result dtype of `matmul` is the promotion of the two operand dtypes.
 - `concatAll` is the only pairwise-halving joiner. Its two callers are the row path of `matmul` (product row assembly) and the row gather of `Join.indexSelect` (row selection). `Join.concat` does not use it.
 
+- The logarithm of a total reads `Elementary.log`, so an undefined total gives an undefined result.
+
 ### Linkage
 
 - **Requires:** `Std.Lanes` (dot, axpy, slicing, concatenation, filling), `Std.Option` (pattern unwrap of kernel results), [[DType]] (promotion), [[Error]], [[Shape]] (broadcast, validation, rendering), [[Elementwise]] (subtraction, exponential, logarithm, division), [[Reduce]] (maximum and sum along an axis), [[Tensor]] (record, lanes, wrap), [[View]] (rank-one unsqueeze, expansion, transpose)

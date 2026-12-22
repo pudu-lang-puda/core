@@ -44,6 +44,8 @@ export fn reportToJson(report: &QualificationReport) -> Str
 - `compareTensors` requires identical shapes and non-empty tensors, returning `ShapeMismatch` or `InvalidArgument` otherwise.
 - `compareArrays` averages over the finite pairs only. A pair with a NaN or an infinite value on either side is excluded and counted in `nanCount` or `infCount`. Inputs with no finite pair are refused with `InvalidArgument`.
 
+- The root-mean-square error and the cosine denominator read `Elementary.sqrt`, so an undefined element gives an undefined error or similarity.
+
 ### Linkage
 
 - **Requires:** `Std.Json`, `Std.Math.Float`, `Std.Option`, `Std.Order`, `Std.Show`, [[Error]], [[Tensor]]

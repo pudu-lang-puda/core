@@ -16,6 +16,10 @@ Joint extrema and moment queries, NaN-safe quantiles, consecutive deduplication,
 - `uniqueConsecutive`, `repeatInterleave`, `indexCopy`, `segmentReduce`
 - `unravelIndex`, `argwhere`, `diagonalScatter`
 
+### Governance
+
+- The standard deviation reads `Elementary.sqrt`, so an undefined variance gives an undefined standard deviation.
+
 ## Grill Log
 
 - **Q**: Why return `(Float64, Float64)` from `aminmax`/`varMean`/`stdMean`?

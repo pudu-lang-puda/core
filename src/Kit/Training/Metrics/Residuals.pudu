@@ -9,11 +9,11 @@ module Kit.Training.Metrics.Residuals
 
 import Std.Json {Decode, Encode}
 import Std.Math.Float as F
-import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 
 /** @Kit.Training.Metrics.Residuals.Residuals — sums over the rows seen so far
  *
@@ -73,7 +73,7 @@ export fn meanSquared(seen: &Residuals) -> Float64 { perRow(seen, seen.squared) 
 
 /// Root of the mean squared error, in the unit of the target.
 @since("0.1.0")
-export fn rootMeanSquared(seen: &Residuals) -> Float64 { Option.unwrapOr(F.sqrt(meanSquared(seen)), 0.0) }
+export fn rootMeanSquared(seen: &Residuals) -> Float64 { Elementary.sqrt(meanSquared(seen)) }
 
 /// Mean absolute error.
 @since("0.1.0")

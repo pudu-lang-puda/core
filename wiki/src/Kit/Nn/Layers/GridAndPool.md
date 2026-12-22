@@ -17,6 +17,10 @@ Spatial Transformer Network 2D coordinate grid generation (`affineGrid2d`) and b
 
 `affineGrid2d` answers `Resample.affineGrid` under `Resample.Corners`. `gridSample2d` answers `Resample.sample` under the same rule, so the grid's corners lie on the corners of the input. Neighbours of a sampling point that fall outside the input read zero.
 
+### Governance
+
+- p-norm pooling reads `Elementary.power`, so an undefined element gives an undefined norm.
+
 ## Grill Log
 
 - **Q**: How does `gridSample2d` handle out-of-bounds sampling coordinates?

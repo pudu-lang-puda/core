@@ -7,6 +7,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.Init.Schemes as Schemes
 import Kit.Random.Sources.Stream as Streams
@@ -115,7 +116,7 @@ export fn trainStep(
   let gwL = Tensors.lanes(&gradW)
   let gbL = Tensors.lanes(&gradB)
   let sqNorm = Option.unwrapOr(Lanes.dot(&gwL, &gwL), 0.0) + Option.unwrapOr(Lanes.dot(&gbL, &gbL), 0.0)
-  let gradNorm = Option.unwrapOr(F.sqrt(sqNorm), 0.0)
+  let gradNorm = Elementary.sqrt(sqNorm)
   let clip = if maxGradNorm > 0.0 && gradNorm > maxGradNorm { maxGradNorm / gradNorm } else { 1.0 }
   let wBase = if weightDecay > 0.0 { Lanes.scale(&Tensors.lanes(&head.weight), 1.0 - lr * weightDecay) } else { Tensors.lanes(&head.weight) }
   let Some(nextW) = Lanes.axpy(&wBase, -lr * clip, &gwL) else { return Error.fail(Error.ShapeMismatch, "head weight update mismatch") }
@@ -206,7 +207,7 @@ fn softmaxCrossEntropy(logits: &Tensor, targets: &Array[Int]) -> Fallible[(Float
 
     let expL = Lanes.fromArray(&expArr)
     let sumExp = Lanes.sum(&expL)
-    let logSum = Option.unwrapOr(F.ln(sumExp), 0.0)
+    let logSum = Elementary.log(sumExp)
 
     lossSum = lossSum + (logSum - shiftedArr[target])
 

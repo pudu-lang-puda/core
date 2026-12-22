@@ -14,6 +14,12 @@ Stateless metric-learning, ranking, and numerically stable classification/regres
 - `bceWithLogitsLoss`, `l1Loss`, `mseLoss`, `huberLoss`
 - `cosineEmbeddingLoss`, `tripletMarginLoss`, `multiMarginLoss`
 
+### Governance
+
+- The cosine denominator and the margin distances read `Elementary.sqrt`, so an undefined element gives an undefined similarity or loss.
+
+- The hinge terms of `cosineEmbeddingLoss` and `tripletMarginLoss` read `Elementary.larger`, so an undefined element keeps an undefined term and loss.
+
 ## Grill Log
 
 - **Q**: Why implement `bceWithLogitsLoss` with `max(x, 0) - x*y + log(1 + exp(-|x|))`?

@@ -5,6 +5,7 @@ module Kit.Nn.Recurrent.Cells
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -64,7 +65,7 @@ export fn rnnCell(
 
   for i in 0..vx.length() {
     let s = vx[i] + vh[i]
-    let a = if useRelu { if s > 0.0 { s } else { 0.0 } } else { F.tanh(s) }
+    let a = if useRelu { Elementary.larger(0.0, s) } else { F.tanh(s) }
 
     out = out.push(a)
   }

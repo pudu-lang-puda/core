@@ -3,9 +3,9 @@
 module Kit.Nn.State.Utils
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Pruning {FusedWeights, PrunedResult}
 import Kit.Nn.State.Pruning as Pruning
@@ -157,7 +157,7 @@ export fn weightNorm(v: &Tensor, g: &Tensor) -> Fallible[Tensor] {
 
     for c in 0..cols { sq = sq + vv[r * cols + c] * vv[r * cols + c] }
 
-    let nrm = Option.unwrapOr(F.sqrt(sq), 0.0)
+    let nrm = Elementary.sqrt(sq)
     let scale = if nrm > 1e-12 { gv[r] / nrm } else { 0.0 }
 
     for c in 0..cols { out = out.push(vv[r * cols + c] * scale) }
@@ -197,14 +197,14 @@ export fn getTotalNorm(tensors: &Array[Tensor], p: Float64) -> Fallible[Float64]
     for v in Tensors.values(&t) {
       let a = F.abs(v) / peak
 
-      acc = acc + if p == 2.0 { a * a } else if p == 1.0 { a } else { Option.unwrapOr(F.powf(a, p), 0.0) }
+      acc = acc + if p == 2.0 { a * a } else if p == 1.0 { a } else { Elementary.power(a, p) }
     }
   }
 
-  if p == 2.0 { return Ok(peak * Option.unwrapOr(F.sqrt(acc), 0.0)) }
+  if p == 2.0 { return Ok(peak * Elementary.sqrt(acc)) }
   if p == 1.0 { return Ok(peak * acc) }
 
-  Ok(peak * Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+  Ok(peak * Elementary.power(acc, 1.0 / p))
 }
 
 /**

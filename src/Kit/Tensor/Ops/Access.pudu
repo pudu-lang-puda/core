@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -154,13 +155,13 @@ export fn dist(a: &Tensor, b: &Tensor, p: Float64) -> Fallible[Float64] {
   for i in 0..av.length() {
     let d = F.abs(av[i] - bv[i])
 
-    acc = acc + if p == 2.0 { d * d } else if p == 1.0 { d } else { Option.unwrapOr(F.powf(d, p), 0.0) }
+    acc = acc + if p == 2.0 { d * d } else if p == 1.0 { d } else { Elementary.power(d, p) }
   }
 
-  if p == 2.0 { return Ok(Option.unwrapOr(F.sqrt(acc), 0.0)) }
+  if p == 2.0 { return Ok(Elementary.sqrt(acc)) }
   if p == 1.0 { return Ok(acc) }
 
-  Ok(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+  Ok(Elementary.power(acc, 1.0 / p))
 }
 
 /**
@@ -217,7 +218,7 @@ export fn corrcoef(matrix: &Tensor) -> Fallible[Tensor] {
   let cv = Tensors.values(&cMat)
   var stds: Array[Float64] = []
 
-  for i in 0..n { stds = stds.push(Option.unwrapOr(F.sqrt(cv[i * n + i]), 0.0)) }
+  for i in 0..n { stds = stds.push(Elementary.sqrt(cv[i * n + i])) }
 
   var out: Array[Float64] = []
 

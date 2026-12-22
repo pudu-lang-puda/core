@@ -14,6 +14,10 @@ Bitwise integer operations dispatched via a `const` factory table (`BITWISE_TABL
 - `BitwiseOp` (`BitAnd`, `BitOr`, `BitXor`, `LeftShift`, `RightShift`), `FrexpResult`
 - `bitwise`, `bitwiseNot`, `ldexp`, `frexp`, `rsub`, `trueDivide`, `floatPower`, `renorm`
 
+### Governance
+
+- Scaling by a power of two reads `Elementary.power`, and norms read `Elementary.sqrt` and `Elementary.power`, so an undefined element gives an undefined result.
+
 ## Grill Log
 
 - **Q**: Why guard shift counts in `leftShift`/`rightShift`?

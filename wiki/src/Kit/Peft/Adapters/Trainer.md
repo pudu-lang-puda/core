@@ -31,6 +31,10 @@ export fn initialAdamState(adapter: &LoraAdapter) -> Fallible[LoraAdamState]
 export fn loraAdamWStep(adapter: &LoraAdapter, grad: &LoraGrad, state: &LoraAdamState, lr: Float64, beta1: Float64, beta2: Float64, eps: Float64, weightDecay: Float64, maxGradNorm: Float64) -> Fallible[(LoraAdapter, LoraAdamState)]
 ```
 
+### Governance
+
+- Gradient norms read `Elementary.sqrt`, and the log-sum reads `Elementary.log`, so an undefined gradient gives an undefined norm and an undefined log-probability.
+
 ## Grill Log
 
 - **Q:** Why keep LoRA gradient computation and AdamW updates in `Kit.Peft.Adapters.Trainer` separate from `Lora.pudu`?

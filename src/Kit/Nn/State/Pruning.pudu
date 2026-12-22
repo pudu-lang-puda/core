@@ -149,9 +149,9 @@ export fn lnStructured(matrix: &Tensor, amount: Float64, p: Float64) -> Fallible
   for r in 0..rows {
     var acc = 0.0
 
-    for c in 0..cols { acc = acc + Option.unwrapOr(F.powf(F.abs(vals[r * cols + c]), p), 0.0) }
+    for c in 0..cols { acc = acc + Elementary.power(F.abs(vals[r * cols + c]), p) }
 
-    rowNorms = rowNorms.push(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+    rowNorms = rowNorms.push(Elementary.power(acc, 1.0 / p))
   }
 
   let mask = lowestMask(&rowNorms, pruneCount(amount, rows)?, cols, &matrix.shape)?

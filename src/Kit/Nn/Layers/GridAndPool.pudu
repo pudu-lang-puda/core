@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Nn.Layers.Resample as Resample
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -78,11 +79,11 @@ export fn lpPool2d(x: &Tensor, p: Float64, kH: Int, kW: Int, sH: Int, sW: Int) -
             for kw in 0..kW {
               let v = F.abs(vals[off + (oh * sH + kh) * w + (ow * sW + kw)])
 
-              acc = acc + Option.unwrapOr(F.powf(v, p), 0.0)
+              acc = acc + Elementary.power(v, p)
             }
           }
 
-          out = out.push(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+          out = out.push(Elementary.power(acc, 1.0 / p))
         }
       }
     }

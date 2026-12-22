@@ -15,6 +15,14 @@ Additional adaptive and memory-efficient optimizers plus parameter averaging: `a
 - `adadeltaStep`, `nadamStep`, `rpropStep`, `adafactorStep`
 - `swaUpdate`, `emaUpdate`
 
+## Governance
+
+- `adadeltaStep` refuses `lr` unless it is finite and above 0, `rho` outside `[0, 1)`, and `eps` unless it is finite and above 0.
+- `nadamStep` refuses `lr` unless it is finite and above 0, `beta1` and `beta2` outside `[0, 1)`, `eps` unless it is finite and above 0, and `weightDecay` unless it is finite and not negative.
+- `rpropStep` refuses `etaMinus` unless `0 < etaMinus < 1`, `etaPlus` unless `1 < etaPlus`, and steps unless `0 <= minStep <= maxStep`.
+- `adafactorStep` refuses `lr` unless it is finite and above 0, `beta2` outside `(0, 1)`, and `eps` unless it is finite and above 0.
+- Each refusal is an `InvalidArgument` or `ShapeMismatch` error whose message names the setting.
+
 ## Grill Log
 
 - **Q**: Why does `adafactorStep` store `rowVar [rows]` and `colVar [cols]` instead of a `[rows, cols]` second-moment matrix?
@@ -26,4 +34,5 @@ Additional adaptive and memory-efficient optimizers plus parameter averaging: `a
 ## Referenced by
 
 - [[src/Kit/Optim/README]]
+- [[test/Kit/OptimizerReferenceTest]]
 - [[test/Kit/UndefinedArgumentTest]]

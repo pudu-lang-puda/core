@@ -61,6 +61,10 @@ export fn lbfgsStep(
     return Error.fail(Error.InvalidArgument, "invalid lbfgsStep arguments")
   }
 
+  if state.prevParam.shape != param.shape || state.prevGrad.shape != param.shape {
+    return Error.fail(Error.ShapeMismatch, "lbfgsStep needs a state of the parameter's shape")
+  }
+
   let pv = Tensors.values(param)
   let gv = Tensors.values(grad)
   var sHist = state.sHistory

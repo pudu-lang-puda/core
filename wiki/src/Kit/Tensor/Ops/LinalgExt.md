@@ -16,6 +16,10 @@ Extended linear algebra operations built on `Kit.Tensor.Ops.Decomp`, `Kit.Tensor
 - `pinv`, `lstsq`, `matrixPower`, `slogdet`
 - `solveTriangular`, `multiDot`, `vectorNorm`
 
+### Governance
+
+- Norms read `Elementary.larger`, `Elementary.power`, and `Elementary.sqrt`, so an undefined element gives an undefined norm.
+
 ## Grill Log
 
 - **Q**: Why does `pinv` compute `V * diag(1/s) * U^T` directly instead of allocating a diagonal matrix?

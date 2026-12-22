@@ -62,6 +62,8 @@ export fn fromFile(path: Str, dtype: DType, size: Int) -> Fallible[Tensor]
 - `map` uses `BiMapper[Float64, Float64, Float64]` from `Kit.Core.Functions.Callback` rather than an inline function type.
 - `fromBuffer` and `fromFile` delegate decoding to `Kit.Tensor.Storage.Physical.unpack`, enforcing exact byte bounds and dtype alignment.
 
+- Row norms read `Elementary.power`, so an undefined element gives an undefined norm.
+
 ### Linkage
 
 - **Requires:** `Std.Bytes`, `Std.Io`, `Std.Lanes`, `Std.Math.Float`, `Std.Option`, `Kit.Core.Errors.Error`, `Kit.Core.Functions.Callback`, `Kit.Core.Types.DType`, `Kit.Core.Types.Shape`, `Kit.Random.Sources.Stream`, `Kit.Tensor.Construct.Create`, `Kit.Tensor.Layout.Transform`, `Kit.Tensor.Layout.View`, `Kit.Tensor.Ops.CastsAndMeta`, `Kit.Tensor.Ops.FinalCompat`, `Kit.Tensor.Ops.Signal`, `Kit.Tensor.Storage.Physical`, `Kit.Tensor.Storage.Tensor`.

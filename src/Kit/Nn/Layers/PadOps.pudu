@@ -3,9 +3,9 @@
 module Kit.Nn.Layers.PadOps
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -234,7 +234,7 @@ export fn instanceNorm1d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
         vSum = vSum + d * d
       }
 
-      let invStd = 1.0 / Option.unwrapOr(F.sqrt(vSum / F.fromInt(len) + eps), 1.0)
+      let invStd = 1.0 / Elementary.sqrt(vSum / F.fromInt(len) + eps)
 
       for i in 0..len { out = out.push((vals[off + i] - mean) * invStd) }
     }
@@ -277,7 +277,7 @@ export fn instanceNorm3d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
         vSum = vSum + d * d
       }
 
-      let invStd = 1.0 / Option.unwrapOr(F.sqrt(vSum / F.fromInt(vol) + eps), 1.0)
+      let invStd = 1.0 / Elementary.sqrt(vSum / F.fromInt(vol) + eps)
 
       for i in 0..vol { out = out.push((vals[off + i] - mean) * invStd) }
     }

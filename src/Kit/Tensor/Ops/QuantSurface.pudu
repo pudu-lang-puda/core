@@ -369,7 +369,7 @@ export fn quantizedBatchNorm(qx: &QuantizedTensor, weight: &Tensor, bias: &Tenso
     let sc = if qx.perChannel && qx.axis == 1 { qx.scales[ch] } else { qx.scale }
     let zp = if qx.perChannel && qx.axis == 1 { qx.zeroPoints[ch] } else { qx.zeroPoint }
     let xReal = (qv[flat] - F.fromInt(zp)) * sc
-    let invStd = 1.0 / Option.unwrapOr(F.sqrt(vv[ch] + eps), 1.0)
+    let invStd = 1.0 / Elementary.sqrt(vv[ch] + eps)
 
     deq = deq.push((xReal - mv[ch]) * invStd * wv[ch] + bv[ch])
   }

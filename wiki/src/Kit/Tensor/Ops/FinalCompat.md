@@ -16,6 +16,10 @@ Portable tensor fill, diagonal fill, indexed reduction, axis-excluding norm, inc
 - `viewAsComplex`, `viewAsReal`, `adjoint`, `conj`, `real`, `imag`, `angle`
 - `einsum`, `vmap`, `sliceInverse`
 
+### Governance
+
+- Norms read `Elementary.sqrt`, so an undefined element gives an undefined norm.
+
 ## Grill Log
 
 - **Q**: How do random distribution draws advance PRNG state?

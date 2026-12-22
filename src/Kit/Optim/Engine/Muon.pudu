@@ -11,6 +11,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.State.Store {Store, Stored}
@@ -99,7 +100,7 @@ export fn newtonSchulz(g: &Tensor, steps: Int) -> Fallible[Tensor] {
 
   for v in xLanes { normSq = normSq + v * v }
 
-  let norm = Option.unwrapOr(F.sqrt(normSq), 0.0)
+  let norm = Elementary.sqrt(normSq)
 
   if norm <= NS_EPS { return Ok(*g) }
 

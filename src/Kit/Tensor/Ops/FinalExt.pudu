@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Decomp as Decomp
@@ -169,7 +170,7 @@ fn lengthOf(v: &Array[Float64]) -> Float64 {
 
   for x in *v { total = total + x * x }
 
-  Option.unwrapOr(F.sqrt(total), 0.0)
+  Elementary.sqrt(total)
 }
 
 /**

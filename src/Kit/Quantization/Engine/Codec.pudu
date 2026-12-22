@@ -44,7 +44,14 @@ export fn quantize(tensor: &Tensor, config: QuantConfig) -> Fallible[QuantizedTe
   let Some(fnQuant) = QUANTIZERS.get(cfg.kind) else {
     return Error.fail(Error.UnsupportedOperation, "quantization kind has no encoder")
   }
-  let base = fnQuant(QuantRequest{values: Tensors.values(tensor), shape: tensor.shape, config: cfg})
+  let values = Tensors.values(tensor)
+
+  // No code stands for an undefined or endless value, so one would come back as an ordinary number.
+  for value in values {
+    if !F.isFinite(value) { return Error.fail(Error.InvalidArgument, "quantize requires finite elements, got " + show(value)) }
+  }
+
+  let base = fnQuant(QuantRequest{values: values, shape: tensor.shape, config: cfg})
 
   if cfg.doubleQuant { return Ok(compressScales(&base)) }
 

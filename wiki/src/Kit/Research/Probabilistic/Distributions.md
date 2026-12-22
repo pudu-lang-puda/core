@@ -17,6 +17,10 @@ Probability distributions covering Normal, Uniform, Bernoulli, Categorical, Expo
 - `exponentialLogProb`, `laplaceLogProb`, `betaLogProb`, `gammaLogProb`, `poissonLogProb`
 - `clampProbs`, `probsToLogits`, `logitsToProbs`
 
+## Governance
+
+- The logarithms read `Kit.Core.Numeric.Elementary`, so an undefined value stays undefined instead of becoming a finite log.
+
 ## Grill Log
 
 - **Q**: Why read the log-gamma from `Kit.Core.Numeric.Gamma` and the normal CDF from `Kit.Tensor.Ops.Special`?

@@ -162,12 +162,12 @@ export fn cosineEmbeddingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Floa
       n2 = n2 + b * b
     }
 
-    let denom = Option.unwrapOr(F.sqrt(n1 * n2), 1e-12)
+    let denom = Elementary.sqrt(n1 * n2)
     let cosVal = dot / (if denom > 1e-12 { denom } else { 1e-12 })
     let term = if vy[r] >= 0.0 { 1.0 - cosVal } else {
       let rem = cosVal - margin
 
-      if rem > 0.0 { rem } else { 0.0 }
+      Elementary.larger(0.0, rem)
     }
 
     sum = sum + term
@@ -214,9 +214,9 @@ export fn tripletMarginLoss(anchor: &Tensor, positive: &Tensor, negative: &Tenso
       dn2 = dn2 + an * an
     }
 
-    let loss = Option.unwrapOr(F.sqrt(dp2 + 1e-12), 0.0) - Option.unwrapOr(F.sqrt(dn2 + 1e-12), 0.0) + margin
+    let loss = Elementary.sqrt(dp2 + 1e-12) - Elementary.sqrt(dn2 + 1e-12) + margin
 
-    if loss > 0.0 { sum = sum + loss }
+    sum = sum + Elementary.larger(0.0, loss)
   }
 
   Ok(sum / F.fromInt(n))

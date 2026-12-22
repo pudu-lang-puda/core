@@ -15,6 +15,10 @@ Transposed 1D/2D convolutions, 1D adaptive max and $L_p$ pooling, `embeddingBag`
 - `convTranspose1d`, `convTranspose2d`, `adaptiveMaxPool1d`, `lpPool1d`
 - `embeddingBag`, `dropout`, `rrelu`, `multilabelSoftMarginLoss`
 
+### Governance
+
+- Max pooling reads `Elementary.larger`, and p-norm pooling reads `Elementary.power`, so an undefined element gives an undefined pooled value or norm.
+
 ## Grill Log
 
 - **Q**: Why keep `dropout` and `rrelu` pure with an explicit `Stream` argument?

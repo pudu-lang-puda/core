@@ -31,7 +31,17 @@ export fn isSignNegative(x: Float64) -> Bool { x < 0.0 || (x == 0.0 && 1.0 / x <
 @since("0.1.0")
 export fn copySign(x: Float64, sign: Float64) -> Float64 { if isSignNegative(sign) { -F.abs(x) } else { F.abs(x) } }
 
-fn root(x: Float64) -> Float64 { Option.unwrapOr(F.sqrt(x), UNDEFINED) }
+/// Square root: undefined for a negative or undefined input, never a number in its place.
+@since("0.1.0")
+export fn sqrt(x: Float64) -> Float64 { Option.unwrapOr(F.sqrt(x), UNDEFINED) }
+
+/// `x` to the power `p`, undefined wherever the power is.
+@since("0.1.0")
+export fn power(x: Float64, p: Float64) -> Float64 { Option.unwrapOr(F.powf(x, p), UNDEFINED) }
+
+/// The larger of the best value so far and the next one. An undefined value wins and stays, since no order holds for it.
+@since("0.1.0")
+export fn larger(best: Float64, next: Float64) -> Float64 { if next > best || F.isNan(next) { next } else { best } }
 
 /// The value of a logarithm the runtime refused: minus infinity at zero, undefined below it.
 fn logLimit(x: Float64) -> Float64 { if x == 0.0 { -INFINITE } else { UNDEFINED } }
@@ -84,10 +94,28 @@ export fn softplus(x: Float64) -> Float64 { if x > 0.0 { x + log1p(F.exp(-x)) } 
 export fn logAddExp(a: Float64, b: Float64) -> Float64 {
   if a == b { return a + F.ln2() }
 
-  let larger = if a > b { a } else { b }
-  let smaller = if a > b { b } else { a }
+  let high = if a > b { a } else { b }
+  let low = if a > b { b } else { a }
 
-  larger + log1p(F.exp(smaller - larger))
+  high + log1p(F.exp(low - high))
+}
+
+/// `ln` of the summed exponentials of `values[start..stop]`, shifted by the largest so nothing overflows.
+/// An empty span answers minus infinity.
+@since("0.1.0")
+export fn logSumExp(values: &Array[Float64], start: Int, stop: Int) -> Float64 {
+  var peak = -INFINITE
+
+  for at in start..stop { peak = larger(peak, values[at]) }
+
+  // Shifting by an infinite or undefined maximum has no meaning; that maximum is the answer.
+  if !F.isFinite(peak) { return peak }
+
+  var total = 0.0
+
+  for at in start..stop { total = total + F.exp(values[at] - peak) }
+
+  peak + log(total)
 }
 
 /// `ln(p / (1 - p))`. Near a half it reads the distance from the half, which is exact there.
@@ -104,11 +132,11 @@ export fn xlogy(x: Float64, y: Float64) -> Float64 { if x == 0.0 && !F.isNan(y) 
 
 /// Inverse sine. The factored cosine keeps its digits next to one.
 @since("0.1.0")
-export fn asin(x: Float64) -> Float64 { F.atan2(x, root((1.0 - x) * (1.0 + x))) }
+export fn asin(x: Float64) -> Float64 { F.atan2(x, sqrt((1.0 - x) * (1.0 + x))) }
 
 /// Inverse cosine, accurate next to one where the result vanishes.
 @since("0.1.0")
-export fn acos(x: Float64) -> Float64 { F.atan2(root((1.0 - x) * (1.0 + x)), x) }
+export fn acos(x: Float64) -> Float64 { F.atan2(sqrt((1.0 - x) * (1.0 + x)), x) }
 
 /// Inverse hyperbolic sine.
 @since("0.1.0")
@@ -118,7 +146,7 @@ export fn asinh(x: Float64) -> Float64 {
   if x == 0.0 || !F.isFinite(x) { return x }
 
   let result = if size > SQUARE_DOMINATES { log(size) + F.ln2() } else {
-    log1p(size + size * size / (1.0 + root(size * size + 1.0)))
+    log1p(size + size * size / (1.0 + sqrt(size * size + 1.0)))
   }
 
   if x < 0.0 { -result } else { result }
@@ -132,7 +160,7 @@ export fn acosh(x: Float64) -> Float64 {
 
   let above = x - 1.0
 
-  log1p(above + root(above * (above + 2.0)))
+  log1p(above + sqrt(above * (above + 2.0)))
 }
 
 /// Inverse hyperbolic tangent: infinite at one and minus one, undefined past them.

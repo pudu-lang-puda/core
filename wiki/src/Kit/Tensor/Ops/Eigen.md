@@ -34,6 +34,10 @@ tags: [module, tensor, eigen, svd, jacobi, linalg]
 - `svd` of a wide matrix factors its transpose and exchanges `u` and `vt` of the result, so the same column rotations serve both shapes.
 - `realSchur` runs QR steps `A <- R Q` and accumulates the orthogonal factors into the basis. A symmetric matrix goes to `eigh` before any step. After `maxIter` steps the diagonal holds the eigenvalues when every entry below the diagonal is at most `1e-9` times the largest entry in magnitude. Otherwise the call is refused. A complex pair never leaves a triangle, so this test catches it.
 
+### Governance
+
+- Vector lengths read `Elementary.sqrt`, so an undefined element gives an undefined length.
+
 ## Grill Log
 - **Q:** Why use cyclic Jacobi rotations for `eigh` instead of tridiagonal QR iteration?
   **A:** Jacobi rotations preserve symmetry and orthogonality to machine precision (`~1e-14`) at every sweep, converge quadratically on symmetric matrices, and require no complex shift handling. _Rationale:_ high numerical accuracy and simple, auditable invariant preservation. _Rejected:_ Householder tridiagonalization + implicit QR shifts. **RESOLVED**

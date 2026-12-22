@@ -10,6 +10,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -178,8 +179,8 @@ export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> 
 
   let fnCount = F.fromInt(compared)
   let meanAbs = sumAbs / fnCount
-  let rmse = Option.unwrapOr(F.sqrt(sumSq / fnCount), 0.0)
-  let denomCos = Option.unwrapOr(F.sqrt(normA), 0.0) * Option.unwrapOr(F.sqrt(normR), 0.0)
+  let rmse = Elementary.sqrt(sumSq / fnCount)
+  let denomCos = Elementary.sqrt(normA) * Elementary.sqrt(normR)
   let cosSim = if denomCos > 0.0 { dot / denomCos } else if maxAbs == 0.0 { 1.0 } else { 0.0 }
 
   Ok(ParityMetrics {

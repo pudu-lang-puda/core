@@ -16,6 +16,10 @@ source: src/Kit/Nn/Layers/PadOps.pudu
 - `constantPad2d`, `zeroPad2d`, `reflectionPad2d`, `replicationPad2d`, `circularPad2d`
 - `softmax2d`, `instanceNorm1d`, `instanceNorm3d`
 
+### Governance
+
+- Instance normalization reads `Elementary.sqrt` for its standard deviation, so an undefined element gives an undefined statistic.
+
 ## Grill Log
 
 - **Q**: Why centralize boundary index mapping in `mapIdx`?

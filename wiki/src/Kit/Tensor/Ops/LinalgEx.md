@@ -42,6 +42,10 @@ Provides non-throwing `*Ex` linear algebra entry points returning `ExResult[T]` 
 - `eig` refuses a matrix with complex eigenvalues, or one that `maxIter` steps do not triangularize, with `UnsupportedOperation`. It never returns an approximation for such a matrix.
 - A NaN setting is refused by the range check `!(tol >= 0.0)`, which is true for NaN, so the call is refused instead of answered.
 
+### Governance
+
+- The norm of the shifted vector reads `Elementary.sqrt`, so an undefined element gives an undefined norm.
+
 ## Grill Log
 
 - **Q:** How should `*Ex` functions report failure without throwing?

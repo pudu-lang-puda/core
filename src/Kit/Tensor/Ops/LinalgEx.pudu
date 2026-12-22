@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Layout.View as View
@@ -130,7 +131,7 @@ export fn geqrf(matrix: &Tensor) -> Fallible[GeqrfResult] {
 
     if sigma > 1e-30 {
       let x0 = a[j * n + j]
-      let normX = Option.unwrapOr(F.sqrt(x0 * x0 + sigma), 0.0)
+      let normX = Elementary.sqrt(x0 * x0 + sigma)
       let beta = if x0 <= 0.0 { normX } else { -normX }
       let v0 = x0 - beta
 

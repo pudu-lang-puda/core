@@ -17,6 +17,10 @@ Parameter and buffer wrappers, lazy initialization descriptors, spectral and wei
 - `PruningContainer`, `isPruned`, `removePruning`
 - `skipInit`
 
+### Governance
+
+- The weight norm reads `Elementary.sqrt`, so an undefined weight gives an undefined normalized weight.
+
 ## Grill Log
 
 - **Q**: Why place `Parametrize` in the `State` tier instead of `Modules`?

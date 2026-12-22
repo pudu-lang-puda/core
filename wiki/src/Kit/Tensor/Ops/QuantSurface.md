@@ -62,6 +62,8 @@ export fn quantizedMaxPool3d(qx: &QuantizedTensor, kernelD: Int, kernelH: Int, k
 - Infinite values clamp to the end codes of the target dtype before the integer conversion. A NaN value is refused. A zero point outside the codes is refused.
 - The 1D, 2D, and 3D quantized max pools all forward to `poolCodes`, which validates the window, stride, and padding for each spatial axis.
 
+- The inverse standard deviation reads `Elementary.sqrt`, so an undefined variance gives an undefined scale.
+
 ### Linkage
 
 - **Requires:** `Std.Math.Float`, `Std.Option`, `Kit.Core.Errors.Error`, `Kit.Core.Types.DType`, `Kit.Core.Types.Shape`, `Kit.Tensor.Construct.Create`, `Kit.Tensor.Storage.Tensor`, and `Kit.Core.Numeric.Elementary` (`roundEven`).

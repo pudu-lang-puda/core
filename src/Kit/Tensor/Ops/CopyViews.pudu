@@ -11,6 +11,7 @@ import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {BiMapper}
 import Kit.Core.Functions.Combinators as Combinators
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -370,9 +371,9 @@ export fn embeddingRenorm(weights: &Tensor, indices: &Array[Int], maxNorm: Float
   for row in unique {
     var acc = 0.0
 
-    for c in 0..cols { acc = acc + Option.unwrapOr(F.powf(F.abs(out[row * cols + c]), normType), 0.0) }
+    for c in 0..cols { acc = acc + Elementary.power(F.abs(out[row * cols + c]), normType) }
 
-    let norm = Option.unwrapOr(F.powf(acc, 1.0 / normType), 0.0)
+    let norm = Elementary.power(acc, 1.0 / normType)
 
     if norm > maxNorm {
       let scale = maxNorm / (norm + 1e-7)

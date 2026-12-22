@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Nn.Layers.Resample as Resample
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -197,7 +198,7 @@ export fn adaptiveMaxPool2d(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor
             for iw in wStart..wEnd {
               let v = vals[planeOff + ih * inW + iw]
 
-              if v > best { best = v }
+              best = Elementary.larger(best, v)
             }
           }
 

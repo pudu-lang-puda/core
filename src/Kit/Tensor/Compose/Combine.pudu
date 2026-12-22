@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Compose.Join as Join
 import Kit.Tensor.Construct.Factories as Factories
@@ -325,10 +326,10 @@ export fn cdist(x1: &Tensor, x2: &Tensor, p: Float64) -> Fallible[Tensor] {
       for k in 0..d {
         let diff = F.abs(v1[i * d + k] - v2[j * d + k])
 
-        acc = acc + if p == 2.0 { diff * diff } else if p == 1.0 { diff } else { Option.unwrapOr(F.powf(diff, p), 0.0) }
+        acc = acc + if p == 2.0 { diff * diff } else if p == 1.0 { diff } else { Elementary.power(diff, p) }
       }
 
-      let dist = if p == 2.0 { Option.unwrapOr(F.sqrt(acc), 0.0) } else if p == 1.0 { acc } else { Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0) }
+      let dist = if p == 2.0 { Elementary.sqrt(acc) } else if p == 1.0 { acc } else { Elementary.power(acc, 1.0 / p) }
 
       out = out.push(dist)
     }

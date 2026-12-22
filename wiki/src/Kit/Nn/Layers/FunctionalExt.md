@@ -15,6 +15,10 @@ Extended functional neural-network layers: bilinear projections, channel shuffle
 - `gumbelSoftmax`, `prelu`, `threshold`, `pairwiseDistance`
 - `unfold2d`, `adaptiveAvgPool1d`
 
+### Governance
+
+- Normalization reads `Elementary.sqrt` for its standard deviation, and distances read `Elementary.sqrt` and `Elementary.power`, so an undefined element gives an undefined deviation, norm, or distance.
+
 ## Grill Log
 
 - **Q**: Why place `unfold2d` and `gumbelSoftmax` in `FunctionalExt` rather than enlarging `Functional`?

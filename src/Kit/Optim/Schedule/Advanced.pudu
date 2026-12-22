@@ -50,7 +50,7 @@ export fn multiStep(base: Float64, milestones: &Array[Int], gamma: Float64, step
 
 @since("0.1.0")
 export fn polynomial(base: Float64, endLr: Float64, totalSteps: Int, power: Float64, step: Int) -> Fallible[Float64] {
-  if totalSteps < 1 || !(power > 0.0) || step < 0 { return Error.fail(Error.InvalidArgument, "invalid polynomial schedule arguments") }
+  if !F.isFinite(base) || !F.isFinite(endLr) || totalSteps < 1 || !(power > 0.0) || step < 0 { return Error.fail(Error.InvalidArgument, "invalid polynomial schedule arguments") }
   if step >= totalSteps { return Ok(endLr) }
 
   let progress = 1.0 - F.fromInt(step) / F.fromInt(totalSteps)
@@ -145,7 +145,7 @@ export fn cosineWarmRestarts(base: Float64, minLr: Float64, t0: Int, tMult: Int,
 
 @since("0.1.0")
 export fn cyclic(baseLr: Float64, maxLr: Float64, stepSizeUp: Int, step: Int) -> Fallible[Float64] {
-  if !(maxLr >= baseLr) || stepSizeUp < 1 || step < 0 { return Error.fail(Error.InvalidArgument, "invalid cyclic schedule arguments") }
+  if !F.isFinite(baseLr) || !F.isFinite(maxLr) || !(maxLr >= baseLr) || stepSizeUp < 1 || step < 0 { return Error.fail(Error.InvalidArgument, "invalid cyclic schedule arguments") }
 
   let cycleLen = 2 * stepSizeUp
   let pos = step % cycleLen
@@ -219,8 +219,9 @@ export fn plateauCreate(lr: Float64, factor: Float64, patience: Int, minLr: Floa
 
 @since("0.1.0")
 export fn plateauStep(state: &PlateauState, metric: Float64) -> PlateauState {
-  if !state.initialized { return PlateauState{..*state, best: metric, badEpochs: 0, initialized: true} }
-  if metric < state.best - state.threshold { return PlateauState{..*state, best: metric, badEpochs: 0} }
+  // An undefined loss is a bad epoch and never the best one, or no later loss could compare as a gain.
+  if !state.initialized && !F.isNan(metric) { return PlateauState{..*state, best: metric, badEpochs: 0, initialized: true} }
+  if state.initialized && metric < state.best - state.threshold { return PlateauState{..*state, best: metric, badEpochs: 0} }
 
   let bad = state.badEpochs + 1
 

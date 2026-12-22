@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.Layers.Spatial as Spatial
 import Kit.Random.Sources.Stream {Drawn, Stream}
@@ -123,7 +124,7 @@ export fn scaledDotProductAttention(q: &Tensor, k: &Tensor, v: &Tensor, isCausal
 
 /**
  * Fused linear projection and mean cross-entropy loss: computes `crossEntropy(hidden @ weight^T, targets)`
- * using online log-sum-exp without materializing the `[n, c]` logits matrix.
+ * one row of logits at a time, without materializing the `[n, c]` logits matrix.
  *
  * @param hidden rank-2 input features `[n, d]`
  * @param weight rank-2 class weight matrix `[c, d]`
@@ -159,30 +160,18 @@ export fn linearCrossEntropy(hidden: &Tensor, weight: &Tensor, targets: &Tensor)
     }
 
     let hOff = r * d
-    var mx = 0.0
-    var sumExp = 0.0
-    var targetLogit = 0.0
+    var logits: Array[Float64] = []
 
     for j in 0..c {
       let wOff = j * d
       var z = 0.0
 
       for k in 0..d { z = z + hv[hOff + k] * wv[wOff + k] }
-      if j == cls { targetLogit = z }
-      if j == 0 {
-        mx = z
-        sumExp = 1.0
-      } else if z > mx {
-        sumExp = sumExp * F.exp(mx - z) + 1.0
-        mx = z
-      } else {
-        sumExp = sumExp + F.exp(z - mx)
-      }
+
+      logits = logits.push(z)
     }
 
-    let lse = mx + Option.unwrapOr(F.ln(sumExp), 0.0)
-
-    total = total + (lse - targetLogit)
+    total = total + (Elementary.logSumExp(&logits, 0, c) - logits[cls])
   }
 
   Ok(total / F.fromInt(n))
@@ -239,7 +228,7 @@ export fn fractionalMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Fa
                 for iw in w0..w1 {
                   let v = vals[off + (id * inH + ih) * inW + iw]
 
-                  if v > best { best = v }
+                  best = Elementary.larger(best, v)
                 }
               }
             }

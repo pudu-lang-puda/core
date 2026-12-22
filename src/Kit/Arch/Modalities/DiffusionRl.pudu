@@ -9,6 +9,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Ops.Linalg as Linalg
@@ -332,7 +333,7 @@ export fn grpoAdvantages(groupRewards: &Array[Float64], eps: Float64) -> Fallibl
     sq = sq + d * d
   }
 
-  let std = Option.unwrapOr(F.sqrt(sq / F.fromInt(n)), 0.0)
+  let std = Elementary.sqrt(sq / F.fromInt(n))
   let denom = std + eps
   var out: Array[Float64] = []
 

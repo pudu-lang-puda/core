@@ -16,6 +16,10 @@ Stateless functional neural-network activations and spatial operators over `Kit.
 - `hardshrink`, `softshrink`, `tanhshrink`, `glu`, `softmin`
 - `oneHot`, `cosineSimilarity`
 
+### Governance
+
+- `cosineSimilarity` reads `Elementary.sqrt`, so an undefined element gives an undefined similarity.
+
 ## Grill Log
 
 - **Q**: Why place stateless functional layers in `Kit.Nn.Layers.Functional`?

@@ -14,6 +14,10 @@ Channel-wise spatial dropout (`dropout1d`, `dropout2d`, `dropout3d`), SELU-prese
 - `dropout1d`, `dropout2d`, `dropout3d`, `alphaDropout`
 - `lpPool3d`, `maxUnpool3d`
 
+### Governance
+
+- p-norm pooling reads `Elementary.power`, so an undefined element gives an undefined norm.
+
 ## Grill Log
 
 - **Q**: Why does `alphaDropout` use `ALPHA_PRIME = -1.7580993408473768`?

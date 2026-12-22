@@ -30,6 +30,10 @@ export fn trainStep(features: &Tensor, targets: &Array[Int], head: &ClassifierHe
 export fn fitHead(features: &Tensor, targets: &Array[Int], initial: &ClassifierHead, epochs: Int, lr: Float64, weightDecay: Float64, maxGradNorm: Float64) -> Fallible[(ClassifierHead, Array[TransferStepReport])]
 ```
 
+### Governance
+
+- The gradient norm reads `Elementary.sqrt`, and the log-sum in the softmax cross-entropy reads `Elementary.log`, so an undefined gradient gives an undefined norm and an undefined loss.
+
 ## Grill Log
 
 - **Q:** Why add a dedicated `Transfer` module in `Kit.Training.Engine`?

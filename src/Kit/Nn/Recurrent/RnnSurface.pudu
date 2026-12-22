@@ -5,12 +5,15 @@ module Kit.Nn.Recurrent.RnnSurface
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.Recurrent.Cells as Cells
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
-/// Dequantizes an affine-quantized tensor `(q - zeroPoint) * scale`.
-fn dequantizeWeight(qWeight: &Tensor, scale: Float64, zeroPoint: Int) -> Fallible[Tensor] {
+/// Dequantizes an affine-quantized tensor `(q - zeroPoint) * scale`. Whole-number storage cannot hold the result, so it
+/// takes the floating dtype of the input the cell computes with.
+fn dequantizeWeight(qWeight: &Tensor, scale: Float64, zeroPoint: Int, computed: DType) -> Fallible[Tensor] {
   if !F.isFinite(scale) || scale <= 0.0 {
     return Error.fail(Error.InvalidArgument, "quantized recurrent cell scale must be finite and > 0")
   }
@@ -20,7 +23,9 @@ fn dequantizeWeight(qWeight: &Tensor, scale: Float64, zeroPoint: Int) -> Fallibl
 
   for v in Tensors.values(qWeight) { out = out.push((v - zp) * scale) }
 
-  Tensors.fromValues(&out, &qWeight.shape, qWeight.dtype)
+  let dtype = if Dtypes.isFloating(qWeight.dtype) { qWeight.dtype } else { Dtypes.toFloating(computed) }
+
+  Tensors.fromValues(&out, &qWeight.shape, dtype)
 }
 
 /// Rolls out a stateless Elman RNN over `input [seqLen, batch, inDim]` with initial hidden `h0 [batch, hiddenDim]`.
@@ -166,8 +171,8 @@ export fn quantizedGruCell(
   scaleHh: Float64,
   zeroHh: Int
 ) -> Fallible[Tensor] {
-  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
-  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
+  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh, x.dtype)?
+  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh, x.dtype)?
 
   Cells.gruCell(x, h, &dwIh, &dwHh, bIh, bHh)
 }
@@ -203,8 +208,8 @@ export fn quantizedLstmCell(
   scaleHh: Float64,
   zeroHh: Int
 ) -> Fallible[(Tensor, Tensor)] {
-  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
-  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
+  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh, x.dtype)?
+  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh, x.dtype)?
 
   Cells.lstmCell(x, h, c, &dwIh, &dwHh, bIh, bHh)
 }
@@ -238,8 +243,8 @@ export fn quantizedRnnReluCell(
   scaleHh: Float64,
   zeroHh: Int
 ) -> Fallible[Tensor] {
-  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
-  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
+  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh, x.dtype)?
+  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh, x.dtype)?
 
   rnnReluCell(x, h, &dwIh, &dwHh, bIh, bHh)
 }
@@ -273,8 +278,8 @@ export fn quantizedRnnTanhCell(
   scaleHh: Float64,
   zeroHh: Int
 ) -> Fallible[Tensor] {
-  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
-  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
+  let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh, x.dtype)?
+  let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh, x.dtype)?
 
   rnnTanhCell(x, h, &dwIh, &dwHh, bIh, bHh)
 }

@@ -9,6 +9,10 @@ source: src/Kit/Tensor/Ops/Access.pudu
 
 Tensor access and metric helpers: `maskedScatter`, `expandAs`, `invertPermutation`, `broadcastShapes`, `dot`, `ger`, `dist`, `cov`, and `corrcoef`.
 
+### Governance
+
+- Norms read `Elementary.sqrt` and `Elementary.power`, and standard deviations read `Elementary.sqrt`, so an undefined element gives an undefined norm or deviation.
+
 ## Grill Log
 
 - **Q**: Why delegate `cov` and `corrcoef` to `Kit.Tensor.Ops.Stats`?

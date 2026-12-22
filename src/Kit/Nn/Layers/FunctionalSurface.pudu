@@ -61,10 +61,13 @@ derives Show, Ord, Encode, Decode
 @since("0.1.0")
 export type LinearCrossEntropyOptions = { ignoreIndex: Int, labelSmoothing: Float64 } derives Show, Ord, Encode, Decode
 
-const SCALING_GRANULARITY: Map[ScalingAlgorithm, Int] = mapOf([(TensorWise, 0), (RowWise, 1), (BlockWise, 32)])
-const SCALING_DYNAMIC: Map[ScalingType, Bool] = mapOf([(Dynamic, true), (Delayed, false), (Static, false)])
-const SWIZZLE_TILE: Map[SwizzleType, Int] = mapOf([(NoSwizzle, 1), (Swizzle32x4, 32), (Swizzle64x4, 64)])
+/// Whether one scale can express the granularity.
+const ONE_SCALE: Map[ScalingAlgorithm, Bool] = mapOf([(TensorWise, true), (RowWise, false), (BlockWise, false)])
 
+/// Whether codes in row order are the layout.
+const ROW_ORDER: Map[SwizzleType, Bool] = mapOf([(NoSwizzle, true), (Swizzle32x4, false), (Swizzle64x4, false)])
+
+const SCALING_DYNAMIC: Map[ScalingType, Bool] = mapOf([(Dynamic, true), (Delayed, false), (Static, false)])
 /// Extracts flat values from an optional 1D tensor of expected length `expected`.
 fn optVec(opt: &Option[Tensor], expected: Int, label: Str) -> Fallible[Array[Float64]] {
   match *opt {
@@ -241,7 +244,7 @@ export fn nativeBatchNorm(input: &Tensor, weight: &Option[Tensor], bias: &Option
     BatchNormOps.batchNormStats(input, eps)?
   } else {
     var invs: Array[Float64] = []
-    for v in Tensors.values(runningVar) { invs = invs.push(1.0 / Option.unwrapOr(F.sqrt(v + eps), 1.0)) }
+    for v in Tensors.values(runningVar) { invs = invs.push(1.0 / Elementary.sqrt(v + eps)) }
     BatchNormOps.BatchNormStats{mean: *runningMean, invstd: Tensors.fromValues(&invs, &runningVar.shape, runningVar.dtype)?}
   }
   let out = BatchNormOps.batchNormElemt(input, weight, bias, &stats.mean, &stats.invstd, eps)?
@@ -258,7 +261,7 @@ fn sliceStats(xv: &Array[Float64], start: Int, len: Int, eps: Float64) -> (Float
     let d = xv[start + k] - mu
     sq = sq + d * d
   }
-  (mu, 1.0 / Option.unwrapOr(F.sqrt(sq / F.fromInt(len) + eps), 1.0))
+  (mu, 1.0 / Elementary.sqrt(sq / F.fromInt(len) + eps))
 }
 
 /** Stateless group normalization over `[N, C, *spatial]` returning `(output, mean [N, G], rstd [N, G])`. */
@@ -315,7 +318,7 @@ export fn nativeLayerNorm(input: &Tensor, normalizedDims: Int, weight: &Option[T
     let mu = Lanes.sum(&row) * invN
     let centered = Lanes.addScalar(&row, -mu)
     let sqSum = Option.unwrapOr(Lanes.dot(&centered, &centered), 0.0)
-    let rstd = 1.0 / Option.unwrapOr(F.sqrt(sqSum * invN + eps), 1.0)
+    let rstd = 1.0 / Elementary.sqrt(sqSum * invN + eps)
     means = means.push(mu)
     rstds = rstds.push(rstd)
     var normRow = Lanes.scale(&centered, rstd)
@@ -341,16 +344,19 @@ export fn scaledGroupedMm(lhs: &Array[Tensor], rhs: &Array[Tensor], scalesA: &Ar
   Ok(out)
 }
 
-/** Affine-quantizes `x` into `[-128, 127]` using `ScalingAlgorithm`, `ScalingType`, and `SwizzleType` metadata tables. */
+/** Affine-quantizes finite `x` into `[-128, 127]` with one scale, which a `Dynamic` type takes from the largest magnitude. Other granularities and swizzled layouts are refused. */
 @since("0.1.0")
 export fn quantizeTensor(x: &Tensor, scale: Float64, zeroPoint: Int, algorithm: ScalingAlgorithm, scalingType: ScalingType, swizzle: SwizzleType) -> Fallible[(Tensor, Float64)] {
   if !F.isFinite(scale) || scale <= 0.0 { return Error.fail(Error.InvalidArgument, "quantizeTensor scale must be finite and > 0") }
-  let _gran = Option.unwrapOr(SCALING_GRANULARITY.get(algorithm), 0)
+  if !Option.unwrapOr(ONE_SCALE.get(algorithm), false) { return Error.fail(Error.UnsupportedOperation, "quantizeTensor answers one scale, so it quantizes tensor-wise only") }
+  if !Option.unwrapOr(ROW_ORDER.get(swizzle), false) { return Error.fail(Error.UnsupportedOperation, "quantizeTensor writes codes in row order, without a swizzled layout") }
+  if zeroPoint < -128 || zeroPoint > 127 { return Error.fail(Error.InvalidArgument, "quantizeTensor zeroPoint must lie in [-128, 127]") }
   let isDynamic = Option.unwrapOr(SCALING_DYNAMIC.get(scalingType), false)
-  let _tile = Option.unwrapOr(SWIZZLE_TILE.get(swizzle), 1)
   let vals = Tensors.values(x)
   var maxAbs = 0.0
   for v in vals {
+    if !F.isFinite(v) { return Error.fail(Error.InvalidArgument, "quantizeTensor requires finite elements, got " + show(v)) }
+
     let a = F.abs(v)
     if a > maxAbs { maxAbs = a }
   }
@@ -386,7 +392,6 @@ export fn linearCrossEntropyLoss(hidden: &Tensor, weight: &Tensor, targets: &Ten
   if !F.isFinite(options.labelSmoothing) || options.labelSmoothing < 0.0 || options.labelSmoothing >= 1.0 {
     return Error.fail(Error.InvalidArgument, "linearCrossEntropyLoss labelSmoothing must lie in [0, 1)")
   }
-  if options.ignoreIndex < 0 && options.labelSmoothing == 0.0 { return FunctionalFinal.linearCrossEntropy(hidden, weight, targets) }
   if Tensors.rank(hidden) != 2 || Tensors.rank(weight) != 2 || Tensors.rank(targets) != 1 {
     return Error.fail(Error.ShapeMismatch, "linearCrossEntropyLoss requires hidden [n, d], weight [c, d], targets [n]")
   }
@@ -400,24 +405,22 @@ export fn linearCrossEntropyLoss(hidden: &Tensor, weight: &Tensor, targets: &Ten
     if cls != options.ignoreIndex {
       if cls < 0 || cls >= c { return Error.fail(Error.OutOfBounds, "linearCrossEntropyLoss target class out of range") }
       let hOff = r * d
-      var (mx, sumExp, targetLogit, sumLogit) = (0.0, 0.0, 0.0, 0.0)
+      var logits: Array[Float64] = []
+      var sumLogit = 0.0
+
       for j in 0..c {
         var z = 0.0
+
         for k in 0..d { z = z + hv[hOff + k] * wv[j * d + k] }
+
+        logits = logits.push(z)
         sumLogit = sumLogit + z
-        if j == cls { targetLogit = z }
-        if j == 0 {
-          mx = z
-          sumExp = 1.0
-        } else if z > mx {
-          sumExp = sumExp * F.exp(mx - z) + 1.0
-          mx = z
-        } else {
-          sumExp = sumExp + F.exp(z - mx)
-        }
       }
-      let lse = mx + Option.unwrapOr(F.ln(sumExp), 0.0)
-      total = total + (1.0 - smooth) * (lse - targetLogit) + smooth * (lse - sumLogit / F.fromInt(c))
+
+      let lse = Elementary.logSumExp(&logits, 0, c)
+      let smoothed = if smooth == 0.0 { 0.0 } else { smooth * (lse - sumLogit / F.fromInt(c)) }
+
+      total = total + (1.0 - smooth) * (lse - logits[cls]) + smoothed
       kept = kept + 1
     }
   }

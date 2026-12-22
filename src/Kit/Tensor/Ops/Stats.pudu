@@ -7,6 +7,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Order as Order
@@ -69,7 +70,7 @@ export fn variance(tensor: &Tensor, unbiased: Bool) -> Fallible[Float64] {
 export fn std(tensor: &Tensor, unbiased: Bool) -> Fallible[Float64] {
   let v = variance(tensor, unbiased)?
 
-  Ok(Option.unwrapOr(F.sqrt(v), 0.0))
+  Ok(Elementary.sqrt(v))
 }
 
 /**

@@ -109,6 +109,10 @@ export fn sequentialLr(cfg: &SequentialLR, step: Int) -> Fallible[Float64] {
     return Error.fail(Error.InvalidArgument, "SequentialLR requires milestones.length + 1 == schedulers.length")
   }
 
+  for at in 1..cfg.milestones.length() {
+    if cfg.milestones[at] <= cfg.milestones[at - 1] { return Error.fail(Error.InvalidArgument, "SequentialLR needs milestones that rise") }
+  }
+
   var idx = 0
 
   while idx < cfg.milestones.length() && step >= cfg.milestones[idx] { idx = idx + 1 }

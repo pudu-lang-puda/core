@@ -42,7 +42,7 @@ export fn sha256FileHex(path: Str) -> Fallible[Str]
 
 - `openSafetensorsFile` enforces the 8-byte length prefix, the 100 MB `MAX_HEADER_BYTES` ceiling, non-empty JSON object header (`{`), and payload bounds before returning.
 - `decodeBf16Bytes` requires `raw.length() % 2 == 0`; `decodeF32Bytes` requires `raw.length() % 4 == 0`.
-- `loadLanesSlice` slices `blob` and wraps it zero-copy via `Lanes.fromBytes`, requiring 8-byte alignment and in-bounds range.
+- `loadLanesSlice` slices `blob` and wraps it zero-copy via `Lanes.fromBytes`, refusing an offset or a length that is not a multiple of eight, and any range outside the blob.
 - `openFrame(source)` splits complete file contents into the header and the payload. It applies the same length, header, and bounds checks as `openSafetensorsFile`, so a file read by any path is validated the same way.
 - `decodeTensor(payload, entry)` decodes one tensor from a payload by its declared offsets. Archives and files share this function, so both read a tensor through one code path.
 - Before decoding, the reader verifies that the header offsets tile the data section with no gap and no overlap, and that each tensor's byte span equals its element count times the dtype width. It decodes every dtype that [[src/Kit/Tensor/Storage/Codec]] supports.
@@ -57,7 +57,7 @@ export fn sha256FileHex(path: Str) -> Fallible[Str]
 1. `openSafetensorsFile` reads the file with `Io.readAllBytes`, unpacks the little-endian `u64` header length from the first 8 bytes, slices `[8..8 + headerLen]` into UTF-8 JSON, and slices `[8 + headerLen..end]` as the raw tensor payload.
 2. `decodeBf16Bytes` converts each 16-bit little-endian BF16 word into an IEEE-754 binary64 bit pattern (`sign`, 8-bit exponent rebiased from 127 to 1023, 7-bit mantissa shifted into the top of the 52-bit significand) and reconstructs the `Float64` via `Std.Math.Float.fromBits`.
 3. `decodeF32Bytes` converts each 32-bit little-endian F32 word into an IEEE-754 binary64 bit pattern (handling zero, subnormal, normal, infinity, and NaN) via `Std.Math.Float.fromBits`.
-4. `loadLanesSlice` validates `byteOffset`, `byteLength % 8 == 0`, and `byteOffset + byteLength <= blob.length()`, then returns `Lanes.fromBytes(Bytes.slice(blob, byteOffset, byteOffset + byteLength))`.
+4. `loadLanesSlice` validates that `byteOffset % 8 == 0` and `byteLength % 8 == 0`, and that `byteOffset + byteLength <= blob.length()`, then returns `Lanes.fromBytes(Bytes.slice(blob, byteOffset, byteOffset + byteLength))`.
 
 ## Negative Logic (Prohibited Paths)
 

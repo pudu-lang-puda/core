@@ -15,6 +15,10 @@ Advanced linear algebra routines: `luSolve`, polar decomposition (`polar`), symm
 - `luSolve`, `polar`, `matrixSqrth`, `vecdot`
 - `svdLowrank`, `pcaLowrank`, `matrixNorm`, `einsum2`
 
+### Governance
+
+- Matrix norms read `Elementary.larger`, so an undefined element gives an undefined norm.
+
 ## Grill Log
 
 - **Q**: How does `polar` guarantee orthogonality of `U` and PSD property of `P`?

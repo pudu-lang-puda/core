@@ -20,6 +20,10 @@ Low-level stateless batch-normalization primitives for computing per-channel sta
 - `batchNormBackwardReduce`
 - `batchNormBackwardElemt`
 
+### Governance
+
+- The inverse standard deviation reads `Elementary.sqrt`, so an undefined variance gives an undefined normalization.
+
 ## Grill Log
 
 - **Q**: How does `batchNormGatherStatsWithCounts` merge per-worker variances without losing numerical stability?

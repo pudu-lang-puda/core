@@ -3,9 +3,9 @@
 module Kit.Research.Learning.Paradigms
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
@@ -54,7 +54,7 @@ export fn infoNceLoss(anchor: &Tensor, positive: &Tensor, temperature: Float64) 
 
     for s in logits { expSum = expSum + F.exp(s - maxL) }
 
-    let logDenom = maxL + Option.unwrapOr(F.ln(expSum), 0.0)
+    let logDenom = maxL + Elementary.log(expSum)
 
     total = total + (logDenom - logits[i])
   }
@@ -282,7 +282,7 @@ fn normalizeRows(vals: Array[Float64], rows: Int, cols: Int) -> Array[Float64] {
 
     for c in 0..cols { sq = sq + out[base + c] * out[base + c] }
 
-    let inv = 1.0 / (Option.unwrapOr(F.sqrt(sq), 1.0) + 1e-12)
+    let inv = 1.0 / (Elementary.sqrt(sq) + 1e-12)
 
     for c in 0..cols { out[base + c] = out[base + c] * inv }
   }

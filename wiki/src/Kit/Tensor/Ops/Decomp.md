@@ -45,6 +45,8 @@ export fn inv(matrix: &Tensor) -> Fallible[Tensor]
 - `qr` refuses a matrix holding NaN or infinity with `InvalidArgument`, through [[src/Kit/Tensor/Ops/Scale]] `binaryScale`.
 - `qr` returns a `q` whose columns are orthonormal even for rank-deficient input, and an `r` with a non-negative diagonal.
 
+- Norms read `Elementary.sqrt`, and the infinity norm reads `Elementary.larger`, so an undefined element gives an undefined norm.
+
 ### Linkage
 
 - **Requires:** `Std.Lanes`, `Std.Math.Float`, `Std.Json`, `Std.Order`, `Std.Show`, `Kit.Core.Errors.Error`, `Kit.Core.Functions.Callback`, `Kit.Core.Types.DType`, `Kit.Core.Types.Shape`, `Kit.Tensor.Storage.Tensor`, [[src/Kit/Tensor/Ops/Scale]].
