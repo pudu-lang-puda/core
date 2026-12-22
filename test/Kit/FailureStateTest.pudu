@@ -1,0 +1,82 @@
+/** @Test.Kit.FailureStateTest — failures stay visible: finished workflows keep their state and NaN is refused */
+module FailureStateTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Apps.Agents.Orchestrator as Orchestrator
+import Kit.Apps.Agents.Orchestrator {PlanStep, WorkflowState}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Random.Sources.Stream as Streams
+import Kit.Research.Probabilistic.Distributions as Distributions
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// Natural logarithm of two, the entropy of two equal halves.
+const LN_TWO: Float64 = 0.6931471805599453
+
+type FailureFacts = { failedStays: Bool, completedStays: Bool, nanRefusals: Array[Str], validAccepted: Bool }
+
+fn succeed(agent: Str, instruction: Str) -> Result[Str, KitError] { Ok(agent + ":" + instruction) }
+
+fn fail(agent: Str, instruction: Str) -> Result[Str, KitError] { Error.fail(Error.UnsupportedOperation, agent + " cannot " + instruction) }
+
+fn oneStep() -> Result[WorkflowState, KitError] {
+  Orchestrator.createWorkflow("wf", [PlanStep{id: "a", ownerAgent: "ops", instruction: "deploy", requiresApproval: false, done: false, result: ""}])
+}
+
+/// Empty when `outcome` is refused as an invalid argument, else a line naming what happened.
+fn refusal[T](label: Str, outcome: Result[T, KitError]) -> Array[Str] {
+  match outcome {
+    case Ok(_) => [label + " accepted NaN"]
+    case Err(problem) => if problem.kind == Error.InvalidArgument { [] } else { [label + " answered " + show(problem.kind)] }
+  }
+}
+
+fn runFailures() -> Result[FailureFacts, KitError] {
+  let start = oneStep()?
+  let failed = Orchestrator.stepWorkflow(&start, true, fail)
+  let failedAgain = Orchestrator.stepWorkflow(&failed, true, succeed)
+  let completed = Orchestrator.stepWorkflow(&start, true, succeed)
+  let completedAgain = Orchestrator.stepWorkflow(&completed, true, fail)
+  let nan = 0.0 / 0.0
+  let damaged = Tensors.fromValues(&[0.5, nan, 0.5], &[3], Dtypes.Float64)?
+  let halves = Tensors.fromValues(&[0.5, 0.5], &[2], Dtypes.Float64)?
+  let stream = Streams.seeded(1)
+  let refusals = refusal("bernoulliSample", Distributions.bernoulliSample(&stream, &damaged))
+    .concat(refusal("categoricalEntropy", Distributions.categoricalEntropy(&damaged)))
+    .concat(refusal("categoricalSample", Distributions.categoricalSample(&stream, &damaged, 4)))
+  let entropy = Distributions.categoricalEntropy(&halves)?
+  let (_, tosses) = Distributions.bernoulliSample(&stream, &halves)?
+  let (_, picks) = Distributions.categoricalSample(&stream, &halves, 4)?
+
+  Ok(FailureFacts {
+      failedStays: failed.status == Orchestrator.Failed && failedAgain == failed,
+      completedStays: completed.status == Orchestrator.Completed && completedAgain == completed,
+      nanRefusals: refusals,
+      validAccepted: F.abs(entropy - LN_TWO) < 1e-15 && tosses.shape == [2] && picks.shape == [4]
+    })
+}
+
+fn failureSchema() -> Validator.Validator[FailureFacts] {
+  Rules.schema([
+      Rules.check("failed", |f: FailureFacts| f.failedStays, Rules.isTrue, "Failed", "A failed workflow stays failed when stepped again."),
+      Rules.check("completed", |f: FailureFacts| f.completedStays, Rules.isTrue, "Completed", "A completed workflow is not changed by another step."),
+      Rules.check("nan", |f: FailureFacts| f.nanRefusals, |r: Array[Str]| r.isEmpty(), "NaN", "NaN probabilities are refused."),
+      Rules.check("valid", |f: FailureFacts| f.validAccepted, Rules.isTrue, "Valid", "Valid probabilities are accepted.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runFailures(), FailureFacts{failedStays: false, completedStays: false, nanRefusals: ["scenario failed"], validAccepted: false})
+  let ran = Test.run(&Test.suite("FailureState", &[Test.that("failures stay visible", Rules.holds(&failureSchema(), facts))]))
+  let _facts = if Test.failuresOf(&ran).isEmpty() { Ok(()) } else { Io.writeErrorLine(show(facts)) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

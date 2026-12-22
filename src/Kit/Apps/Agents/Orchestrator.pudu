@@ -146,7 +146,7 @@ export fn createWorkflow(workflowId: Str, steps: Array[PlanStep]) -> Result[Work
  * @param workflow current workflow state
  * @param approved whether human approval has been granted for the current step
  * @param executor pure step execution callback
- * @returns updated `WorkflowState`
+ * @returns updated `WorkflowState`; a completed or failed workflow is returned unchanged
  */
 
 @since("0.1.0")
@@ -155,9 +155,8 @@ export fn stepWorkflow(
   approved: Bool,
   executor: StepExecutor
 ) -> WorkflowState {
-  if workflow.status == Completed || workflow.status == Failed || workflow.cursor >= workflow.steps.length() {
-    return WorkflowState{..*workflow, status: Completed}
-  }
+  if workflow.status == Completed || workflow.status == Failed { return *workflow }
+  if workflow.cursor >= workflow.steps.length() { return WorkflowState{..*workflow, status: Completed} }
 
   let curStep = workflow.steps[workflow.cursor]
 
