@@ -90,7 +90,7 @@ export fn encode(kind: GgufTensorType, lanes: &Lanes) -> Fallible[Bytes] {
     case Some(packing) => {
       if Lane.count(lanes) % encoding.elements != 0 { return Error.fail(Error.ShapeMismatch, show(kind) + " needs a multiple of 32 elements, not " + Lane.count(lanes).toText()) }
 
-      let rounded = Lane.toArray(lanes).map(|value: Float64| Precision.round(Dtypes.Float32, value))
+      let rounded = Lane.toArray(lanes).map(single)
 
       if !rounded.filter(|value: Float64| F.isNan(value) || F.isInfinite(value)).isEmpty() { return Error.fail(Error.InvalidArgument, show(kind) + " cannot hold values that are not finite") }
 
@@ -140,7 +140,10 @@ fn unpackFour(bytes: &Bytes) -> Fallible[Lanes] {
   Ok(Lane.fromArray(&out))
 }
 
-fn single(value: Float64) -> Float64 { Precision.round(Dtypes.Float32, value) }
+/// Resolved once, because every element is rounded several times.
+const SINGLE: Precision.Format = Precision.format(Dtypes.Float32)
+
+fn single(value: Float64) -> Float64 { Precision.roundWith(&SINGLE, value) }
 
 /// The value of largest magnitude, the first of equals.
 fn extreme(values: &Array[Float64], from: Int) -> Float64 {
