@@ -1,0 +1,78 @@
+/** @Kit.Training.Metrics.Ranking — how well scores put relevant rows ahead of the others
+ *
+ * Rows with one score share one threshold, so the order of tied rows never changes an answer.
+ */
+
+@since("0.1.0")
+module Kit.Training.Metrics.Ranking
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+
+/** @Kit.Training.Metrics.Ranking.Threshold — rows scored at least `score`, by relevance */
+@since("0.1.0")
+export type Threshold = { score: Float64, relevant: Int, other: Int } derives Show, Ord, Encode, Decode
+
+type Row = { score: Float64, relevant: Bool }
+
+/// Every distinct score from the highest, with the rows that it admits. The last admits all of them.
+@since("0.1.0")
+export fn thresholds(scores: &Array[Float64], relevant: &Array[Bool]) -> Fallible[Array[Threshold]] {
+  if scores.isEmpty() || scores.length() != relevant.length() {
+    return Error.fail(Error.ShapeMismatch, "ranking needs one label per score, got " + scores.length().toText() + " and " + relevant.length().toText())
+  }
+  if !scores.filter(|score: Float64| score != score).isEmpty() { return Error.fail(Error.InvalidArgument, "ranked scores must not be NaN") }
+
+  let rows = (0..scores.length()).toArray().map(|at: Int| Row{score: scores[at], relevant: relevant[at]}).sortBy(|a: Row, b: Row| b.score < a.score)
+  var found: Array[Threshold] = []
+  var (hits, misses) = (0, 0)
+
+  for at in 0..rows.length() {
+    if rows[at].relevant { hits = hits + 1 } else { misses = misses + 1 }
+
+    if at + 1 == rows.length() || rows[at + 1].score != rows[at].score { found = found.push(Threshold{score: rows[at].score, relevant: hits, other: misses}) }
+  }
+
+  Ok(found)
+}
+
+/// The chance that a relevant row outscores another one, counting ties as half.
+@since("0.1.0")
+export fn rocArea(scores: &Array[Float64], relevant: &Array[Bool]) -> Fallible[Float64] {
+  let steps = thresholds(scores, relevant)?
+  let all = steps[steps.length() - 1]
+
+  if all.relevant == 0 || all.other == 0 { return Error.fail(Error.InvalidArgument, "the area under the curve needs relevant and other rows") }
+
+  var (twice, relevantBefore, otherBefore) = (0.0, 0, 0)
+
+  for step in steps {
+    twice = twice + F.fromInt(step.other - otherBefore) * F.fromInt(step.relevant + relevantBefore)
+    relevantBefore = step.relevant
+    otherBefore = step.other
+  }
+
+  Ok(twice / (2.0 * F.fromInt(all.relevant) * F.fromInt(all.other)))
+}
+
+/// Precision at every threshold, weighed by the relevant rows that it adds. Nothing is interpolated.
+@since("0.1.0")
+export fn averagePrecision(scores: &Array[Float64], relevant: &Array[Bool]) -> Fallible[Float64] {
+  let steps = thresholds(scores, relevant)?
+  let all = steps[steps.length() - 1]
+
+  if all.relevant == 0 { return Error.fail(Error.InvalidArgument, "average precision needs a relevant row") }
+
+  var (sum, before) = (0.0, 0)
+
+  for step in steps {
+    sum = sum + F.fromInt(step.relevant - before) * F.fromInt(step.relevant) / F.fromInt(step.relevant + step.other)
+    before = step.relevant
+  }
+
+  Ok(sum / F.fromInt(all.relevant))
+}

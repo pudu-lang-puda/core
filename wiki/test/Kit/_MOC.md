@@ -38,5 +38,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/DevicePrecisionTest|DevicePrecisionTest]] | Every mode agrees with the host backend at Int32, Float64, and Float32, saturated, infinite, and undefined inputs keep their defined results, and strict refusals hold. |
 | [[test/Kit/ModuleSurfaceTest|ModuleSurfaceTest]] | Pruning counts and the smallest entries, pruned state, containers, packed sequences, parametrizations, normalized weights, deferred layers, transformer stacks, and recurrence: each claimed behaviour is seen, and malformed calls are refused. |
 | [[test/Kit/UndefinedArgumentTest|UndefinedArgumentTest]] | Range checks on layers, losses, pruning, tensor operations, optimizers, schedules, and distributions refuse a NaN setting, and the same checks answer a value inside the range. |
+| [[test/Kit/MetricReferenceTest|MetricReferenceTest]] | Classification, ranking, residual, and text metrics match independent values at tolerance `1e-12`, and inputs without a defined metric are refused. |
 
 Source map: [[src/_MOC|Src]]

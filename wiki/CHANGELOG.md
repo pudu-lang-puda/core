@@ -10,6 +10,7 @@ Dated ledger of logic deltas. Newest first. Each entry names the units it touche
 
 ## 2026-12-21
 
+- Evaluation metrics: confusion tables and their averages (`Kit.Training.Metrics.Classification`), ranking areas and average precision (`Kit.Training.Metrics.Ranking`), residual sums (`Kit.Training.Metrics.Residuals`), and text overlap and edit distance (`Kit.Training.Metrics.Text`). Checked by [[test/Kit/MetricReferenceTest]].
 - **Undefined settings are refused (range checks in `Kit.Nn`, `Kit.Tensor`, `Kit.Optim`, `Kit.Research`, `Kit.Data`, `Kit.Arch`, `Kit.Autograd`, `Kit.Peft`, `Kit.Inference`).** A NaN setting fails each range check, which is written as a negated comparison, so the call is refused and never answers. Checked by [[test/Kit/UndefinedArgumentTest]].
 - **Pruned fractions round to the nearest count (`Kit.Nn.State.Pruning`).** `pruneCount` rounds to the nearest whole entry with ties to even, and random unstructured and random structured pruning drop exactly that count. Checked by [[test/Kit/ModuleSurfaceTest]].
 - **Fusion refuses mismatched statistics (`Kit.Nn.State.Pruning.foldNorm`).** Linear and convolution BatchNorm fusion share `foldNorm`, which refuses statistics whose length is not the output count, a non-positive or NaN epsilon, and a negative running variance.

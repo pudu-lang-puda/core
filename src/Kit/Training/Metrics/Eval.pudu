@@ -28,9 +28,9 @@ export fn perplexity(avgLoss: Float64) -> Float64 {
 }
 
 /**
- * Computes accuracy, binary positive precision, recall, and F1 over integer class predictions and targets.
+ * Computes accuracy over all classes, with precision, recall, and F1 of class 1 against every other class.
  *
- * @param preds predicted class labels (0 or 1 for binary precision/recall)
+ * @param preds predicted class labels
  * @param targets ground-truth class labels
  * @returns `ClassificationMetrics` or `ShapeMismatch`
  */
@@ -51,8 +51,8 @@ export fn classificationReport(preds: &Array[Int], targets: &Array[Int]) -> Fall
   for i in 0..n {
     if preds[i] == targets[i] { correct = correct + 1 }
     if preds[i] == 1 && targets[i] == 1 { tp = tp + 1 }
-    if preds[i] == 1 && targets[i] == 0 { fp = fp + 1 }
-    if preds[i] == 0 && targets[i] == 1 { fnCount = fnCount + 1 }
+    if preds[i] == 1 && targets[i] != 1 { fp = fp + 1 }
+    if preds[i] != 1 && targets[i] == 1 { fnCount = fnCount + 1 }
   }
 
   let acc = F.fromInt(correct) / F.fromInt(n)
