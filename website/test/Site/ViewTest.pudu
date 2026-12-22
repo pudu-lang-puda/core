@@ -1,0 +1,133 @@
+/** @Site.ViewTest — what a reader typed is shown as text, a shell has one slot, and a unit lists its modules by tier */
+module ViewTest
+
+import Std.Html as H
+import Std.Io as Io
+import Std.Test as Test
+import PuduLangValidator.Validator as Validator
+import Rules as Rules
+import Site.Assets as Assets
+import Site.Catalog.Entry {Entry}
+import Site.Catalog.Filter as Filter
+import Site.Catalog.Store {Store}
+import Site.Facts.Units {Unit}
+import Site.Seo as Seo
+import Site.View.Explorer as Explorer
+import Site.View.Layout as Layout
+import Site.View.Parts as Parts
+import Site.View.Shell as Shell
+import Site.View.Suggest as Suggest
+import Site.View.Unit as Overview
+
+/** @Site.ViewTest.ExplorerFacts — the markup of hostile input, and the words taken from addresses */
+type ExplorerFacts = { suggested: Str, marked: Array[Str], options: Str, asked: Str, missing: Str, words: Array[Str] }
+
+/** @Site.ViewTest.ShellFacts — pages with one slot, none, and two, and the slot the edge host looks for */
+type ShellFacts = { one: Bool, none: Bool, two: Bool, host: Str }
+
+/** @Site.ViewTest.UnitFacts — the tier a module is listed under, and the markup of the overview */
+type UnitFacts = { tier: Str, page: Str }
+
+/** @Site.ViewTest.FrameFacts — the buttons of a page that show an icon, how many of them no one named, and the ownership proof by page */
+type FrameFacts = { icons: Int, unnamed: Array[Str], proven: Array[Bool] }
+
+const HOSTILE: Str = "<img src=x onerror=alert(1)>\""
+
+fn explorerFacts() -> ExplorerFacts {
+  let asked = Filter.Request{words: HOSTILE, kind: "", unit: "", page: 1}
+  let found = Filter.search(&Store{units: [], vocabulary: [], lines: []}, &asked)
+
+  let entry = Entry{kind: "function", unit: "tensor", name: "matmul", owner: "Kit.Tensor", href: "api/x", summary: ""}
+  let one = Filter.Found{entries: [entry], total: 9, page: 1, pages: 1, words: ["mat"], corrected: false}
+
+  ExplorerFacts {
+    suggested: H.render(&Suggest.page(&asked, &found)),
+    marked: [("batchedMatmul", ["mat"]), ("a<b>a", ["<b", "a"]), ("plain", [])].map(|given: (Str, Array[Str])| H.render(&Parts.marked(given[0], &given[1]))),
+    options: H.render(&Suggest.page(&Filter.request("q=mat"), &one)),
+    asked: H.render(&Explorer.page(&asked, &found, &["tensor"])),
+    missing: H.render(&Explorer.missing("/" + HOSTILE, &found)),
+    words: ["/api/Kit.Tensor.matmul.html", "/learn/get-started", "/", "/..."].map(Explorer.wordsOf)
+  }
+}
+
+fn shellFacts() -> ShellFacts {
+  let slot = Shell.slot()
+
+  ShellFacts {
+    one: Shell.holds(&("<main>" + slot + "</main>")),
+    none: Shell.holds(&"<main></main>"),
+    two: Shell.holds(&(slot + slot)),
+    host: match Io.read("edge/worker.mjs") {
+      case Ok(source) => source
+      case Err(_) => ""
+    }
+  }
+}
+
+fn unitFacts() -> UnitFacts {
+  let unit = Unit{name: "tensor", prefix: "Kit.Tensor", layer: 1, summary: "Strided tensors", platform: "", requires: ["core"], tiers: ["Storage", "Ops"]}
+  let tier = Overview.tierOf(&unit, "Kit.Tensor.Ops.Linalg")
+  let module_ = Overview.Module{name: "Kit.Tensor.Ops.Linalg", tier: tier, href: "Kit.Tensor.Ops.Linalg", summary: "Matrix products"}
+
+  UnitFacts{tier: tier, page: H.render(&Overview.page(&unit, "Numerical primitives", &[module_]))}
+}
+
+/// The document around an empty page.
+fn framed(path: Str) -> Str {
+  let site = Layout.Site{url: "https://example.org", year: "2026", verification: "proof", assets: Assets.Bundle{style: "/a.css", script: "/a.js", theme: "", version: "1", search: ["/s.js"]}}
+  let facts = Seo.Facts{title: "Tensors", description: "About tensors", path: path, indexable: true, structured: None}
+
+  H.render(&Layout.page(&site, &facts, &Layout.Frame{className: "kind-guide", preloads: []}, H.text("")))
+}
+
+/// A narrow window hides the words beside an icon, so its button has to carry a name of its own.
+fn frameFacts() -> FrameFacts {
+  let pieces = framed("/learn/tensors").split("<button")
+  let icons = pieces.slice(1, pieces.length()).map(|piece: Str| piece.split("</button>")[0]).filter(|piece: Str| piece.contains("<svg"))
+
+  FrameFacts{icons: icons.length(), unnamed: icons.filter(|piece: Str| !piece.split(">")[0].contains("aria-label=\"")), proven: ["/", "/learn/tensors"].map(|path: Str| framed(path).contains("google-site-verification"))}
+}
+
+fn frameSchema() -> Validator.Validator[FrameFacts] {
+  Rules.schema([
+      Rules.check("icons", |f: FrameFacts| f.icons, |v: Int| v >= 4, "FrameIcons", "The frame shows its search, theme, menu, and close buttons."),
+      Rules.check("unnamed", |f: FrameFacts| f.unnamed, |v: Array[Str]| v.isEmpty(), "FrameNamed", "Every button with an icon has a name that is read aloud."),
+      Rules.check("proven", |f: FrameFacts| f.proven, |v: Array[Bool]| v == [true, false], "FrameProven", "Only the home page carries the proof of ownership.")
+    ])
+}
+
+fn explorerSchema() -> Validator.Validator[ExplorerFacts] {
+  Rules.schema([
+      Rules.check("asked", |f: ExplorerFacts| f.asked, |v: Str| !v.contains("<img") && v.contains("&lt;img"), "ExplorerEscapes", "Words asked for are text, not markup."),
+      Rules.check("suggested", |f: ExplorerFacts| f.suggested, |v: Str| !v.contains("<img") && !v.contains("listbox"), "SuggestEscapes", "The dialog shows words as text, and no list when nothing matches."),
+      Rules.check("marked", |f: ExplorerFacts| f.marked, |v: Array[Str]| v == ["batched<mark>Mat</mark>mul", "<mark>a</mark><mark>&lt;b</mark>&gt;<mark>a</mark>", "plain"], "MarkedEscapes", "Matches are marked and everything is escaped."),
+      Rules.check("options", |f: ExplorerFacts| f.options, |v: Str| v.contains("id=\"option-0\"") && v.contains("href=\"/explore?q=mat\"") && v.contains("role=\"listbox\"") && v.contains("Function in Kit.Tensor"), "SuggestOptions", "Options are numbered, say what they are and where, and the last one leads to every match."),
+      Rules.check("missing", |f: ExplorerFacts| f.missing, |v: Str| !v.contains("<img") && v.contains("&lt;img"), "MissingEscapes", "An address is text, not markup."),
+      Rules.check("words", |f: ExplorerFacts| f.words, |v: Array[Str]| v == ["matmul", "get started", "", ""], "MissingWords", "The last name of an address is searched for.")
+    ])
+}
+
+fn shellSchema() -> Validator.Validator[ShellFacts] {
+  Rules.schema([
+      Rules.check("one", |f: ShellFacts| f.one, |v: Bool| v, "ShellOne", "A page with the slot can be completed."),
+      Rules.check("none", |f: ShellFacts| f.none, |v: Bool| !v, "ShellNone", "A page without the slot is refused."),
+      Rules.check("two", |f: ShellFacts| f.two, |v: Bool| !v, "ShellTwo", "A page with two slots is refused."),
+      Rules.check("host", |f: ShellFacts| f.host, |v: Str| v.contains("const SLOT = \"" + Shell.SLOT.replace("\"", "\\\"") + "\""), "ShellHost", "The edge host looks for the same slot.")
+    ])
+}
+
+fn unitSchema() -> Validator.Validator[UnitFacts] {
+  Rules.schema([
+      Rules.check("tier", |f: UnitFacts| f.tier, |v: Str| v == "Ops", "UnitTier", "A module belongs to the tier of its folder."),
+      Rules.check("page", |f: UnitFacts| f.page, |v: Str| v.contains("<h2>Ops</h2>") && v.contains(">Kit.Tensor.Ops.Linalg</a>") && !v.contains("Tier ") && !v.contains("Layer"), "UnitPage", "The overview lists the module under its folder, without a rank.")
+    ])
+}
+
+fn main() -> Int {
+  Rules.report(&Test.suite("Views", &[
+        Test.that("what a reader typed is shown as text", Rules.holds(&explorerSchema(), explorerFacts())),
+        Test.that("a shell holds the slot of the edge host once", Rules.holds(&shellSchema(), shellFacts())),
+        Test.that("every icon button of the frame has a name", Rules.holds(&frameSchema(), frameFacts())),
+        Test.that("a unit lists its modules by tier", Rules.holds(&unitSchema(), unitFacts()))
+      ]))
+}

@@ -8,9 +8,11 @@ import Std.Show {Show}
 import Kit.Arch.Language.Transformer {LayerCache}
 import Kit.Arch.Language.Transformer as Transformer
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Gate}
 import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Sampling.Guide {Guide}
+import Kit.Inference.Sampling.Guide as Guides
 import Kit.Inference.Sampling.Sampler as Sampler
 import Kit.Inference.Schemas.Generation as GenSchemas
 import Kit.Models.Config.Spec {ModelConfig}
@@ -29,6 +31,13 @@ export type GenerationResult = { tokens: Array[Int], metrics: GenerationMetrics,
 /** @Kit.Inference.Engine.Generator.TokenCallback — streaming callback returning `false` to cancel generation */
 @since("0.1.0")
 export type TokenCallback = Gate[Int]
+
+/** @Kit.Inference.Engine.Generator.GuidedResult — a generated text, and whether it is complete within its pattern */
+@since("0.1.0")
+export type GuidedResult = { result: GenerationResult, complete: Bool } derives Show, Ord, Encode, Decode
+
+/// Which tokens may be chosen: a fixed list, where none means all, or those of a guide.
+type Limits = Fixed(Array[Int]) | Guided(Guide)
 
 type Beam = { tokens: Array[Int], score: Float64, caches: Array[LayerCache] }
 
@@ -53,7 +62,57 @@ export fn generate(
   genCfg: GenerationConfig,
   allowedTokens: &Array[Int],
   onToken: TokenCallback
-) -> Result[GenerationResult, KitError] {
+) -> Fallible[GenerationResult] {
+  let (guided, _last) = run(modelCfg, weights, promptIds, genCfg, Fixed(*allowedTokens), (), listening(onToken))?
+
+  Ok(guided.result)
+}
+
+/**
+ * Generates a text that stays within the pattern of `guide`. Each step chooses only among tokens after which
+ * the text can still be completed, and the guide's end token ends the text exactly where it is complete.
+ *
+ * @param modelCfg model configuration
+ * @param weights model parameter store
+ * @param promptIds input prompt token IDs, which are not part of the pattern
+ * @param genCfg generation hyperparameters
+ * @param guide the place in the pattern to start from
+ * @param onToken streaming callback invoked for each generated token; return `false` to cancel
+ * @returns the tokens, and whether they are a complete text; the token limit can cut one short
+ */
+
+@since("0.1.0")
+export fn generateGuided(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig, guide: &Guide, onToken: TokenCallback) -> Fallible[GuidedResult] {
+  let (guided, _last) = run(modelCfg, weights, promptIds, genCfg, Guided(*guide), (), listening(onToken))?
+
+  Ok(guided)
+}
+
+/**
+ * Generates tokens while carrying a state from each to the next, so that the receiver needs no shared cell.
+ *
+ * @param modelCfg model configuration
+ * @param weights model parameter store
+ * @param promptIds input prompt token IDs
+ * @param genCfg generation hyperparameters
+ * @param state the state before the first token
+ * @param step the state after a token, and whether another one is wanted; its error ends the generation
+ * @returns the tokens, and the last state
+ */
+
+@since("0.1.0")
+export fn generateWith[S](modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig, state: S, step: fn(S, Int) -> Fallible[(S, Bool)]) -> Fallible[(GenerationResult, S)] {
+  let (guided, last) = run(modelCfg, weights, promptIds, genCfg, Fixed([]), state, step)?
+
+  Ok((guided.result, last))
+}
+
+/// A callback without a state, as one that carries nothing.
+fn listening(onToken: TokenCallback) -> fn((), Int) -> Fallible[((), Bool)] { |_none: (), token: Int| Ok(((), onToken(token))) }
+
+/// Prefill, then one token at a time until a limit, an end token, or the callback stops it.
+/// The last token is not read back by the model, since nothing follows it.
+fn run[S](modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig, limits: Limits, first: S, onToken: fn(S, Int) -> Fallible[(S, Bool)]) -> Fallible[(GuidedResult, S)] {
   let cfg = GenSchemas.enforceConfig(genCfg)?
 
   if promptIds.isEmpty() { return Error.fail(Error.InvalidArgument, "generate requires a non-empty prompt") }
@@ -65,19 +124,44 @@ export fn generate(
   var history = *promptIds
   var generated: Array[Int] = []
   var cancelled = false
+  var now = limits
+  var state = first
 
   for _ in 0..cfg.maxNewTokens {
-    let (nextStream, nextTok) = Sampler.sampleNext(&lastLogits, &history, allowedTokens, &cfg, &stream)?
+    let allowed = match now {
+      case Fixed(tokens) => tokens
+      case Guided(guide) => {
+        let next = Guides.permitted(&guide)?
+
+        now = Guided(next.guide)
+        next.tokens
+      }
+    }
+    let (nextStream, nextTok) = Sampler.sampleNext(&lastLogits, &history, &allowed, &cfg, &stream)?
 
     stream = nextStream
     generated = generated.push(nextTok)
     history = history.push(nextTok)
 
-    if !onToken(nextTok) {
+    let ended = match now {
+      case Fixed(_) => cfg.eosTokenId >= 0 && nextTok == cfg.eosTokenId
+      case Guided(guide) => {
+        let next = Guides.advance(&guide, nextTok)?
+
+        now = Guided(next)
+        next.ended
+      }
+    }
+
+    let (nextState, wanted) = onToken(state, nextTok)?
+
+    state = nextState
+
+    if !wanted {
       cancelled = true
       break
     }
-    if cfg.eosTokenId >= 0 && nextTok == cfg.eosTokenId { break }
+    if ended || generated.length() == cfg.maxNewTokens { break }
 
     let step = Transformer.forward(modelCfg, weights, &[nextTok], &caches)?
 
@@ -86,8 +170,12 @@ export fn generate(
   }
 
   let metrics = GenerationMetrics{promptTokens: promptIds.length(), generatedTokens: generated.length(), speculativeAccepted: 0}
+  let complete = match now {
+    case Fixed(_) => true
+    case Guided(guide) => Guides.isComplete(&guide)
+  }
 
-  Ok(GenerationResult{tokens: generated, metrics: metrics, cancelled: cancelled})
+  Ok((GuidedResult{result: GenerationResult{tokens: generated, metrics: metrics, cancelled: cancelled}, complete: complete}, state))
 }
 
 /**
@@ -101,19 +189,31 @@ export fn generate(
  */
 
 @since("0.1.0")
-export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig) -> Result[Array[Int], KitError] {
+export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig) -> Fallible[Array[Int]] {
   let cfg = GenSchemas.enforceConfig(genCfg)?
 
   if promptIds.isEmpty() { return Error.fail(Error.InvalidArgument, "beamSearch requires a non-empty prompt") }
 
   let prefill = Transformer.forward(modelCfg, weights, promptIds, &[])?
   let firstLogProbs = Sampler.logProbs(&lastRowLogits(&prefill.logits))
-  var beams = expandTop(&Beam{tokens: [], score: 0.0, caches: prefill.caches}, &firstLogProbs, cfg.beamWidth)
+  let initial = expandTop(&Beam{tokens: [], score: 0.0, caches: prefill.caches}, &firstLogProbs, cfg.beamWidth)
+  var active: Array[Beam] = []
+  var finished: Array[Beam] = []
+
+  for beam in initial {
+    if isFinishedBeam(&beam, cfg.eosTokenId) {
+      finished = finished.push(beam)
+    } else {
+      active = active.push(beam)
+    }
+  }
 
   for _ in 1..cfg.maxNewTokens {
+    if active.isEmpty() { break }
+
     var candidates: Array[Beam] = []
 
-    for beam in beams {
+    for beam in active {
       let lastTok = beam.tokens[beam.tokens.length() - 1]
       let step = Transformer.forward(modelCfg, weights, &[lastTok], &beam.caches)?
       let lp = Sampler.logProbs(&lastRowLogits(&step.logits))
@@ -122,15 +222,30 @@ export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[
       candidates = candidates.concat(expanded)
     }
 
-    beams = keepTopBeams(&candidates, cfg.beamWidth)
+    let top = keepTopBeams(&candidates, cfg.beamWidth)
+    var nextActive: Array[Beam] = []
+
+    for beam in top {
+      if isFinishedBeam(&beam, cfg.eosTokenId) {
+        finished = finished.push(beam)
+      } else {
+        nextActive = nextActive.push(beam)
+      }
+    }
+
+    active = nextActive
   }
 
-  Ok(beams[0].tokens)
+  let allBeams = finished.concat(active)
+  let best = keepTopBeams(&allBeams, 1)
+
+  Ok(best[0].tokens)
 }
 
 /**
  * Runs greedy speculative decoding: draft proposes `draftSteps` tokens, target verifies them in one
  * batched forward pass, accepting the longest matching prefix plus the target's correction token.
+ * Stops early when `eosTokenId >= 0` and the emitted token equals `eosTokenId`.
  *
  * @param targetCfg target model config
  * @param targetWeights target model weights
@@ -139,6 +254,7 @@ export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[
  * @param promptIds input prompt IDs
  * @param maxNewTokens maximum tokens to emit
  * @param draftSteps number of draft tokens proposed per verification round
+ * @param eosTokenId end-of-sequence token ID (`-1` disables early stopping)
  * @returns `GenerationResult` with exact target-greedy parity and accepted draft count
  */
 
@@ -150,8 +266,9 @@ export fn speculativeDecode(
   draftWeights: &Store,
   promptIds: &Array[Int],
   maxNewTokens: Int,
-  draftSteps: Int
-) -> Result[GenerationResult, KitError] {
+  draftSteps: Int,
+  eosTokenId: Int
+) -> Fallible[GenerationResult] {
   if promptIds.isEmpty() || maxNewTokens <= 0 || draftSteps <= 0 {
     return Error.fail(Error.InvalidArgument, "speculativeDecode requires non-empty prompt and positive limits")
   }
@@ -159,8 +276,9 @@ export fn speculativeDecode(
   var fullSeq = *promptIds
   var generated: Array[Int] = []
   var accepted = 0
+  var hitEos = false
 
-  while generated.length() < maxNewTokens {
+  while generated.length() < maxNewTokens && !hitEos {
     let remaining = maxNewTokens - generated.length()
     let k = if draftSteps < remaining { draftSteps } else { remaining }
     var draftSeq = fullSeq
@@ -189,27 +307,38 @@ export fn speculativeDecode(
         generated = generated.push(targetTok)
         fullSeq = fullSeq.push(targetTok)
         accepted = accepted + 1
+        if eosTokenId >= 0 && targetTok == eosTokenId {
+          hitEos = true
+          allMatched = false
+          break
+        }
       } else {
         generated = generated.push(targetTok)
         fullSeq = fullSeq.push(targetTok)
+        if eosTokenId >= 0 && targetTok == eosTokenId { hitEos = true }
         allMatched = false
         break
       }
     }
 
-    if allMatched && generated.length() < maxNewTokens {
+    if allMatched && !hitEos && generated.length() < maxNewTokens {
       let bonusStart = (basePos + k) * vocab
       let bonusRow = allLogits.slice(bonusStart, bonusStart + vocab)
       let bonusTok = argmax(&bonusRow)
 
       generated = generated.push(bonusTok)
       fullSeq = fullSeq.push(bonusTok)
+      if eosTokenId >= 0 && bonusTok == eosTokenId { hitEos = true }
     }
   }
 
   let metrics = GenerationMetrics{promptTokens: promptIds.length(), generatedTokens: generated.length(), speculativeAccepted: accepted}
 
   Ok(GenerationResult{tokens: generated, metrics: metrics, cancelled: false})
+}
+
+fn isFinishedBeam(beam: &Beam, eosTokenId: Int) -> Bool {
+  eosTokenId >= 0 && !beam.tokens.isEmpty() && beam.tokens[beam.tokens.length() - 1] == eosTokenId
 }
 
 fn lastRowLogits(logits: &Tensors.Tensor) -> Array[Float64] {

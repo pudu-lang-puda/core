@@ -11,6 +11,7 @@ The tensor unit is layered in six tiers, lowest first: Storage, Layout, Construc
 ## Storage
 
 - [[Tensor]]: the strided tensor record over shared packed lanes; rounding on write, layout queries (contiguous, dense, positions), element access, and casts.
+- [[Codec]]: the single table of exact little-endian bit layouts for every storage dtype; `encode` and `decode` on lanes, refusing complex dtypes and 64-bit integers beyond 2^53 on decode.
 
 ## Layout
 
@@ -26,8 +27,12 @@ The tensor unit is layered in six tiers, lowest first: Storage, Layout, Construc
 - [[Reduce]]: sum, mean, extremes, product along an axis or over all elements; binary64 accumulation, NaN propagation, first-occurrence argument search.
 - [[Linalg]]: batched matrix product with broadcast batch axes and a rule choosing dot or row kernels; softmax and log-softmax with maximum shifting.
 - [[Decomp]]: linear algebra decompositions (Cholesky, LU, QR), matrix norms, trace, outer product, determinant, linear solver, and matrix inverse.
+- [[Einsum]]: sums of products named by axis letters for any number of operands, evaluated as a chain of batched matrix products.
 - [[Stats]]: descriptive statistics (mean, variance, std, median, quantile, covariance, correlation) and axis-wise argmax/argmin.
+- [[Order]]: the one total order for floating values, NaN after every number; stable ranking shared by sort, topk, and quantile.
+- [[Scale]]: the power-of-two scale that brings a tensor's largest magnitude into [1, 2), refusing NaN and infinity.
 - [[Signal]]: spectral windows (Hann, Hamming), radix-2 FFT / exact DFT, IFFT, power spectrum, STFT, mel filterbanks, and log-mel spectrograms.
+- [[Mapping]]: a function of several tensors applied once per position of a chosen axis of each, with the answers stacked on one axis.
 
 ## Compose
 

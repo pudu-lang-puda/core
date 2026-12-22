@@ -1,0 +1,73 @@
+/** @Kit.Tensor.Ops.Order — one total order for floating values, with NaN after every number */
+@since("0.1.0")
+module Kit.Tensor.Ops.Order
+
+import Std.Math.Float as F
+
+/**
+ * Whether `a` comes strictly earlier than `b` in ascending order.
+ *
+ * @param a first value
+ * @param b second value
+ * @returns `true` when `a` is smaller, or when only `b` is NaN
+ */
+
+@since("0.1.0")
+export fn before(a: Float64, b: Float64) -> Bool {
+  if F.isNan(a) { return false }
+  if F.isNan(b) { return true }
+
+  a < b
+}
+
+/**
+ * The positions of `values` in order, by a stable merge of runs that double in length.
+ *
+ * @param values values to order
+ * @param descending largest first, which places NaN first
+ * @returns a permutation of `0..n` in which ties keep their original order
+ */
+
+@since("0.1.0")
+export fn ranked(values: &Array[Float64], descending: Bool) -> Array[Int] {
+  let n = values.length()
+  var order = (0..n).toArray()
+  var width = 1
+
+  while width < n {
+    var next: Array[Int] = []
+    var start = 0
+
+    while start < n {
+      let middle = smaller(start + width, n)
+      let end = smaller(middle + width, n)
+      var left = start
+      var right = middle
+
+      while left < middle || right < end {
+        let fromRight = left >= middle || (right < end && precedes(values[order[right]], values[order[left]], descending))
+
+        if fromRight {
+          next = next.push(order[right])
+          right = right + 1
+        } else {
+          next = next.push(order[left])
+          left = left + 1
+        }
+      }
+
+      start = end
+    }
+
+    order = next
+    width = width * 2
+  }
+
+  order
+}
+
+/// `before` in the requested direction.
+fn precedes(a: Float64, b: Float64, descending: Bool) -> Bool { if descending { before(b, a) } else { before(a, b) } }
+
+/// Smaller of two counts.
+fn smaller(a: Int, b: Int) -> Int { if a < b { a } else { b } }

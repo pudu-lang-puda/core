@@ -16,7 +16,8 @@ $$
 
 | Tier | Module | Scope |
 |---|---|---|
-| `Config` | `Topology` | `ProcessGrid` ($\text{DP} \times \text{TP} \times \text{PP}$), `ReduceOp` |
-| `Schemas` | `Topology` | World-size and parallelism grid validation schemas |
+| `Config` | `Topology`, `Group` | `ProcessGrid` ($\text{DP} \times \text{TP} \times \text{PP}$), `ReduceOp`, `GroupOptions` |
+| `Schemas` | `Topology`, `Group` | World-size and parallelism grid validation schemas, group option checks |
 | `Collectives` | `Comm` | `allReduce`, `broadcast`, `allGather` |
+| `Process` | `Frame`, `Group`, `Collective` | Frames on the wire, rank assignment and star exchange over sockets, collectives across processes |
 | `Parallel` | `Sharding` | `dataParallelAverage`, `columnParallelLinear`, `rowParallelLinear`, 1F1B schedule |

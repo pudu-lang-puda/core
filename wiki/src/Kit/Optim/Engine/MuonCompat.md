@@ -19,7 +19,7 @@ Concise optimizer compatibility surface for `Kit.Optim.Engine.Muon`, multi-tenso
 - **Q**: Why does `muon` delegate directly to `Kit.Optim.Engine.Muon.apply`?
   **A**: Keeps the Newton-Schulz orthogonalization and momentum-buffer logic in a single module while exposing the concise entry-point name alongside `Kit.Optim.Engine.Compat`.
 - **Q**: How does `getSwaMultiAvgFn` avoid inline function types?
-  **A**: It returns `MultiAvgFn`, an alias of `Kit.Core.Functions.Callback.TryMapper[MultiAvgInput, Array[Tensor], KitError]`, and delegates each tensor pair to `AdvancedOpt.swaUpdate`.
+  **A**: It returns `MultiAvgFn`, an alias of `Attempt[MultiAvgInput, Array[Tensor]]`, and delegates each tensor pair to `AdvancedOpt.swaUpdate`.
 - **Q**: Why does `zeroGrad` allocate fresh zero tensors via `Create.zeros`?
   **A**: Preserves value semantics and matches both the shape and `DType` of every input gradient tensor without mutating caller buffers.
 

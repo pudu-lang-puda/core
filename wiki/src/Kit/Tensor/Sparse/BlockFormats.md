@@ -25,22 +25,22 @@ Completes the sparse matrix surface with block-compressed formats (`BsrMatrix`, 
 export type BsrMatrix = { rows: Int, cols: Int, blockR: Int, blockC: Int, crowIndices: Array[Int], colIndices: Array[Int], values: Array[Float64], dtype: DType } derives Show, Ord, Encode, Decode
 export type BscMatrix = { rows: Int, cols: Int, blockR: Int, blockC: Int, ccolIndices: Array[Int], rowIndices: Array[Int], values: Array[Float64], dtype: DType } derives Show, Ord, Encode, Decode
 
-export fn sparseBsrTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BsrMatrix, KitError]
-export fn sparseBscTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BscMatrix, KitError]
-export fn toSparseBsr(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BsrMatrix, KitError]
-export fn toSparseBsc(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BscMatrix, KitError]
-export fn toSparse(dense: &Tensor) -> Result[CooMatrix, KitError]
+export fn sparseBsrTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Fallible[BsrMatrix]
+export fn sparseBscTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Fallible[BscMatrix]
+export fn toSparseBsr(dense: &Tensor, blockR: Int, blockC: Int) -> Fallible[BsrMatrix]
+export fn toSparseBsc(dense: &Tensor, blockR: Int, blockC: Int) -> Fallible[BscMatrix]
+export fn toSparse(dense: &Tensor) -> Fallible[CooMatrix]
 export fn isSparse(csr: &CsrMatrix) -> Bool
 export fn isCoalesced(coo: &CooMatrix) -> Bool
 export fn denseDim(csr: &CsrMatrix) -> Int
 export fn sparseDim(csr: &CsrMatrix) -> Int
-export fn smm(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError]
-export fn dsmm(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError]
-export fn hsmm(a: &CsrMatrix, b: &Tensor) -> Result[CsrMatrix, KitError]
-export fn hspmm(a: &CsrMatrix, b: &Tensor) -> Result[CsrMatrix, KitError]
-export fn saddmm(input: &Tensor, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError]
-export fn sspaddmm(input: &CsrMatrix, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Result[CsrMatrix, KitError]
-export fn checkSparseTensorInvariants(csr: &CsrMatrix) -> Result[Bool, KitError]
+export fn smm(a: &CsrMatrix, b: &Tensor) -> Fallible[Tensor]
+export fn dsmm(a: &CsrMatrix, b: &Tensor) -> Fallible[Tensor]
+export fn hsmm(a: &CsrMatrix, b: &Tensor) -> Fallible[CsrMatrix]
+export fn hspmm(a: &CsrMatrix, b: &Tensor) -> Fallible[CsrMatrix]
+export fn saddmm(input: &Tensor, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Fallible[Tensor]
+export fn sspaddmm(input: &CsrMatrix, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Fallible[CsrMatrix]
+export fn checkSparseTensorInvariants(csr: &CsrMatrix) -> Fallible[Bool]
 ```
 
 ### Governance
@@ -48,6 +48,7 @@ export fn checkSparseTensorInvariants(csr: &CsrMatrix) -> Result[Bool, KitError]
 - Lives in `tensor` tier `Sparse`; imports only `Std.*`, `Kit.Core.*`, `Kit.Tensor.Storage.*`, and `Kit.Tensor.Sparse.*`.
 - `BsrMatrix` and `BscMatrix` derive `Show, Ord, Encode, Decode` to match `CsrMatrix`, `CscMatrix`, and `CooMatrix`.
 - Block constructors validate positive block extents and exact divisibility of matrix dimensions before scanning blocks.
+- An entry is dropped only when its magnitude is at most the tolerance, so NaN is stored. A block is kept when any of its entries is kept, so a block holding NaN is never dropped.
 
 ### Linkage
 

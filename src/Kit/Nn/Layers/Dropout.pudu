@@ -13,8 +13,8 @@ import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Graph.Tape {Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store as Stores
 import Kit.Random.Sources.Stream as Streams
@@ -22,7 +22,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 /// A parameter-free dropout module with drop probability `rate`.
 @since("0.1.0")
-export fn create(name: Str, rate: Float64) -> Result[Module, KitError] {
+export fn create(name: Str, rate: Float64) -> Fallible[Module] {
   let _ = checkedRate(rate)?
   let step = |call: Call| apply(&call.pass, &call.input, rate)
 
@@ -31,7 +31,7 @@ export fn create(name: Str, rate: Float64) -> Result[Module, KitError] {
 
 /// Inverted dropout of `input` under `pass`; evaluation and zero rate pass through unchanged.
 @since("0.1.0")
-export fn apply(pass: &Pass, input: &Var, rate: Float64) -> Result[(Pass, Var), KitError] {
+export fn apply(pass: &Pass, input: &Var, rate: Float64) -> Passed[Var] {
   let _ = checkedRate(rate)?
 
   if !pass.settings.training || rate == 0.0 { return Ok((*pass, *input)) }
@@ -57,7 +57,7 @@ export fn apply(pass: &Pass, input: &Var, rate: Float64) -> Result[(Pass, Var), 
 }
 
 /// `rate` when finite and in `[0, 1)`, else an invalid-argument error.
-fn checkedRate(rate: Float64) -> Result[Float64, KitError] {
+fn checkedRate(rate: Float64) -> Fallible[Float64] {
   if F.isNan(rate) || F.isInfinite(rate) || rate < 0.0 || rate >= 1.0 {
     return Error.fail(Error.InvalidArgument, "dropout rate must lie in [0, 1), got " + rate.toText())
   }

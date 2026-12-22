@@ -5,9 +5,8 @@ module Kit.Apps.Agents.Loop
 import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryTransform}
 
 /** @Kit.Apps.Agents.Loop.ToolSpec — name and description of a registered agent tool */
 @since("0.1.0")
@@ -27,7 +26,7 @@ export type AgentState = { goal: Str, steps: Array[AgentStep], finished: Bool, f
 
 /** @Kit.Apps.Agents.Loop.ToolHandler — fallible tool execution function */
 @since("0.1.0")
-export type ToolHandler = TryTransform[Str, KitError]
+export type ToolHandler = Attempt[Str]
 
 /** @Kit.Apps.Agents.Loop.AgentRegistry — registered tools and their handlers */
 @since("0.1.0")
@@ -52,7 +51,7 @@ export fn emptyRegistry() -> AgentRegistry { AgentRegistry{specs: [], handlers: 
  */
 
 @since("0.1.0")
-export fn registerTool(registry: &AgentRegistry, spec: ToolSpec, handler: ToolHandler) -> Result[AgentRegistry, KitError] {
+export fn registerTool(registry: &AgentRegistry, spec: ToolSpec, handler: ToolHandler) -> Fallible[AgentRegistry] {
   if spec.name.trim().isEmpty() { return Error.fail(Error.InvalidArgument, "tool name must be non-empty") }
 
   Ok(AgentRegistry{specs: registry.specs.push(spec), handlers: registry.handlers.insert(spec.name, handler)})
@@ -78,7 +77,7 @@ export fn start(goal: Str) -> AgentState { AgentState{goal: goal, steps: [], fin
  */
 
 @since("0.1.0")
-export fn runStep(registry: &AgentRegistry, state: &AgentState, call: ToolCall) -> Result[AgentState, KitError] {
+export fn runStep(registry: &AgentRegistry, state: &AgentState, call: ToolCall) -> Fallible[AgentState] {
   let Some(handler) = registry.handlers.get(call.toolName) else {
     return Error.fail(Error.UnsupportedOperation, "unknown agent tool `" + call.toolName + "`")
   }

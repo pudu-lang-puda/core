@@ -24,17 +24,17 @@ Exposes portable value-semantic symbolic integer/float shape helpers (`symInt`, 
 ```pudu
 export type UntypedStorage = { nbytes: Int, elementCount: Int, device: Device } derives Show, Ord, Encode, Decode
 
-export fn symInt(value: Float64) -> Result[Int, KitError]
+export fn symInt(value: Float64) -> Fallible[Int]
 export fn symFloat(value: Int) -> Float64
 export fn symIte(cond: Bool, whenTrue: Int, whenFalse: Int) -> Int
 export fn symMax(a: Int, b: Int) -> Int
 export fn symMin(a: Int, b: Int) -> Int
 export fn symNot(cond: Bool) -> Bool
-export fn symSqrt(value: Float64) -> Result[Float64, KitError]
+export fn symSqrt(value: Float64) -> Fallible[Float64]
 export fn symSum(values: &Array[Int]) -> Int
-export fn symConstrainRange(value: Int, minVal: Option[Int], maxVal: Option[Int]) -> Result[Int, KitError]
-export fn symConstrainRangeForSize(size: Int, minVal: Option[Int], maxVal: Option[Int]) -> Result[Int, KitError]
-export fn symFreshSize(counter: Int) -> Result[(Int, Int), KitError]
+export fn symConstrainRange(value: Int, minVal: Option[Int], maxVal: Option[Int]) -> Fallible[Int]
+export fn symConstrainRangeForSize(size: Int, minVal: Option[Int], maxVal: Option[Int]) -> Fallible[Int]
+export fn symFreshSize(counter: Int) -> Fallible[(Int, Int)]
 
 export fn cdouble(x: &Tensor) -> Tensor
 export fn cfloat(x: &Tensor) -> Tensor
@@ -44,7 +44,7 @@ export fn storage(x: &Tensor) -> Array[Float64]
 export fn storageType(x: &Tensor) -> Str
 export fn untypedStorage(x: &Tensor) -> UntypedStorage
 export fn isSetTo(a: &Tensor, b: &Tensor) -> Bool
-export fn recordStream(x: &Tensor, streamId: Int) -> Result[Tensor, KitError]
+export fn recordStream(x: &Tensor, streamId: Int) -> Fallible[Tensor]
 export fn typename(x: &Tensor) -> Str
 ```
 

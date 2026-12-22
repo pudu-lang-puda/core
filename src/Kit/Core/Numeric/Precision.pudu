@@ -14,15 +14,15 @@ import Kit.Core.Types.DType {DType}
 
 /** @Kit.Core.Numeric.Precision.Format — how one dtype's values are reached from binary64
  *
- * @field mode     which rounding rule applies
- * @field mantissa stored fraction bits of a floating format
- * @field emin     smallest normal exponent of a floating format
- * @field low      smallest value of an integer format
- * @field high     largest finite value of the format
+ * @field mode  which rounding rule applies
+ * @field least exponent field, in place, of a floating format's smallest normal value
+ * @field lift  what added to an exponent field gives the value whose last bit is that binade's quantum
+ * @field low   smallest finite value of the format
+ * @field high  largest finite value of the format
  */
 
 @since("0.1.0")
-export type Format = { mode: Mode, mantissa: Int, emin: Int, low: Float64, high: Float64 }
+export type Format = { mode: Mode, least: UInt64, lift: UInt64, low: Float64, high: Float64 }
 
 /** @Kit.Core.Numeric.Precision.Mode — the rounding rule a format follows */
 @since("0.1.0")
@@ -35,28 +35,34 @@ export type Mode =
 /// Formats of every dtype; complex values round their parts as their real counterpart does.
 /// The 64-bit integer bounds are the largest lane values not above each maximum, so saturation never leaves the range.
 const FORMATS: Map[DType, Format] = mapOf([
-    (DType.Bool, Format{mode: Truth, mantissa: 0, emin: 0, low: 0.0, high: 1.0}),
-    (DType.Int8, Format{mode: Whole, mantissa: 0, emin: 0, low: -128.0, high: 127.0}),
-    (DType.Int16, Format{mode: Whole, mantissa: 0, emin: 0, low: -32768.0, high: 32767.0}),
-    (DType.Int32, Format{mode: Whole, mantissa: 0, emin: 0, low: -2147483648.0, high: 2147483647.0}),
-    (DType.Int64, Format{mode: Whole, mantissa: 0, emin: 0, low: -9223372036854775808.0, high: 9223372036854774784.0}),
-    (DType.UInt8, Format{mode: Whole, mantissa: 0, emin: 0, low: 0.0, high: 255.0}),
-    (DType.UInt16, Format{mode: Whole, mantissa: 0, emin: 0, low: 0.0, high: 65535.0}),
-    (DType.UInt32, Format{mode: Whole, mantissa: 0, emin: 0, low: 0.0, high: 4294967295.0}),
-    (DType.UInt64, Format{mode: Whole, mantissa: 0, emin: 0, low: 0.0, high: 18446744073709549568.0}),
-    (DType.Float16, Format{mode: Floating, mantissa: 10, emin: -14, low: -65504.0, high: 65504.0}),
-    (DType.BFloat16, Format{mode: Floating, mantissa: 7, emin: -126, low: -3.3895313892515355e38, high: 3.3895313892515355e38}),
-    (DType.Float32, Format{mode: Floating, mantissa: 23, emin: -126, low: -3.4028234663852886e38, high: 3.4028234663852886e38}),
-    (DType.Float64, Format{mode: Exact, mantissa: 52, emin: -1022, low: 0.0, high: 0.0}),
-    (DType.Complex64, Format{mode: Floating, mantissa: 23, emin: -126, low: -3.4028234663852886e38, high: 3.4028234663852886e38}),
-    (DType.Complex128, Format{mode: Exact, mantissa: 52, emin: -1022, low: 0.0, high: 0.0})
+    (DType.Bool, Format{mode: Truth, least: 0u64, lift: 0u64, low: 0.0, high: 1.0}),
+    (DType.Int8, Format{mode: Whole, least: 0u64, lift: 0u64, low: -128.0, high: 127.0}),
+    (DType.Int16, Format{mode: Whole, least: 0u64, lift: 0u64, low: -32768.0, high: 32767.0}),
+    (DType.Int32, Format{mode: Whole, least: 0u64, lift: 0u64, low: -2147483648.0, high: 2147483647.0}),
+    (DType.Int64, Format{mode: Whole, least: 0u64, lift: 0u64, low: -9223372036854775808.0, high: 9223372036854774784.0}),
+    (DType.UInt8, Format{mode: Whole, least: 0u64, lift: 0u64, low: 0.0, high: 255.0}),
+    (DType.UInt16, Format{mode: Whole, least: 0u64, lift: 0u64, low: 0.0, high: 65535.0}),
+    (DType.UInt32, Format{mode: Whole, least: 0u64, lift: 0u64, low: 0.0, high: 4294967295.0}),
+    (DType.UInt64, Format{mode: Whole, least: 0u64, lift: 0u64, low: 0.0, high: 18446744073709549568.0}),
+    (DType.Float16, Format{mode: Floating, least: 0x3F10000000000000u64, lift: 0x2A8000000000000u64, low: -65504.0, high: 65504.0}),
+    (DType.BFloat16, Format{mode: Floating, least: 0x3810000000000000u64, lift: 0x2D8000000000000u64, low: -3.3895313892515355e38, high: 3.3895313892515355e38}),
+    (DType.Float32, Format{mode: Floating, least: 0x3810000000000000u64, lift: 0x1D8000000000000u64, low: -3.4028234663852886e38, high: 3.4028234663852886e38}),
+    (DType.Float64, Format{mode: Exact, least: 0u64, lift: 0u64, low: 0.0, high: 0.0}),
+    (DType.Complex64, Format{mode: Floating, least: 0x3810000000000000u64, lift: 0x1D8000000000000u64, low: -3.4028234663852886e38, high: 3.4028234663852886e38}),
+    (DType.Complex128, Format{mode: Exact, least: 0u64, lift: 0u64, low: 0.0, high: 0.0})
   ])
 
 /// Format used when a dtype is missing from the table; unreachable while the table is complete.
-const PASS: Format = Format{mode: Exact, mantissa: 52, emin: -1022, low: 0.0, high: 0.0}
+const PASS: Format = Format{mode: Exact, least: 0u64, lift: 0u64, low: 0.0, high: 0.0}
 
 /// Bits of positive infinity.
 const INFINITY_BITS: UInt64 = 0x7FF0000000000000u64
+
+/// Sign bit of binary64.
+const SIGN_BIT: UInt64 = 0x8000000000000000u64
+
+/// Exponent field of two to the 256, above every narrower format and far enough below the top to lift.
+const BEYOND: UInt64 = 0x4FF0000000000000u64
 
 /// Exponent bias of binary64.
 const BIAS: Int = 1023
@@ -79,7 +85,7 @@ export fn round(dtype: DType, value: Float64) -> Float64 { roundWith(&format(dty
 export fn roundWith(fmt: &Format, value: Float64) -> Float64 {
   match fmt.mode {
     case Exact => value
-    case Floating => roundFloating(fmt, value)
+    case Floating => nearest(value, fmt.least, fmt.lift, fmt.high)
     case Whole => roundWhole(fmt, value)
     case Truth => if value != 0.0 { 1.0 } else { 0.0 }
   }
@@ -101,29 +107,23 @@ export fn pow2(exponent: Int) -> Float64 {
   }
 }
 
-/// The unbiased binary64 exponent of a finite, non-zero `value`.
-fn exponentOf(value: Float64) -> Int {
-  let biased = (F.toBits(value) >> 52) & 0x7FFu64
+/// `value` rounded to nearest, ties to even, by the fields of a floating format; the form for loops over many elements.
+/// Adding one and a half times two to the 52 quanta leaves no bits below the quantum, so the addition itself rounds.
+/// The arguments are plain numbers because such a call needs no frame of its own.
+@since("0.1.0")
+export fn nearest(value: Float64, least: UInt64, lift: UInt64, high: Float64) -> Float64 {
+  let bits = F.toBits(value)
+  let sign = bits & SIGN_BIT
+  let exponent = bits & INFINITY_BITS
 
-  match convertInteger[Int](biased) {
-    case Some(raw) => if raw == 0 { 1 - BIAS } else { raw - BIAS }
-    case None => 0
-  }
-}
+  if exponent >= BEYOND { return if exponent == INFINITY_BITS { value } else { F.fromBits(INFINITY_BITS | sign) } }
 
-/// Rounds to nearest, ties to even, at the quantum of `value`'s binade in the format.
-fn roundFloating(fmt: &Format, value: Float64) -> Float64 {
-  if value == 0.0 || F.isNan(value) || F.isInfinite(value) { return value }
+  let lifted = F.fromBits((if exponent < least { least } else { exponent }) + lift)
+  let rounded = (value + lifted) - lifted
 
-  let own = exponentOf(value)
-  let exponent = if own < fmt.emin { fmt.emin } else { own }
-  let quantum = pow2(exponent - fmt.mantissa)
-  let rounded = halfEven(value / quantum) * quantum
+  if rounded > high || rounded < -high { return F.fromBits(INFINITY_BITS | sign) }
 
-  if rounded > fmt.high { return infinity() }
-  if rounded < fmt.low { return -infinity() }
-
-  rounded
+  F.fromBits(F.toBits(rounded) | sign)
 }
 
 /// Truncates toward zero and saturates at the format's range.

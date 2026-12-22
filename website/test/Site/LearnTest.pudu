@@ -1,0 +1,110 @@
+/** @Site.LearnTest — a tutorial is read whole or refused, levels keep their order, and a page carries its contents and neighbours */
+module LearnTest
+
+import Std.Html as H
+import Std.Test as Test
+import PuduLangValidator.Validator as Validator
+import Rules as Rules
+import Site.Learn.Lesson {Draft, Lesson, Level}
+import Site.Learn.Lesson as Lessons
+import Site.Types {Link}
+import Site.View.Article {Article, Entry, Section}
+import Site.View.Learn as Learn
+
+/** @Site.LearnTest.ReadFacts — which drafts are refused, and what a level holds */
+type ReadFacts = { refused: Array[Bool], minutes: Array[Int], own: Array[Str], keys: Int }
+
+/** @Site.LearnTest.ShownFacts — the markup of the index and of one page */
+type ShownFacts = { index: Str, page: Str }
+
+const DRAFT: Draft = Draft{path: "/learn/a", title: "A & <b>", summary: "About it", level: "basic", body: "<p>One two</p>"}
+
+fn refused(draft: Draft) -> Bool {
+  match Lessons.read(&draft) {
+    case Ok(_) => false
+    case Err(_) => true
+  }
+}
+
+/// Tutorials of two levels, the later level first.
+fn lessons() -> Array[Lesson] {
+  var found: Array[Lesson] = []
+
+  for (path, level) in [("/learn/z", "advanced"), ("/learn/a", "basic"), ("/learn/b", "basic")] {
+    if let Ok(lesson) = Lessons.read(&Draft{..DRAFT, path: path, level: level}) { found = found.push(lesson) }
+  }
+
+  found
+}
+
+fn readFacts() -> ReadFacts {
+  let long = Draft{..DRAFT, body: "word ".repeat(450)}
+
+  ReadFacts {
+    refused: [Draft{..DRAFT, level: "expert"}, Draft{..DRAFT, level: ""}, Draft{..DRAFT, title: ""}, Draft{..DRAFT, summary: ""}, DRAFT].map(refused),
+    minutes: [DRAFT, long].map(fn(draft: Draft) -> Int {
+        match Lessons.read(&draft) {
+          case Ok(lesson) => lesson.minutes
+          case Err(_) => 0
+        }
+      }),
+    own: Lessons.at(Lessons.Basic, &lessons()).map(|held: Lesson| held.path),
+    keys: Lessons.LEVELS.filter(|level: Level| !Lessons.info(level).key.isEmpty()).length()
+  }
+}
+
+fn shownFacts() -> ShownFacts {
+  let held = lessons()
+  let article = Article {
+    path: "/learn/a",
+    heading: Link{label: "Tutorials", href: "/learn/"},
+    entries: [Entry{title: "Basics", path: "", entries: [Entry{title: "A", path: "/learn/a", entries: []}]}],
+    trail: [Link{label: "Home", href: "/"}, Link{label: "A", href: "/learn/a"}],
+    body: held[1].body,
+    sections: [Section{id: "one", title: "One", level: 2}, Section{id: "two", title: "Two", level: 2}],
+    editUrl: "",
+    previous: None,
+    next: Some(Link{label: "B", href: "/learn/b"})
+  }
+
+  ShownFacts{index: H.render(&Learn.index(&held, "1")), page: H.render(&Learn.page(&held[1], &article))}
+}
+
+/// Whether the parts appear in the text, one after another.
+fn inOrder(text: Str, parts: &Array[Str]) -> Bool {
+  var rest = text
+
+  for part in *parts {
+    let at = rest.indexOf(part)
+
+    if at < 0 { return false }
+
+    rest = rest.drop(at + part.length())
+  }
+
+  true
+}
+
+fn readSchema() -> Validator.Validator[ReadFacts] {
+  Rules.schema([
+      Rules.check("refused", |f: ReadFacts| f.refused, |v: Array[Bool]| v == [true, true, true, true, false], "LessonRefused", "A tutorial without a title, a description, or a known level is refused."),
+      Rules.check("minutes", |f: ReadFacts| f.minutes, |v: Array[Int]| v == [1, 3], "LessonMinutes", "Reading time grows with the text and is at least a minute."),
+      Rules.check("own", |f: ReadFacts| f.own, |v: Array[Str]| v == ["/learn/a", "/learn/b"], "LessonOrder", "A level holds its own tutorials in the order given."),
+      Rules.check("keys", |f: ReadFacts| f.keys, |v: Int| v == 4, "LessonLevels", "Every level has its facts.")
+    ])
+}
+
+fn shownSchema() -> Validator.Validator[ShownFacts] {
+  Rules.schema([
+      Rules.check("levels", |f: ShownFacts| f.index, |v: Str| inOrder(v, &["id=\"basic\"", "/learn/a", "/learn/b", "id=\"advanced\"", "/learn/z"]) && !v.contains("id=\"intermediate\""), "LearnLevels", "Levels stand in teaching order, and an empty one is left out."),
+      Rules.check("escaped", |f: ShownFacts| f.index, |v: Str| v.contains("A &amp; &lt;b&gt;") && !v.contains("<b>"), "LearnEscaped", "Titles are escaped."),
+      Rules.check("page", |f: ShownFacts| f.page, |v: Str| v.split("<h1").length() == 2 && v.contains("aria-current=\"page\"") && v.contains("href=\"#two\"") && v.contains("href=\"/learn/b\""), "LearnPage", "A page has one title, the contents, its headings, and the next tutorial.")
+    ])
+}
+
+fn main() -> Int {
+  Rules.report(&Test.suite("Learn", &[
+        Test.that("tutorials are read whole or refused", Rules.holds(&readSchema(), readFacts())),
+        Test.that("the index and the page show them", Rules.holds(&shownSchema(), shownFacts()))
+      ]))
+}

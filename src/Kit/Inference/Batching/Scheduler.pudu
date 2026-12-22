@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /** @Kit.Inference.Batching.Scheduler.RequestState — lifecycle state of one inference request */
 @since("0.1.0")
@@ -61,7 +61,7 @@ export type Scheduler = {
  */
 
 @since("0.1.0")
-export fn create(config: SchedulerConfig) -> Result[Scheduler, KitError] {
+export fn create(config: SchedulerConfig) -> Fallible[Scheduler] {
   if config.maxBatchSize < 1 || config.maxBatchTokens < 1 {
     return Error.fail(Error.InvalidArgument, "Scheduler requires positive maxBatchSize and maxBatchTokens")
   }
@@ -81,7 +81,7 @@ export fn create(config: SchedulerConfig) -> Result[Scheduler, KitError] {
  */
 
 @since("0.1.0")
-export fn enqueue(sched: &Scheduler, id: Str, promptLen: Int, maxNewTokens: Int, priority: Int) -> Result[Scheduler, KitError] {
+export fn enqueue(sched: &Scheduler, id: Str, promptLen: Int, maxNewTokens: Int, priority: Int) -> Fallible[Scheduler] {
   if id.isEmpty() || promptLen < 1 || maxNewTokens < 1 {
     return Error.fail(Error.InvalidArgument, "Request requires non-empty id and positive promptLen/maxNewTokens")
   }

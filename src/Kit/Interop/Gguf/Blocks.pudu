@@ -1,0 +1,201 @@
+/** @Kit.Interop.Gguf.Blocks — the element encodings of tensor data, whole and in blocks of 32 */
+@since("0.1.0")
+module Kit.Interop.Gguf.Blocks
+
+import Std.Bytes as Bytes
+import Std.Lanes as Lane
+import Std.Lanes {Lanes}
+import Std.Math.Float as F
+import Kit.Core.Errors.Error {AttemptOn, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Interop.Gguf.Format as Format
+import Kit.Interop.Gguf.Format {GgufTensorType}
+import Kit.Tensor.Storage.Codec as Codec
+
+/** @Kit.Interop.Gguf.Blocks.Encoding — how one kind of tensor data is laid out
+ *
+ * @field id        the number in the archive
+ * @field elements  elements in a block, one for whole types
+ * @field bytes     bytes in a block
+ * @field dtype     the dtype of the decoded tensor
+ */
+
+@since("0.1.0")
+export type Encoding = { id: Int, elements: Int, bytes: Int, dtype: DType }
+
+const BLOCK: Int = 32
+
+const SCALE_BYTES: Int = 2
+
+/// Const factory table of every encoding.
+const ENCODINGS: Map[GgufTensorType, Encoding] = mapOf([
+    (Format.F32, Encoding{id: 0, elements: 1, bytes: 4, dtype: Dtypes.Float32}),
+    (Format.F16, Encoding{id: 1, elements: 1, bytes: 2, dtype: Dtypes.Float16}),
+    (Format.Q4_0, Encoding{id: 2, elements: 32, bytes: 18, dtype: Dtypes.Float32}),
+    (Format.Q8_0, Encoding{id: 8, elements: 32, bytes: 34, dtype: Dtypes.Float32}),
+    (Format.I8, Encoding{id: 24, elements: 1, bytes: 1, dtype: Dtypes.Int8}),
+    (Format.I16, Encoding{id: 25, elements: 1, bytes: 2, dtype: Dtypes.Int16}),
+    (Format.I32, Encoding{id: 26, elements: 1, bytes: 4, dtype: Dtypes.Int32}),
+    (Format.I64, Encoding{id: 27, elements: 1, bytes: 8, dtype: Dtypes.Int64}),
+    (Format.F64, Encoding{id: 28, elements: 1, bytes: 8, dtype: Dtypes.Float64}),
+    (Format.BF16, Encoding{id: 30, elements: 1, bytes: 2, dtype: Dtypes.BFloat16})
+  ])
+
+/// How the bytes of a block type are read and written; whole types go through the storage codec.
+type Packing = { unpack: AttemptOn[Bytes, Lanes], pack: AttemptOn[Lanes, Bytes] }
+
+const PACKINGS: Map[GgufTensorType, Packing] = mapOf([(Format.Q4_0, Packing{unpack: unpackFour, pack: packFour}), (Format.Q8_0, Packing{unpack: unpackEight, pack: packEight})])
+
+/// The layout of `kind`.
+@since("0.1.0")
+export fn encodingOf(kind: GgufTensorType) -> Fallible[Encoding] {
+  match ENCODINGS.get(kind) {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.UnsupportedDType, show(kind) + " has no layout")
+  }
+}
+
+/// The kind that an archive numbers `id`.
+@since("0.1.0")
+export fn kindOf(id: Int) -> Fallible[GgufTensorType] {
+  for (kind, encoding) in ENCODINGS.entries() {
+    if encoding.id == id { return Ok(kind) }
+  }
+
+  Error.fail(Error.UnsupportedDType, "tensor encoding " + id.toText() + " cannot be decoded")
+}
+
+/// The elements in `bytes`, which has to hold whole blocks.
+@since("0.1.0")
+export fn decode(kind: GgufTensorType, bytes: &Bytes) -> Fallible[Lanes] {
+  let encoding = encodingOf(kind)?
+
+  if bytes.length() % encoding.bytes != 0 { return Error.fail(Error.CorruptArtifact, bytes.length().toText() + " bytes do not hold whole " + show(kind) + " blocks") }
+
+  match PACKINGS.get(kind) {
+    case Some(packing) => (packing.unpack)(bytes)
+    case None => Codec.decode(bytes, encoding.dtype)
+  }
+}
+
+/// The bytes of `lanes`, whose count has to fill whole blocks. Block types refuse values that are not finite.
+@since("0.1.0")
+export fn encode(kind: GgufTensorType, lanes: &Lanes) -> Fallible[Bytes] {
+  let encoding = encodingOf(kind)?
+
+  match PACKINGS.get(kind) {
+    case Some(packing) => {
+      if Lane.count(lanes) % encoding.elements != 0 { return Error.fail(Error.ShapeMismatch, show(kind) + " needs a multiple of 32 elements, not " + Lane.count(lanes).toText()) }
+
+      let rounded = Lane.toArray(lanes).map(single)
+
+      if !rounded.filter(|value: Float64| F.isNan(value) || F.isInfinite(value)).isEmpty() { return Error.fail(Error.InvalidArgument, show(kind) + " cannot hold values that are not finite") }
+
+      (packing.pack)(&Lane.fromArray(&rounded))
+    }
+    case None => Codec.encode(lanes, encoding.dtype)
+  }
+}
+
+/// The scale of every block, in block order.
+fn scalesOf(bytes: &Bytes, stride: Int) -> Fallible[Array[Float64]] {
+  let Some(packed) = Bytes.strided(bytes, 0, SCALE_BYTES, stride) else { return Error.fail(Error.CorruptArtifact, "blocks without scales") }
+
+  Ok(Lane.toArray(&Codec.decode(&packed, Dtypes.Float16)?))
+}
+
+fn codesOf(bytes: &Bytes, stride: Int, dtype: DType) -> Fallible[Array[Float64]] {
+  let Some(packed) = Bytes.strided(bytes, SCALE_BYTES, stride - SCALE_BYTES, stride) else { return Error.fail(Error.CorruptArtifact, "blocks without codes") }
+
+  Ok(Lane.toArray(&Codec.decode(&packed, dtype)?))
+}
+
+fn unpackEight(bytes: &Bytes) -> Fallible[Lanes] {
+  let scales = scalesOf(bytes, 34)?
+  let codes = codesOf(bytes, 34, Dtypes.Int8)?
+
+  Ok(Lane.fromArray(&(0..codes.length()).toArray().map(|at: Int| codes[at] * scales[at / BLOCK])))
+}
+
+fn unpackFour(bytes: &Bytes) -> Fallible[Lanes] {
+  let scales = scalesOf(bytes, 18)?
+  let codes = codesOf(bytes, 18, Dtypes.UInt8)?
+  var out: Array[Float64] = []
+
+  for block in 0..scales.length() {
+    let scale = scales[block]
+
+    // The low halves of all sixteen bytes come before the high ones.
+    for at in 0..16 {
+      let held = codes[block * 16 + at]
+
+      out = out.push((held - 16.0 * F.floor(held / 16.0) - 8.0) * scale)
+    }
+    for at in 0..16 { out = out.push((F.floor(codes[block * 16 + at] / 16.0) - 8.0) * scale) }
+  }
+
+  Ok(Lane.fromArray(&out))
+}
+
+/// Resolved once, because every element is rounded several times.
+const SINGLE: Precision.Format = Precision.format(Dtypes.Float32)
+
+fn single(value: Float64) -> Float64 { Precision.roundWith(&SINGLE, value) }
+
+/// The value of largest magnitude, the first of equals.
+fn extreme(values: &Array[Float64], from: Int) -> Float64 {
+  var found = 0.0
+
+  for at in from..from + BLOCK {
+    if F.abs(values[at]) > F.abs(found) { found = values[at] }
+  }
+
+  found
+}
+
+fn packEight(lanes: &Lanes) -> Fallible[Bytes] {
+  let values = Lane.toArray(lanes)
+  var parts: Array[Bytes] = []
+
+  for block in 0..values.length() / BLOCK {
+    let scale = single(F.abs(extreme(&values, block * BLOCK)) / 127.0)
+    let inverse = inverseOf(scale)
+    let codes = values.slice(block * BLOCK, block * BLOCK + BLOCK).map(|value: Float64| awayFromZero(single(value * inverse)))
+
+    parts = parts.push(scaleBytes(scale)?).push(Codec.encode(&Lane.fromArray(&codes), Dtypes.Int8)?)
+  }
+
+  Ok(Bytes.join(&parts))
+}
+
+fn packFour(lanes: &Lanes) -> Fallible[Bytes] {
+  let values = Lane.toArray(lanes)
+  var parts: Array[Bytes] = []
+
+  for block in 0..values.length() / BLOCK {
+    let from = block * BLOCK
+    let scale = single(extreme(&values, from) / -8.0)
+    let inverse = inverseOf(scale)
+    let codes = (0..16).toArray().map(|at: Int| fourOf(values[from + at], inverse) + 16.0 * fourOf(values[from + 16 + at], inverse))
+
+    parts = parts.push(scaleBytes(scale)?).push(Codec.encode(&Lane.fromArray(&codes), Dtypes.UInt8)?)
+  }
+
+  Ok(Bytes.join(&parts))
+}
+
+/// The code from 0 to 15 of a value, where 8 stands for zero.
+fn fourOf(value: Float64, inverse: Float64) -> Float64 {
+  let code = F.floor(single(single(value * inverse) + 8.5))
+
+  if code > 15.0 { 15.0 } else { code }
+}
+
+fn inverseOf(scale: Float64) -> Float64 { if scale == 0.0 { 0.0 } else { single(1.0 / scale) } }
+
+fn awayFromZero(value: Float64) -> Float64 { if value < 0.0 { -F.floor(0.5 - value) } else { F.floor(value + 0.5) } }
+
+fn scaleBytes(scale: Float64) -> Fallible[Bytes] { Codec.encode(&Lane.fromArray(&[scale]), Dtypes.Float16) }

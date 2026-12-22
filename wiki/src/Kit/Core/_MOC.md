@@ -37,7 +37,15 @@ Folders inside this unit are dependency tiers, lowest first: Functions, Constant
 ## Platform
 
 - [[Device]]: device families, their memory model, and the CPU device constant.
+- [[Digest]]: the lowercase SHA-256 of a file, computed in process up to 16 MiB and by the host's digest program above that, so large files are never held whole.
+- [[Files]]: the whole content of a file in one buffer, read with one sized request and joined without copies at a peak near the file size.
+- [[Products]]: dense row-major matrix products by the operating system's own routine, answering nothing where the host lacks it or the counts do not match.
 
 ## Numeric
 
 - [[Precision]]: rounding binary64 values onto each dtype's value set, with ties to even and overflow to infinity.
+- [[Rounding]]: the same rounding applied to whole lanes at once, bit for bit equal to [[Precision]] for every dtype.
+- [[Hash]]: `fnv64`, the 64-bit FNV-1a digest of a text's UTF-8 bytes, shared by the data checksums and the request routing. Not for security.
+- [[ErrorFunction]]: the Gaussian error function `erf`, its complement `erfc`, and its inverse `erfinv` on binary64 scalars, shared by the tensor special functions and the encoder.
+- [[Elementary]]: logarithms, `log1p`, `expm1`, `logAddExp`, `logit`, the inverse hyperbolic functions, and the remainders `fmod` and `remainder` on binary64 scalars, shared by the tensor kernels, losses, and distributions.
+- [[Gamma]]: the logarithm of the absolute gamma function `logGamma` and the digamma function `digamma` on binary64 scalars, shared by the tensor special functions.

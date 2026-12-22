@@ -1,0 +1,98 @@
+/** @Kit.Autograd.Ops.Region — which element type each operation computes in while a lowered region is open
+ *
+ * Products are most of the work and tolerate few digits, while sums and exponentials lose or
+ * overflow in sixteen bits. Each operation therefore has a role, and its operands are cast by it
+ * before the operation runs. Every cast is recorded, so gradients arrive in the operand's own type.
+ */
+
+@since("0.1.0")
+module Kit.Autograd.Ops.Region
+
+import Kit.Autograd.Graph.Op {Op}
+import Kit.Autograd.Graph.Op as Ops
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Autograd.Ops.Region.Role — what a region does to the operands of an operation */
+type Role =
+  | Lower
+  | Widen
+  | Together
+
+/** @Kit.Autograd.Ops.Region.Choice — the region's type, an operand's own type, and the type all operands promote to */
+type Choice = { lowered: DType, own: DType, joint: DType }
+
+/// The type an operand is cast to under each role.
+const TARGETS: Map[Role, fn(Choice) -> DType] = mapOf([
+    (Lower, |choice: Choice| choice.lowered),
+    (Widen, |choice: Choice| Dtypes.promote(choice.own, DType.Float32)),
+    (Together, |choice: Choice| choice.joint)
+  ])
+
+/// The role of every operation whose operands a region may cast; any other computes in the type of its input.
+const ROLES: Map[Op, Role] = mapOf([
+    (Ops.MatrixProduct, Lower),
+    (Ops.SumTo, Widen),
+    (Ops.SumAlong, Widen),
+    (Ops.Exp, Widen),
+    (Ops.Log, Widen),
+    (Ops.Power, Widen),
+    (Ops.ErrorFunction, Widen),
+    (Ops.Softplus, Widen),
+    (Ops.SquareRoot, Widen),
+    (Ops.Add, Together),
+    (Ops.Subtract, Together),
+    (Ops.Multiply, Together),
+    (Ops.Divide, Together),
+    (Ops.Maximum, Together),
+    (Ops.Minimum, Together),
+    (Ops.Concat, Together)
+  ])
+
+/// `input` rounded onto `dtype`; its gradient is cast back.
+@since("0.1.0")
+export fn cast(tape: &Tape, input: &Var, dtype: DType) -> Taped[Var] {
+  let own = input.value.dtype
+
+  if own == dtype { return Ok((*tape, *input)) }
+  if !Dtypes.isFloating(own) || !Dtypes.isFloating(dtype) {
+    return Error.fail(Error.UnsupportedDType, "a recorded cast needs floating types, not " + Dtypes.name(own) + " to " + Dtypes.name(dtype))
+  }
+
+  Ok(Tapes.record(tape, Ops.Cast, [*input], Tensors.cast(&input.value, dtype), Tapes.NO_PARAMS))
+}
+
+/// The operands `op` computes with: unchanged outside a region, and cast by the operation's role inside one.
+@since("0.1.0")
+export fn prepared(tape: &Tape, op: Op, inputs: &Array[Var]) -> Taped[Array[Var]] {
+  let Some(lowered) = tape.lowered else { return Ok((*tape, *inputs)) }
+  let Some(role) = ROLES.get(op) else { return Ok((*tape, *inputs)) }
+  let Some(target) = TARGETS.get(role) else { return Ok((*tape, *inputs)) }
+  let floating = inputs.filter(|input: Var| Dtypes.isFloating(input.value.dtype))
+
+  if floating.isEmpty() { return Ok((*tape, *inputs)) }
+
+  var joint = floating[0].value.dtype
+
+  for input in floating { joint = Dtypes.promote(joint, input.value.dtype) }
+
+  var current = *tape
+  var ready: Array[Var] = []
+
+  for input in *inputs {
+    if Dtypes.isFloating(input.value.dtype) {
+      let (next, held) = cast(&current, &input, target(Choice{lowered: lowered, own: input.value.dtype, joint: joint}))?
+
+      current = next
+      ready = ready.push(held)
+    } else {
+      ready = ready.push(input)
+    }
+  }
+
+  Ok((current, ready))
+}

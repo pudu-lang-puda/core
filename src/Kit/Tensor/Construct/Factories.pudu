@@ -6,10 +6,11 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -23,7 +24,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn zerosLike(like: &Tensor) -> Result[Tensor, KitError] { Create.zeros(&like.shape, like.dtype) }
+export fn zerosLike(like: &Tensor) -> Fallible[Tensor] { Create.zeros(&like.shape, like.dtype) }
 
 /**
  * Returns a one-filled tensor with the same shape and dtype as `like`.
@@ -33,7 +34,7 @@ export fn zerosLike(like: &Tensor) -> Result[Tensor, KitError] { Create.zeros(&l
  */
 
 @since("0.1.0")
-export fn onesLike(like: &Tensor) -> Result[Tensor, KitError] { Create.ones(&like.shape, like.dtype) }
+export fn onesLike(like: &Tensor) -> Fallible[Tensor] { Create.ones(&like.shape, like.dtype) }
 
 /**
  * Draws uniform `[0, 1)` samples with the same shape and dtype as `like`.
@@ -44,7 +45,7 @@ export fn onesLike(like: &Tensor) -> Result[Tensor, KitError] { Create.ones(&lik
  */
 
 @since("0.1.0")
-export fn randLike(stream: &Stream, like: &Tensor) -> Result[(Stream, Tensor), KitError] {
+export fn randLike(stream: &Stream, like: &Tensor) -> Drawn[Tensor] {
   Create.uniform(stream, &like.shape, 0.0, 1.0, like.dtype)
 }
 
@@ -57,7 +58,7 @@ export fn randLike(stream: &Stream, like: &Tensor) -> Result[(Stream, Tensor), K
  */
 
 @since("0.1.0")
-export fn randnLike(stream: &Stream, like: &Tensor) -> Result[(Stream, Tensor), KitError] {
+export fn randnLike(stream: &Stream, like: &Tensor) -> Drawn[Tensor] {
   Create.normal(stream, &like.shape, 0.0, 1.0, like.dtype)
 }
 
@@ -72,7 +73,7 @@ export fn randnLike(stream: &Stream, like: &Tensor) -> Result[(Stream, Tensor), 
  */
 
 @since("0.1.0")
-export fn linspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> Result[Tensor, KitError] {
+export fn linspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> Fallible[Tensor] {
   if steps < 0 { return Error.fail(Error.InvalidArgument, "linspace steps must be non-negative") }
   if steps == 0 { return Tensors.fromValues(&[], &[0], dtype) }
   if steps == 1 { return Tensors.fromValues(&[start], &[1], dtype) }
@@ -89,6 +90,13 @@ export fn linspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> R
   Tensors.fromValues(&vals, &[steps], dtype)
 }
 
+/// `value` moved onto the integer that it misses by rounding error alone, since an integer cast truncates.
+fn settled(value: Float64, dtype: DType) -> Float64 {
+  let whole = F.round(value)
+
+  if Dtypes.isInteger(dtype) && F.abs(value - whole) <= 1e-12 * F.abs(value) { whole } else { value }
+}
+
 /**
  * Returns `steps` points spaced evenly on a logarithmic scale `base ** start` to `base ** stop`.
  *
@@ -101,14 +109,14 @@ export fn linspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> R
  */
 
 @since("0.1.0")
-export fn logspace(start: Float64, stop: Float64, steps: Int, base: Float64, dtype: DType) -> Result[Tensor, KitError] {
-  if base <= 0.0 { return Error.fail(Error.InvalidArgument, "logspace base must be positive") }
+export fn logspace(start: Float64, stop: Float64, steps: Int, base: Float64, dtype: DType) -> Fallible[Tensor] {
+  if !(base > 0.0) { return Error.fail(Error.InvalidArgument, "logspace base must be positive") }
 
-  let exps = linspace(start, stop, steps, dtype)?
+  let exps = linspace(start, stop, steps, Dtypes.Float64)?
   let ev = Tensors.values(&exps)
   var vals: Array[Float64] = []
 
-  for e in ev { vals = vals.push(Option.unwrapOr(F.powf(base, e), 0.0 / 0.0)) }
+  for e in ev { vals = vals.push(settled(Option.unwrapOr(F.powf(base, e), 0.0 / 0.0), dtype)) }
 
   Tensors.fromValues(&vals, &[steps], dtype)
 }
@@ -124,7 +132,7 @@ export fn logspace(start: Float64, stop: Float64, steps: Int, base: Float64, dty
  */
 
 @since("0.1.0")
-export fn geomspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> Result[Tensor, KitError] {
+export fn geomspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> Fallible[Tensor] {
   if start == 0.0 || stop == 0.0 { return Error.fail(Error.InvalidArgument, "geomspace endpoints must be non-zero") }
   if (start < 0.0 && stop > 0.0) || (start > 0.0 && stop < 0.0) {
     return Error.fail(Error.InvalidArgument, "geomspace endpoints must share the same sign")
@@ -133,7 +141,7 @@ export fn geomspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> 
   let sign = if start < 0.0 { -1.0 } else { 1.0 }
   let logStart = Option.unwrapOr(F.ln(F.abs(start)), 0.0)
   let logStop = Option.unwrapOr(F.ln(F.abs(stop)), 0.0)
-  let exps = linspace(logStart, logStop, steps, dtype)?
+  let exps = linspace(logStart, logStop, steps, Dtypes.Float64)?
   let ev = Tensors.values(&exps)
   var vals: Array[Float64] = []
 
@@ -143,7 +151,7 @@ export fn geomspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> 
     } else if i == ev.length() - 1 {
       stop
     } else {
-      sign * F.exp(ev[i])
+      settled(sign * F.exp(ev[i]), dtype)
     }
 
     vals = vals.push(v)
@@ -162,7 +170,7 @@ export fn geomspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> 
  */
 
 @since("0.1.0")
-export fn eyeRect(rows: Int, cols: Int, dtype: DType) -> Result[Tensor, KitError] {
+export fn eyeRect(rows: Int, cols: Int, dtype: DType) -> Fallible[Tensor] {
   let shape = [rows, cols]
   let _ = Shape.validate(&shape)?
   var vals: Array[Float64] = []
@@ -183,7 +191,7 @@ export fn eyeRect(rows: Int, cols: Int, dtype: DType) -> Result[Tensor, KitError
  */
 
 @since("0.1.0")
-export fn diag(tensor: &Tensor, diagonal: Int) -> Result[Tensor, KitError] {
+export fn diag(tensor: &Tensor, diagonal: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
   let vals = Tensors.values(tensor)
 
@@ -238,7 +246,7 @@ export fn diag(tensor: &Tensor, diagonal: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn vander(vec: &Tensor, nCols: Int, increasing: Bool) -> Result[Tensor, KitError] {
+export fn vander(vec: &Tensor, nCols: Int, increasing: Bool) -> Fallible[Tensor] {
   if Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "vander requires a rank-1 tensor") }
   if nCols < 1 { return Error.fail(Error.InvalidArgument, "vander nCols must be >= 1") }
 
@@ -269,7 +277,7 @@ export fn vander(vec: &Tensor, nCols: Int, increasing: Bool) -> Result[Tensor, K
  */
 
 @since("0.1.0")
-export fn meshgrid(x: &Tensor, y: &Tensor, xyIndexing: Bool) -> Result[(Tensor, Tensor), KitError] {
+export fn meshgrid(x: &Tensor, y: &Tensor, xyIndexing: Bool) -> Fallible[(Tensor, Tensor)] {
   if Tensors.rank(x) != 1 || Tensors.rank(y) != 1 {
     return Error.fail(Error.ShapeMismatch, "meshgrid requires rank-1 coordinate tensors")
   }
@@ -318,7 +326,7 @@ export fn meshgrid(x: &Tensor, y: &Tensor, xyIndexing: Bool) -> Result[(Tensor, 
  */
 
 @since("0.1.0")
-export fn trilIndices(rows: Int, cols: Int, offset: Int) -> Result[(Array[Int], Array[Int]), KitError] {
+export fn trilIndices(rows: Int, cols: Int, offset: Int) -> Fallible[(Array[Int], Array[Int])] {
   triIndices(rows, cols, offset, false)
 }
 
@@ -332,11 +340,11 @@ export fn trilIndices(rows: Int, cols: Int, offset: Int) -> Result[(Array[Int], 
  */
 
 @since("0.1.0")
-export fn triuIndices(rows: Int, cols: Int, offset: Int) -> Result[(Array[Int], Array[Int]), KitError] {
+export fn triuIndices(rows: Int, cols: Int, offset: Int) -> Fallible[(Array[Int], Array[Int])] {
   triIndices(rows, cols, offset, true)
 }
 
-fn triIndices(rows: Int, cols: Int, offset: Int, upper: Bool) -> Result[(Array[Int], Array[Int]), KitError] {
+fn triIndices(rows: Int, cols: Int, offset: Int, upper: Bool) -> Fallible[(Array[Int], Array[Int])] {
   if rows < 0 || cols < 0 { return Error.fail(Error.InvalidArgument, "matrix dimensions must be non-negative") }
 
   var rIdx: Array[Int] = []
@@ -364,7 +372,7 @@ fn triIndices(rows: Int, cols: Int, offset: Int, upper: Bool) -> Result[(Array[I
  */
 
 @since("0.1.0")
-export fn blockDiag(matrices: &Array[Tensor]) -> Result[Tensor, KitError] {
+export fn blockDiag(matrices: &Array[Tensor]) -> Fallible[Tensor] {
   if matrices.isEmpty() { return Error.fail(Error.InvalidArgument, "blockDiag requires at least one matrix") }
 
   var totalRows = 0
@@ -409,7 +417,7 @@ export fn blockDiag(matrices: &Array[Tensor]) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn cartesianProd(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn cartesianProd(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(a) != 1 || Tensors.rank(b) != 1 {
     return Error.fail(Error.ShapeMismatch, "cartesianProd requires rank-1 tensors")
   }
@@ -436,7 +444,7 @@ export fn cartesianProd(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn atleast1d(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn atleast1d(tensor: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) == 0 { return View.reshape(tensor, &[1]) }
 
   Ok(*tensor)
@@ -450,7 +458,7 @@ export fn atleast1d(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn atleast2d(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn atleast2d(tensor: &Tensor) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r == 0 { return View.reshape(tensor, &[1, 1]) }
@@ -467,7 +475,7 @@ export fn atleast2d(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn atleast3d(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn atleast3d(tensor: &Tensor) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r == 0 { return View.reshape(tensor, &[1, 1, 1]) }

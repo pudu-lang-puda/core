@@ -14,11 +14,11 @@ import Kit.Arch.Blocks.StateSpace as StateSpace
 import Kit.Arch.Language.Trainable as Trainable
 import Kit.Autograd.Check.Gradcheck as Gradcheck
 import Kit.Autograd.Engine.Backward as Backward
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Inference.Batching.Scheduler as Sched
@@ -91,7 +91,7 @@ fn fillSin(n: Int, freq: Float64, phase: Float64) -> Array[Float64] {
   out
 }
 
-fn runArch2026Scenario() -> Result[Arch2026Facts, KitError] {
+fn runArch2026Scenario() -> Fallible[Arch2026Facts] {
   // 1. Multi-Head Latent Attention (MLA) with compressed KV cache + decoupled RoPE parity
   let mlaCfg = MlaConfig{hiddenSize: 8, numHeads: 4, nopeHeadDim: 4, ropeHeadDim: 2, vHeadDim: 4, kvLoraRank: 4, ropeTheta: 10000.0}
   let mlaWeights = MlaWeights {
@@ -159,7 +159,7 @@ fn runArch2026Scenario() -> Result[Arch2026Facts, KitError] {
     })
 }
 
-fn runOptimQuantSchedScenario() -> Result[OptimQuantSchedFacts, KitError] {
+fn runOptimQuantSchedScenario() -> Fallible[OptimQuantSchedFacts] {
   // 1. Muon Newton-Schulz equalizes skewed singular values [50, 5, 1, 0.2] toward ~1.0
   let skewed = tensor([50.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.2], [4, 4])
   let ortho = Muon.newtonSchulz(&skewed, 5)?
@@ -182,7 +182,7 @@ fn runOptimQuantSchedScenario() -> Result[OptimQuantSchedFacts, KitError] {
     let (t0, bound) = Stores.bind(&Tapes.empty(), &store)
     let (t1, xVar) = Tapes.constant(&t0, x)
     let (t2, yVar) = Tapes.constant(&t1, y)
-    let pass0 = Modules.Pass{tape: t2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(step + 1), prefix: "", updates: []}
+    let pass0 = Modules.begin(&t2, &bound, Modules.TRAINING, Streams.seeded(step + 1))
     let (pass1, logits) = Modules.run(&model, &pass0, &xVar)?
     let (t3, flat) = Structure.reshape(&pass1.tape, &logits, &[4, 8])?
     let (t4, lossVar) = Classification.crossEntropyIndices(&t3, &flat, &yVar)?
@@ -280,11 +280,11 @@ fn optimQuantSchedSchema() -> Validator.Validator[OptimQuantSchedFacts] {
     ])
 }
 
-fn runJepaAutogradScenario() -> Result[JepaAutogradFacts, KitError] {
+fn runJepaAutogradScenario() -> Fallible[JepaAutogradFacts] {
   // 1. Finite-difference gradcheck of Structure.concat + Structure.sliceAxis
   let a0 = tensor([1.0, -2.0, 3.0, 0.5], [2, 2])
   let b0 = tensor([0.4, 1.5, -0.7, 2.0], [2, 2])
-  let concatFn = |inp: Gradcheck.Inputs| -> Result[(Tape, Var), KitError] {
+  let concatFn = |inp: Gradcheck.Inputs| -> Taped[Var] {
     let (t1, joined) = Structure.concat(&inp.tape, &inp.vars, 1)?
     let (t2, mid) = Structure.sliceAxis(&t1, &joined, 1, 1, 3)?
     let (t3, sq) = Arith.multiply(&t2, &mid, &mid)?

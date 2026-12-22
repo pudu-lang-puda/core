@@ -1,0 +1,62 @@
+/** @Site.View.Unit — the overview of one unit: what it is for, what it requires, and its modules by tier */
+module Site.View.Unit
+
+import Std.Html as H
+import Std.Html {Html}
+import Site.Facts.Units {Unit}
+import Site.View.Parts as Parts
+
+/** @Site.View.Unit.Module — a module of a unit with the page it is read at, relative to the unit's folder */
+export type Module = { name: Str, tier: Str, href: Str, summary: Str }
+
+/// Modules directly under the unit's prefix sit above every tier.
+const ROOT_TIER: Str = ""
+
+/// The tier of a module: the folder that follows the unit's prefix.
+export fn tierOf(unit: &Unit, name: Str) -> Str {
+  let rest = name.drop(unit.prefix.length() + 1).split(".")
+
+  if rest.length() < 2 { ROOT_TIER } else { rest[0] }
+}
+
+/// One module of a tier.
+fn row(module_: &Module) -> Html {
+  H.tag("tr", &[H.tag("td", &[Parts.link(module_.href, "", module_.name)]), H.tag("td", &[Parts.prose(module_.summary)])])
+}
+
+/// A tier with its modules; a tier without any shows nothing.
+fn tier(title: Str, modules: &Array[Module]) -> Html {
+  if modules.isEmpty() { return H.nothing() }
+
+  H.element("section", &[("class", "tier")], &[Parts.words("h2", "", title), Parts.box("div", "table-wrapper", [Parts.box("table", "modules", [H.tag("tbody", &modules.map(|held: Module| row(&held)))])])])
+}
+
+/// A fact of the unit.
+fn fact(name: Str, value: Html) -> Html { H.fragment(&[Parts.words("dt", "", name), H.tag("dd", &[value])]) }
+
+/// The units this one requires, each linked to its own overview.
+fn requirements(unit: &Unit) -> Html {
+  if unit.requires.isEmpty() { return H.text("None") }
+
+  H.fragment(&unit.requires.map(|name: Str| Parts.link("../" + name + "/index.html", "", name)))
+}
+
+/// The overview of a unit in the named area.
+export fn page(unit: &Unit, area: Str, modules: &Array[Module]) -> Html {
+  let tiers = unit.tiers.map(|name: Str| tier(name, &modules.filter(|held: Module| held.tier == name)))
+  let above = tier("Entry modules", &modules.filter(|held: Module| held.tier == ROOT_TIER))
+
+  H.fragment(&[
+      H.element("p", &[("class", "api-kind")], &[H.text("Unit")]),
+      Parts.words("h1", "", unit.prefix),
+      Parts.words("p", "lead", unit.summary + "."),
+      Parts.box("dl", "facts", [
+          fact("Area", H.text(area)),
+          fact("Requires", requirements(unit)),
+          fact("Modules", H.text(modules.length().toText())),
+          H.whenBuilt(!unit.platform.isEmpty(), || fact("Platform", H.text(unit.platform)))
+        ]),
+      H.fragment(&tiers),
+      above
+    ])
+}

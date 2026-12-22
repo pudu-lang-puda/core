@@ -1,0 +1,165 @@
+/** @Kit.Core.Numeric.ErrorFunction — the error function, its complement, and its inverse in binary64
+ *
+ * Each range has its own rational approximation, chosen so that neither function is ever
+ * obtained by subtracting nearly equal numbers: the complement keeps its relative accuracy
+ * down to the point where it underflows. Every unit that needs one of these functions reads
+ * it here, so tensors, distributions, and model activations agree to the last bit.
+ */
+
+@since("0.1.0")
+module Kit.Core.Numeric.ErrorFunction
+
+import Std.Math.Float as F
+import Std.Option as Option
+
+/// Below this magnitude the odd expansion around zero applies.
+const CENTRE: Float64 = 0.84375
+
+/// Below this magnitude the expansion around one applies.
+const SHOULDER: Float64 = 1.25
+
+/// Border between the two tail expansions, `1 / 0.35`.
+const TAIL_SPLIT: Float64 = 2.857142857142857
+
+/// From this magnitude the complement is below the smallest binary64 value.
+const UNDERFLOW: Float64 = 28.0
+
+/// `erf(1)` rounded to 24 bits, the constant the shoulder expansion corrects.
+const AT_ONE: Float64 = 0.845062911510467529297
+
+/// Numerator and denominator around zero, in `x^2`, lowest power first.
+const CENTRE_P: Array[Float64] = [0.128379167095512558561, -0.325042107247001499370, -0.0284817495755985104766, -5.77027029648944159157e-3, -2.37630166566501626084e-5]
+const CENTRE_Q: Array[Float64] = [1.0, 0.397917223959155352819, 0.0650222499887672944485, 5.08130628187576562776e-3, 1.32494738004321644526e-4, -3.96022827877536812320e-6]
+
+/// Numerator and denominator around one, in `|x| - 1`.
+const SHOULDER_P: Array[Float64] = [-2.36211856075265944077e-3, 0.414856118683748331666, -0.372207876035701323847, 0.318346619901161753674, -0.110894694282396677476, 0.0354783043256182359371, -2.16637559486879084300e-3]
+const SHOULDER_Q: Array[Float64] = [1.0, 0.106420880400844228286, 0.540397917702171048937, 0.0718286544141962662868, 0.126171219808761642112, 0.0136370839120290507362, 0.0119844998467991074170]
+
+/// Numerator and denominator of the near tail, in `1 / x^2`.
+const NEAR_P: Array[Float64] = [-9.86494403484714822705e-3, -0.693858572707181764372, -10.5586262253232909814, -62.3753324503260060396, -162.396669462573470355, -184.605092906711035994, -81.2874355063065934246, -9.81432934416914548592]
+const NEAR_Q: Array[Float64] = [1.0, 19.6512716674392571292, 137.657754143519042600, 434.565877475229228821, 645.387271733267880336, 429.008140027567833386, 108.635005541779435134, 6.57024977031928170135, -0.0604244152148580987438]
+
+/// Numerator and denominator of the far tail, in `1 / x^2`.
+const FAR_P: Array[Float64] = [-9.86494292470009928597e-3, -0.799283237680523006574, -17.7579549177547519889, -160.636384855821916062, -637.566443368389627722, -1025.09513161107724954, -483.519191608651397019]
+const FAR_Q: Array[Float64] = [1.0, 30.3380607434824582924, 325.792512996573918826, 1536.72958608443695994, 3199.85821950859553908, 2553.05040643316442583, 474.528541206955367215, -22.4409524465858183362]
+
+/// Keeps the upper half of a binary64 word, so the square of the result is exact.
+const UPPER_HALF: UInt64 = 0xffffffff00000000u64
+
+/// `2 / sqrt(pi)`, the slope of the error function at zero.
+const SLOPE: Float64 = 1.1283791670955126
+
+/// Shape constant of the closed-form first estimate of the inverse.
+const ESTIMATE: Float64 = 0.147
+
+/// Refinement steps of the inverse; each triples the correct digits, so three suffice from the estimate.
+const REFINEMENTS: Int = 5
+
+/// The error function of `x`.
+@since("0.1.0")
+export fn erf(x: Float64) -> Float64 {
+  if F.isNan(x) { return x }
+
+  let size = F.abs(x)
+
+  if size < CENTRE { return x + x * centre(x) }
+
+  let magnitude = if size < SHOULDER { AT_ONE + shoulder(size) } else { 1.0 - tail(size) }
+
+  if x < 0.0 { -magnitude } else { magnitude }
+}
+
+/// `1 - erf(x)`, accurate relative to its own size.
+@since("0.1.0")
+export fn erfc(x: Float64) -> Float64 {
+  if F.isNan(x) { return x }
+
+  let size = F.abs(x)
+
+  if size < CENTRE {
+    if x < 0.25 { return 1.0 - (x + x * centre(x)) }
+
+    return 0.5 - (x - 0.5 + x * centre(x))
+  }
+
+  if size < SHOULDER { return if x > 0.0 { 1.0 - AT_ONE - shoulder(size) } else { 1.0 + AT_ONE + shoulder(size) } }
+
+  if x > 0.0 { tail(size) } else { 2.0 - tail(size) }
+}
+
+/// The value whose error function is `y`: infinite at one and minus one, NaN outside them.
+@since("0.1.0")
+export fn erfinv(y: Float64) -> Float64 {
+  let size = F.abs(y)
+
+  if F.isNan(y) || size > 1.0 { return 0.0 / 0.0 }
+  if size == 1.0 { return y / 0.0 }
+  if y == 0.0 { return y }
+
+  let rest = 1.0 - size
+  var root = estimate(size)
+
+  for _ in 0..REFINEMENTS {
+    let miss = if size < 0.5 { erf(root) - size } else { rest - erfc(root) }
+    let step = miss / (SLOPE * F.exp(-root * root))
+
+    root = root - step / (1.0 + root * step)
+
+    if F.abs(step) <= root * F.epsilon() { break }
+  }
+
+  if y < 0.0 { -root } else { root }
+}
+
+/// A closed-form estimate of the inverse for a magnitude below one, good to about three digits.
+fn estimate(size: Float64) -> Float64 {
+  if size < 0.01 { return size / SLOPE }
+
+  let logged = Option.unwrapOr(F.ln((1.0 - size) * (1.0 + size)), 0.0)
+  let half = 2.0 / (F.pi() * ESTIMATE) + 0.5 * logged
+  let inner = Option.unwrapOr(F.sqrt(half * half - logged / ESTIMATE), 0.0)
+
+  Option.unwrapOr(F.sqrt(inner - half), size)
+}
+
+/// `erf(x) / x - 1` near zero.
+fn centre(x: Float64) -> Float64 {
+  let squared = x * x
+
+  horner(&CENTRE_P, squared) / horner(&CENTRE_Q, squared)
+}
+
+/// `erf(size) - AT_ONE` near one.
+fn shoulder(size: Float64) -> Float64 {
+  let offset = size - 1.0
+
+  horner(&SHOULDER_P, offset) / horner(&SHOULDER_Q, offset)
+}
+
+/// The complement for `size` from the shoulder upward; the split argument keeps `exp(-size^2)` exact.
+fn tail(size: Float64) -> Float64 {
+  if size >= UNDERFLOW { return 0.0 }
+
+  let inverse = 1.0 / (size * size)
+  let ratio = if size < TAIL_SPLIT {
+    horner(&NEAR_P, inverse) / horner(&NEAR_Q, inverse)
+  } else {
+    horner(&FAR_P, inverse) / horner(&FAR_Q, inverse)
+  }
+  let upper = F.fromBits(F.toBits(size) & UPPER_HALF)
+
+  F.exp(-upper * upper - 0.5625) * F.exp((upper - size) * (upper + size) + ratio) / size
+}
+
+/// The polynomial with `terms`, lowest power first, at `x`.
+fn horner(terms: &Array[Float64], x: Float64) -> Float64 {
+  var total = 0.0
+  var index = terms.length() - 1
+
+  while index >= 0 {
+    total = total * x + terms[index]
+    index = index - 1
+  }
+
+  total
+}

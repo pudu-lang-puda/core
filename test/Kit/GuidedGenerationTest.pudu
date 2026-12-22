@@ -1,0 +1,219 @@
+/** @Test.Kit.GuidedGenerationTest — generation stays within an expression or a schema, whatever the model prefers */
+@since("0.1.0")
+module GuidedGenerationTest
+
+import Std.Bytes as Bytes
+import Std.Io as Io
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Test as Test
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Engine.Generator as Generator
+import Kit.Inference.Sampling.Automaton as Automata
+import Kit.Inference.Sampling.Guide {Guide}
+import Kit.Inference.Sampling.Guide as Guides
+import Kit.Inference.Sampling.Pattern {Pattern}
+import Kit.Inference.Sampling.Pattern as Patterns
+import Kit.Inference.Sampling.Sampler as Sampler
+import Kit.Inference.Sampling.Shape as Shape
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Random.Sources.Stream as Streams
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type GuidedFacts = { broken: Array[Str], accepted: Array[Str] }
+
+/// Token 9 is the first byte of `é` alone, and token 13 ends the text.
+const TOKENS: Array[Str] = ["a", "b", "ab", "ba", "c", "1", "12", ".", "é", "", "\"", "\{", "\}", ""]
+
+const END: Int = 13
+
+const PERSON: Str = "\{\"type\":\"object\",\"properties\":\{\"name\":\{\"type\":\"string\",\"maxLength\":3\},\"age\":\{\"type\":\"integer\",\"minimum\":0,\"maximum\":130\},\"tags\":\{\"type\":\"array\",\"items\":\{\"enum\":[\"x\",\"y\"]\},\"maxItems\":2\}\},\"required\":[\"name\"],\"additionalProperties\":false\}"
+
+fn octetsOf(text: Str) -> Array[Int] { Bytes.toArray(&Bytes.fromText(text)).map(|octet: UInt8| Option.unwrapOr(convertInteger[Int](octet), 0)) }
+
+fn spelling() -> Array[Array[Int]] { (0..TOKENS.length()).toArray().map(|id: Int| if id == 9 { [195] } else { octetsOf(TOKENS[id]) }) }
+
+fn guided(expression: Str, taken: Array[Int]) -> Fallible[Guide] {
+  var guide = Guides.start(&Patterns.parse(expression)?, &spelling(), END)?
+
+  for token in taken { guide = Guides.advance(&guide, token)? }
+
+  Ok(guide)
+}
+
+/// The permitted tokens after `taken`, in rising order.
+fn next(expression: Str, taken: Array[Int]) -> Fallible[Array[Int]] { Ok(Guides.permitted(&guided(expression, taken)?)?.tokens.sortBy(|a: Int, b: Int| a < b)) }
+
+fn same[T: Ord](seen: Fallible[T], expected: T) -> Fallible[Bool] { Ok(seen? == expected) }
+
+/// Whether `pattern` holds all of `inside` and none of `outside`.
+fn holds(pattern: Fallible[Pattern], inside: Array[Str], outside: Array[Str]) -> Fallible[Bool] {
+  let table = Automata.compile(&pattern?)?
+  let has = |text: Str| Automata.matches(&table, &octetsOf(text))
+
+  Ok(inside.filter(|text: Str| !has(text)).isEmpty() && outside.filter(has).isEmpty())
+}
+
+fn maskClaims() -> Array[Claim] {
+  [
+    Claim{name: "only tokens that can still finish start a text", seen: same(next("a(b|ab)*c", []), [0, 2])},
+    Claim{name: "tokens may cross the parts of the expression", seen: same(next("a(b|ab)*c", [0]), [0, 1, 2, 3, 4])},
+    Claim{name: "counts are kept", seen: same(next("\\d\{2,3\}(\\.\\d+)?", [5]), [5, 6])},
+    Claim{name: "the end is permitted where the text is complete", seen: same(next("\\d\{2,3\}(\\.\\d+)?", [6, 5]), [7, 13])},
+    Claim{name: "a class can be inverted", seen: same(next("[^b1-9]+", [0]), [0, 4, 7, 8, 9, 10, 11, 12, 13])},
+    Claim{name: "part of a character is permitted where the character is", seen: same(next("é|ab", []), [0, 2, 8, 9])},
+    Claim{name: "a complete text offers only its end", seen: same(next("ab", [2]), [13])}
+  ]
+}
+
+/// Every whole number from minus 1300 to 1300 is in the pattern exactly if it is in range.
+fn rangeHolds(limits: Str, low: Int, high: Int) -> Fallible[Bool] {
+  let table = Automata.compile(&Shape.parse("\{\"type\":\"integer\"" + limits + "\}")?)?
+
+  Ok((-1300..1301).toArray().filter(|value: Int| Automata.matches(&table, &octetsOf(value.toText())) != (low <= value && value <= high)).isEmpty())
+}
+
+/// Characters at the edges of every byte length are found exactly where a range has them.
+fn edgesHold() -> Fallible[Bool] {
+  let edges = [0, 127, 128, 200, 2047, 2048, 4095, 4096, 55295, 57344, 65535, 65536, 262143, 262144, 1114111]
+  var good = true
+
+  for low in edges {
+    for high in edges.filter(|code: Int| code >= low) {
+      let table = Automata.compile(&Patterns.Letters([(low, high)]))?
+
+      for code in edges {
+        let octets = octetsOf(Option.unwrapOr(charFromCode(code), '?').toText())
+
+        if Automata.matches(&table, &octets) != (low <= code && code <= high) { good = false }
+      }
+    }
+  }
+
+  Ok(good)
+}
+
+fn schemaClaims() -> Array[Claim] {
+  [
+    Claim{name: "an object keeps its order, needs, and limits", seen: holds(Shape.parse(PERSON), ["\{\"name\":\"é\\n\"\}", "\{\"name\":\"\", \"age\": 130, \"tags\":[]\}", "\{\"name\":\"abc\",\"tags\":[\"x\",\"y\"]\}"], ["\{\}", "\{\"age\":1\}", "\{\"name\":\"abcd\"\}", "\{\"name\":\"a\",\"age\":131\}", "\{\"name\":\"a\",\}", "\{\"name\":\"a\nb\"\}", "\{\"name\":\"a\",\"tags\":[\"x\",\"x\",\"x\"]\}"])},
+    Claim{name: "leading optional members leave no comma behind", seen: holds(Shape.parse("\{\"type\":\"object\",\"properties\":\{\"a\":\{\"type\":\"null\"\},\"b\":\{\"type\":\"boolean\"\}\}\}"), ["\{\}", "\{\"b\":true\}", "\{\"a\":null\}", "\{\"a\":null,\"b\":false\}"], ["\{,\"b\":true\}", "\{\"a\":null,\}", "\{\"b\":true,\"a\":null\}"])},
+    Claim{name: "numbers follow the JSON form", seen: holds(Shape.parse("\{\"type\":\"number\"\}"), ["0", "-0.5", "12e+3", "1.25E-7"], ["", "01", ".5", "1.", "+1", "1e"])},
+    Claim{name: "a text pattern applies before quoting", seen: holds(Shape.parse("\{\"type\":\"string\",\"pattern\":\"^[a\\\"]+$\"\}"), ["\"a\\\"a\""], ["\"\"", "\"b\"", "\"a\"a\""])},
+    Claim{name: "a text pattern without anchors matches anywhere", seen: holds(Shape.parse("\{\"type\":\"string\",\"pattern\":\"b|c\"\}"), ["\"abd\"", "\"c\""], ["\"ad\""])},
+    Claim{name: "references, choices, and lists of types", seen: holds(Shape.parse("\{\"$defs\":\{\"n\":\{\"type\":[\"null\",\"boolean\"]\}\},\"anyOf\":[\{\"$ref\":\"#/$defs/n\"\},\{\"const\":\{\"k\":[1]\}\}]\}"), ["null", "true", "\{\"k\":[1]\}"], ["1", "\{\"k\":[2]\}"])},
+    Claim{name: "a map has any names and one kind of value", seen: holds(Shape.parse("\{\"type\":\"object\",\"additionalProperties\":\{\"type\":\"integer\"\}\}"), ["\{\}", "\{\"x\":1, \"y\":-2\}"], ["\{\"x\":\"1\"\}", "\{x:1\}"])},
+    Claim{name: "array counts", seen: holds(Shape.parse("\{\"type\":\"array\",\"items\":\{\"type\":\"null\"\},\"minItems\":2,\"maxItems\":3\}"), ["[null,null]", "[null, null, null]"], ["[]", "[null]", "[null,null,null,null]"])},
+    Claim{name: "an integer range over both signs", seen: rangeHolds(",\"minimum\":-17,\"maximum\":1042", -17, 1042)},
+    Claim{name: "an integer range within one length", seen: rangeHolds(",\"minimum\":257,\"maximum\":731", 257, 731)},
+    Claim{name: "a least integer", seen: rangeHolds(",\"minimum\":95", 95, 1300)},
+    Claim{name: "a least negative integer", seen: rangeHolds(",\"minimum\":-204", -204, 1300)},
+    Claim{name: "a most integer", seen: rangeHolds(",\"maximum\":-38", -1300, -38)},
+    Claim{name: "characters of every length", seen: edgesHold()}
+  ]
+}
+
+fn tinyModel() -> ModelConfig {
+  ModelConfig{family: Spec.Llama, vocabSize: 14, hiddenSize: 8, numLayers: 1, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
+}
+
+/// Untrained weights prefer nothing sensible, yet every seed ends in a complete text of the pattern.
+fn generates() -> Fallible[Bool] {
+  let config = tinyModel()
+  let weights = Transformer.initWeights(config, 5)?
+  let table = Automata.compile(&Patterns.parse("\\\{(a|ba)\{1,3\}\\.12?\\\}")?)?
+  var good = true
+
+  for seed in 0..12 {
+    let settings = GenerationConfig{..GenCfg.GREEDY_DEFAULT, strategy: GenCfg.Sample, maxNewTokens: 20, temperature: 2.0, seed: seed}
+    let made = Generator.generateGuided(&config, &weights, &[1, 2], settings, &guided("\\\{(a|ba)\{1,3\}\\.12?\\\}", [])?, |_token: Int| true)?
+    let tokens = made.result.tokens
+    let text = tokens.slice(0, tokens.length() - 1).map(|token: Int| TOKENS[token]).join("")
+
+    if !made.complete || tokens[tokens.length() - 1] != END || !Automata.matches(&table, &octetsOf(text)) { good = false }
+  }
+
+  let short = Generator.generateGuided(&config, &weights, &[1, 2], GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 2}, &guided("a\{5\}", [])?, |_token: Int| true)?
+
+  Ok(good && !short.complete && short.result.tokens == [0, 0])
+}
+
+/// Forty thousand candidates in falling and in equal order are sorted, masked, and drawn from.
+fn largeVocabulary() -> Fallible[Bool] {
+  let settings = GenerationConfig{..GenCfg.GREEDY_DEFAULT, strategy: GenCfg.Sample, topK: 1, maxNewTokens: 1}
+  let logits = (0..40000).toArray().map(|id: Int| if id % 1000 == 7 { 3.0 } else { 0.0 })
+  let (_, first) = Sampler.sampleNext(&logits, &[], &[], &settings, &Streams.seeded(1))?
+  let (_, masked) = Sampler.sampleNext(&logits, &[], &(20000..40000).toArray(), &settings, &Streams.seeded(1))?
+
+  Ok(first == 7 && masked == 20007)
+}
+
+fn runClaims() -> Array[Claim] { [Claim{name: "sampled texts are complete", seen: generates()}, Claim{name: "a large vocabulary", seen: largeVocabulary()}] }
+
+/// The kind and a word of the refusal, or what was accepted instead.
+fn refused[T](name: Str, seen: Fallible[T], kind: Error.ErrorKind, word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.kind == kind && problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn acceptedCalls() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for (expression, word) in [("(a", "never closed"), ("a)", "closes nothing"), ("*a", "nothing"), ("[a", "never closed"), ("[z-a]", "range"), ("a\{3,2\}", "before it starts"), ("^a", "anchor"), ("(?=a)", "group"), ("a+?", "repeat of a repeat"), ("\\bq", "\\b"), ("a\{99999\}", "above")] {
+    found = found.concat(refused(expression, Patterns.parse(expression), Error.InvalidArgument, word))
+  }
+
+  for (schema, word) in [("\{\}", "any value"), ("\{\"type\":\"string\",\"format\":\"date\"\}", "format"), ("\{\"type\":\"integer\",\"multipleOf\":2\}", "multipleOf"), ("\{\"type\":\"colour\"\}", "colour"), ("\{\"$ref\":\"#\"\}", "contains itself"), ("\{\"$ref\":\"#/$defs/x\"\}", "does not define"), ("\{\"type\":\"object\"\}", "properties"), ("\{\"type\":\"array\"\}", "items"), ("\{\"type\":\"object\",\"properties\":\{\"a\":\{\"type\":\"null\"\}\},\"required\":[\"b\"]\}", "`b`"), ("\{\"type\":\"string\",\"minLength\":3,\"maxLength\":2\}", "maxLength"), ("\{\"type\":\"string\",\"pattern\":\"^a|b\"\}", "group"), ("\{\"enum\":[]\}", "empty")] {
+    found = found.concat(refused(schema, Shape.parse(schema), Error.UnsupportedOperation, word))
+  }
+
+  found
+    .concat(refused("a schema that is not JSON", Shape.parse("\{"), Error.InvalidArgument, "JSON"))
+    .concat(refused("a pattern without texts", Automata.compile(&Patterns.Letters([])), Error.InvalidArgument, "no text"))
+    .concat(refused("a token that leaves the pattern", guided("ab", [4]), Error.InvalidArgument, "token 4"))
+    .concat(refused("a token after the end", guided("ab", [2, 13, 0]), Error.InvalidArgument, "ended"))
+    .concat(refused("a vocabulary that cannot go on", next("z", []), Error.UnsupportedOperation, "vocabulary"))
+    .concat(refused("an end token outside the vocabulary", Guides.start(&Patterns.exactly("a"), &spelling(), 14), Error.InvalidArgument, "14"))
+    .concat(refused("a permitted token without probability", Sampler.sampleNext(&[1.0, -1.0 / 0.0], &[], &[1], &GenCfg.GREEDY_DEFAULT, &Streams.seeded(1)), Error.InvalidArgument, "probability"))
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in maskClaims().concat(schemaClaims()).concat(runClaims()) {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn guidedSchema() -> Validator.Validator[GuidedFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: GuidedFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every claim about guided generation holds."),
+      Rules.check("accepted", |f: GuidedFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "What cannot be guaranteed is refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = GuidedFacts{broken: broken(), accepted: acceptedCalls()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("GuidedGeneration", &[Test.that("generation stays within its pattern", Rules.holds(&guidedSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

@@ -1,0 +1,173 @@
+/** @Test.Kit.FactorTest — matrix factors stay orthonormal and accurate for deficient and badly scaled input */
+module FactorTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Ops.FinalExt as FinalExt
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// Largest accepted error relative to the largest element.
+const BOUND: Float64 = 1e-13
+
+type FactorFacts = { factors: Array[Str], values: Array[Str], refused: Array[Str] }
+
+fn matrix(values: Array[Float64], rows: Int, cols: Int) -> Fallible[Tensor] { Tensors.fromValues(&values, &[rows, cols], Dtypes.Float64) }
+
+/// The largest magnitude in `tensor`.
+fn peak(tensor: &Tensor) -> Float64 {
+  var worst = 0.0
+
+  for v in Tensors.values(tensor) {
+    if F.abs(v) > worst || F.isNan(v) { worst = F.abs(v) }
+  }
+
+  worst
+}
+
+/// The largest difference between two tensors of one shape.
+fn gap(left: &Tensor, right: &Tensor) -> Float64 {
+  let a = Tensors.values(left)
+  let b = Tensors.values(right)
+  var worst = 0.0
+
+  for i in 0..a.length() {
+    let distance = F.abs(a[i] - b[i])
+
+    if distance > worst || F.isNan(distance) { worst = distance }
+  }
+
+  worst
+}
+
+/// How far the columns of `q` are from an orthonormal set.
+fn skew(q: &Tensor) -> Fallible[Float64] {
+  let n = q.shape[1]
+  let gram = Tensors.values(&Linalg.matmul(&View.transpose(q, 0, 1)?, q)?)
+  var worst = 0.0
+
+  for r in 0..n {
+    for c in 0..n {
+      let distance = F.abs(gram[r * n + c] - (if r == c { 1.0 } else { 0.0 }))
+
+      if distance > worst || F.isNan(distance) { worst = distance }
+    }
+  }
+
+  Ok(worst)
+}
+
+/// `u * diag(s) * vt`.
+fn rebuilt(factor: &Eigen.SvdFactor) -> Fallible[Tensor] {
+  let s = Tensors.values(&factor.s)
+  let u = Tensors.values(&factor.u)
+  let n = s.length()
+  var scaled: Array[Float64] = []
+
+  for i in 0..u.length() { scaled = scaled.push(u[i] * s[i % n]) }
+
+  Linalg.matmul(&Tensors.fromValues(&scaled, &factor.u.shape, Dtypes.Float64)?, &factor.vt)
+}
+
+fn factorFailures() -> Fallible[Array[Str]] {
+  let subjects = [
+    ("full rank", matrix([2.0, -1.0, 0.5, 3.0, 1.0, 4.0], 3, 2)?),
+    ("repeated column", matrix([1.0, 1.0, 2.0, 2.0, 3.0, 3.0], 3, 2)?),
+    ("zero", matrix([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 3, 2)?),
+    ("rank one", matrix([1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 3.0, 6.0, 9.0], 3, 3)?),
+    ("tiny", matrix([2e-20, -1e-20, 0.5e-20, 3e-20], 2, 2)?),
+    ("huge", matrix([2e20, -1e20, 0.5e20, 3e20], 2, 2)?),
+    ("nearly dependent", matrix([1.0, 1.0, 1e-9, 0.0, 0.0, 1e-9], 3, 2)?)
+  ]
+  var failed: Array[Str] = []
+
+  for (name, a) in subjects {
+    let scale = if peak(&a) == 0.0 { 1.0 } else { peak(&a) }
+    let qr = Decomp.qr(&a)?
+    let svd = Eigen.svd(&a)?
+
+    if !(skew(&qr.q)? <= BOUND) { failed = failed.push(name + ": q is skewed by " + show(skew(&qr.q)?)) }
+    if !(gap(&Linalg.matmul(&qr.q, &qr.r)?, &a) <= BOUND * scale) { failed = failed.push(name + ": q r differs") }
+    if !(skew(&svd.u)? <= BOUND) { failed = failed.push(name + ": u is skewed by " + show(skew(&svd.u)?)) }
+    if !(skew(&View.transpose(&svd.vt, 0, 1)?)? <= BOUND) { failed = failed.push(name + ": v is skewed") }
+    if !(gap(&rebuilt(&svd)?, &a) <= BOUND * scale) { failed = failed.push(name + ": u s v differs") }
+
+    let r = Tensors.values(&qr.r)
+    let n = a.shape[1]
+
+    for i in 0..n {
+      if r[i * n + i] < 0.0 { failed = failed.push(name + ": r has a negative diagonal") }
+
+      for j in 0..i {
+        if r[i * n + j] != 0.0 { failed = failed.push(name + ": r is not triangular") }
+      }
+    }
+  }
+
+  Ok(failed)
+}
+
+/// Known spectra, including a small singular value that squaring the matrix would lose.
+fn valueFailures() -> Fallible[Array[Str]] {
+  let small = Tensors.values(&Eigen.svd(&matrix([1.0, 1.0, 1e-9, 0.0, 0.0, 1e-9], 3, 2)?)?.s)
+  let tiny = Eigen.eigh(&matrix([2e-20, 1e-20, 1e-20, 2e-20], 2, 2)?)?
+  let levels = Tensors.values(&tiny.values)
+  let top = FinalExt.lobpcgTop1(&matrix([1.0, 0.0, 0.0, -4.0], 2, 2)?, 200, 1e-12)?
+  var failed: Array[Str] = []
+
+  if F.abs(small[1] - 1e-9) > 1e-15 { failed = failed.push("small singular value is " + show(small[1])) }
+  if F.abs(levels[0] - 1e-20) > 1e-33 || F.abs(levels[1] - 3e-20) > 1e-33 { failed = failed.push("tiny eigenvalues are " + show(levels)) }
+  if F.abs(top.value + 4.0) > 1e-10 { failed = failed.push("dominant eigenvalue is " + show(top.value)) }
+
+  Ok(failed)
+}
+
+fn refusalFailures() -> Fallible[Array[Str]] {
+  let damaged = matrix([1.0, 0.0 / 0.0, 0.0 / 0.0, 1.0], 2, 2)?
+  var failed: Array[Str] = []
+
+  if Result.isOk(&Eigen.eigh(&damaged)) { failed = failed.push("eigh accepts NaN") }
+  if Result.isOk(&Eigen.svd(&damaged)) { failed = failed.push("svd accepts NaN") }
+  if Result.isOk(&Decomp.qr(&damaged)) { failed = failed.push("qr accepts NaN") }
+  // Eigenvalues of equal size and opposite sign leave the power iteration without a limit.
+  if Result.isOk(&FinalExt.lobpcgTop1(&matrix([5.0, 0.0, 0.0, -5.0], 2, 2)?, 50, 1e-10)) { failed = failed.push("iteration without a limit is accepted") }
+
+  Ok(failed)
+}
+
+/// The failures of one part, or the reason that it could not run.
+fn linesOf(part: Fallible[Array[Str]]) -> Array[Str] {
+  match part {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn factorSchema() -> Validator.Validator[FactorFacts] {
+  Rules.schema([
+      Rules.check("factors", |f: FactorFacts| f.factors, |v: Array[Str]| v.isEmpty(), "Factors", "Factors are orthonormal and rebuild their matrix."),
+      Rules.check("values", |f: FactorFacts| f.values, |v: Array[Str]| v.isEmpty(), "Values", "Spectra match known values at any scale."),
+      Rules.check("refused", |f: FactorFacts| f.refused, |v: Array[Str]| v.isEmpty(), "Refused", "Undefined input and missing convergence are refused.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = FactorFacts{factors: linesOf(factorFailures()), values: linesOf(valueFailures()), refused: linesOf(refusalFailures())}
+  let ran = Test.run(&Test.suite("Factor", &[Test.that("matrix factors are orthonormal and accurate", Rules.holds(&factorSchema(), facts))]))
+
+  for line in facts.factors.concat(facts.values).concat(facts.refused) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

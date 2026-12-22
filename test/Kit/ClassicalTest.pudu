@@ -1,0 +1,385 @@
+/** @Test.Kit.ClassicalTest — every estimator for tables against the results of a separate program */
+module ClassicalTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Classical.Data.Table {Predictor, Table}
+import Kit.Classical.Data.Table as Tables
+import Kit.Classical.Geometry.Clusters {ClusterSettings}
+import Kit.Classical.Geometry.Clusters as Clusters
+import Kit.Classical.Geometry.Components as Components
+import Kit.Classical.Geometry.NaiveBayes as NaiveBayes
+import Kit.Classical.Geometry.Neighbours as Neighbours
+import Kit.Classical.Linear.LeastSquares as LeastSquares
+import Kit.Classical.Linear.LeastSquares {LinearModel}
+import Kit.Classical.Linear.Logistic as Logistic
+import Kit.Classical.Linear.Logistic {LogisticSettings}
+import Kit.Classical.Prepare.OneHot as OneHot
+import Kit.Classical.Prepare.Scaling as Scaling
+import Kit.Classical.Selection.Folds {Fold}
+import Kit.Classical.Selection.Folds as Folds
+import Kit.Classical.Selection.Search as Search
+import Kit.Classical.Selection.Search {Trainer}
+import Kit.Classical.Trees.Boosting as Boosting
+import Kit.Classical.Trees.Boosting {BoostingSettings}
+import Kit.Classical.Trees.Forest as Forest
+import Kit.Classical.Trees.Forest {ForestSettings}
+import Kit.Classical.Trees.Tree {Tree, TreeSettings}
+import Kit.Classical.Trees.Tree as Trees
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type ClassicalFacts = { broken: Array[Str], accepted: Array[Str] }
+
+/// Fourteen rows of three columns, their values, and two kinds of classes.
+const X: Array[Float64] = [-0.29, 0.36, 2.55, -0.21, 0.05, 0.52, -1.89, 0.07, 0.78, 1.76, -2.44, -1.18, -2.46, 1.86, 1.16, -2.75, 2.89, 2.79, 0.92, 0.69, -2.06, -2.91, 0.17, -2.64, -1.86, -1.55, -2.82, -0.22, -0.36, 2.05, 0.11, 0.84, -0.0, 0.97, -0.26, -1.33, 2.99, 2.97, 2.04, 1.25, -1.11, -1.62]
+
+const Y: Array[Float64] = [-0.38, -1.06, -2.12, 4.04, -4.14, -5.83, 1.13, -4.6, -3.39, -0.01, 0.31, 1.2, 3.68, 2.07]
+
+const C: Array[Float64] = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+const K: Array[Float64] = [1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 1.0, 2.0, 1.0, 2.0, 1.0]
+
+/// New rows.
+const T: Array[Float64] = [0.36, -0.32, -1.86, 1.39, -2.21, 0.86, -2.3, -0.48, -1.72, -1.38, 2.83, 1.82, -1.18, 2.31, -1.74]
+
+/// Results of a separate program in exact fractions and fifty decimal digits: weights and then the intercept.
+const LINEAR: Array[Float64] = [1.579952743000159, -0.40434672749860734, 0.10239823915195294, -0.01303022614868285]
+
+const RIDGE: Array[Float64] = [1.5557629082729043, -0.3939105955616757, 0.09531428817349033, -0.023955527910085865]
+
+const LOGISTIC: Array[Float64] = [0.7965701506151441, 0.8552343125706602, -0.24549656167227218, -1.6804256966274838]
+
+/// Answers for the known rows and then for the new ones.
+const TREE: Array[Float64] = [-0.28500000000000003, -0.28500000000000003, -2.755, 3.263333333333333, -4.8566666666666665, -4.8566666666666665, 1.165, -4.8566666666666665, -2.755, -0.28500000000000003, -0.28500000000000003, 1.165, 3.263333333333333, 3.263333333333333, -0.28500000000000003, 3.263333333333333, -4.8566666666666665, -2.755, -2.755]
+
+const CLASSES: Array[Float64] = [1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 1.0, 2.0, 1.0, 2.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+
+const BOOSTED: Array[Float64] = [-0.3660790482142857, -0.3660790482142857, -2.3293266114285713, 2.715752, -3.4233543257142856, -3.8967543257142854, 0.4605452499999999, -3.8967543257142854, -2.3293266114285713, -0.3660790482142857, 0.1411135946428571, 0.4605452499999999, 2.715752, 1.38004525, 0.1411135946428571, 1.38004525, -3.4233543257142856, -2.3293266114285713, -2.3293266114285713]
+
+const BOOSTEDCLASS: Array[Float64] = [0.08977011209334533, 0.7198662147614295, 0.08977011209334533, 0.09468862825261828, 0.08977011209334533, 0.08977011209334533, 0.4577563676176908, 0.116763206011038, 0.116763206011038, 0.08977011209334533, 0.2846887276531743, 0.09468862825261828, 0.7198662147614295, 0.09468862825261828, 0.18157069362841785, 0.4030998501287846, 0.05866872057819641, 0.08977011209334533, 0.05866872057819641]
+
+const NEARVALUES: Array[Float64] = [1.4666666666666666, 2.033333333333333, -3.37, -3.4499999999999997, -1.0533333333333332]
+
+const NEARCLASSES: Array[Float64] = [1.0, 1.0, 0.0, 0.0, 0.0]
+
+/// The least summed squared distance over every way to put the first nine rows into three groups.
+const INERTIA: Float64 = 24.26862
+
+const VARIANCES: Array[Float64] = [5.136636381095659, 3.297683833363012]
+
+const DIRECTIONS: Array[Float64] = [-0.17582128935796143, 0.5608427830390091, 0.8090378525888408, 0.9769712537611636, -0.001512908042471258, 0.2133656027423241]
+
+const BAYES: Array[Float64] = [4.380281411060821e-08, 0.9419692214918274, 0.05803073470535851, 1.1725035648756495e-14, 0.9958285453452198, 0.004171454654768454, 0.9947984337247264, 0.004224927124465265, 0.000976639150808285, 0.7443336507065809, 0.002160321191685767, 0.2535060281017334, 0.42526732179780347, 0.0176447783783509, 0.5570878998238457]
+
+const STANDARD: Array[Float64] = [0.3916468357511788, -0.41896610500783765, -0.9950605739768216, 0.9781003530442212, -1.6990865598008382, 0.44679279957863377, -1.1228836069667754, -0.5273360905987795, -0.920847532690879, -0.5990610478312423, 1.71456798631383, 0.9556822255393828, -0.4851865784539525, 1.362365533143269, -0.9314493957317279]
+
+const MINMAX: Array[Float64] = [0.5542372881355933, 0.3918669131238447, 0.17112299465240638, 0.7288135593220338, 0.04251386321626617, 0.6559714795008913, 0.10338983050847463, 0.36229205175600737, 0.196078431372549, 0.2593220338983051, 0.9741219963031423, 0.8270944741532977, 0.2932203389830509, 0.878003696857671, 0.19251336898395718]
+
+/// Mean squared errors of three penalties over folds by the remainder of the row.
+const SEARCH: Array[Float64] = [0.39360357220181497, 0.4091957755990201, 1.2538977817239894]
+
+const NEARDEPENDENT: Array[Float64] = [87381.81666666667, -87381.33333333333]
+
+const BAYESCLASSES: Array[Float64] = [1.0, 1.0, 0.0, 0.0, 2.0]
+
+const WIDTH: Int = 3
+
+fn matrix(values: Array[Float64], columns: Int) -> Fallible[Tensor] { Tensors.fromValues(&values, &[values.length() / columns, columns], Dtypes.Float64) }
+
+fn known(targets: Array[Float64]) -> Fallible[Table] { Tables.table(matrix(X, WIDTH)?, targets) }
+
+fn allRows() -> Fallible[Tensor] { matrix(X.concat(T), WIDTH) }
+
+fn close(found: Array[Float64], expected: Array[Float64]) -> Bool {
+  found.length() == expected.length() && (0..found.length()).toArray().filter(|at: Int| !(F.abs(found[at] - expected[at]) <= 1e-11 * (1.0 + F.abs(expected[at])))).isEmpty()
+}
+
+fn closeTo(found: Fallible[Tensor], expected: Array[Float64]) -> Fallible[Bool] { Ok(close(Tensors.values(&found?), expected)) }
+
+fn weightsOf(model: LinearModel) -> Array[Float64] { model.weights.push(model.intercept) }
+
+fn growth(depth: Int, leaf: Int) -> TreeSettings { TreeSettings{depth: depth, leaf: leaf, columns: None} }
+
+fn fits() -> LogisticSettings { LogisticSettings{penalty: 0.5, steps: 50, tolerance: 1e-12} }
+
+/// Two columns that differ by a millionth. The normal equations keep about four digits of these weights.
+fn nearlyDependentHolds() -> Fallible[Bool] {
+  let nudge = 1.0 / 1048576.0
+  let features = matrix([1.0, 1.0 + nudge, 2.0, 2.0 - nudge, 3.0, 3.0 + 2.0 * nudge, 4.0, 4.0, 5.0, 5.0 + nudge], 2)?
+  let model = LeastSquares.fitLinear(&Tables.table(features, [0.5, 0.75, 1.25, 2.5, 2.0])?, 0.0)?
+
+  Ok((0..2).toArray().filter(|at: Int| F.abs(model.weights[at] / NEARDEPENDENT[at] - 1.0) > 1e-9).isEmpty())
+}
+
+fn linearHolds() -> Fallible[Bool] {
+  let plain = LeastSquares.fitLinear(&known(Y)?, 0.0)?
+  let ridge = LeastSquares.fitLinear(&known(Y)?, 0.7)?
+
+  Ok(close(weightsOf(plain), LINEAR) && close(weightsOf(ridge), RIDGE))
+}
+
+fn logisticHolds() -> Fallible[Bool] {
+  let model = Logistic.fitLogistic(&known(C)?, &fits())?
+  let chances = Logistic.probabilities(&model, &matrix(T, WIDTH)?)?
+
+  Ok(close(weightsOf(model), LOGISTIC) && Logistic.predictLogistic(&model, &matrix(T, WIDTH)?)? == chances.map(|chance: Float64| if chance >= 0.5 { 1.0 } else { 0.0 }))
+}
+
+fn treesHold() -> Fallible[Bool] {
+  let (_, values) = Trees.fitTree(&Streams.seeded(1), &known(Y)?, Trees.Regression, &growth(3, 2))?
+  let (_, classes) = Trees.fitTree(&Streams.seeded(1), &known(K)?, Trees.Classification, &growth(2, 1))?
+
+  Ok(close(Trees.predictTree(&values, &allRows()?)?, TREE) && Trees.predictTree(&classes, &allRows()?)? == CLASSES)
+}
+
+fn boostingHolds() -> Fallible[Bool] {
+  let settings = BoostingSettings{rounds: 4, rate: 0.3, tree: growth(2, 2)}
+  let values = Boosting.fitBoosting(&Streams.seeded(1), &known(Y)?, Boosting.SquaredLoss, &settings)?
+  let classes = Boosting.fitBoosting(&Streams.seeded(1), &known(C)?, Boosting.LogisticLoss, &settings)?
+
+  Ok(close(Boosting.predictBoosting(&values, &allRows()?)?, BOOSTED) && close(Boosting.predictBoosting(&classes, &allRows()?)?, BOOSTEDCLASS))
+}
+
+/// A forest answers the mean of its trees, repeats with its seed, and its trees see different rows.
+fn forestHolds() -> Fallible[Bool] {
+  let settings = ForestSettings{trees: 7, tree: TreeSettings{depth: 4, leaf: 1, columns: Some(2)}}
+  let forest = Forest.fitForest(&Streams.seeded(3), &known(Y)?, Trees.Regression, &settings)?
+  let again = Forest.fitForest(&Streams.seeded(3), &known(Y)?, Trees.Regression, &settings)?
+  let other = Forest.fitForest(&Streams.seeded(4), &known(Y)?, Trees.Regression, &settings)?
+  let classes = Forest.fitForest(&Streams.seeded(3), &known(K)?, Trees.Classification, &ForestSettings{trees: 25, tree: growth(4, 1)})?
+  var sums = T.slice(0, 5).map(|_value: Float64| 0.0)
+
+  for tree in forest.trees {
+    let answers = Trees.predictTree(&tree, &matrix(T, WIDTH)?)?
+
+    sums = (0..5).toArray().map(|at: Int| sums[at] + answers[at] / 7.0)
+  }
+
+  Ok(forest == again && forest != other && forest.trees[0] != forest.trees[1] && close(Forest.predictForest(&forest, &matrix(T, WIDTH)?)?, sums)
+      && agreeing(Forest.predictForest(&classes, &matrix(X, WIDTH)?)?, K) >= 13)
+}
+
+fn agreeing(left: Array[Float64], right: Array[Float64]) -> Int { (0..left.length()).toArray().filter(|at: Int| left[at] == right[at]).length() }
+
+fn neighboursHold() -> Fallible[Bool] {
+  let values = Neighbours.predictNeighbours(&known(Y)?, Trees.Regression, 3, &matrix(T, WIDTH)?)?
+  let classes = Neighbours.predictNeighbours(&known(K)?, Trees.Classification, 4, &matrix(T, WIDTH)?)?
+  // The new row lies midway: the earlier row is nearer by the rule, and one vote each goes to the lowest class.
+  let even = Tables.table(matrix([1.0, -1.0], 1)?, [5.0, 2.0])?
+  let earlier = Neighbours.predictNeighbours(&even, Trees.Classification, 1, &matrix([0.0], 1)?)?
+  let lowest = Neighbours.predictNeighbours(&even, Trees.Classification, 2, &matrix([0.0], 1)?)?
+
+  Ok(close(values, NEARVALUES) && classes == NEARCLASSES && earlier == [5.0] && lowest == [2.0])
+}
+
+/// The best of twenty starts reaches the least inertia there is, and every label names the nearest centre.
+fn clustersHold() -> Fallible[Bool] {
+  let rows = matrix(X.slice(0, 27), WIDTH)?
+  let found = Clusters.fitClusters(&Streams.seeded(5), &rows, &ClusterSettings{count: 3, steps: 50, restarts: 20})?
+  let single = Clusters.fitClusters(&Streams.seeded(5), &matrix([2.0, 2.0, 2.0], 1)?, &ClusterSettings{count: 3, steps: 5, restarts: 1})?
+
+  Ok(close([found.inertia], [INERTIA]) && Clusters.nearestCentres(&found, &rows)? == found.labels && single.inertia == 0.0)
+}
+
+fn componentsHold() -> Fallible[Bool] {
+  let rows = matrix(X, WIDTH)?
+  let two = Components.fitComponents(&rows, 2)?
+  let all = Components.fitComponents(&rows, 3)?
+
+  Ok(close(two.variances, VARIANCES) && close(two.directions[0].concat(two.directions[1]), DIRECTIONS) && closeTo(Components.reconstruct(&all, &Components.project(&all, &rows)?), X)?)
+}
+
+fn bayesHolds() -> Fallible[Bool] {
+  let model = NaiveBayes.fitNaiveBayes(&known(K)?, 0.01)?
+  let chances = NaiveBayes.classProbabilities(&model, &matrix(T, WIDTH)?)?
+  var flat: Array[Float64] = []
+
+  for row in chances { flat = flat.concat(row) }
+
+  // So far away every density is zero in Float64, and the logarithms still tell the classes apart.
+  let distant = NaiveBayes.classProbabilities(&model, &matrix([-1000.0, 0.0, 0.0], WIDTH)?)?
+
+  Ok(close(flat, BAYES) && close([distant[0][0] + distant[0][1] + distant[0][2]], [1.0]) && NaiveBayes.predictNaiveBayes(&model, &matrix(T, WIDTH)?)? == BAYESCLASSES)
+}
+
+fn preparationHolds() -> Fallible[Bool] {
+  let rows = matrix(X, WIDTH)?
+  let fresh = matrix(T, WIDTH)?
+  let standard = Scaling.fitScaling(Scaling.Standard, &rows)?
+  let range = Scaling.fitScaling(Scaling.MinMax, &rows)?
+  let constant = matrix([0.1, 1.0, 0.1, 2.0, 0.1, 4.0], 2)?
+  let still = Scaling.applyScaling(&Scaling.fitScaling(Scaling.Standard, &constant)?, &constant)?
+  let kinds = matrix([3.0, 7.0, 1.0, 7.0, 3.0, 9.0], 2)?
+  let encoded = OneHot.applyOneHot(&OneHot.fitOneHot(&kinds)?, &kinds)
+
+  Ok(closeTo(Scaling.applyScaling(&standard, &fresh), STANDARD)? && closeTo(Scaling.applyScaling(&range, &fresh), MINMAX)?
+      && closeTo(Scaling.invertScaling(&standard, &Scaling.applyScaling(&standard, &fresh)?), T)? && Tensors.values(&still)[0] == 0.0 && Tensors.values(&still)[2] == 0.0
+      && closeTo(encoded, [0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0])?)
+}
+
+fn rising(rows: Array[Int]) -> Array[Int] { rows.sortBy(|a: Int, b: Int| a < b) }
+
+/// Every row is tested once and never fitted on in the same fold, and sizes and classes are shared evenly.
+fn foldsHold() -> Fallible[Bool] {
+  let plain = Folds.folds(&Streams.seeded(2), 14, 4)?
+  let even = Folds.stratifiedFolds(&Streams.seeded(2), &K, 3)?
+  var tested: Array[Int] = []
+  var spread = true
+
+  for fold in plain {
+    tested = tested.concat(fold.test)
+    spread = spread && rising(fold.train.concat(fold.test)) == (0..14).toArray() && (fold.test.length() == 3 || fold.test.length() == 4)
+  }
+
+  // Five, six, and three rows of the classes in three folds.
+  for fold in even {
+    let counts = [0.0, 1.0, 2.0].map(|class: Float64| fold.test.filter(|row: Int| K[row] == class).length())
+
+    spread = spread && (counts[0] == 1 || counts[0] == 2) && counts[1] == 2 && counts[2] == 1 && (fold.test.length() == 4 || fold.test.length() == 5)
+  }
+
+  Ok(spread && rising(tested) == (0..14).toArray() && plain == Folds.folds(&Streams.seeded(2), 14, 4)? && plain != Folds.folds(&Streams.seeded(3), 14, 4)?)
+}
+
+fn ridgeOf(penalty: Float64) -> Trainer {
+  |rows: Table| {
+    let model = LeastSquares.fitLinear(&rows, penalty)?
+    let predictor: Predictor = |features: Tensor| LeastSquares.predictLinear(&model, &features)
+
+    Ok(predictor)
+  }
+}
+
+fn squaredError(answers: Array[Float64], targets: Array[Float64]) -> Fallible[Float64] {
+  var sum = 0.0
+
+  for at in 0..targets.length() { sum = sum + (answers[at] - targets[at]) * (answers[at] - targets[at]) }
+
+  Ok(sum / F.fromInt(targets.length()))
+}
+
+fn threeFolds() -> Array[Fold] {
+  [0, 1, 2].map(|part: Int| Fold{train: (0..14).toArray().filter(|row: Int| row % 3 != part), test: (0..14).toArray().filter(|row: Int| row % 3 == part)})
+}
+
+fn searchHolds() -> Fallible[Bool] {
+  let found = Search.searchGrid(&known(Y)?, &threeFolds(), &[8.0, 0.0, 1.0], ridgeOf, squaredError, Search.Lower)?
+  let worst = Search.searchGrid(&known(Y)?, &threeFolds(), &[0.0, 8.0, 1.0], ridgeOf, squaredError, Search.Higher)?
+
+  Ok(close(found.scores, [SEARCH[2], SEARCH[0], SEARCH[1]]) && found.best == 0.0 && close([found.bestScore], [SEARCH[0]]) && worst.best == 8.0
+      && Search.combinations(&[[1.0, 2.0], [3.0, 4.0]]) == [[1.0, 3.0], [1.0, 4.0], [2.0, 3.0], [2.0, 4.0]])
+}
+
+fn claims() -> Array[Claim] {
+  [
+    Claim{name: "least squares and ridge", seen: linearHolds()},
+    Claim{name: "nearly dependent columns", seen: nearlyDependentHolds()},
+    Claim{name: "logistic regression", seen: logisticHolds()},
+    Claim{name: "trees", seen: treesHold()},
+    Claim{name: "boosting", seen: boostingHolds()},
+    Claim{name: "forests", seen: forestHolds()},
+    Claim{name: "neighbours", seen: neighboursHold()},
+    Claim{name: "clusters", seen: clustersHold()},
+    Claim{name: "components", seen: componentsHold()},
+    Claim{name: "naive Bayes", seen: bayesHolds()},
+    Claim{name: "scaling and one-hot columns", seen: preparationHolds()},
+    Claim{name: "folds", seen: foldsHold()},
+    Claim{name: "search", seen: searchHolds()}
+  ]
+}
+
+fn refused[A](name: Str, seen: Fallible[A], kind: Error.ErrorKind, word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.kind == kind && problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn accepted() -> Fallible[Array[Str]] {
+  let rows = matrix(X, WIDTH)?
+  let narrow = matrix([1.0, 2.0], 1)?
+  let values = known(Y)?
+  let classes = known(C)?
+  let twice = Tables.table(matrix([1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 5.0, 10.0], 2)?, [1.0, 2.0, 3.0, 4.0])?
+  let apart = Tables.table(matrix([1.0, 2.0, 3.0, 4.0], 1)?, [0.0, 0.0, 1.0, 1.0])?
+  let random = Streams.seeded(1)
+  let model = LeastSquares.fitLinear(&values, 0.0)?
+  let boost = BoostingSettings{rounds: 2, rate: 0.5, tree: growth(1, 1)}
+
+  Ok(refused("a missing target", Tables.table(rows, [1.0]), Error.ShapeMismatch, "1 targets")
+      .concat(refused("an undefined feature", Tables.table(matrix([1.0, 0.0 / 0.0], 1)?, [1.0, 2.0]), Error.InvalidArgument, "row 1"))
+      .concat(refused("an undefined target", Tables.table(narrow, [1.0, 1.0 / 0.0]), Error.InvalidArgument, "row 1"))
+      .concat(refused("an absent row", Tables.pick(&values, &[14]), Error.OutOfBounds, "row 14"))
+      .concat(refused("another width", LeastSquares.predictLinear(&model, &narrow), Error.ShapeMismatch, "1 columns"))
+      .concat(refused("a negative penalty", LeastSquares.fitLinear(&values, -1.0), Error.InvalidArgument, "penalty"))
+      .concat(refused("dependent columns", LeastSquares.fitLinear(&twice, 0.0), Error.UndefinedResult, "column 1"))
+      .concat(refused("fewer rows than weights", LeastSquares.fitLinear(&Tables.pick(&values, &[0, 1, 2])?, 0.0), Error.UndefinedResult, "3 rows"))
+      .concat(refused("classes that a plane separates", Logistic.fitLogistic(&apart, &LogisticSettings{..fits(), penalty: 0.0}), Error.UndefinedResult, "penalty"))
+      .concat(refused("values as classes", Logistic.fitLogistic(&values, &fits()), Error.InvalidArgument, "zero and one"))
+      .concat(refused("no steps", Logistic.fitLogistic(&classes, &LogisticSettings{..fits(), steps: 0}), Error.InvalidArgument, "steps"))
+      .concat(refused("a negative depth", Trees.fitTree(&random, &values, Trees.Regression, &growth(-1, 1)), Error.InvalidArgument, "depth"))
+      .concat(refused("empty leaves", Trees.fitTree(&random, &values, Trees.Regression, &growth(1, 0)), Error.InvalidArgument, "leaf"))
+      .concat(refused("too many columns", Trees.fitTree(&random, &values, Trees.Regression, &TreeSettings{..growth(1, 1), columns: Some(4)}), Error.InvalidArgument, "columns"))
+      .concat(refused("no trees", Forest.fitForest(&random, &values, Trees.Regression, &ForestSettings{trees: 0, tree: growth(1, 1)}), Error.InvalidArgument, "trees"))
+      .concat(refused("no rounds", Boosting.fitBoosting(&random, &values, Boosting.SquaredLoss, &BoostingSettings{..boost, rounds: 0}), Error.InvalidArgument, "rounds"))
+      .concat(refused("no rate", Boosting.fitBoosting(&random, &values, Boosting.SquaredLoss, &BoostingSettings{..boost, rate: 0.0}), Error.InvalidArgument, "rate"))
+      .concat(refused("values under the logistic loss", Boosting.fitBoosting(&random, &values, Boosting.LogisticLoss, &boost), Error.InvalidArgument, "zero and one"))
+      .concat(refused("no neighbours", Neighbours.predictNeighbours(&values, Trees.Regression, 0, &rows), Error.InvalidArgument, "count"))
+      .concat(refused("more clusters than rows", Clusters.fitClusters(&random, &rows, &ClusterSettings{count: 15, steps: 1, restarts: 1}), Error.InvalidArgument, "count"))
+      .concat(refused("more components than columns", Components.fitComponents(&rows, 4), Error.InvalidArgument, "count"))
+      .concat(refused("a class without variance", NaiveBayes.fitNaiveBayes(&Tables.table(narrow, [0.0, 1.0])?, 0.0), Error.UndefinedResult, "smoothing"))
+      .concat(refused("an unknown category", OneHot.applyOneHot(&OneHot.fitOneHot(&narrow)?, &matrix([5.0], 1)?), Error.InvalidArgument, "column 0"))
+      .concat(refused("one fold", Folds.folds(&random, 14, 1), Error.InvalidArgument, "folds"))
+      .concat(refused("a class too small for its folds", Folds.stratifiedFolds(&random, &K, 4), Error.InvalidArgument, "3 rows"))
+      .concat(refused("no candidates", Search.searchGrid(&values, &threeFolds(), &[], ridgeOf, squaredError, Search.Lower), Error.InvalidArgument, "candidate"))
+      .concat(refused("a score without a value", Search.searchGrid(&values, &threeFolds(), &[1.0], ridgeOf, |_a: Array[Float64], _t: Array[Float64]| Ok(0.0 / 0.0), Search.Lower), Error.UndefinedResult, "candidate 0")))
+}
+
+fn triedRefusals() -> Array[Str] {
+  match accepted() {
+    case Ok(lines) => lines
+    case Err(problem) => ["no refusals were tried: " + problem.message]
+  }
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn classicalSchema() -> Validator.Validator[ClassicalFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: ClassicalFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every estimator equals its reference."),
+      Rules.check("accepted", |f: ClassicalFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Unusable tables and settings are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = ClassicalFacts{broken: broken(), accepted: triedRefusals()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("Classical", &[Test.that("estimators equal the results of a separate program", Rules.holds(&classicalSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

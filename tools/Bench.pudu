@@ -10,7 +10,7 @@ import Kit.Arch.Blocks.Attention as Attn
 import Kit.Arch.Blocks.LatentAttention as Mla
 import Kit.Arch.Blocks.LatentAttention {MlaConfig, MlaWeights}
 import Kit.Arch.Language.Transformer as Transformer
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Metrics.Accounting.Memory as MemAcct
 import Kit.Models.Config.Spec {ModelConfig}
@@ -35,7 +35,7 @@ fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
 }
 
-fn runBenchmarks() -> Result[Array[Str], KitError] {
+fn runBenchmarks() -> Fallible[Array[Str]] {
   var lines: Array[Str] = []
   var ledger = MemAcct.empty()
 

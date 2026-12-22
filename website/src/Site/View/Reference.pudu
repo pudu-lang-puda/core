@@ -1,0 +1,35 @@
+/** @Site.View.Reference — the index of the API reference: every unit, under the area it belongs to */
+module Site.View.Reference
+
+import Std.Html as H
+import Std.Html {Html}
+import Site.Catalog.Filter {Request}
+import Site.Facts.Units {Layer, Unit}
+import Site.Facts.Units as Units
+import Site.View.Explorer as Explorer
+import Site.View.Parts as Parts
+
+/// The fragment an area is reached at, from its name.
+export fn fragment(area: &Layer) -> Str { area.name.toLower().replace(" ", "-") }
+
+/// One area with its units.
+fn section(area: &Layer) -> Html {
+  if area.units.isEmpty() { return H.nothing() }
+
+  H.element("section", &[("class", "area"), ("id", fragment(area))], &[
+      Parts.words("h2", "", area.name),
+      Parts.box("ul", "units", area.units.map(|unit: Unit| H.tag("li", &[Parts.link("/" + Units.href(&unit), "", unit.prefix), H.tag("span", &[Parts.prose(unit.summary)])])))
+    ])
+}
+
+/// The reference index.
+export fn page(areas: &Array[Layer]) -> Html {
+  Parts.box("div", "index wrap", [
+      Parts.box("header", "head", [
+          Parts.words("h1", "", "API reference"),
+          Parts.words("p", "", "Every public module, type, and function of the core package, from the tensor to the trained model."),
+          Explorer.form(&Request{words: "", kind: "", unit: "", page: 1})
+        ]),
+      H.fragment(&areas.map(|area: Layer| section(&area)))
+    ])
+}

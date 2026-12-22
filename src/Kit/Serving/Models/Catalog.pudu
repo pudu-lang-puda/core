@@ -1,0 +1,132 @@
+/** @Kit.Serving.Models.Catalog — the models and adapters a server answers with, over one copy of each base */
+@since("0.1.0")
+module Kit.Serving.Models.Catalog
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Peft.Adapters.Lora as Lora
+import Kit.Peft.Adapters.Lora {LoraAdapter, LoraBundle}
+import Kit.Serving.Protocol.Reply {Listed}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Pipeline.Chat as Chat
+import Kit.Tokenizers.Pipeline.Chat {ChatFormat, Message}
+import Kit.Tokenizers.Pipeline.Published {Published}
+import Kit.Tokenizers.Pipeline.Published as Tokens
+
+/** @Kit.Serving.Models.Catalog.Codec — the ways from text and conversations to tokens, and back */
+@since("0.1.0")
+export type Codec = { encode: Mapper[Str, Fallible[Array[Int]]], talk: Mapper[Array[Message], Fallible[Array[Int]]], words: Mapper[Array[Int], Fallible[Str]] }
+
+/** @Kit.Serving.Models.Catalog.ServedModel — one base and the adapters that can be chosen in its place
+ *
+ * @field name     the name that chooses the base
+ * @field config   its shape
+ * @field weights  its weights, which no request changes
+ * @field codec    its tokenizer
+ * @field ends     tokens that end an answer
+ * @field adapters names, each with the adapters it stands for
+ */
+
+@since("0.1.0")
+export type ServedModel = { name: Str, config: ModelConfig, weights: Store, codec: Codec, ends: Array[Int], adapters: Array[(Str, LoraBundle)] }
+
+/** @Kit.Serving.Models.Catalog.Choice — what a name stands for */
+@since("0.1.0")
+export type Choice = { name: Str, model: ServedModel, adapter: Option[LoraBundle] }
+
+/** @Kit.Serving.Models.Catalog.Catalog — every choice, in the order given */
+@since("0.1.0")
+export type Catalog = { choices: Array[Choice] }
+
+/// The codec of a published tokenizer whose model was trained on conversations in `format`.
+@since("0.1.0")
+export fn published(tokenizer: Published, format: ChatFormat) -> Codec {
+  Codec {
+    encode: |text: Str| Ok(Tokens.encode(&tokenizer, text, true)),
+    talk: |messages: Array[Message]| Chat.encode(&tokenizer, format, &messages, true),
+    words: |ids: Array[Int]| Tokens.decode(&tokenizer, &ids, true)
+  }
+}
+
+/// The catalog of `models`. A name given twice and an adapter that does not fit its base are refused here, not at a request.
+@since("0.1.0")
+export fn catalog(models: &Array[ServedModel]) -> Fallible[Catalog] {
+  if models.isEmpty() { return Error.fail(Error.InvalidArgument, "a server needs at least one model") }
+
+  var choices: Array[Choice] = []
+
+  for model in *models {
+    choices = choices.push(Choice{name: model.name, model: model, adapter: None})
+
+    for (name, bundle) in model.adapters {
+      for adapter in bundle.adapters { checkFit(&model.weights, name, &adapter)? }
+
+      choices = choices.push(Choice{name: name, model: model, adapter: Some(bundle)})
+    }
+  }
+
+  var seen: Array[Str] = []
+
+  for choice in choices {
+    if choice.name.isEmpty() { return Error.fail(Error.InvalidArgument, "a model or an adapter has an empty name") }
+    if seen.contains(choice.name) { return Error.fail(Error.InvalidArgument, "two models or adapters are named `" + choice.name + "`") }
+
+    seen = seen.push(choice.name)
+  }
+
+  Ok(Catalog{choices: choices})
+}
+
+/// What `name` stands for, if anything.
+@since("0.1.0")
+export fn find(held: &Catalog, name: Str) -> Option[Choice] {
+  let found = held.choices.filter(|choice: Choice| choice.name == name)
+
+  if found.isEmpty() { None } else { Some(found[0]) }
+}
+
+/// Every name with the base it belongs to.
+@since("0.1.0")
+export fn listed(held: &Catalog) -> Array[Listed] {
+  held.choices.map(|choice: Choice| Listed {
+      name: choice.name,
+      parent: match choice.adapter {
+        case Some(_) => Some(choice.model.name)
+        case None => None
+      }
+    })
+}
+
+/// The weights of `choice`: the base itself, or the base with new tensors where the adapter acts and all others shared.
+@since("0.1.0")
+export fn weightsOf(choice: &Choice) -> Fallible[Store] {
+  var weights = choice.model.weights
+
+  if let Some(bundle) = choice.adapter {
+    for adapter in bundle.adapters {
+      let current = Stores.get(&weights, adapter.name)?
+
+      weights = Stores.replace(&weights, adapter.name, Tensors.cast(&Lora.merge(&current, &adapter)?, current.dtype))?
+    }
+  }
+
+  Ok(weights)
+}
+
+fn checkFit(weights: &Store, name: Str, adapter: &LoraAdapter) -> Fallible[()] {
+  let place = "adapter `" + name + "`, parameter `" + adapter.name + "`"
+
+  if !Stores.has(weights, adapter.name) { return Error.fail(Error.InvalidArgument, place + ": the model has no such parameter") }
+
+  let shape = Stores.get(weights, adapter.name)?.shape
+
+  if shape.length() != 2 || adapter.a.shape != [shape[0], adapter.rank] || adapter.b.shape != [adapter.rank, shape[1]] {
+    return Error.fail(Error.ShapeMismatch, place + ": " + show(adapter.a.shape) + " by " + show(adapter.b.shape) + " does not fit " + show(shape))
+  }
+
+  Ok(())
+}

@@ -23,25 +23,26 @@ Holds named tensors in insertion order with a frozen-name set. Parameters live o
 
 ```pudu
 export type Store = { order: Array[Str], tensors: Map[Str, Tensor], frozen: Set[Str] }
+export type Stored[T] = Threaded[Store, T]
 export type Bound = { vars: Map[Str, Var] }
 
 export fn empty() -> Store
-export fn insert(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitError]
-export fn upsert(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitError]
-export fn replace(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitError]
-export fn get(store: &Store, name: Str) -> Result[Tensor, KitError]
+export fn insert(store: &Store, name: Str, tensor: Tensor) -> Fallible[Store]
+export fn upsert(store: &Store, name: Str, tensor: Tensor) -> Fallible[Store]
+export fn replace(store: &Store, name: Str, tensor: Tensor) -> Fallible[Store]
+export fn get(store: &Store, name: Str) -> Fallible[Tensor]
 export fn has(store: &Store, name: Str) -> Bool
 export fn names(store: &Store) -> Array[Str]
 export fn count(store: &Store) -> Int
-export fn freeze(store: &Store, name: Str) -> Result[Store, KitError]
-export fn unfreeze(store: &Store, name: Str) -> Result[Store, KitError]
+export fn freeze(store: &Store, name: Str) -> Fallible[Store]
+export fn unfreeze(store: &Store, name: Str) -> Fallible[Store]
 export fn isFrozen(store: &Store, name: Str) -> Bool
 export fn trainable(store: &Store) -> Store
-export fn load(store: &Store, incoming: &Store) -> Result[Store, KitError]
-export fn merge(store: &Store, other: &Store) -> Result[Store, KitError]
+export fn load(store: &Store, incoming: &Store) -> Fallible[Store]
+export fn merge(store: &Store, other: &Store) -> Fallible[Store]
 export fn bind(tape: &Tape, store: &Store) -> (Tape, Bound)
-export fn varOf(bound: &Bound, name: Str) -> Result[Var, KitError]
-export fn gradientsOf(grads: &Gradients, bound: &Bound, store: &Store) -> Result[Store, KitError]
+export fn varOf(bound: &Bound, name: Str) -> Fallible[Var]
+export fn gradientsOf(grads: &Gradients, bound: &Bound, store: &Store) -> Fallible[Store]
 ```
 
 ### Governance
@@ -99,4 +100,4 @@ DEPTH DEEP. The module owns naming, freezing, binding, and gradient collection. 
 
 ## Referenced by
 
-[[Modules.Kit]] · [[Modules.Compose]] · [[Layers/Linear]] · [[Layers/Embedding]] · [[Layers/Conv]] · [[Layers/Norm]]
+[[Modules.Kit]] · [[Modules.Compose]] · [[Layers/Linear]] · [[Layers/Embedding]] · [[Layers/Conv]] · [[Layers/Norm]] · [[src/Kit/Peft/Adapters/Prefix]] · [[src/Kit/Serving/Models/Catalog]]

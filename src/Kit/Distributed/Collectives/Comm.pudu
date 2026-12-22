@@ -4,8 +4,8 @@ module Kit.Distributed.Collectives.Comm
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Mapper}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Functions.Callback {Combine, Mapper}
 import Kit.Distributed.Config.Topology {ReduceOp}
 import Kit.Distributed.Config.Topology as Topo
 import Kit.Tensor.Compose.Join as Join
@@ -14,10 +14,17 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// Const factory table dispatching each `ReduceOp` to its collective tensor reducer.
-const REDUCERS: Map[ReduceOp, Mapper[Array[Tensor], Result[Tensor, KitError]]] = mapOf([
+const REDUCERS: Map[ReduceOp, Mapper[Array[Tensor], Fallible[Tensor]]] = mapOf([
     (Topo.Sum, reduceSum),
     (Topo.Mean, reduceMean),
     (Topo.Max, reduceMax)
+  ])
+
+/// Const factory table dispatching each `ReduceOp` to its scalar ring-reduction combiner.
+const RING_COMBINERS: Map[ReduceOp, Combine[Float64]] = mapOf([
+    (Topo.Sum, combineAdd),
+    (Topo.Mean, combineAdd),
+    (Topo.Max, combineMax)
   ])
 
 /**
@@ -29,7 +36,7 @@ const REDUCERS: Map[ReduceOp, Mapper[Array[Tensor], Result[Tensor, KitError]]] =
  */
 
 @since("0.1.0")
-export fn allReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+export fn allReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Fallible[Array[Tensor]] {
   if rankTensors.isEmpty() { return Error.fail(Error.InvalidArgument, "allReduce requires at least one rank tensor") }
 
   let Some(reducer) = REDUCERS.get(op) else {
@@ -52,7 +59,7 @@ export fn allReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Result[Array[T
  */
 
 @since("0.1.0")
-export fn broadcast(srcRank: Int, rankTensors: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+export fn broadcast(srcRank: Int, rankTensors: &Array[Tensor]) -> Fallible[Array[Tensor]] {
   if srcRank < 0 || srcRank >= rankTensors.length() {
     return Error.fail(Error.OutOfBounds, "broadcast srcRank " + srcRank.toText() + " out of bounds")
   }
@@ -74,7 +81,7 @@ export fn broadcast(srcRank: Int, rankTensors: &Array[Tensor]) -> Result[Array[T
  */
 
 @since("0.1.0")
-export fn allGather(rankTensors: &Array[Tensor], axis: Int) -> Result[Tensor, KitError] {
+export fn allGather(rankTensors: &Array[Tensor], axis: Int) -> Fallible[Tensor] {
   if rankTensors.isEmpty() { return Error.fail(Error.InvalidArgument, "allGather requires at least one shard") }
 
   Join.concat(rankTensors, axis)
@@ -91,10 +98,15 @@ export fn allGather(rankTensors: &Array[Tensor], axis: Int) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn ringAllReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+export fn ringAllReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Fallible[Array[Tensor]] {
   let p = rankTensors.length()
 
   if p == 0 { return Error.fail(Error.InvalidArgument, "ringAllReduce requires at least one rank tensor") }
+
+  let Some(combine) = RING_COMBINERS.get(op) else {
+    return Error.fail(Error.UnsupportedOperation, "ringAllReduce has no combiner for reduce op")
+  }
+
   if p == 1 { return Ok(*rankTensors) }
 
   let shape = rankTensors[0].shape
@@ -121,7 +133,7 @@ export fn ringAllReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Result[Arr
       let end = if start + chunkSize < n { start + chunkSize } else { n }
 
       for i in start..end {
-        nextBuffers[rank][i] = buffers[rank][i] + buffers[prevRank][i]
+        nextBuffers[rank][i] = combine(buffers[rank][i], buffers[prevRank][i])
       }
     }
 
@@ -160,7 +172,7 @@ export fn ringAllReduce(op: ReduceOp, rankTensors: &Array[Tensor]) -> Result[Arr
   Ok(out)
 }
 
-fn reduceSum(tensors: Array[Tensor]) -> Result[Tensor, KitError] {
+fn reduceSum(tensors: Array[Tensor]) -> Fallible[Tensor] {
   var acc = tensors[0]
 
   for i in 1..tensors.length() { acc = Elementwise.binary(Elementwise.Add, &acc, &tensors[i])? }
@@ -168,16 +180,22 @@ fn reduceSum(tensors: Array[Tensor]) -> Result[Tensor, KitError] {
   Ok(acc)
 }
 
-fn reduceMean(tensors: Array[Tensor]) -> Result[Tensor, KitError] {
+fn reduceMean(tensors: Array[Tensor]) -> Fallible[Tensor] {
   let summed = reduceSum(tensors)?
 
   Elementwise.withScalar(Elementwise.Multiply, &summed, 1.0 / F.fromInt(tensors.length()))
 }
 
-fn reduceMax(tensors: Array[Tensor]) -> Result[Tensor, KitError] {
+fn reduceMax(tensors: Array[Tensor]) -> Fallible[Tensor] {
   var acc = tensors[0]
 
   for i in 1..tensors.length() { acc = Elementwise.binary(Elementwise.Maximum, &acc, &tensors[i])? }
 
   Ok(acc)
+}
+
+fn combineAdd(a: Float64, b: Float64) -> Float64 { a + b }
+
+fn combineMax(a: Float64, b: Float64) -> Float64 {
+  if F.isNan(a) || F.isNan(b) { 0.0 / 0.0 } else if a >= b { a } else { b }
 }

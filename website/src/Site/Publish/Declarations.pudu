@@ -1,0 +1,91 @@
+/** @Site.Publish.Declarations — the units as the generator reads them, and their declarations as catalogue entries */
+module Site.Publish.Declarations
+
+import Std.Json {Json}
+import Std.Json as JsonText
+import Std.Path as Path
+import PuduLangDocgen.Api.Catalog as Api
+import PuduLangDocgen.Api.Model as Model
+import PuduLangDocgen.Build as Build
+import PuduLangDocgen as Docgen
+import Site.Catalog.Entry {Entry}
+import Site.Facts.Units {Layer, Unit}
+import Site.Facts.Units as Units
+import Site.View.Layout as Layout
+import Site.View.Unit as Overview
+
+/// Where a declaration's source is read.
+const SOURCE_URL: Str = "https://github.com/pudu-lang-puda/core/blob/main/src/\{path\}#L\{line\}"
+
+/** @Site.Publish.Declarations.Documented — a unit with its area's name and its declarations */
+export type Documented = { unit: Unit, area: Str, modules: Array[Model.Unit], references: Map[Str, Docgen.Reference] }
+
+/// The generator's settings for one unit. The entry unit's prefix is the root of every other one,
+/// so it takes its own file only.
+fn source(unit: &Unit, entry: Bool) -> Json {
+  let file = unit.prefix.replace(".", "/")
+  let files = if entry { [file + ".pudu"] } else { [file + ".pudu", file + "/**/*.pudu"] }
+
+  JsonText.object(&[
+      ("src", JsonText.list(&[JsonText.object(&[("src", JsonText.Text("../src")), ("files", JsonText.list(&files.map(|name: Str| JsonText.Text(name))))])])),
+      ("dest", JsonText.Text(Units.folder(unit))),
+      ("namespaceLayout", JsonText.Text("nested")),
+      ("sourceUrl", JsonText.Text(SOURCE_URL))
+    ])
+}
+
+/// Whether other units live under a unit's prefix.
+fn isEntry(unit: &Unit, units: &Array[Unit]) -> Bool { !units.filter(|other: Unit| other.prefix.startsWith(unit.prefix + ".")).isEmpty() }
+
+/// The generator's configuration: the settings with every unit.
+export fn configuration(settings: &Json, units: &Array[Unit]) -> Json { JsonText.withField(settings, "metadata", JsonText.list(&units.map(|unit: Unit| source(&unit, isEntry(&unit, units))))) }
+
+/// The content file of a unit's overview. Its body is drawn when the site is built.
+export fn stub(unit: &Unit) -> Str { "---\ntitle: " + unit.prefix + "\ndescription: \"" + unit.summary.replace("\"", "'") + "\"\n---\n\n# " + unit.prefix + "\n" }
+
+/// The declarations of every unit, in the order of the configuration.
+export fn documented(layers: &Array[Layer], input: &Build.Input) -> Array[Documented] {
+  var result: Array[Documented] = []
+  var index = 0
+
+  for layer in *layers {
+    for unit in layer.units {
+      let options = input.config.metadata[index].options
+      let modules = Api.select(&input.units[index], &options)
+      let references = Api.references(&modules, &options).map(|held: Docgen.Reference| (held.uid, held))
+
+      result = result.push(Documented{unit: unit, area: layer.name, modules: modules, references: mapOf(references)})
+      index = index + 1
+    }
+  }
+
+  result
+}
+
+/// The address of a declaration.
+fn addressOf(held: &Documented, uid: Str) -> Str {
+  match held.references.get(uid) {
+    case Some(found) => Layout.clean(found.href)
+    case None => Layout.clean(Units.href(&held.unit))
+  }
+}
+
+/// The modules of a unit as its overview lists them.
+export fn modulesOf(held: &Documented) -> Array[Overview.Module] {
+  held.modules.map(|module_: Model.Unit| Overview.Module{name: module_.uid, tier: Overview.tierOf(&held.unit, module_.uid), href: Path.nameOf(addressOf(held, module_.uid)), summary: Model.summary(module_.doc)})
+}
+
+/// The catalogue entries of a unit: each module followed by what it exports.
+export fn entries(held: &Documented) -> Array[Entry] {
+  var result: Array[Entry] = []
+
+  for module_ in held.modules {
+    result = result.push(Entry{kind: "module", unit: held.unit.name, name: module_.uid, owner: "", href: addressOf(held, module_.uid), summary: Model.summary(module_.doc)})
+
+    for member in module_.members {
+      result = result.push(Entry{kind: member.kind, unit: held.unit.name, name: member.name, owner: module_.uid, href: addressOf(held, member.uid), summary: Model.summary(member.doc)})
+    }
+  }
+
+  result
+}

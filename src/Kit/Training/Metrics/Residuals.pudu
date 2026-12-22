@@ -1,0 +1,90 @@
+/** @Kit.Training.Metrics.Residuals — regression errors gathered over batches
+ *
+ * The spread of the targets is updated around a running mean, so large targets lose no digits and
+ * two partial results merge into the result over all rows.
+ */
+
+@since("0.1.0")
+module Kit.Training.Metrics.Residuals
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+
+/** @Kit.Training.Metrics.Residuals.Residuals — sums over the rows seen so far
+ *
+ * @field squared   sum of squared errors
+ * @field absolute  sum of absolute errors
+ * @field mean      mean target
+ * @field spread    sum of squared distances of targets from their mean
+ */
+
+@since("0.1.0")
+export type Residuals = { rows: Int, squared: Float64, absolute: Float64, mean: Float64, spread: Float64 } derives Show, Ord, Encode, Decode
+
+/// No rows. Its means are zero.
+@since("0.1.0")
+export const EMPTY: Residuals = Residuals{rows: 0, squared: 0.0, absolute: 0.0, mean: 0.0, spread: 0.0}
+
+/// `seen` with one more batch.
+@since("0.1.0")
+export fn observe(seen: &Residuals, predicted: &Array[Float64], actual: &Array[Float64]) -> Fallible[Residuals] {
+  if predicted.length() != actual.length() {
+    return Error.fail(Error.ShapeMismatch, "residuals need one prediction per target, got " + predicted.length().toText() + " for " + actual.length().toText())
+  }
+
+  var now = *seen
+
+  for row in 0..actual.length() {
+    let error = predicted[row] - actual[row]
+
+    now = merge(&now, &Residuals{rows: 1, squared: error * error, absolute: F.abs(error), mean: actual[row], spread: 0.0})
+  }
+
+  Ok(now)
+}
+
+/// The rows of both.
+@since("0.1.0")
+export fn merge(left: &Residuals, right: &Residuals) -> Residuals {
+  let rows = left.rows + right.rows
+
+  if rows == 0 { return EMPTY }
+
+  let apart = right.mean - left.mean
+  let share = F.fromInt(right.rows) / F.fromInt(rows)
+
+  Residuals {
+    rows: rows,
+    squared: left.squared + right.squared,
+    absolute: left.absolute + right.absolute,
+    mean: left.mean + apart * share,
+    spread: left.spread + right.spread + apart * apart * F.fromInt(left.rows) * share
+  }
+}
+
+/// Mean squared error.
+@since("0.1.0")
+export fn meanSquared(seen: &Residuals) -> Float64 { perRow(seen, seen.squared) }
+
+/// Root of the mean squared error, in the unit of the target.
+@since("0.1.0")
+export fn rootMeanSquared(seen: &Residuals) -> Float64 { Elementary.sqrt(meanSquared(seen)) }
+
+/// Mean absolute error.
+@since("0.1.0")
+export fn meanAbsolute(seen: &Residuals) -> Float64 { perRow(seen, seen.absolute) }
+
+/// The share of the target's variance that predictions explain. Negative when the mean predicts better.
+@since("0.1.0")
+export fn determination(seen: &Residuals) -> Fallible[Float64] {
+  if !(seen.spread > 0.0) { return Error.fail(Error.InvalidArgument, "determination needs targets that vary") }
+
+  Ok(1.0 - seen.squared / seen.spread)
+}
+
+fn perRow(seen: &Residuals, sum: Float64) -> Float64 { if seen.rows == 0 { 0.0 } else { sum / F.fromInt(seen.rows) } }

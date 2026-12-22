@@ -1,0 +1,282 @@
+/** @Test.Kit.RuntimeStateTest — settings, hooks, gradient modes, and profiler ledgers change exactly what they name */
+module RuntimeStateTest
+
+import Std.Io as Io
+import Std.Test as Test
+import Kit.Autograd.Check.GradcheckApi as Gradcheck
+import Kit.Autograd.Check.Profiler as Profiler
+import Kit.Autograd.Engine.ForwardAdApi as Modes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Device {Device}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Platform.Host as Host
+import Kit.Core.Platform.RuntimeConfig {PrintOptions, RuntimeSettings}
+import Kit.Core.Platform.RuntimeConfig as Runtime
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Engine.FunctionalOptim {OptimizerStateDict}
+import Kit.Optim.Engine.Hooks as Hooks
+import Kit.Optim.Engine.Hooks {LoadStateDictPostContext, LoadStateDictPreContext, OptimizerHookRegistry, StateDictPreContext, StepContext}
+import Kit.Optim.Engine.Optimizers {Config, State}
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type StateFacts = { broken: Array[Str], accepted: Array[Str] }
+
+const GPU: Device = Device{kind: Devices.Metal, ordinal: 1}
+
+const LAYOUT: PrintOptions = PrintOptions{precision: 6, threshold: 10, edgeitems: 2, linewidth: 120, sciMode: Some(true)}
+
+/// A setting changed the whole record to the expected one, so no other field moved.
+fn becomes(name: Str, seen: Fallible[RuntimeSettings], expected: RuntimeSettings) -> Claim {
+  let good = match seen {
+    case Ok(found) => Ok(found == expected && found != Runtime.defaultSettings())
+    case Err(problem) => Err(problem)
+  }
+
+  Claim{name: name, seen: good}
+}
+
+fn settings() -> Array[Claim] {
+  let d = Runtime.defaultSettings()
+  let nested = Runtime.autocastIncrementNesting(&Runtime.autocastIncrementNesting(&d))
+
+  [
+    becomes("a default device", Runtime.setDefaultDevice(&d, GPU), RuntimeSettings{..d, defaultDevice: GPU}),
+    becomes("a default tensor type", Runtime.setDefaultTensorType(&d, Dtypes.Float64, GPU), RuntimeSettings{..d, defaultDtype: Dtypes.Float64, defaultDevice: GPU}),
+    becomes("threads", Runtime.setNumThreads(&d, 6), RuntimeSettings{..d, numThreads: 6}),
+    becomes("threads between operations", Runtime.setNumInteropThreads(&d, 3), RuntimeSettings{..d, numInteropThreads: 3}),
+    becomes("started threads", Ok(Runtime.initNumThreads(&d)), RuntimeSettings{..d, threadsInitialized: true}),
+    becomes("product precision", Ok(Runtime.setFloat32MatmulPrecision(&d, Runtime.Medium)), RuntimeSettings{..d, matmulPrecision: Runtime.Medium}),
+    becomes("determinism that fails", Ok(Runtime.useDeterministicAlgorithms(&d, true, false)), RuntimeSettings{..d, deterministicMode: Runtime.Error}),
+    becomes("determinism that warns", Ok(Runtime.useDeterministicAlgorithms(&d, true, true)), RuntimeSettings{..d, deterministicMode: Runtime.Warn}),
+    becomes("a debug mode", Ok(Runtime.setDeterministicDebugMode(&d, Runtime.Warn)), RuntimeSettings{..d, deterministicMode: Runtime.Warn}),
+    becomes("anomaly detection", Ok(Runtime.setAnomalyEnabled(&d, true, false)), RuntimeSettings{..d, anomalyEnabled: true, anomalyCheckNan: false}),
+    becomes("repeated warnings", Ok(Runtime.setWarnAlways(&d, true)), RuntimeSettings{..d, warnAlways: true}),
+    becomes("flushed small values", Ok(Runtime.setFlushDenormal(&d, true)), RuntimeSettings{..d, flushDenormal: true}),
+    becomes("a print layout", Runtime.setPrintoptions(&d, LAYOUT), RuntimeSettings{..d, printOptions: LAYOUT}),
+    becomes("a region on the host", Ok(Runtime.setAutocastCpuEnabled(&d, true)), RuntimeSettings{..d, autocastCpuEnabled: true}),
+    becomes("a region's dtype", Runtime.setAutocastDtype(&d, Dtypes.BFloat16), RuntimeSettings{..d, autocastDtype: Dtypes.BFloat16}),
+    becomes("a host region's dtype", Runtime.setAutocastCpuDtype(&d, Dtypes.Float16), RuntimeSettings{..d, autocastCpuDtype: Dtypes.Float16}),
+    becomes("an accelerator region's dtype", Runtime.setAutocastGpuDtype(&d, Dtypes.BFloat16), RuntimeSettings{..d, autocastGpuDtype: Dtypes.BFloat16}),
+    becomes("a region without its cache", Ok(Runtime.setAutocastCacheEnabled(&d, false)), RuntimeSettings{..d, autocastCacheEnabled: false}),
+    becomes("a cleared cache", Ok(Runtime.clearAutocastCache(&d)), RuntimeSettings{..d, autocastCacheGeneration: d.autocastCacheGeneration + 1}),
+    becomes("a region left once of two", Runtime.autocastDecrementNesting(&nested), RuntimeSettings{..d, autocastNesting: 1})
+  ]
+}
+
+/// Every reader answers the field it names, on a record where no two fields agree by accident.
+fn readers() -> Bool {
+  let d = Runtime.defaultSettings()
+  let set = RuntimeSettings {
+    ..d,
+    defaultDevice: GPU,
+    numThreads: 6,
+    numInteropThreads: 3,
+    matmulPrecision: Runtime.High,
+    deterministicMode: Runtime.Warn,
+    anomalyEnabled: true,
+    anomalyCheckNan: false,
+    warnAlways: true,
+    autocastCpuEnabled: true,
+    autocastDtype: Dtypes.Float64,
+    autocastCpuDtype: Dtypes.BFloat16,
+    autocastGpuDtype: Dtypes.Float32,
+    autocastCacheEnabled: false,
+    distributedEnabled: true
+  }
+
+  Runtime.getDefaultDevice(&set) == GPU && Runtime.getNumThreads(&set) == 6 && Runtime.getNumInteropThreads(&set) == 3
+    && Runtime.getFloat32MatmulPrecision(&set) == Runtime.High && Runtime.getDeterministicDebugMode(&set) == Runtime.Warn
+    && Runtime.areDeterministicAlgorithmsEnabled(&set) && Runtime.isDeterministicAlgorithmsWarnOnlyEnabled(&set)
+    && !Runtime.areDeterministicAlgorithmsEnabled(&d) && !Runtime.isDeterministicAlgorithmsWarnOnlyEnabled(&d)
+    && Runtime.isAnomalyEnabled(&set) && !Runtime.isAnomalyCheckNanEnabled(&set) && Runtime.isWarnAlwaysEnabled(&set)
+    && Runtime.isAutocastCpuEnabled(&set) && !Runtime.isAutocastCacheEnabled(&set) && Runtime.isDistributed(&set)
+    && Runtime.getAutocastDtype(&set) == Dtypes.Float64 && Runtime.getAutocastCpuDtype(&set) == Dtypes.BFloat16
+    && Runtime.getAutocastGpuDtype(&set) == Dtypes.Float32 && Runtime.currentAccelerator(&set) == Some(GPU)
+    && Runtime.currentAccelerator(&d) == None && Runtime.getDeviceModule(Devices.Cpu) == Devices.info(Devices.Cpu).name
+    && Runtime.matmulPrecisionInfo(Runtime.Highest).rank > Runtime.matmulPrecisionInfo(Runtime.High).rank
+    && Runtime.matmulPrecisionInfo(Runtime.Medium).name == "medium" && Runtime.deterministicModeInfo(Runtime.Error).enabled
+}
+
+/// Appends a digit, so the final count spells the order in which hooks ran.
+fn marked(state: State, digit: Int) -> State { State{..state, step: state.step * 10 + digit} }
+
+fn noted(dict: OptimizerStateDict, digit: Int) -> OptimizerStateDict { OptimizerStateDict{..dict, step: dict.step * 10 + digit} }
+
+fn stepHook(digit: Int) -> Hooks.StepHook { |c: StepContext| Ok(StepContext{..c, state: marked(c.state, digit)}) }
+
+fn idle() -> State { State{step: 0, slots: mapOf([])} }
+
+fn config() -> Fallible[Config] { Optimizers.create(Optimizers.Sgd, Parameters.DEFAULT, &[]) }
+
+fn stepOrder() -> Fallible[Bool] {
+  let (one, first) = Hooks.registerStepPreHook(&Hooks.emptyHooks(), stepHook(1))
+  let (two, _) = Hooks.registerStepPreHook(&one, stepHook(2))
+  let (three, _) = Hooks.registerStepPostHook(&two, stepHook(4))
+  let (all, last) = Hooks.registerStepPostHook(&three, stepHook(5))
+  let fewer = Hooks.removeOptimHook(&Hooks.removeOptimHook(&all, &first), &last)
+  let run = |registry: OptimizerHookRegistry| Hooks.runStepHooks(&registry, &config()?, &Stores.empty(), &Stores.empty(), &idle(), |c: StepContext| Ok((c.params, marked(c.state, 3))))
+  let (_, whole) = run(all)?
+  let (_, part) = run(fewer)?
+  let kinds = [Hooks.StepPre, Hooks.StepPost, Hooks.StateDictPre]
+
+  Ok(whole.step == 12345 && part.step == 234 && kinds.map(|kind: Hooks.OptimHookKind| Hooks.hookCount(&all, kind)) == [2, 2, 0])
+}
+
+fn snapshotOrder() -> Fallible[Bool] {
+  let (one, _) = Hooks.registerStateDictPreHook(&Hooks.emptyHooks(), |c: StateDictPreContext| Ok(StateDictPreContext{..c, state: marked(c.state, 1)}))
+  let (both, post) = Hooks.registerStateDictPostHook(&one, |d: OptimizerStateDict| Ok(noted(d, 3)))
+  let (two, _) = Hooks.registerLoadStateDictPreHook(&both, |c: LoadStateDictPreContext| Ok(LoadStateDictPreContext{..c, dict: noted(c.dict, 5)}))
+  let (all, loaded) = Hooks.registerLoadStateDictPostHook(&two, |c: LoadStateDictPostContext| Ok(LoadStateDictPostContext{..c, state: marked(c.state, 7)}))
+  let cfg = config()?
+  let blank = OptimizerStateDict{step: 0, paramGroupCount: 0, lr: 0.1, groupRates: [], moments: Stores.empty()}
+  let write = |registry: OptimizerHookRegistry| Hooks.runStateDictHooks(&registry, &cfg, &idle(), |c: StateDictPreContext| Ok(OptimizerStateDict{..blank, step: c.state.step * 10 + 2}))
+  let read = |registry: OptimizerHookRegistry| Hooks.runLoadStateDictHooks(&registry, &cfg, &blank, |c: LoadStateDictPreContext| Ok(LoadStateDictPostContext{config: c.config, state: State{step: c.dict.step * 10 + 6, slots: mapOf([])}}))
+  let (_, whole) = read(all)?
+  let (_, part) = read(Hooks.removeOptimHook(&all, &loaded))?
+
+  Ok(write(all)?.step == 123 && write(Hooks.removeOptimHook(&all, &post))?.step == 12 && whole.step == 567 && part.step == 56)
+}
+
+/// A hook that refuses ends the step before the optimizer runs.
+fn refusalEnds() -> Fallible[Bool] {
+  let (registry, _) = Hooks.registerStepPreHook(&Hooks.emptyHooks(), |_c: StepContext| Error.fail(Error.InvalidArgument, "held back"))
+
+  match Hooks.runStepHooks(&registry, &config()?, &Stores.empty(), &Stores.empty(), &idle(), |_c: StepContext| Error.fail(Error.InvalidArgument, "the step ran")) {
+    case Ok(_) => Ok(false)
+    case Err(problem) => Ok(problem.message.contains("held back"))
+  }
+}
+
+fn hookKinds() -> Bool {
+  Hooks.OPTIM_HOOK_KINDS.map(|kind: Hooks.OptimHookKind| Hooks.hookKindInfo(kind).name) == ["step_pre", "step_post", "state_dict_pre", "state_dict_post", "load_state_dict_pre", "load_state_dict_post"]
+    && Hooks.OPTIM_HOOK_KINDS.map(|kind: Hooks.OptimHookKind| Hooks.hookKindInfo(kind).isPre) == [true, false, true, false, true, false]
+}
+
+fn scalar(value: Float64) -> Fallible[Tensor] { Tensors.fromValues(&[value], &[1], Dtypes.Float64) }
+
+fn modes() -> Fallible[Bool] {
+  let open = Modes.GradModeState{gradEnabled: false, inferenceMode: false}
+  let sealed = Modes.GradModeState{gradEnabled: false, inferenceMode: true}
+  let inner = Modes.exitDualLevel(&Modes.DualLevelState{depth: 2})?
+  let ctx = Modes.newFunctionCtx()
+  let dirty = Modes.markDirty(&Modes.markDirty(&ctx, &[2, 0])?, &[0, 3])?
+  let fixed = Modes.markNonDifferentiable(&ctx, &[1, 1])?
+  let kept = Modes.retainGrad(&Modes.makeVariable(scalar(2.0)?, true))?
+  let (used, gradient) = Gradcheck.onceDifferentiable(&ctx, &scalar(3.0)?, |_c: Modes.FunctionCtx, g: Tensor| Ok(g))?
+  let again = Gradcheck.onceDifferentiable(&used, &gradient, |_c: Modes.FunctionCtx, g: Tensor| Ok(g))
+
+  Ok(Modes.enableGrad(&open).gradEnabled && !Modes.enableGrad(&sealed).gradEnabled && !Modes.setGradEnabled(&Modes.enableGrad(&open), false).gradEnabled
+      && inner.depth == 1 && dirty.dirtyIndices == [2, 0, 3] && fixed.nonDiffIndices == [1]
+      && !Modes.setMaterializeGrads(&ctx, false).materializeGrads && Modes.setMaterializeGrads(&ctx, true).materializeGrads
+      && Modes.retainsGrad(&kept) && !Modes.retainsGrad(&Modes.makeVariable(scalar(2.0)?, true)) && Tensors.values(&gradient) == [3.0]
+      && match again { case Ok(_) => false case Err(problem) => problem.message.contains("more than once") })
+}
+
+fn ledgers() -> Fallible[Bool] {
+  let empty = Profiler.MemRecordsAcc{records: [], totalAllocatedBytes: 0, peakAllocatedBytes: 0}
+  let live = Profiler.recordMemory(&Profiler.recordMemory(&Profiler.recordMemory(&empty, 1, 64)?, 2, -48)?, 3, 32)?
+  let (names, a) = Profiler.internString(&Profiler.StringTable{entries: []}, "add")
+  let (more, b) = Profiler.internString(&names, "mul")
+  let (same, again) = Profiler.internString(&more, "add")
+  let hooked = Profiler.registerPrehook(&Profiler.registerPrehook(&Profiler.PrehookTable{entries: []}, 4, "scale")?, 5, "scale")?
+  let none = Profiler.totalAverage(&Profiler.EventList{events: []})
+
+  Ok(live.totalAllocatedBytes == 48 && live.peakAllocatedBytes == 64 && live.records == [(1, 64), (2, -48), (3, 32)]
+      && [a, b, again] == [0, 1, 0] && same.entries == ["add", "mul"] && hooked.entries.length() == 2
+      && Profiler.checkUnique(&Profiler.checkUnique(&Profiler.EnforceUnique{seen: []}, "a")?, "b")?.seen == ["a", "b"]
+      && none.count == 0 && none.key == "total")
+}
+
+fn hostHolds() -> Bool {
+  let metal = Host.supportsMetalHost()
+  let threads = Host.recommendedCpuThreads()
+
+  threads >= 1 && threads <= 256 && (!metal || Host.isPosixHost()) && metal == (Host.currentOs() == Host.Darwin)
+    && Host.isPosixHost() == (Host.currentOs() == Host.Darwin || Host.currentOs() == Host.Linux)
+    && Host.normalizePath("a\\b/c\\d") == "a/b/c/d"
+}
+
+fn claims() -> Array[Claim] {
+  settings().concat([
+      Claim{name: "readers", seen: Ok(readers())},
+      Claim{name: "the order of step hooks", seen: stepOrder()},
+      Claim{name: "the order of snapshot hooks", seen: snapshotOrder()},
+      Claim{name: "a hook that refuses", seen: refusalEnds()},
+      Claim{name: "hook kinds", seen: Ok(hookKinds())},
+      Claim{name: "gradient modes", seen: modes()},
+      Claim{name: "profiler ledgers", seen: ledgers()},
+      Claim{name: "the host", seen: Ok(hostHolds())}
+    ])
+}
+
+fn refused[A](name: Str, seen: Fallible[A], word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn accepted() -> Array[Str] {
+  let d = Runtime.defaultSettings()
+  let nowhere = Device{kind: Devices.Metal, ordinal: -1}
+  let once = Profiler.PrehookTable{entries: [Profiler.PrehookEntry{nodeId: 4, hookName: "scale"}]}
+
+  refused("a device before the first", Runtime.setDefaultDevice(&d, nowhere), "ordinal")
+    .concat(refused("a whole-number default", Runtime.setDefaultTensorType(&d, Dtypes.Int32, GPU), "floating"))
+    .concat(refused("no threads", Runtime.setNumThreads(&d, 0), "numThreads"))
+    .concat(refused("no threads between operations", Runtime.setNumInteropThreads(&d, 0), "numInteropThreads"))
+    .concat(refused("a negative print precision", Runtime.setPrintoptions(&d, PrintOptions{..LAYOUT, precision: -1}), "precision"))
+    .concat(refused("a line without width", Runtime.setPrintoptions(&d, PrintOptions{..LAYOUT, linewidth: 0}), "linewidth"))
+    .concat(refused("a whole-number region", Runtime.setAutocastDtype(&d, Dtypes.Int8), "floating"))
+    .concat(refused("a whole-number host region", Runtime.setAutocastCpuDtype(&d, Dtypes.Int8), "floating"))
+    .concat(refused("a whole-number accelerator region", Runtime.setAutocastGpuDtype(&d, Dtypes.Int8), "floating"))
+    .concat(refused("leaving a region never entered", Runtime.autocastDecrementNesting(&d), "nesting"))
+    .concat(refused("waiting for no device", Runtime.synchronize(&nowhere), "device"))
+    .concat(refused("a condition that fails", Runtime.assertCondition(false, "must hold"), "must hold"))
+    .concat(refused("leaving no dual level", Modes.exitDualLevel(&Modes.DualLevelState{depth: 0}), "depth"))
+    .concat(refused("a negative input", Modes.markDirty(&Modes.newFunctionCtx(), &[-1]), "markDirty"))
+    .concat(refused("a second hook of one name", Profiler.registerPrehook(&once, 4, "scale"), "duplicate"))
+    .concat(refused("a sample before the start", Profiler.recordMemory(&Profiler.MemRecordsAcc{records: [], totalAllocatedBytes: 0, peakAllocatedBytes: 0}, -1, 8), "timestamp"))
+    .concat(refused("a repeated key", Profiler.checkUnique(&Profiler.EnforceUnique{seen: ["a"]}, "a"), "duplicate"))
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn stateSchema() -> Validator.Validator[StateFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: StateFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Each setting changes its own field, and hooks run in the order they were given."),
+      Rules.check("accepted", |f: StateFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Settings and ledger entries out of range are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = StateFacts{broken: broken(), accepted: accepted()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("RuntimeState", &[Test.that("settings, hooks, modes, and ledgers", Rules.holds(&stateSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

@@ -65,15 +65,15 @@ export fn matmulPrecisionInfo(mode: MatmulPrecision) -> MatmulPrecisionInfo
 export fn deterministicModeInfo(mode: DeterministicMode) -> DeterministicModeInfo
 
 export fn getDefaultDtype(settings: &RuntimeSettings) -> DType
-export fn setDefaultDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError]
+export fn setDefaultDtype(settings: &RuntimeSettings, dtype: DType) -> Fallible[RuntimeSettings]
 export fn getDefaultDevice(settings: &RuntimeSettings) -> Device
-export fn setDefaultDevice(settings: &RuntimeSettings, device: Device) -> Result[RuntimeSettings, KitError]
-export fn setDefaultTensorType(settings: &RuntimeSettings, dtype: DType, device: Device) -> Result[RuntimeSettings, KitError]
+export fn setDefaultDevice(settings: &RuntimeSettings, device: Device) -> Fallible[RuntimeSettings]
+export fn setDefaultTensorType(settings: &RuntimeSettings, dtype: DType, device: Device) -> Fallible[RuntimeSettings]
 
 export fn getNumThreads(settings: &RuntimeSettings) -> Int
-export fn setNumThreads(settings: &RuntimeSettings, threads: Int) -> Result[RuntimeSettings, KitError]
+export fn setNumThreads(settings: &RuntimeSettings, threads: Int) -> Fallible[RuntimeSettings]
 export fn getNumInteropThreads(settings: &RuntimeSettings) -> Int
-export fn setNumInteropThreads(settings: &RuntimeSettings, threads: Int) -> Result[RuntimeSettings, KitError]
+export fn setNumInteropThreads(settings: &RuntimeSettings, threads: Int) -> Fallible[RuntimeSettings]
 export fn initNumThreads(settings: &RuntimeSettings) -> RuntimeSettings
 
 export fn getFloat32MatmulPrecision(settings: &RuntimeSettings) -> MatmulPrecision
@@ -91,31 +91,31 @@ export fn isAnomalyCheckNanEnabled(settings: &RuntimeSettings) -> Bool
 export fn setWarnAlways(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings
 export fn isWarnAlwaysEnabled(settings: &RuntimeSettings) -> Bool
 export fn setFlushDenormal(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings
-export fn setPrintoptions(settings: &RuntimeSettings, options: PrintOptions) -> Result[RuntimeSettings, KitError]
+export fn setPrintoptions(settings: &RuntimeSettings, options: PrintOptions) -> Fallible[RuntimeSettings]
 
 export fn isAutocastEnabled(settings: &RuntimeSettings) -> Bool
 export fn setAutocastEnabled(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings
 export fn isAutocastCpuEnabled(settings: &RuntimeSettings) -> Bool
 export fn setAutocastCpuEnabled(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings
 export fn getAutocastDtype(settings: &RuntimeSettings) -> DType
-export fn setAutocastDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError]
+export fn setAutocastDtype(settings: &RuntimeSettings, dtype: DType) -> Fallible[RuntimeSettings]
 export fn getAutocastCpuDtype(settings: &RuntimeSettings) -> DType
-export fn setAutocastCpuDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError]
+export fn setAutocastCpuDtype(settings: &RuntimeSettings, dtype: DType) -> Fallible[RuntimeSettings]
 export fn getAutocastGpuDtype(settings: &RuntimeSettings) -> DType
-export fn setAutocastGpuDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError]
+export fn setAutocastGpuDtype(settings: &RuntimeSettings, dtype: DType) -> Fallible[RuntimeSettings]
 export fn isAutocastCacheEnabled(settings: &RuntimeSettings) -> Bool
 export fn setAutocastCacheEnabled(settings: &RuntimeSettings, enabled: Bool) -> RuntimeSettings
 export fn clearAutocastCache(settings: &RuntimeSettings) -> RuntimeSettings
 export fn autocastIncrementNesting(settings: &RuntimeSettings) -> RuntimeSettings
-export fn autocastDecrementNesting(settings: &RuntimeSettings) -> Result[RuntimeSettings, KitError]
+export fn autocastDecrementNesting(settings: &RuntimeSettings) -> Fallible[RuntimeSettings]
 
 export fn currentAccelerator(settings: &RuntimeSettings) -> Option[Device]
 export fn isAvailable(settings: &RuntimeSettings, kind: DeviceKind) -> Bool
 export fn getDeviceModule(kind: DeviceKind) -> Str
 export fn isDistributed(settings: &RuntimeSettings) -> Bool
-export fn synchronize(device: &Device) -> Result[(), KitError]
-export fn wait(device: &Device) -> Result[(), KitError]
-export fn assertCondition(condition: Bool, message: Str) -> Result[(), KitError]
+export fn synchronize(device: &Device) -> Fallible[()]
+export fn wait(device: &Device) -> Fallible[()]
+export fn assertCondition(condition: Bool, message: Str) -> Fallible[()]
 ```
 
 ### Governance
@@ -124,6 +124,7 @@ export fn assertCondition(condition: Bool, message: Str) -> Result[(), KitError]
 - Every fallible setter validates its arguments and refuses invalid inputs with a categorized `KitError` rather than clamping or substituting defaults.
 - All state transitions are pure functional transforms returning a new `RuntimeSettings` record via record spread.
 - Resides in tier `Platform` of `Kit.Core`, importing only `Errors`, `Types`, and `Platform`.
+- [[Tape]] `configured` reads `autocastEnabled`, `autocastCpuEnabled`, `autocastDtype`, `autocastCpuDtype`, `anomalyEnabled`, and `anomalyCheckNan`. It sets the lowered region and the NaN watch of a new tape from them. This module opens no region itself.
 
 ### Linkage
 
@@ -176,4 +177,4 @@ DEPTH DEEP. Encapsulates all runtime execution policy, autocast nesting and cach
 
 ## Referenced by
 
-None inside the audited set.
+[[Tape]]

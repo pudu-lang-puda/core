@@ -1,0 +1,66 @@
+/** @Site.Publish.Posts — the posts among the published pages, and the feed that announces them */
+module Site.Publish.Posts
+
+import Std.Xml as Xml
+import PuduLangDocgen as Docgen
+import PuduLangDocgen.Meta as Meta
+import Site.Blog.Post {Draft, Post}
+import Site.Blog.Post as Posts
+import Site.Constants as Constants
+import Site.View.Blog as Blog
+import Site.View.Layout as Layout
+
+/// The folder posts are written in, and the page that lists them.
+export const FOLDER: Str = "blog/"
+export const INDEX: Str = "blog/index.html"
+
+/// Whether a page is a post.
+export fn isPost(page: &Docgen.Page) -> Bool { page.path.startsWith(FOLDER) && page.path != INDEX }
+
+/// What a post's file declares.
+fn draft(page: &Docgen.Page) -> Draft {
+  let field = |key: Str| Meta.textOr(&page.meta, key, "")
+
+  Draft{path: "/" + Layout.clean(page.path), title: page.title, summary: page.summary, author: field("author"), category: field("category"), date: field("date"), body: Layout.cleaned(Layout.untitled(page.body))}
+}
+
+/// Every post, the newest first. One that cannot be read stops the build.
+export fn read(pages: &Array[Docgen.Page]) -> Result[Array[Post], Str] {
+  var posts: Array[Post] = []
+
+  for page in *pages {
+    if isPost(&page) { posts = posts.push(Posts.read(&draft(&page))?) }
+  }
+
+  Ok(Posts.newest(&posts))
+}
+
+fn worded(name: Str, content: Str) -> Xml.Tag { Xml.withText(&Xml.element(name), content) }
+
+fn linked(relation: Str, href: Str) -> Xml.Tag { Xml.withAttribute(&Xml.withAttribute(&Xml.element("link"), "rel", relation), "href", href) }
+
+fn holding(name: Str, children: Array[Xml.Tag]) -> Xml.Tag {
+  var built = Xml.element(name)
+
+  for child in children { built = Xml.withChild(&built, &child) }
+
+  built
+}
+
+/// The feed of the site at `address`, which has no closing slash.
+export fn feed(address: Str, posts: &Array[Post]) -> Str {
+  let updated = if posts.isEmpty() { [] } else { [worded("updated", Posts.stampOf(&posts[0]))] }
+  let entries = posts.map(|post: Post| holding("entry", [
+        worded("title", post.title),
+        linked("alternate", address + post.path),
+        worded("id", address + post.path),
+        worded("published", Posts.stampOf(&post)),
+        worded("updated", Posts.stampOf(&post)),
+        holding("author", [worded("name", post.author)]),
+        worded("summary", post.summary)
+      ]))
+  let head = [worded("title", Constants.SITE_NAME + " blog"), linked("self", address + Blog.FEED), linked("alternate", address + "/blog/"), worded("id", address + "/blog/")]
+  let root = Xml.withAttribute(&holding("feed", head.concat(updated).concat(entries)), "xmlns", "http://www.w3.org/2005/Atom")
+
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + Xml.render(&root) + "\n"
+}

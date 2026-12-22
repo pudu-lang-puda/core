@@ -5,7 +5,7 @@ import Std.Io as Io
 import Std.Result as Result
 import Std.Test as Test
 import Kit.Arch.Language.Transformer as Transformer
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Inference.Batching.Scheduler as Scheduler
 import Kit.Inference.Batching.Scheduler {SchedulerConfig}
@@ -29,14 +29,14 @@ type InferenceFacts = {
   batchUtilPositive: Bool
 }
 
-fn runInferenceScenario() -> Result[InferenceFacts, KitError] {
+fn runInferenceScenario() -> Fallible[InferenceFacts] {
   let cfg = ModelConfig{family: Spec.Llama, vocabSize: 12, hiddenSize: 8, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
   let weights = Transformer.initWeights(cfg, 99)?
   let draftWeights = Transformer.initWeights(cfg, 100)?
   let prompt = [1, 2, 3, 4]
   let greedyCfg = GenerationConfig{..GenCfg.GREEDY_DEFAULT, maxNewTokens: 4}
   let greedyRes = Generator.generate(&cfg, &weights, &prompt, greedyCfg, &[], |tok: Int| tok >= 0)?
-  let specRes = Generator.speculativeDecode(&cfg, &weights, &cfg, &draftWeights, &prompt, 4, 2)?
+  let specRes = Generator.speculativeDecode(&cfg, &weights, &cfg, &draftWeights, &prompt, 4, 2, -1)?
   let allowed = [5, 7]
   let sampleCfg = GenerationConfig{..GenCfg.GREEDY_DEFAULT, strategy: GenCfg.Sample, maxNewTokens: 3, temperature: 0.8, topK: 2, topP: 0.9, repetitionPenalty: 1.2, seed: 7}
   let constrained = Generator.generate(&cfg, &weights, &prompt, sampleCfg, &allowed, |tok: Int| tok >= 0)?

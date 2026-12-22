@@ -1,0 +1,127 @@
+/** @Test.Kit.FamilyRulesTest — a family runs under its own rules or is refused, on every path */
+module FamilyRulesTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Language.RuntimeForward as RuntimeForward
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Compute.Dispatch.Runtime {Runtime}
+import Kit.Compute.Dispatch.Runtime as Runtimes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Device as Devices
+import Kit.Core.Validation.Rules as Rules
+import Kit.Cpu.Backend.Cpu as Cpu
+import Kit.Models.Config.Spec {ArchFamily, ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Models.Schemas.Config as Schemas
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// Largest accepted logit difference between the host path and the runtime path.
+const PATH_TOLERANCE: Float64 = 1e-4
+
+type FamilyFacts = { refusals: Array[Str], fullContextAccepted: Bool, pathDifference: Float64 }
+
+fn configOf(family: ArchFamily, maxSeqLen: Int) -> ModelConfig {
+  ModelConfig {
+    family: family,
+    vocabSize: 12,
+    hiddenSize: 8,
+    numLayers: 2,
+    numHeads: 4,
+    numKvHeads: 2,
+    intermediateSize: 16,
+    maxSeqLen: maxSeqLen,
+    rmsNormEps: 1e-5,
+    ropeTheta: 10000.0,
+    tieWordEmbeddings: true
+  }
+}
+
+/// Empty when `outcome` is refused as `expected`, else a line naming what happened.
+fn refusal[T](label: Str, outcome: Fallible[T], expected: Error.ErrorKind) -> Array[Str] {
+  match outcome {
+    case Ok(_) => [label + " was accepted"]
+    case Err(problem) => if problem.kind == expected { [] } else { [label + " answered " + show(problem.kind)] }
+  }
+}
+
+/// Last-token logits of `ids` on the processor runtime.
+fn onRuntime(runtime: &Runtime, config: &ModelConfig, ids: &Array[Int]) -> Fallible[Tensor] {
+  let weights = Transformer.initWeights(*config, 5)?
+  let (out, _) = RuntimeForward.forwardLastLogitsWithRuntime(runtime, Devices.CPU, config, &weights, ids, &[])?
+
+  Ok(out.logits)
+}
+
+fn larger(a: Float64, b: Float64) -> Float64 { if a >= b { a } else { b } }
+
+fn difference(left: &Tensor, right: &Tensor) -> Float64 {
+  let a = Tensors.values(left)
+  let b = Tensors.values(right)
+  var worst = 0.0
+
+  for i in 0..a.length() { worst = larger(worst, F.abs(a[i] - b[i])) }
+
+  worst
+}
+
+fn runFamilies() -> Fallible[FamilyFacts] {
+  let runtime = Runtimes.register(&Runtimes.empty(Runtimes.Refuse), Cpu.host())
+  let llama = configOf(Spec.Llama, 4)
+  let vision = configOf(Spec.ViT, 4)
+  let qwen = configOf(Spec.Qwen2, 4)
+  let weights = Transformer.initWeights(llama, 5)?
+  let full = Transformer.forward(&llama, &weights, &[1, 2, 3, 4], &[])?
+  var long: Array[Int] = []
+
+  for i in 0..4097 { long = long.push(i % 12) }
+
+  var refusals = refusal("vision rules", Transformer.familySpec(Spec.ViT), Error.UnsupportedOperation)
+
+  refusals = refusals.concat(refusal("vision weights", Transformer.initWeights(vision, 5), Error.UnsupportedOperation))
+  refusals = refusals.concat(refusal("vision forward", Transformer.forward(&vision, &weights, &[1], &[]), Error.UnsupportedOperation))
+  refusals = refusals.concat(refusal("missing bias", Transformer.forward(&qwen, &weights, &[1], &[]), Error.InvalidArgument))
+  refusals = refusals.concat(refusal("long prompt", Transformer.forward(&llama, &weights, &[1, 2, 3, 4, 5], &[]), Error.OutOfBounds))
+  refusals = refusals.concat(refusal("long decode", Transformer.forward(&llama, &weights, &[5], &full.caches), Error.OutOfBounds))
+  refusals = refusals.concat(refusal("no context", Schemas.enforceConfig(configOf(Spec.Llama, 0)), Error.InvalidArgument))
+  refusals = refusals.concat(refusal("runtime long prompt", onRuntime(&runtime, &llama, &[1, 2, 3, 4, 5]), Error.OutOfBounds))
+  refusals = refusals.concat(refusal("runtime shifted norm", onRuntime(&runtime, &configOf(Spec.Gemma, 4), &[1]), Error.UnsupportedOperation))
+  refusals = refusals.concat(refusal("runtime past window", onRuntime(&runtime, &configOf(Spec.Mistral, 5000), &long), Error.UnsupportedOperation))
+
+  var worst = 0.0
+
+  for family in [Spec.Llama, Spec.Mistral, Spec.Qwen2] {
+    let config = configOf(family, 4)
+    let host = Transformer.forwardLastLogits(&config, &Transformer.initWeights(config, 5)?, &[1, 2, 3], &[])?
+
+    worst = larger(worst, difference(&host.logits, &onRuntime(&runtime, &config, &[1, 2, 3])?))
+  }
+
+  Ok(FamilyFacts{refusals: refusals, fullContextAccepted: full.logits.shape == [4, 12], pathDifference: worst})
+}
+
+fn familySchema() -> Validator.Validator[FamilyFacts] {
+  Rules.schema([
+      Rules.check("refusals", |f: FamilyFacts| f.refusals, |r: Array[Str]| r.isEmpty(), "Refusals", "Each unsupported case is refused with its kind."),
+      Rules.check("context", |f: FamilyFacts| f.fullContextAccepted, Rules.isTrue, "Context", "A context of exactly the configured length runs."),
+      Rules.check("paths", |f: FamilyFacts| f.pathDifference, |d: Float64| d <= PATH_TOLERANCE, "Paths", "Host and runtime agree for supported families.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = match runFamilies() {
+    case Ok(found) => found
+    case Err(problem) => FamilyFacts{refusals: ["scenario failed: " + problem.message], fullContextAccepted: false, pathDifference: 1.0}
+  }
+  let ran = Test.run(&Test.suite("FamilyRules", &[Test.that("families run under their own rules", Rules.holds(&familySchema(), facts))]))
+  let _facts = if Test.failuresOf(&ran).isEmpty() { Ok(()) } else { Io.writeErrorLine(show(facts)) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

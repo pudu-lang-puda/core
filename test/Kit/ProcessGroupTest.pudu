@@ -1,0 +1,405 @@
+/** @Test.Kit.ProcessGroupTest — collectives between processes, how they find their ranks, and how a lost one is named
+ *
+ * Started with `--worker <port> <rank>` this file is one process of a group, which the suite uses
+ * to run the same exchange between real processes.
+ */
+
+module ProcessGroupTest
+
+import Std.Bytes as ByteSeq
+import Std.Concurrent as Concurrent
+import Std.Env as Env
+import Std.Io as Io
+import Std.Json as Json
+import Std.Math.Float as F
+import Std.Net as Net
+import Std.Option as Option
+import Std.Process as Process
+import Std.Test as Test
+import Std.Time as Time
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Distributed.Collectives.Comm as Comm
+import Kit.Distributed.Config.Group {GroupOptions}
+import Kit.Distributed.Config.Topology as Topology
+import Kit.Distributed.Process.Collective as Collective
+import Kit.Distributed.Process.Frame as Frames
+import Kit.Distributed.Process.Group {Group, Host}
+import Kit.Distributed.Process.Group as Groups
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type GroupFacts = { broken: Array[Str], accepted: Array[Str] }
+
+/// What each rank of a group found, in the order of the ranks.
+type Findings[T] = Array[Fallible[T]]
+
+const SOURCE: Str = "test/Kit/ProcessGroupTest.pudu"
+
+fn options(size: Int) -> GroupOptions { GroupOptions{name: "suite", host: "127.0.0.1", port: 0, size: size, rank: None, patience: 20000} }
+
+fn vector(values: Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(&values, &[values.length()], Dtypes.Float32) }
+
+/// Small whole numbers, so that every combined value can be worked out by hand.
+fn whole(rank: Int) -> Fallible[Tensor] { vector([F.fromInt(rank + 1), F.fromInt(10 * (rank + 1))]) }
+
+fn ramp(rank: Int, count: Int) -> Fallible[Tensor] { vector((0..count).toArray().map(|at: Int| F.sin(F.fromInt(at) * 0.37 + F.fromInt(rank)))) }
+
+fn same(left: &Tensor, right: &Tensor) -> Bool { left.shape == right.shape && left.dtype == right.dtype && Tensors.values(left) == Tensors.values(right) }
+
+/// Runs `body` at every rank of a new group, each on its own thread with its own socket.
+fn together[T](wanted: GroupOptions, body: fn(Group) -> Fallible[T]) -> Fallible[Findings[T]] {
+  let host = Groups.open(wanted)?
+  let member = GroupOptions{..wanted, port: host.port}
+
+  among((0..wanted.size).toArray(), |rank: Int| {
+      let group = if rank == 0 { Groups.gather(&host)? } else { Groups.join(GroupOptions{..member, rank: Some(rank)})? }
+      let found = body(group)
+
+      Groups.close(&group)
+      found
+    })
+}
+
+fn among[T](items: Array[Int], action: fn(Int) -> Fallible[T]) -> Fallible[Findings[T]] {
+  match Concurrent.mapBounded(&items, items.length(), action) {
+    case Ok(found) => Ok(found)
+    case Err(_) => Error.fail(Error.ResourceExhausted, "the ranks could not be started")
+  }
+}
+
+fn allTrue(found: &Findings[Bool]) -> Fallible[Bool] {
+  for finding in found { if !finding? { return Ok(false) } }
+
+  Ok(true)
+}
+
+/// Every collective on small whole numbers against results worked out by hand for three ranks.
+fn collectivesHold(group: Group) -> Fallible[Bool] {
+  let own = whole(group.rank)?
+  let summed = Collective.allReduce(&group, Topology.Sum, &own)?
+  let averaged = Collective.allReduce(&group, Topology.Mean, &own)?
+  let largest = Collective.allReduce(&group, Topology.Max, &own)?
+  let joined = Collective.allGather(&group, &own, 0)?
+  let handed = Collective.broadcast(&group, 1, if group.rank == 1 { Some(own) } else { None })?
+
+  Collective.barrier(&group)?
+
+  Ok(same(&summed, &vector([6.0, 60.0])?) && same(&averaged, &vector([2.0, 20.0])?) && same(&largest, &vector([3.0, 30.0])?)
+      && same(&joined, &vector([1.0, 10.0, 2.0, 20.0, 3.0, 30.0])?) && same(&handed, &vector([2.0, 20.0])?))
+}
+
+/// The same bits as the collectives inside one process, on values that single precision has to round.
+fn equalsInProcess() -> Fallible[Bool] {
+  let shares = [ramp(0, 999)?, ramp(1, 999)?, ramp(2, 999)?]
+  let mean = Comm.allReduce(Topology.Mean, &shares)? [0]
+  let sum = Comm.allReduce(Topology.Sum, &shares)? [0]
+
+  allTrue(&together(options(3), |group: Group| {
+        Ok(same(&Collective.allReduce(&group, Topology.Mean, &shares[group.rank])?, &mean) && same(&Collective.allReduce(&group, Topology.Sum, &shares[group.rank])?, &sum))
+      })?)
+}
+
+/// Half a megabyte, which no single read answers.
+fn largeHolds() -> Fallible[Bool] {
+  let count = 131072
+  let large = Tensors.fromValues(&(0..count).toArray().map(|at: Int| F.fromInt(at)), &[2, count / 2], Dtypes.Float32)?
+
+  allTrue(&together(options(2), |group: Group| Ok(same(&Collective.broadcast(&group, 1, if group.rank == 1 { Some(large) } else { None })?, &large)))?)
+}
+
+fn storesHold(group: Group) -> Fallible[Bool] {
+  let store = Stores.insert(&Stores.insert(&Stores.empty(), "w", whole(group.rank)?)?, "b", whole(group.rank + 1)?)?
+  let mean = Collective.reduceStore(&group, Topology.Mean, &store)?
+
+  Ok(Stores.names(&mean) == ["w", "b"] && same(&Stores.get(&mean, "w")?, &vector([2.0, 20.0])?) && same(&Stores.get(&mean, "b")?, &vector([3.0, 30.0])?))
+}
+
+fn aloneHolds() -> Fallible[Bool] { allTrue(&together(options(1), |group: Group| Ok(same(&Collective.allReduce(&group, Topology.Mean, &whole(4)?)?, &whole(4)?)))?) }
+
+/// Rank two is asked for by the first to arrive, and the second gets the one that is left.
+fn ranksHold() -> Fallible[Bool] {
+  let host = Groups.open(options(3))?
+  let member = GroupOptions{..options(3), port: host.port}
+  let found = among([0, 1, 2], |at: Int| {
+      if at == 2 { let _slept = Concurrent.sleep(300) }
+
+      let group = if at == 0 { Groups.gather(&host)? } else { Groups.join(GroupOptions{..member, rank: if at == 1 { Some(2) } else { None }})? }
+
+      Groups.close(&group)
+      Ok(group.rank)
+    })?
+
+  Ok(found == [Ok(0), Ok(2), Ok(1)])
+}
+
+/// The last rank comes 300 ms late, and no other passes before it.
+fn barrierHolds() -> Fallible[Bool] {
+  allTrue(&together(options(3), |group: Group| {
+        Collective.barrier(&group)?
+
+        let begun = Time.monotonicNanos()
+
+        if group.rank == 2 { let _slept = Concurrent.sleep(300) }
+
+        Collective.barrier(&group)?
+        Ok(Time.monotonicNanos() - begun >= 250000000)
+      })?)
+}
+
+fn failsWith[T](found: Fallible[T], kind: Error.ErrorKind, words: Array[Str]) -> Bool {
+  match found {
+    case Ok(_) => false
+    case Err(problem) => {
+      let expected = problem.kind == kind && words.filter(|word: Str| !problem.message.contains(word)).isEmpty()
+
+      if !expected { let _told = Io.writeErrorLine("instead of " + show(kind) + " with " + show(words) + ": " + show(problem)) }
+
+      expected
+    }
+  }
+}
+
+/// `culprit` acts instead of calling, and both other ranks name it.
+fn namesLost(culprit: Int, patience: Int, act: fn(Group) -> ()) -> Fallible[Bool] {
+  allTrue(&together(GroupOptions{..options(3), patience: patience}, |group: Group| {
+        Collective.barrier(&group)?
+
+        if group.rank == culprit {
+          act(group)
+
+          return Ok(true)
+        }
+
+        Ok(failsWith(Collective.allReduce(&group, Topology.Sum, &whole(group.rank)?), Error.PeerLost, ["rank " + culprit.toText()])
+            && failsWith(Collective.barrier(&group), Error.PeerLost, ["rank"]))
+      })?)
+}
+
+/// Two of three processes come; both are told, and the host does not wait for longer than it said.
+fn absentIsNamed() -> Fallible[Bool] {
+  let brief = GroupOptions{..options(3), patience: 600}
+  let host = Groups.open(brief)?
+  let begun = Time.monotonicNanos()
+  let found = among([0, 1], |at: Int| if at == 0 { Groups.gather(&host) } else { Groups.join(GroupOptions{..brief, port: host.port}) })?
+
+  Ok(failsWith(found[0], Error.PeerLost, ["2 of 3"]) && failsWith(found[1], Error.PeerLost, ["2 of 3"]) && Time.monotonicNanos() - begun < 10000000000)
+}
+
+/// Each wrong call is refused with the same words at every rank, and the next right one holds.
+fn disagreementsAreRefused() -> Fallible[Bool] {
+  allTrue(&together(options(3), |group: Group| {
+        let own = whole(group.rank)?
+        let last = group.rank == 2
+        let calls = if last { Collective.allReduce(&group, Topology.Max, &own) } else { Collective.allReduce(&group, Topology.Sum, &own) }
+        let shapes = Collective.allReduce(&group, Topology.Sum, &if last { vector([1.0])? } else { own })
+        let dtypes = Collective.allGather(&group, &if last { Tensors.cast(&own, Dtypes.Float64) } else { own }, 0)
+        let axes = Collective.allGather(&group, &own, 5)
+        let absent = Collective.broadcast(&group, 1, None)
+        let extra = Collective.broadcast(&group, 1, if group.rank == 0 { None } else { Some(own) })
+        let outside = Collective.broadcast(&group, 3, None)
+        let names = Collective.reduceStore(&group, Topology.Sum, &Stores.insert(&Stores.empty(), if last { "b" } else { "w" }, own)?)
+
+        Ok(failsWith(calls, Error.InvalidArgument, ["rank 2 called all-reduce Max", "rank 0 called all-reduce Sum"])
+            && failsWith(shapes, Error.ShapeMismatch, ["rank 2"]) && failsWith(dtypes, Error.ShapeMismatch, ["rank 2"])
+            && failsWith(axes, Error.OutOfBounds, []) && failsWith(absent, Error.InvalidArgument, ["rank 1 broadcasts no tensor"])
+            && failsWith(extra, Error.InvalidArgument, ["rank 2 gives"]) && failsWith(outside, Error.OutOfBounds, ["rank 3"])
+            && failsWith(names, Error.InvalidArgument, ["`b`", "`w`"]) && collectivesHold(group)?)
+      })?)
+}
+
+/// Noise and processes that do not belong are turned away one after another, and the group still forms.
+fn strangersAreRefused() -> Fallible[Bool] {
+  let host = Groups.open(options(3))?
+  let member = GroupOptions{..options(3), port: host.port}
+  let found = among([0, 1], |at: Int| {
+      if at == 0 {
+        let group = Groups.gather(&host)?
+
+        return Ok(Collective.barrier(&group) == Ok(()))
+      }
+
+      let noisy = rawTo(host.port)?
+      let _sent = Net.send(&noisy, &"GET / HTTP/1.1\r\n\r\n".toBytes())
+      let names = Groups.join(GroupOptions{..member, name: "other"})
+      let sizes = Groups.join(GroupOptions{..member, size: 4})
+      let first = among([1, 2], |step: Int| {
+          // The second asks only once the first has been given the rank.
+          if step == 1 {
+            let group = Groups.join(GroupOptions{..member, rank: Some(1)})?
+
+            return Ok(Collective.barrier(&group) == Ok(()))
+          }
+
+          let _slept = Concurrent.sleep(400)
+          let taken = Groups.join(GroupOptions{..member, rank: Some(1)})
+          let group = Groups.join(member)?
+
+          Ok(failsWith(taken, Error.InvalidArgument, ["rank 1", "taken"]) && group.rank == 2 && Collective.barrier(&group) == Ok(()))
+        })?
+
+      Ok(failsWith(names, Error.InvalidArgument, ["`suite`", "`other`"]) && failsWith(sizes, Error.InvalidArgument, ["size 3", "4"]) && allTrue(&first)?)
+    })?
+
+  allTrue(&found)
+}
+
+fn rawTo(port: Int) -> Fallible[Net.Connection] {
+  match Net.connect("127.0.0.1", port) {
+    case Ok(connection) => Ok(connection)
+    case Err(_) => Error.fail(Error.IoFailure, "the test could not connect")
+  }
+}
+
+/// What the reader of a frame makes of `sent`, after which the writer closes.
+fn frameOf(sent: Bytes) -> Fallible[Frames.Frame] {
+  let Ok(listener) = Net.listenLocal(0) else { return Error.fail(Error.IoFailure, "the test could not listen") }
+  let Ok(port) = Net.portOf(&listener) else { return Error.fail(Error.IoFailure, "the test has no port") }
+  let writer = rawTo(port)?
+  let Ok(reader) = Net.accept(&listener) else { return Error.fail(Error.IoFailure, "the test could not accept") }
+  let _sent = Net.send(&writer, &sent)
+  let _closed = Net.close(&writer)
+  let read = Frames.receive(&reader, Frames.after(2000))
+  let _done = Net.close(&reader)
+  let _ended = Net.closeListener(&listener)
+
+  read
+}
+
+fn little(number: Int, width: Int) -> Bytes {
+  ByteSeq.fromArray(&(0..width).toArray().map(|at: Int| Option.unwrapOr(convertInteger[UInt8](number >> 8 * at & 255), 0u8)))
+}
+
+fn raw(header: Str, headerBytes: Int, payloadBytes: Int, payload: Bytes) -> Bytes {
+  ByteSeq.join(&["KPG1".toBytes(), little(headerBytes, 4), little(payloadBytes, 8), header.toBytes(), payload])
+}
+
+fn framesHold() -> Fallible[Bool] {
+  let tensor = ramp(1, 5)?
+  let frame = Frames.carrying(Frames.plain(Frames.Share), Some(tensor))
+  let packed = Frames.pack(&frame)?
+  let read = frameOf(packed)?
+  let Some(held) = read.tensor else { return Ok(false) }
+
+  Ok(read.header == frame.header && same(&held, &tensor))
+}
+
+fn worker(port: Int, rank: Int) -> Fallible[Bool] { collectivesHold(Groups.join(GroupOptions{..options(3), port: port, rank: Some(rank), patience: 60000})?) }
+
+/// This process is rank zero, and two more are started from this file.
+fn processesHold() -> Fallible[Bool] {
+  let host = Groups.open(GroupOptions{..options(3), patience: 60000})?
+  let Ok(program) = Env.executable() else { return Error.fail(Error.IoFailure, "the running program has no path") }
+  var started: Array[Process.Started] = []
+
+  for rank in 1..3 {
+    let Ok(child) = Process.start(program, &["run", SOURCE, "--worker", host.port.toText(), rank.toText()]) else { return Error.fail(Error.IoFailure, "a worker did not start") }
+
+    started = started.push(child)
+  }
+
+  let own = collectivesHold(Groups.gather(&host)?)
+  var statuses: Array[Int] = []
+
+  for child in started { if let Ok(status) = Process.wait(&child) { statuses = statuses.push(status) } }
+
+  Ok(own? && statuses == [0, 0])
+}
+
+fn claims() -> Array[Claim] {
+  let everyone = |body: fn(Group) -> Fallible[Bool]| match together(options(3), body) {
+    case Ok(found) => allTrue(&found)
+    case Err(problem) => Err(problem)
+  }
+
+  [
+    Claim{name: "collectives of three ranks", seen: everyone(collectivesHold)},
+    Claim{name: "stores of three ranks", seen: everyone(storesHold)},
+    Claim{name: "the bits of the collectives inside one process", seen: equalsInProcess()},
+    Claim{name: "a large tensor", seen: largeHolds()},
+    Claim{name: "a group of one", seen: aloneHolds()},
+    Claim{name: "wanted and free ranks", seen: ranksHold()},
+    Claim{name: "a barrier waits for the last rank", seen: barrierHolds()},
+    Claim{name: "a closed peer", seen: namesLost(2, 20000, |group: Group| Groups.close(&group))},
+    Claim{name: "a closed rank zero", seen: namesLost(0, 20000, |group: Group| Groups.close(&group))},
+    Claim{name: "a silent peer", seen: namesLost(2, 3000, |_group: Group| { let _slept = Concurrent.sleep(4500) })},
+    Claim{name: "an absent peer", seen: absentIsNamed()},
+    Claim{name: "calls that disagree", seen: disagreementsAreRefused()},
+    Claim{name: "strangers", seen: strangersAreRefused()},
+    Claim{name: "a frame", seen: framesHold()},
+    Claim{name: "three processes", seen: processesHold()}
+  ]
+}
+
+fn refused[T](name: Str, seen: Fallible[T], kind: Error.ErrorKind, word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.kind == kind && problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn accepted() -> Array[Str] {
+  let fine = options(3)
+  let shaped = Json.encode(&Frames.Header{..Frames.plain(Frames.Share), dtype: Some(Dtypes.Float32), shape: [2]}.encode())
+  let short = "\{\"kind\":\"Share\"\}"
+
+  refused("no name", Groups.open(GroupOptions{..fine, name: ""}), Error.InvalidArgument, "DIST0201")
+    .concat(refused("no host", Groups.open(GroupOptions{..fine, host: ""}), Error.InvalidArgument, "DIST0202"))
+    .concat(refused("a port too large", Groups.open(GroupOptions{..fine, port: 65536}), Error.InvalidArgument, "DIST0203"))
+    .concat(refused("no processes", Groups.open(GroupOptions{..fine, size: 0}), Error.InvalidArgument, "DIST0204"))
+    .concat(refused("a rank outside", Groups.join(GroupOptions{..fine, rank: Some(3)}), Error.InvalidArgument, "DIST0205"))
+    .concat(refused("no patience", Groups.join(GroupOptions{..fine, patience: 0}), Error.InvalidArgument, "DIST0206"))
+    .concat(refused("opening as rank one", Groups.open(GroupOptions{..fine, rank: Some(1)}), Error.InvalidArgument, "rank 0"))
+    .concat(refused("joining as rank zero", Groups.join(GroupOptions{..fine, rank: Some(0), port: 1}), Error.InvalidArgument, "rank 0"))
+    .concat(refused("joining no port", Groups.join(fine), Error.InvalidArgument, "port"))
+    .concat(refused("noise", frameOf("GET / HTTP/1.1\r\n\r\n".toBytes()), Error.CorruptArtifact, "start"))
+    .concat(refused("a long header", frameOf(raw("", 65537, 0, ByteSeq.empty())), Error.CorruptArtifact, "65537"))
+    .concat(refused("a header that is not JSON", frameOf(raw("\{", 1, 0, ByteSeq.empty())), Error.CorruptArtifact, "not JSON"))
+    .concat(refused("a header without fields", frameOf(raw(short, short.length(), 0, ByteSeq.empty())), Error.CorruptArtifact, "incomplete"))
+    .concat(refused("a payload of another size", frameOf(raw(shaped, shaped.length(), 12, little(0, 8).concat(little(0, 4)))), Error.CorruptArtifact, "12 bytes"))
+    .concat(refused("a payload that ends early", frameOf(raw(shaped, shaped.length(), 8, little(0, 3))), Error.PeerLost, "closed"))
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn groupSchema() -> Validator.Validator[GroupFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: GroupFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Groups exchange tensors and name whoever is lost."),
+      Rules.check("accepted", |f: GroupFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Unusable options and frames are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let given = Env.all()
+
+  if given.length() == 3 && given[0] == "--worker" {
+    return if worker(Option.unwrapOr(given[1].toInt(), 0), Option.unwrapOr(given[2].toInt(), 0)) == Ok(true) { 0 } else { 1 }
+  }
+
+  let facts = GroupFacts{broken: broken(), accepted: accepted()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("ProcessGroup", &[Test.that("processes exchange tensors and name whoever is lost", Rules.holds(&groupSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

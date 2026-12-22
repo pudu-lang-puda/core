@@ -12,7 +12,7 @@ module Kit.Tensor.Ops.Elementwise
 import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Combine, Pairwise, Projection, Transform}
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType {DType}
@@ -92,8 +92,8 @@ const BINARY_LANES: Map[Binary, LaneKernel] = mapOf([
     (Subtract, Lanes.subtract),
     (Multiply, Lanes.multiply),
     (Divide, Lanes.divide),
-    (Maximum, Lanes.maximum),
-    (Minimum, Lanes.minimum)
+    (Maximum, maximumLanes),
+    (Minimum, minimumLanes)
   ])
 
 /// Reference definition of every unary operation.
@@ -125,23 +125,44 @@ const UNARY_LANES: Map[Unary, Projection[Lanes.Lanes, Lanes.Lanes]] = mapOf([
     (Relu, reluLanes)
   ])
 
-/// Reference definition of every comparison, answering one or zero.
-const COMPARE: Map[Compare, Scalar2] = mapOf([
-    (Equal, equalPair),
-    (NotEqual, notEqualPair),
-    (Less, lessPair),
-    (LessEqual, lessEqualPair),
-    (Greater, greaterPair),
-    (GreaterEqual, greaterEqualPair)
+/// Native kernel of every comparison, answering one or zero.
+const COMPARE: Map[Compare, LaneKernel] = mapOf([
+    (Equal, equalLanes),
+    (NotEqual, notEqualLanes),
+    (Less, lessLanes),
+    (LessEqual, lessEqualLanes),
+    (Greater, greaterLanes),
+    (GreaterEqual, greaterEqualLanes)
+  ])
+
+/// Whether a unary operation is real-valued and promotes integer/bool inputs to floating.
+const UNARY_PROMOTES_FLOAT: Map[Unary, Bool] = mapOf([
+    (Negate, false),
+    (Absolute, false),
+    (SquareRoot, true),
+    (Floor, false),
+    (Exp, true),
+    (Log, true),
+    (Tanh, true),
+    (Sigmoid, true),
+    (Relu, false),
+    (Silu, true),
+    (GeluTanh, true),
+    (Reciprocal, true),
+    (Square, false),
+    (Sine, true),
+    (Cosine, true),
+    (ReciprocalSquareRoot, true)
   ])
 
 /// `op` applied pairwise after broadcasting both operands to a common shape.
 @since("0.1.0")
-export fn binary(op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn binary(op: Binary, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let shape = Shape.broadcast(&left.shape, &right.shape)?
   let a = operand(left, &shape)?
   let b = operand(right, &shape)?
-  let dtype = Dtypes.promote(left.dtype, right.dtype)
+  let promoted = Dtypes.promote(left.dtype, right.dtype)
+  let dtype = if op == Divide { Dtypes.toFloating(promoted) } else { promoted }
   let native = BINARY_LANES.get(op)
 
   if let Some(kernel) = native {
@@ -155,38 +176,44 @@ export fn binary(op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, Ki
 
 /// `op` applied to every element and the constant `value`.
 @since("0.1.0")
-export fn withScalar(op: Binary, tensor: &Tensor, value: Float64) -> Result[Tensor, KitError] {
+export fn withScalar(op: Binary, tensor: &Tensor, value: Float64) -> Fallible[Tensor] {
   let data = Tensors.lanes(tensor)
+  let dtype = if op == Divide { Dtypes.toFloating(tensor.dtype) } else { tensor.dtype }
 
   match op {
-    case Add => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, value), tensor.shape, tensor.dtype))
-    case Subtract => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, -value), tensor.shape, tensor.dtype))
-    case Multiply => Ok(Tensors.wrapRounded(Lanes.scale(&data, value), tensor.shape, tensor.dtype))
+    case Add => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, value), tensor.shape, dtype))
+    case Subtract => Ok(Tensors.wrapRounded(Lanes.addScalar(&data, -value), tensor.shape, dtype))
+    case Multiply => Ok(Tensors.wrapRounded(Lanes.scale(&data, value), tensor.shape, dtype))
     case _ => {
       let reference = scalar2(&BINARY, op)?
       let mapped = Lanes.toArray(&data).map(|element: Float64| reference(element, value))
 
-      Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, tensor.dtype))
+      Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, dtype))
     }
   }
 }
 
 /// `op` applied to every element.
 @since("0.1.0")
-export fn unary(op: Unary, tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn unary(op: Unary, tensor: &Tensor) -> Fallible[Tensor] {
   let data = Tensors.lanes(tensor)
+  let promotesFloat = match UNARY_PROMOTES_FLOAT.get(op) {
+    case Some(flag) => flag
+    case None => false
+  }
+  let dtype = if promotesFloat { Dtypes.toFloating(tensor.dtype) } else { tensor.dtype }
 
-  if let Some(kernel) = UNARY_LANES.get(op) { return Ok(Tensors.wrapRounded(kernel(&data), tensor.shape, tensor.dtype)) }
+  if let Some(kernel) = UNARY_LANES.get(op) { return Ok(Tensors.wrapRounded(kernel(&data), tensor.shape, dtype)) }
 
   let Some(reference) = UNARY.get(op) else { return Error.fail(Error.UnsupportedOperation, "unary operation has no definition") }
   let mapped = Lanes.toArray(&data).map(reference)
 
-  Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, tensor.dtype))
+  Ok(Tensors.wrapRounded(Lanes.fromArray(&mapped), tensor.shape, dtype))
 }
 
 /// The reference result of `op` on one value; the oracle backends are checked against.
 @since("0.1.0")
-export fn referenceUnary(op: Unary, value: Float64) -> Result[Float64, KitError] {
+export fn referenceUnary(op: Unary, value: Float64) -> Fallible[Float64] {
   match UNARY.get(op) {
     case Some(found) => Ok(found(value))
     case None => Error.fail(Error.UnsupportedOperation, "unary operation has no definition")
@@ -195,7 +222,7 @@ export fn referenceUnary(op: Unary, value: Float64) -> Result[Float64, KitError]
 
 /// The reference result of `op` on one pair.
 @since("0.1.0")
-export fn referenceBinary(op: Binary, left: Float64, right: Float64) -> Result[Float64, KitError] {
+export fn referenceBinary(op: Binary, left: Float64, right: Float64) -> Fallible[Float64] {
   let found = scalar2(&BINARY, op)?
 
   Ok(found(left, right))
@@ -203,39 +230,40 @@ export fn referenceBinary(op: Binary, left: Float64, right: Float64) -> Result[F
 
 /// A bool tensor holding `op` of each broadcast pair.
 @since("0.1.0")
-export fn compare(op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn compare(op: Compare, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let shape = Shape.broadcast(&left.shape, &right.shape)?
   let a = operand(left, &shape)?
   let b = operand(right, &shape)?
-  let reference = scalar2(&COMPARE, op)?
+  let Some(kernel) = COMPARE.get(op) else { return Error.fail(Error.UnsupportedOperation, "comparison has no definition") }
+  let Some(out) = kernel(&a, &b) else { return Error.fail(Error.ShapeMismatch, "compared operands hold different counts") }
 
-  Ok(Tensors.wrap(pairwise(&a, &b, reference), shape, Dtypes.Bool))
+  Ok(Tensors.wrap(out, shape, Dtypes.Bool))
 }
 
 /// Elements of `whenTrue` where `mask` is non-zero and of `whenFalse` elsewhere, all three broadcast together.
 @since("0.1.0")
-export fn choose(mask: &Tensor, whenTrue: &Tensor, whenFalse: &Tensor) -> Result[Tensor, KitError] {
+export fn choose(mask: &Tensor, whenTrue: &Tensor, whenFalse: &Tensor) -> Fallible[Tensor] {
   let inner = Shape.broadcast(&whenTrue.shape, &whenFalse.shape)?
   let shape = Shape.broadcast(&mask.shape, &inner)?
   let m = operand(mask, &shape)?
   let a = operand(whenTrue, &shape)?
   let b = operand(whenFalse, &shape)?
   let dtype = Dtypes.promote(whenTrue.dtype, whenFalse.dtype)
-  let picked = pairwise3(&m, &a, &b)
+  let Some(picked) = Lanes.select(&nonZero(&m), &a, &b) else { return Error.fail(Error.ShapeMismatch, "mask and operands hold different counts") }
 
   Ok(Tensors.wrapRounded(picked, shape, dtype))
 }
 
 /// `tensor` with `value` written wherever `mask` is non-zero.
 @since("0.1.0")
-export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Result[Tensor, KitError] {
+export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Fallible[Tensor] {
   let filler = Tensors.wrap(Lanes.fromArray(&[Precision.round(tensor.dtype, value)]), [], tensor.dtype)
 
   choose(mask, &filler, tensor)
 }
 
 /// The elements of `tensor` read as `shape`, broadcasting where needed.
-fn operand(tensor: &Tensor, shape: &Array[Int]) -> Result[Lanes.Lanes, KitError] {
+fn operand(tensor: &Tensor, shape: &Array[Int]) -> Fallible[Lanes.Lanes] {
   if tensor.shape == *shape { return Ok(Tensors.lanes(tensor)) }
 
   let stretched = View.expand(tensor, shape)?
@@ -244,7 +272,7 @@ fn operand(tensor: &Tensor, shape: &Array[Int]) -> Result[Lanes.Lanes, KitError]
 }
 
 /// The scalar definition of `op` in `table`.
-fn scalar2[K](table: &Map[K, Scalar2], op: K) -> Result[Scalar2, KitError] {
+fn scalar2[K](table: &Map[K, Scalar2], op: K) -> Fallible[Scalar2] {
   match table.get(op) {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.UnsupportedOperation, "operation has no definition")
@@ -262,17 +290,29 @@ fn pairwise(left: &Lanes.Lanes, right: &Lanes.Lanes, reference: Scalar2) -> Lane
   Lanes.fromArray(&out)
 }
 
-/// A pick from `a` where `mask` is non-zero, else from `b`.
-fn pairwise3(mask: &Lanes.Lanes, a: &Lanes.Lanes, b: &Lanes.Lanes) -> Lanes.Lanes {
-  let m = Lanes.toArray(mask)
-  let x = Lanes.toArray(a)
-  let y = Lanes.toArray(b)
-  var out: Array[Float64] = []
+/// One wherever a lane is not zero, NaN included.
+fn nonZero(lanes: &Lanes.Lanes) -> Lanes.Lanes { inverse(&Lanes.above(&Lanes.negate(&Lanes.abs(lanes)), -5e-324)) }
 
-  for index in 0..m.length() { out = out.push(if m[index] != 0.0 { x[index] } else { y[index] }) }
+/// One for zero and zero for one.
+fn inverse(flags: &Lanes.Lanes) -> Lanes.Lanes { Lanes.addScalar(&Lanes.negate(flags), 1.0) }
 
-  Lanes.fromArray(&out)
+/// Larger of each pair, NaN propagating.
+fn maximumLanes(left: &Lanes.Lanes, right: &Lanes.Lanes) -> Option[Lanes.Lanes] {
+  if mayHoldNan(left) || mayHoldNan(right) { return Some(pairwise(left, right, maximumPair)) }
+
+  Lanes.maximum(left, right)
 }
+
+/// Smaller of each pair, NaN propagating.
+fn minimumLanes(left: &Lanes.Lanes, right: &Lanes.Lanes) -> Option[Lanes.Lanes] {
+  if mayHoldNan(left) || mayHoldNan(right) { return Some(pairwise(left, right, minimumPair)) }
+
+  Lanes.minimum(left, right)
+}
+
+/// Whether a run can hold NaN, which the native extremum kernels drop in favour of the other side.
+/// A sum with NaN is NaN; opposite infinities answer true as well, which only costs time.
+fn mayHoldNan(lanes: &Lanes.Lanes) -> Bool { F.isNan(Lanes.sum(lanes)) }
 
 /// Lane kernel of the rectifier: clamps below at zero.
 fn reluLanes(lanes: &Lanes.Lanes) -> Lanes.Lanes { Lanes.clamp(lanes, 0.0, Precision.infinity()) }
@@ -303,29 +343,35 @@ fn minimumPair(a: Float64, b: Float64) -> Float64 {
 
 /// `a` raised to `b`; NaN where the real power is undefined.
 fn powerPair(a: Float64, b: Float64) -> Float64 {
+  if a == 0.0 && b < 0.0 { return 1.0 / 0.0 }
+
   match F.powf(a, b) {
     case Some(found) => found
     case None => 0.0 / 0.0
   }
 }
 
-/// One when equal.
-fn equalPair(a: Float64, b: Float64) -> Float64 { if a == b { 1.0 } else { 0.0 } }
+/// One where `a` is below `b`. The difference of two unequal finite values is never zero, and NaN is above nothing.
+fn lessLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { Some(Lanes.above(&Lanes.subtract(b, a)?, 0.0)) }
 
-/// One when different.
-fn notEqualPair(a: Float64, b: Float64) -> Float64 { if a != b { 1.0 } else { 0.0 } }
+/// One where `a` is above `b`.
+fn greaterLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { lessLanes(b, a) }
 
-/// One when `a` is below `b`.
-fn lessPair(a: Float64, b: Float64) -> Float64 { if a < b { 1.0 } else { 0.0 } }
+/// One where neither side is below the other and neither is NaN.
+fn equalLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] {
+  let ordered = Lanes.multiply(&Lanes.above(&Lanes.abs(a), -1.0), &Lanes.above(&Lanes.abs(b), -1.0))?
 
-/// One when `a` is at most `b`.
-fn lessEqualPair(a: Float64, b: Float64) -> Float64 { if a <= b { 1.0 } else { 0.0 } }
+  Lanes.subtract(&Lanes.subtract(&ordered, &lessLanes(a, b)?)?, &lessLanes(b, a)?)
+}
 
-/// One when `a` is above `b`.
-fn greaterPair(a: Float64, b: Float64) -> Float64 { if a > b { 1.0 } else { 0.0 } }
+/// One where the sides differ or either is NaN.
+fn notEqualLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { Some(inverse(&equalLanes(a, b)?)) }
 
-/// One when `a` is at least `b`.
-fn greaterEqualPair(a: Float64, b: Float64) -> Float64 { if a >= b { 1.0 } else { 0.0 } }
+/// One where `a` is at most `b`.
+fn lessEqualLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { Lanes.add(&lessLanes(a, b)?, &equalLanes(a, b)?) }
+
+/// One where `a` is at least `b`.
+fn greaterEqualLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { lessEqualLanes(b, a) }
 
 /// Negation.
 fn negateOne(x: Float64) -> Float64 { -x }
@@ -354,7 +400,7 @@ fn sigmoidOne(x: Float64) -> Float64 {
 }
 
 /// Rectifier.
-fn reluOne(x: Float64) -> Float64 { if x > 0.0 { x } else { 0.0 } }
+fn reluOne(x: Float64) -> Float64 { if x <= 0.0 { 0.0 } else { x } }
 
 /// Sigmoid-weighted linear unit, `x * sigmoid(x)`.
 fn siluOne(x: Float64) -> Float64 { x * sigmoidOne(x) }

@@ -1,0 +1,145 @@
+/** @Test.Kit.HigherOrderTest — Jacobians, Hessians, and their products are exact at any order the tape records */
+module HigherOrderTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Autograd.Engine.HigherOrder as HigherOrder
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Smooth as Smooth
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Ops.MathSurface as Math
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type HigherFacts = { exact: Array[Str], checks: Array[Str], refused: Array[Str] }
+
+fn typed(values: Array[Float64], dtype: DType) -> Fallible[Tensor] { Tensors.fromValues(&values, &[values.length()], dtype) }
+
+fn row(values: Array[Float64]) -> Fallible[Tensor] { typed(values, Dtypes.Float64) }
+
+/// Empty when shape and values agree within `bound`, else a line naming the difference.
+fn unlike(label: Str, actual: &Tensor, shape: Array[Int], expected: Array[Float64], bound: Float64) -> Array[Str] {
+  let values = Tensors.values(actual)
+  var agree = actual.shape == shape && values.length() == expected.length()
+
+  if agree {
+    for i in 0..values.length() {
+      if !(F.abs(values[i] - expected[i]) <= bound) { agree = false }
+    }
+  }
+
+  if agree { [] } else { [label + " is " + show(actual.shape) + " " + show(values)] }
+}
+
+/// `[x0 x1, x0 x1]` with the order of its factors reversed in the second row.
+fn swapped(pair: (Tape, Var)) -> Taped[Var] {
+  let (first, turned) = Structure.gather(&pair[0], &pair[1], &[1, 0])?
+
+  Arith.multiply(&first, &pair[1], &turned)
+}
+
+/// `sum(x^3) + (sum x)^2`, whose Hessian is `6 diag(x) + 2`.
+fn mixed(pair: (Tape, Var)) -> Taped[Var] {
+  let (first, cubes) = Arith.power(&pair[0], &pair[1], 3.0)?
+  let (second, left) = Structure.sum(&first, &cubes)?
+  let (third, whole) = Structure.sum(&second, &pair[1])?
+  let (fourth, right) = Arith.multiply(&third, &whole, &whole)?
+
+  Arith.add(&fourth, &left, &right)
+}
+
+/// `sum(3 x)`, which has no curvature.
+fn linear(pair: (Tape, Var)) -> Taped[Var] {
+  let (first, scaled) = Arith.scale(&pair[0], &pair[1], 3.0)?
+
+  Structure.sum(&first, &scaled)
+}
+
+/// `sum(sin x)`.
+fn wave(pair: (Tape, Var)) -> Taped[Var] {
+  let (first, value) = Smooth.sin(&pair[0], &pair[1])?
+
+  Structure.sum(&first, &value)
+}
+
+fn exactFailures() -> Fallible[Array[Str]] {
+  let x = row([2.0, -3.0])?
+  let v = row([1.0, 10.0])?
+  let single = typed([2.0, -3.0], Dtypes.Float32)?
+  var failed = unlike("jacobian", &HigherOrder.jacobian(swapped, &x)?, [2, 2], [-3.0, 2.0, -3.0, 2.0], 1e-12)
+
+  failed = failed.concat(unlike("float32 jacobian", &HigherOrder.jacobian(swapped, &single)?, [2, 2], [-3.0, 2.0, -3.0, 2.0], 1e-6))
+  failed = failed.concat(unlike("vector jacobian product", &HigherOrder.vjp(swapped, &x, &v)?, [2], [-33.0, 22.0], 1e-12))
+  failed = failed.concat(unlike("hessian", &HigherOrder.hessian(mixed, &x)?, [2, 2], [14.0, 2.0, 2.0, -16.0], 1e-12))
+  failed = failed.concat(unlike("hessian vector product", &HigherOrder.hvp(mixed, &x, &v)?, [2], [34.0, -158.0], 1e-12))
+  failed = failed.concat(unlike("vector hessian product", &HigherOrder.vhp(mixed, &x, &v)?, [2], [34.0, -158.0], 1e-12))
+  failed = failed.concat(unlike("flat hessian", &HigherOrder.hessian(linear, &x)?, [2, 2], [0.0, 0.0, 0.0, 0.0], 0.0))
+  failed = failed.concat(unlike("flat product", &HigherOrder.hvp(linear, &x, &v)?, [2], [0.0, 0.0], 0.0))
+  failed = failed.concat(unlike("wave hessian", &HigherOrder.hessian(wave, &row([0.5])?)?, [1, 1], [-F.sin(0.5)], 1e-12))
+
+  Ok(failed)
+}
+
+fn checkFailures() -> Fallible[Array[Str]] {
+  let x = row([2.0, -3.0])?
+  let single = typed([1000.0], Dtypes.Float32)?
+  var failed: Array[Str] = []
+
+  if !HigherOrder.gradgradcheck(mixed, &x, 1e-4, 1e-5)? { failed = failed.push("a right second derivative fails its check") }
+
+  // The float32 grid near 1000 is coarser than the step, so the quotient must use the distance really covered.
+  let slope = HigherOrder.numericalJacobian(|input: &Tensor| Math.square(input), &single, 0.0001)?
+
+  if F.abs(Tensors.values(&slope)[0] - 2000.0) > 1500.0 { failed = failed.push("float32 slope is " + show(Tensors.values(&slope))) }
+
+  Ok(failed)
+}
+
+fn refusalFailures() -> Fallible[Array[Str]] {
+  let x = row([2.0, -3.0])?
+  let coarse = typed([1000000.0], Dtypes.Float32)?
+  var failed: Array[Str] = []
+
+  if Result.isOk(&HigherOrder.numericalJacobian(|input: &Tensor| Math.square(input), &coarse, 1e-6)) { failed = failed.push("a step that rounds away is accepted") }
+  if Result.isOk(&HigherOrder.numericalJacobian(|input: &Tensor| Math.square(input), &x, 0.0 / 0.0)) { failed = failed.push("a NaN step is accepted") }
+  if Result.isOk(&HigherOrder.hessian(swapped, &x)) { failed = failed.push("a vector function has a Hessian") }
+  if Result.isOk(&HigherOrder.hvp(mixed, &x, &row([1.0])?)) { failed = failed.push("a short direction is accepted") }
+  if Result.isOk(&HigherOrder.vjp(swapped, &x, &row([1.0])?)) { failed = failed.push("a short weighting is accepted") }
+
+  Ok(failed)
+}
+
+/// The failures of one part, or the reason that it could not run.
+fn linesOf(part: Fallible[Array[Str]]) -> Array[Str] {
+  match part {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn higherSchema() -> Validator.Validator[HigherFacts] {
+  Rules.schema([
+      Rules.check("exact", |f: HigherFacts| f.exact, |v: Array[Str]| v.isEmpty(), "Exact", "Higher derivatives match closed forms."),
+      Rules.check("checks", |f: HigherFacts| f.checks, |v: Array[Str]| v.isEmpty(), "Checks", "Numerical checks agree with exact derivatives."),
+      Rules.check("refused", |f: HigherFacts| f.refused, |v: Array[Str]| v.isEmpty(), "Refused", "Meaningless steps and shapes are refused.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = HigherFacts{exact: linesOf(exactFailures()), checks: linesOf(checkFailures()), refused: linesOf(refusalFailures())}
+  let ran = Test.run(&Test.suite("HigherOrder", &[Test.that("higher derivatives are exact", Rules.holds(&higherSchema(), facts))]))
+
+  for line in facts.exact.concat(facts.checks).concat(facts.refused) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

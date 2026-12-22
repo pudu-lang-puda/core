@@ -11,8 +11,8 @@ module Kit.Tensor.Storage.Tensor
 import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Rounding as Rounding
 import Kit.Core.Platform.Device {Device}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType {DType}
@@ -34,14 +34,14 @@ export type Tensor = { data: Lanes.Lanes, dtype: DType, shape: Array[Int], strid
 
 /// A row-major tensor over `values`, which must hold exactly as many elements as `shape` describes; values are rounded onto `dtype`.
 @since("0.1.0")
-export fn fromValues(elements: &Array[Float64], shape: &Array[Int], dtype: DType) -> Result[Tensor, KitError] {
+export fn fromValues(elements: &Array[Float64], shape: &Array[Int], dtype: DType) -> Fallible[Tensor] {
   let expected = Shape.validate(shape)?
 
   if expected != elements.length() {
     return Error.fail(Error.ShapeMismatch, elements.length().toText() + " values cannot fill shape " + Shape.render(shape))
   }
 
-  Ok(wrap(Lanes.fromArray(&rounded(elements, dtype)), *shape, dtype))
+  Ok(wrapRounded(Lanes.fromArray(elements), *shape, dtype))
 }
 
 /// A row-major tensor over lanes already rounded onto `dtype`; kernels build their results with it.
@@ -53,9 +53,7 @@ export fn wrap(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Tensor {
 /// A row-major tensor over `data` after rounding every lane onto `dtype`.
 @since("0.1.0")
 export fn wrapRounded(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Tensor {
-  if dtype == Dtypes.Float64 { return wrap(data, shape, dtype) }
-
-  wrap(Lanes.fromArray(&rounded(&Lanes.toArray(&data), dtype)), shape, dtype)
+  wrap(Rounding.roundLanes(&data, dtype), shape, dtype)
 }
 
 /// `values` rounded onto `dtype`; float64 passes through untouched.
@@ -63,9 +61,7 @@ export fn wrapRounded(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Ten
 export fn rounded(elements: &Array[Float64], dtype: DType) -> Array[Float64] {
   if dtype == Dtypes.Float64 { return *elements }
 
-  let fmt = Precision.format(dtype)
-
-  elements.map(|value: Float64| Precision.roundWith(&fmt, value))
+  Lanes.toArray(&Rounding.roundLanes(&Lanes.fromArray(elements), dtype))
 }
 
 /// Number of axes.
@@ -78,7 +74,7 @@ export fn count(tensor: &Tensor) -> Int { Shape.count(&tensor.shape) }
 
 /// Extent of `axis`, accepting negative axes.
 @since("0.1.0")
-export fn extent(tensor: &Tensor, axis: Int) -> Result[Int, KitError] {
+export fn extent(tensor: &Tensor, axis: Int) -> Fallible[Int] {
   let resolved = Shape.normalizeAxis(axis, rank(tensor))?
 
   Ok(tensor.shape[resolved])
@@ -181,7 +177,7 @@ export fn contiguous(tensor: &Tensor) -> Tensor {
 
 /// The single element of a tensor holding exactly one.
 @since("0.1.0")
-export fn item(tensor: &Tensor) -> Result[Float64, KitError] {
+export fn item(tensor: &Tensor) -> Fallible[Float64] {
   if count(tensor) != 1 {
     return Error.fail(Error.ShapeMismatch, "item needs one element, shape is " + Shape.render(&tensor.shape))
   }
@@ -194,7 +190,7 @@ export fn item(tensor: &Tensor) -> Result[Float64, KitError] {
 
 /// The element at `index`, one coordinate per axis, negative coordinates counted from the end.
 @since("0.1.0")
-export fn at(tensor: &Tensor, index: &Array[Int]) -> Result[Float64, KitError] {
+export fn at(tensor: &Tensor, index: &Array[Int]) -> Fallible[Float64] {
   if index.length() != rank(tensor) {
     return Error.fail(Error.InvalidArgument, "index of rank " + index.length().toText() + " into shape " + Shape.render(&tensor.shape))
   }
@@ -315,7 +311,7 @@ export type ComplexTensor = { real: Tensor, imag: Tensor }
  */
 
 @since("0.1.0")
-export fn complexFromParts(real: Tensor, imag: Tensor) -> Result[ComplexTensor, KitError] {
+export fn complexFromParts(real: Tensor, imag: Tensor) -> Fallible[ComplexTensor] {
   if real.shape != imag.shape {
     return Error.fail(Error.ShapeMismatch, "ComplexTensor requires identical real and imag shapes")
   }
@@ -332,8 +328,8 @@ export fn complexFromParts(real: Tensor, imag: Tensor) -> Result[ComplexTensor, 
  */
 
 @since("0.1.0")
-export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Result[ComplexTensor, KitError] {
-  if left.real.shape != right.real.shape {
+export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Fallible[ComplexTensor] {
+  if left.real.shape != right.real.shape || left.imag.shape != left.real.shape || right.imag.shape != left.real.shape {
     return Error.fail(Error.ShapeMismatch, "complexMul requires matching shapes")
   }
 

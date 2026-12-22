@@ -1,0 +1,103 @@
+/** @Test.Kit.PositionTest — every language family sees token positions, or is refused */
+module PositionTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Models.Config.Spec {ArchFamily, ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// Vocabulary of the small models, the width of one row of logits.
+const VOCAB: Int = 12
+
+/// Smallest logit difference that shows that two positions are told apart.
+const DISTINCT: Float64 = 1e-3
+
+type PositionFacts = { blind: Array[Str], cacheDifference: Float64, missingTableRefused: Bool, relativeFamilyRefused: Bool }
+
+fn configOf(family: ArchFamily) -> ModelConfig {
+  ModelConfig {
+    family: family,
+    vocabSize: VOCAB,
+    hiddenSize: 8,
+    numLayers: 2,
+    numHeads: 2,
+    numKvHeads: 2,
+    intermediateSize: 16,
+    maxSeqLen: 8,
+    rmsNormEps: 1e-5,
+    ropeTheta: 10000.0,
+    tieWordEmbeddings: true
+  }
+}
+
+/// The largest difference between two rows of logits.
+fn difference(left: Array[Float64], right: Array[Float64]) -> Float64 {
+  var worst = 0.0
+
+  for i in 0..left.length() {
+    let gap = F.abs(left[i] - right[i])
+
+    if gap > worst { worst = gap }
+  }
+
+  worst
+}
+
+fn runPositions() -> Fallible[PositionFacts] {
+  var blind: Array[Str] = []
+
+  // Swapping two earlier tokens must change the last row, which a model without positions cannot do.
+  for family in [Spec.Gpt, Spec.Llama, Spec.Mistral, Spec.Qwen2, Spec.Gemma, Spec.Bert] {
+    let config = configOf(family)
+    let weights = Transformer.initWeights(config, 11)?
+    let first = Transformer.forwardLastLogits(&config, &weights, &[3, 5, 7], &[])?
+    let swapped = Transformer.forwardLastLogits(&config, &weights, &[5, 3, 7], &[])?
+
+    if difference(Tensors.values(&first.logits), Tensors.values(&swapped.logits)) < DISTINCT { blind = blind.push(show(family)) }
+  }
+
+  let gpt = configOf(Spec.Gpt)
+  let weights = Transformer.initWeights(gpt, 11)?
+  let repeated = Tensors.values(&Transformer.forward(&gpt, &weights, &[3, 3], &[])?.logits)
+
+  // Attention over equal tokens averages equal values, so only a position signal separates the rows.
+  if difference(repeated.slice(0, VOCAB), repeated.slice(VOCAB, 2 * VOCAB)) < DISTINCT { blind = blind.push("Gpt repeated token") }
+
+  let full = Tensors.values(&Transformer.forward(&gpt, &weights, &[3, 5, 7], &[])?.logits)
+  let prefill = Transformer.forward(&gpt, &weights, &[3, 5], &[])?
+  let decoded = Transformer.forward(&gpt, &weights, &[7], &prefill.caches)?
+  let rotaryOnly = Transformer.initWeights(configOf(Spec.Llama), 11)?
+
+  Ok(PositionFacts {
+      blind: blind,
+      cacheDifference: difference(full.slice(2 * VOCAB, 3 * VOCAB), Tensors.values(&decoded.logits)),
+      missingTableRefused: Result.isErr(&Transformer.forward(&gpt, &rotaryOnly, &[3], &[])),
+      relativeFamilyRefused: Result.isErr(&Transformer.initWeights(configOf(Spec.T5), 11))
+    })
+}
+
+fn positionSchema() -> Validator.Validator[PositionFacts] {
+  Rules.schema([
+      Rules.check("order", |f: PositionFacts| f.blind, |v: Array[Str]| v.isEmpty(), "Order", "Every family tells the order of earlier tokens apart."),
+      Rules.check("cache", |f: PositionFacts| f.cacheDifference, |v: Float64| v <= 1e-12, "Cache", "Cached decoding continues at the next position."),
+      Rules.check("table", |f: PositionFacts| f.missingTableRefused, Rules.isTrue, "Table", "A store without the learned table is refused."),
+      Rules.check("relative", |f: PositionFacts| f.relativeFamilyRefused, Rules.isTrue, "Relative", "The relative bias family is refused.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runPositions(), PositionFacts{blind: ["scenario failed"], cacheDifference: 1.0, missingTableRefused: false, relativeFamilyRefused: false})
+  let ran = Test.run(&Test.suite("Position", &[Test.that("families see token positions", Rules.holds(&positionSchema(), facts))]))
+  let _facts = if Test.failuresOf(&ran).isEmpty() { Ok(()) } else { Io.writeErrorLine(show(facts)) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

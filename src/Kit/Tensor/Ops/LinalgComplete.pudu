@@ -5,10 +5,11 @@ module Kit.Tensor.Ops.LinalgComplete
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Eigen as Eigen
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.LinalgExt as LinalgExt
 import Kit.Tensor.Ops.TensorOps {ReduceMode}
@@ -28,7 +29,7 @@ export type LdlFactor = { l: Tensor, d: Tensor }
  */
 
 @since("0.1.0")
-export fn ldlFactor(matrix: &Tensor) -> Result[LdlFactor, KitError] {
+export fn ldlFactor(matrix: &Tensor) -> Fallible[LdlFactor] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
     return Error.fail(Error.ShapeMismatch, "ldlFactor requires a non-empty square matrix")
   }
@@ -79,7 +80,7 @@ export fn ldlFactor(matrix: &Tensor) -> Result[LdlFactor, KitError] {
  */
 
 @since("0.1.0")
-export fn ldlSolve(b: &Tensor, factor: &LdlFactor) -> Result[Tensor, KitError] {
+export fn ldlSolve(b: &Tensor, factor: &LdlFactor) -> Fallible[Tensor] {
   let y = LinalgExt.solveTriangular(&factor.l, b, false)?
   let n = y.shape[0]
   let k = y.shape[1]
@@ -105,34 +106,18 @@ export fn ldlSolve(b: &Tensor, factor: &LdlFactor) -> Result[Tensor, KitError] {
 }
 
 /**
- * Approximates real eigenvalues of a square matrix `[n, n]` via QR iteration (`A_{k+1} = R_k Q_k`).
+ * Real eigenvalues of a square matrix `[n, n]`, refused when the matrix has none or `maxIter` steps do not reach them.
  *
  * @param matrix square matrix `[n, n]`
  * @param maxIter positive QR iteration count
- * @returns rank-1 tensor of diagonal Schur / real eigenvalue estimates
+ * @returns rank-1 tensor of eigenvalues
  */
 
 @since("0.1.0")
-export fn eigvals(matrix: &Tensor, maxIter: Int) -> Result[Tensor, KitError] {
-  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || maxIter < 1 {
-    return Error.fail(Error.InvalidArgument, "eigvals requires square matrix and maxIter >= 1")
-  }
+export fn eigvals(matrix: &Tensor, maxIter: Int) -> Fallible[Tensor] {
+  let factor = Eigen.realSchur(matrix, maxIter)?
 
-  let n = matrix.shape[0]
-  var ak = *matrix
-
-  for _ in 0..maxIter {
-    let qr = Decomp.qr(&ak)?
-
-    ak = Linalg.matmul(&qr.r, &qr.q)?
-  }
-
-  let av = Tensors.values(&ak)
-  var out: Array[Float64] = []
-
-  for i in 0..n { out = out.push(av[i * n + i]) }
-
-  Tensors.fromValues(&out, &[n], Dtypes.Float64)
+  Ok(factor.values)
 }
 
 /**
@@ -144,7 +129,7 @@ export fn eigvals(matrix: &Tensor, maxIter: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn take(tensor: &Tensor, flatIndices: &Array[Int]) -> Result[Tensor, KitError] {
+export fn take(tensor: &Tensor, flatIndices: &Array[Int]) -> Fallible[Tensor] {
   let vals = Tensors.values(tensor)
   let n = vals.length()
   var out: Array[Float64] = []
@@ -170,7 +155,7 @@ export fn take(tensor: &Tensor, flatIndices: &Array[Int]) -> Result[Tensor, KitE
  */
 
 @since("0.1.0")
-export fn put(tensor: &Tensor, flatIndices: &Array[Int], values: &Array[Float64]) -> Result[Tensor, KitError] {
+export fn put(tensor: &Tensor, flatIndices: &Array[Int], values: &Array[Float64]) -> Fallible[Tensor] {
   if flatIndices.length() != values.length() { return Error.fail(Error.ShapeMismatch, "put indices and values length mismatch") }
 
   var out = Tensors.values(tensor)
@@ -198,7 +183,7 @@ export fn put(tensor: &Tensor, flatIndices: &Array[Int], values: &Array[Float64]
  */
 
 @since("0.1.0")
-export fn indexFill(tensor: &Tensor, dim: Int, indices: &Array[Int], value: Float64) -> Result[Tensor, KitError] {
+export fn indexFill(tensor: &Tensor, dim: Int, indices: &Array[Int], value: Float64) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "indexFill requires a rank-2 tensor") }
 
   let d = Shape.normalizeAxis(dim, 2)?
@@ -241,7 +226,7 @@ export fn indexPut(
   colIndices: &Array[Int],
   values: &Array[Float64],
   accumulate: Bool
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "indexPut requires a rank-2 tensor") }
   if rowIndices.length() != colIndices.length() || rowIndices.length() != values.length() {
     return Error.fail(Error.ShapeMismatch, "indexPut coordinate and value lengths must match")
@@ -276,7 +261,7 @@ export fn indexPut(
  */
 
 @since("0.1.0")
-export fn scatterReduce(target: &Tensor, indices: &Array[Int], src: &Tensor, mode: ReduceMode) -> Result[Tensor, KitError] {
+export fn scatterReduce(target: &Tensor, indices: &Array[Int], src: &Tensor, mode: ReduceMode) -> Fallible[Tensor] {
   if Tensors.rank(target) != 2 || Tensors.rank(src) != 2 || src.shape[0] != indices.length() || src.shape[1] != target.shape[1] {
     return Error.fail(Error.ShapeMismatch, "scatterReduce shape mismatch")
   }

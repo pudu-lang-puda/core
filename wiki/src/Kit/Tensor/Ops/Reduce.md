@@ -25,14 +25,14 @@ Collapses one axis or the whole tensor with sum, mean, maximum, minimum, or prod
 export type Reduction = | Sum | Mean | Max | Min | Product
 export type RowReducer = Projection[Lanes.Lanes, Float64]
 
-export fn along(op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError]
-export fn all(op: Reduction, tensor: &Tensor) -> Result[Tensor, KitError]
-export fn argmax(tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError]
-export fn argmin(tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError]
-export fn rowsAlong(tensor: &Tensor, axis: Int) -> Result[Lanes.Lanes, KitError]
+export fn along(op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor]
+export fn all(op: Reduction, tensor: &Tensor) -> Fallible[Tensor]
+export fn argmax(tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor]
+export fn argmin(tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor]
+export fn rowsAlong(tensor: &Tensor, axis: Int) -> Fallible[Lanes.Lanes]
 export fn moveLast(axes: Int, axis: Int) -> Array[Int]
 export fn reducedShape(shape: &Array[Int], axis: Int, keep: Bool) -> Array[Int]
-export fn sumTo(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError]
+export fn sumTo(tensor: &Tensor, target: &Array[Int]) -> Fallible[Tensor]
 ```
 
 ### Governance

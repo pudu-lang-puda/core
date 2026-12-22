@@ -3,10 +3,10 @@
 module Kit.Nn.Layers.ConvExt
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -30,7 +30,7 @@ export type BagMode =
  */
 
 @since("0.1.0")
-export fn convTranspose1d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: Int, padding: Int) -> Result[Tensor, KitError] {
+export fn convTranspose1d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: Int, padding: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 3 || Tensors.rank(weight) != 3 || Tensors.rank(bias) != 1 {
     return Error.fail(Error.ShapeMismatch, "convTranspose1d requires x [N,Cin,L], weight [Cin,Cout,K], bias [Cout]")
   }
@@ -94,7 +94,7 @@ export fn convTranspose1d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: In
  */
 
 @since("0.1.0")
-export fn convTranspose2d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: Int, padding: Int) -> Result[Tensor, KitError] {
+export fn convTranspose2d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: Int, padding: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 || Tensors.rank(weight) != 4 || Tensors.rank(bias) != 1 {
     return Error.fail(Error.ShapeMismatch, "convTranspose2d requires 4D x, 4D weight, 1D bias")
   }
@@ -167,7 +167,7 @@ export fn convTranspose2d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: In
  */
 
 @since("0.1.0")
-export fn adaptiveMaxPool1d(x: &Tensor, outLen: Int) -> Result[Tensor, KitError] {
+export fn adaptiveMaxPool1d(x: &Tensor, outLen: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 3 { return Error.fail(Error.ShapeMismatch, "adaptiveMaxPool1d requires a 3D NCL tensor") }
   if outLen < 1 { return Error.fail(Error.InvalidArgument, "adaptiveMaxPool1d outLen must be >= 1") }
 
@@ -187,7 +187,7 @@ export fn adaptiveMaxPool1d(x: &Tensor, outLen: Int) -> Result[Tensor, KitError]
         var best = vals[off + s]
 
         for i in s..e {
-          if vals[off + i] > best { best = vals[off + i] }
+          best = Elementary.larger(best, vals[off + i])
         }
 
         out = out.push(best)
@@ -209,8 +209,8 @@ export fn adaptiveMaxPool1d(x: &Tensor, outLen: Int) -> Result[Tensor, KitError]
  */
 
 @since("0.1.0")
-export fn lpPool1d(x: &Tensor, p: Float64, kernel: Int, stride: Int) -> Result[Tensor, KitError] {
-  if Tensors.rank(x) != 3 || p <= 0.0 || kernel < 1 || stride < 1 || kernel > x.shape[2] {
+export fn lpPool1d(x: &Tensor, p: Float64, kernel: Int, stride: Int) -> Fallible[Tensor] {
+  if Tensors.rank(x) != 3 || !(p > 0.0) || kernel < 1 || stride < 1 || kernel > x.shape[2] {
     return Error.fail(Error.InvalidArgument, "invalid lpPool1d arguments")
   }
 
@@ -229,9 +229,9 @@ export fn lpPool1d(x: &Tensor, p: Float64, kernel: Int, stride: Int) -> Result[T
         let s = o * stride
         var acc = 0.0
 
-        for ki in 0..kernel { acc = acc + Option.unwrapOr(F.powf(F.abs(vals[off + s + ki]), p), 0.0) }
+        for ki in 0..kernel { acc = acc + Elementary.power(F.abs(vals[off + s + ki]), p) }
 
-        out = out.push(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+        out = out.push(Elementary.power(acc, 1.0 / p))
       }
     }
   }
@@ -250,7 +250,7 @@ export fn lpPool1d(x: &Tensor, p: Float64, kernel: Int, stride: Int) -> Result[T
  */
 
 @since("0.1.0")
-export fn embeddingBag(weight: &Tensor, indices: &Array[Int], offsets: &Array[Int], mode: BagMode) -> Result[Tensor, KitError] {
+export fn embeddingBag(weight: &Tensor, indices: &Array[Int], offsets: &Array[Int], mode: BagMode) -> Fallible[Tensor] {
   if Tensors.rank(weight) != 2 || offsets.isEmpty() { return Error.fail(Error.InvalidArgument, "invalid embeddingBag inputs") }
 
   let vocab = weight.shape[0]
@@ -306,8 +306,8 @@ export fn embeddingBag(weight: &Tensor, indices: &Array[Int], offsets: &Array[In
  */
 
 @since("0.1.0")
-export fn dropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
-  if p < 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "dropout p must be in [0, 1)") }
+export fn dropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Drawn[Tensor] {
+  if !(p >= 0.0) || !(p < 1.0) { return Error.fail(Error.InvalidArgument, "dropout p must be in [0, 1)") }
   if !training || p == 0.0 { return Ok((*stream, *x)) }
 
   let vals = Tensors.values(x)
@@ -334,7 +334,7 @@ export fn dropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Re
  */
 
 @since("0.1.0")
-export fn rrelu(stream: &Stream, x: &Tensor, lower: Float64, upper: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+export fn rrelu(stream: &Stream, x: &Tensor, lower: Float64, upper: Float64, training: Bool) -> Drawn[Tensor] {
   if lower > upper { return Error.fail(Error.InvalidArgument, "rrelu requires lower <= upper") }
 
   let vals = Tensors.values(x)
@@ -365,7 +365,7 @@ export fn rrelu(stream: &Stream, x: &Tensor, lower: Float64, upper: Float64, tra
  */
 
 @since("0.1.0")
-export fn multilabelSoftMarginLoss(logits: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+export fn multilabelSoftMarginLoss(logits: &Tensor, targets: &Tensor) -> Fallible[Float64] {
   if logits.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "multilabelSoftMarginLoss shapes must match") }
 
   let lv = Tensors.values(logits)
@@ -380,7 +380,7 @@ export fn multilabelSoftMarginLoss(logits: &Tensor, targets: &Tensor) -> Result[
     let y = tv[i]
     let pos = if x > 0.0 { x } else { 0.0 }
 
-    sum = sum + (pos - x * y + Option.unwrapOr(F.ln(1.0 + F.exp(-F.abs(x))), 0.0))
+    sum = sum + (pos - x * y + Elementary.softplus(-F.abs(x)))
   }
 
   Ok(sum / F.fromInt(lv.length()))

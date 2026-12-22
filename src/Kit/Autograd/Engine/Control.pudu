@@ -1,24 +1,33 @@
-/** @Kit.Autograd.Engine.Control — no-grad inference scopes, gradient hooks, custom VJP, and activation checkpointing */
+/** @Kit.Autograd.Engine.Control — no-grad scopes, gradient hooks, recomputed blocks, and custom gradients */
 @since("0.1.0")
 module Kit.Autograd.Engine.Control
 
-import Kit.Autograd.Engine.Backward {Gradients}
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Engine.Backward {Gradients, VarHook}
+import Kit.Autograd.Graph.Tape {CustomRule, Node, Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryMapper, TryTransform}
+import Kit.Core.Errors.Error {Attempt, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.DType {DType}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
 
-/** @Kit.Autograd.Engine.Control.Hook — transforms a variable's gradient during backward post-processing */
+/** @Kit.Autograd.Engine.Control.Hook — rewrites a variable's gradient during the backward walk */
 @since("0.1.0")
-export type Hook = TryTransform[Var, KitError]
+export type Hook = VarHook
 
 /** @Kit.Autograd.Engine.Control.Hooks — registry of gradient hooks keyed by variable identity */
 @since("0.1.0")
 export type Hooks = { byId: Map[Int, Hook] }
 
-/** @Kit.Autograd.Engine.Control.CustomVjp — custom vector-Jacobian product function `(tape, outGrad) -> (tape, inGrad)` */
+/** @Kit.Autograd.Engine.Control.CustomVjp — maps the gradient of an output to the gradient of its input */
 @since("0.1.0")
-export type CustomVjp = TryTransform[(Tape, Var), KitError]
+export type CustomVjp = Attempt[(Tape, Var)]
+
+/** @Kit.Autograd.Engine.Control.Block — a differentiable computation on listed variables, answering one */
+@since("0.1.0")
+export type Block = Attempt[(Tape, Array[Var]), (Tape, Var)]
 
 /**
  * Executes `body` with gradient recording paused, then restores the tape's prior recording flag.
@@ -29,12 +38,28 @@ export type CustomVjp = TryTransform[(Tape, Var), KitError]
  */
 
 @since("0.1.0")
-export fn noGrad[T](tape: &Tape, body: TryMapper[Tape, (Tape, T), KitError]) -> Result[(Tape, T), KitError] {
+export fn noGrad[T](tape: &Tape, body: Attempt[Tape, (Tape, T)]) -> Taped[T] {
   let wasRecording = tape.recording
   let (after, value) = body(Tapes.pause(tape))?
   let restored = if wasRecording { Tapes.resume(&after) } else { Tapes.pause(&after) }
 
   Ok((restored, value))
+}
+
+/**
+ * Runs `body` in a region where matrix products compute in `dtype` and reductions keep at least binary32.
+ *
+ * @param tape active tape
+ * @param dtype `Float16` or `BFloat16`
+ * @param body computation run inside the region
+ * @returns tape with its earlier region and body result
+ */
+
+@since("0.1.0")
+export fn lowered[T](tape: &Tape, dtype: DType, body: Attempt[Tape, (Tape, T)]) -> Taped[T] {
+  let (after, value) = body(Tapes.lower(tape, Some(dtype))?)?
+
+  Ok((Tapes.lower(&after, tape.lowered)?, value))
 }
 
 /**
@@ -61,60 +86,124 @@ export fn registerHook(hooks: &Hooks, variable: &Var, hook: Hook) -> Hooks {
 }
 
 /**
- * Applies every registered hook to matching entries of `grads`.
+ * Gradients of the single-element `output`, with every hook acting inside the walk.
  *
- * @param grads accumulated backward gradients
+ * A hook receives the complete gradient of its variable, and what it answers is what flows upstream.
+ *
+ * @param tape tape that holds `output`
+ * @param output single-element variable
  * @param hooks registered variable hooks
- * @returns transformed `Gradients`
+ * @returns the extended tape and all gradients
  */
 
 @since("0.1.0")
-export fn applyHooks(grads: &Gradients, hooks: &Hooks) -> Result[Gradients, KitError] {
-  var updated = grads.byId
-
-  for (id, hook) in hooks.byId {
-    if let Some(existing) = updated.get(id) {
-      let transformed = hook(existing)?
-
-      updated = updated.insert(id, transformed)
-    }
+export fn backward(tape: &Tape, output: &Var, hooks: &Hooks) -> Taped[Gradients] {
+  if Tensors.count(&output.value) != 1 {
+    return Error.fail(Error.InvalidArgument, "backward needs a single-element output, got " + Tensors.describe(&output.value))
   }
 
-  Ok(Gradients{byId: updated})
+  let (seeded, seed) = Tapes.constant(tape, Create.fullLike(&output.value, 1.0)?)
+
+  Engine.backwardHooked(&seeded, output, &seed, &hooks.byId)
 }
 
 /**
- * Runs a checkpointed block: when recording is off or input is untracked it executes directly
- * with zero tape overhead; when tracking is active it replays `block` to materialize gradients.
+ * Runs `block` without keeping its intermediate values, and runs it again when its gradient is needed.
+ *
+ * The tape gains one node for the whole block. A walk on a paused tape also drops the repeated work;
+ * a recording tape keeps it, so that the gradients can be differentiated again.
  *
  * @param tape active tape
- * @param input block input variable
- * @param block differentiable block `(tape, input) -> (tape, output)`
+ * @param inputs every tracked variable that the block reads
+ * @param block computation to repeat; it must answer the same value for the same inputs
  * @returns updated tape and output variable
  */
 
 @since("0.1.0")
-export fn checkpoint(tape: &Tape, input: &Var, block: TryTransform[(Tape, Var), KitError]) -> Result[(Tape, Var), KitError] {
-  if !tape.recording || !input.tracked {
-    let (after, out) = block((Tapes.pause(tape), *input))?
-    let restored = if tape.recording { Tapes.resume(&after) } else { Tapes.pause(&after) }
+export fn checkpoint(tape: &Tape, inputs: &Array[Var], block: Block) -> Taped[Var] {
+  let (after, output) = block((Tapes.pause(tape), *inputs))?
+  let restored = if tape.recording { Tapes.resume(&after) } else { after }
+  let region = tape.lowered
+  let rule = CustomRule{pull: |call: (Tape, Node, Var)| replayed(&call[0], &call[1], &call[2], region, block)}
 
-    return Ok((restored, out))
+  Ok(Tapes.recordCustom(&restored, *inputs, output.value, rule))
+}
+
+/// The input gradients of a block, found by running it once more, in the region it first ran in, with recording on.
+fn replayed(tape: &Tape, node: &Node, grad: &Var, region: Option[DType], block: Block) -> Taped[Array[Var]] {
+  let active = Tapes.lower(&Tapes.resume(tape), region)?
+  let (repeated, output) = block((active, node.inputs))?
+  let ran = Tapes.lower(&repeated, tape.lowered)?
+
+  if output.value.shape != node.output.value.shape {
+    return Error.fail(Error.ShapeMismatch, "block answered " + Tensors.describe(&output.value) + " when repeated, after " + Tensors.describe(&node.output.value))
   }
 
-  block((*tape, *input))
+  let (walked, reached) = Engine.backwardWithin(&ran, &output, grad, Tapes.length(tape))?
+
+  refuseUnlisted(&reached, &node.inputs, active.next)?
+
+  var current = if tape.recording { walked } else { *tape }
+  var answered: Set[Int] = setOf([])
+  var grads: Array[Var] = []
+
+  for input in node.inputs {
+    // A variable listed twice already holds the sum of both uses in one gradient.
+    let slope = if answered.contains(input.id) { None } else { Engine.gradOf(&reached, &input) }
+
+    answered = answered.insert(input.id)
+
+    match slope {
+      case Some(found) if tape.recording => { grads = grads.push(found) }
+      case Some(found) => {
+        let (next, kept) = Tapes.constant(&current, found.value)
+
+        current = next
+        grads = grads.push(kept)
+      }
+      case None => {
+        let (next, zero) = Tapes.constant(&current, Create.fullLike(&input.value, 0.0)?)
+
+        current = next
+        grads = grads.push(zero)
+      }
+    }
+  }
+
+  Ok((current, grads))
+}
+
+/// Refuses a gradient that reached a variable older than `first` which is not an input, since the node cannot pass it on.
+fn refuseUnlisted(reached: &Gradients, inputs: &Array[Var], first: Int) -> Fallible[()] {
+  for (id, _) in reached.byId {
+    if id < first && inputs.filter(|input: Var| input.id == id).isEmpty() {
+      return Error.fail(Error.InvalidArgument, "checkpoint reads tracked variable " + id.toText() + " without listing it in its inputs")
+    }
+  }
+
+  Ok(())
 }
 
 /**
- * Executes a custom vector-Jacobian product rule against an incoming gradient `seed`.
+ * Records `value` as computed from `input`, with `vjp` as its gradient.
  *
  * @param tape active tape
- * @param seed incoming output gradient
- * @param vjp custom VJP implementation
- * @returns updated tape and input gradient
+ * @param input variable that the value depends on
+ * @param value result of work that the tape did not see
+ * @param vjp maps the gradient of `value` to the gradient of `input`
+ * @returns updated tape and output variable
  */
 
 @since("0.1.0")
-export fn customBackward(tape: &Tape, seed: &Var, vjp: CustomVjp) -> Result[(Tape, Var), KitError] {
-  vjp((*tape, *seed))
+export fn customBackward(tape: &Tape, input: &Var, value: Tensor, vjp: CustomVjp) -> Taped[Var] {
+  let rule = CustomRule{pull: |call: (Tape, Node, Var)| pulled(&call[0], &call[2], vjp)}
+
+  Ok(Tapes.recordCustom(tape, [*input], value, rule))
+}
+
+/// The answer of `vjp` as the gradient list of a node with one input.
+fn pulled(tape: &Tape, grad: &Var, vjp: CustomVjp) -> Taped[Array[Var]] {
+  let (next, answer) = vjp((*tape, *grad))?
+
+  Ok((next, [answer]))
 }

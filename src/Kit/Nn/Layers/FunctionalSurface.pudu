@@ -10,13 +10,15 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Layers.BatchNormOps as BatchNormOps
 import Kit.Nn.Layers.FunctionalExt as FunctionalExt
 import Kit.Nn.Layers.FunctionalFinal as FunctionalFinal
 import Kit.Nn.Layers.GridAndPool as GridAndPool
 import Kit.Nn.Layers.Patches as Patches
+import Kit.Nn.Layers.Resample as Resample
 import Kit.Nn.Layers.Spatial as Spatial
 import Kit.Nn.Losses.Sequence as Sequence
 import Kit.Nn.Modules.Module {Module}
@@ -59,12 +61,15 @@ derives Show, Ord, Encode, Decode
 @since("0.1.0")
 export type LinearCrossEntropyOptions = { ignoreIndex: Int, labelSmoothing: Float64 } derives Show, Ord, Encode, Decode
 
-const SCALING_GRANULARITY: Map[ScalingAlgorithm, Int] = mapOf([(TensorWise, 0), (RowWise, 1), (BlockWise, 32)])
-const SCALING_DYNAMIC: Map[ScalingType, Bool] = mapOf([(Dynamic, true), (Delayed, false), (Static, false)])
-const SWIZZLE_TILE: Map[SwizzleType, Int] = mapOf([(NoSwizzle, 1), (Swizzle32x4, 32), (Swizzle64x4, 64)])
+/// Whether one scale can express the granularity.
+const ONE_SCALE: Map[ScalingAlgorithm, Bool] = mapOf([(TensorWise, true), (RowWise, false), (BlockWise, false)])
 
+/// Whether codes in row order are the layout.
+const ROW_ORDER: Map[SwizzleType, Bool] = mapOf([(NoSwizzle, true), (Swizzle32x4, false), (Swizzle64x4, false)])
+
+const SCALING_DYNAMIC: Map[ScalingType, Bool] = mapOf([(Dynamic, true), (Delayed, false), (Static, false)])
 /// Extracts flat values from an optional 1D tensor of expected length `expected`.
-fn optVec(opt: &Option[Tensor], expected: Int, label: Str) -> Result[Array[Float64], KitError] {
+fn optVec(opt: &Option[Tensor], expected: Int, label: Str) -> Fallible[Array[Float64]] {
   match *opt {
     case None => Ok([])
     case Some(t) => {
@@ -75,7 +80,7 @@ fn optVec(opt: &Option[Tensor], expected: Int, label: Str) -> Result[Array[Float
 }
 
 /// Shared N-dimensional stateless convolution using `Patches.windows` and `Linalg.matmul`.
-fn convNd(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], spatialRank: Int) -> Result[Tensor, KitError] {
+fn convNd(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], spatialRank: Int) -> Fallible[Tensor] {
   let rank = 2 + spatialRank
   if Tensors.rank(input) != rank || Tensors.rank(weight) != rank { return Error.fail(Error.ShapeMismatch, "convolution rank mismatch") }
   let (batch, inC, outC) = (input.shape[0], input.shape[1], weight.shape[0])
@@ -113,25 +118,25 @@ fn convNd(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: &Array
 
 /** Stateless 1D convolution over `[N, C_in, L]` with `[C_out, C_in, K]` weight and optional `[C_out]` bias. */
 @since("0.1.0")
-export fn conv1d(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: Int, padding: Int, dilation: Int) -> Result[Tensor, KitError] {
+export fn conv1d(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: Int, padding: Int, dilation: Int) -> Fallible[Tensor] {
   convNd(input, weight, bias, &[stride], &[padding], &[dilation], 1)
 }
 
 /** Stateless 2D convolution over `[N, C_in, H, W]` with `[C_out, C_in, kH, kW]` weight and optional `[C_out]` bias. */
 @since("0.1.0")
-export fn conv2d(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Result[Tensor, KitError] {
+export fn conv2d(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Fallible[Tensor] {
   convNd(input, weight, bias, stride, padding, dilation, 2)
 }
 
 /** Stateless 3D convolution over `[N, C_in, D, H, W]` with `[C_out, C_in, kD, kH, kW]` weight and optional `[C_out]` bias. */
 @since("0.1.0")
-export fn conv3d(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Result[Tensor, KitError] {
+export fn conv3d(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Fallible[Tensor] {
   convNd(input, weight, bias, stride, padding, dilation, 3)
 }
 
 /** Generic N-dimensional stateless convolution (`N in 1..3`) over `[N, C_in, *spatial]`. */
 @since("0.1.0")
-export fn convolution(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Result[Tensor, KitError] {
+export fn convolution(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Fallible[Tensor] {
   let spatialRank = Tensors.rank(input) - 2
   if spatialRank < 1 || spatialRank > 3 { return Error.fail(Error.ShapeMismatch, "convolution supports 1D, 2D, and 3D spatial inputs") }
   convNd(input, weight, bias, stride, padding, dilation, spatialRank)
@@ -139,7 +144,7 @@ export fn convolution(input: &Tensor, weight: &Tensor, bias: &Option[Tensor], st
 
 /** Time-Batch-Channel 1D convolution over `[T, B, C_in]` with `[K, C_in, C_out]` kernel and `[C_out]` bias. */
 @since("0.1.0")
-export fn convTbc(input: &Tensor, weight: &Tensor, bias: &Tensor, pad: Int) -> Result[Tensor, KitError] {
+export fn convTbc(input: &Tensor, weight: &Tensor, bias: &Tensor, pad: Int) -> Fallible[Tensor] {
   if Tensors.rank(input) != 3 || Tensors.rank(weight) != 3 || Tensors.rank(bias) != 1 || pad < 0 {
     return Error.fail(Error.InvalidArgument, "convTbc requires 3D input/weight, 1D bias, and pad >= 0")
   }
@@ -171,7 +176,7 @@ export fn convTbc(input: &Tensor, weight: &Tensor, bias: &Tensor, pad: Int) -> R
 
 /** Stateless affine linear projection `input @ weight^T + bias` over rank `>= 1` inputs. */
 @since("0.1.0")
-export fn linear(input: &Tensor, weight: &Tensor, bias: &Option[Tensor]) -> Result[Tensor, KitError] {
+export fn linear(input: &Tensor, weight: &Tensor, bias: &Option[Tensor]) -> Fallible[Tensor] {
   let rank = Tensors.rank(input)
   if rank < 1 || Tensors.rank(weight) != 2 || input.shape[rank - 1] != weight.shape[1] {
     return Error.fail(Error.ShapeMismatch, "linear requires input [..., inF] and weight [outF, inF]")
@@ -193,7 +198,7 @@ export fn linear(input: &Tensor, weight: &Tensor, bias: &Option[Tensor]) -> Resu
 
 /** Stateless embedding lookup from `weight [vocab, dim]` for `indices`, optionally zeroing `paddingIdx`. */
 @since("0.1.0")
-export fn embedding(indices: &Array[Int], weight: &Tensor, paddingIdx: Option[Int]) -> Result[Tensor, KitError] {
+export fn embedding(indices: &Array[Int], weight: &Tensor, paddingIdx: Option[Int]) -> Fallible[Tensor] {
   if Tensors.rank(weight) != 2 { return Error.fail(Error.ShapeMismatch, "embedding weight must be rank 2 [vocab, dim]") }
   let (vocab, dim) = (weight.shape[0], weight.shape[1])
   let wv = Tensors.values(weight)
@@ -208,7 +213,7 @@ export fn embedding(indices: &Array[Int], weight: &Tensor, paddingIdx: Option[In
 
 /** Stateless Connectionist Temporal Classification (CTC) negative log-likelihood over `[T, C]` logits. */
 @since("0.1.0")
-export fn ctcLoss(logits: &Tensor, labels: &Array[Int], blank: Int) -> Result[Float64, KitError] {
+export fn ctcLoss(logits: &Tensor, labels: &Array[Int], blank: Int) -> Fallible[Float64] {
   let tape0 = Tapes.empty()
   let (tape1, logitsVar) = Tapes.leaf(&tape0, *logits)
   let (_, lossVar) = Sequence.ctc(&tape1, &logitsVar, labels, blank)?
@@ -217,59 +222,29 @@ export fn ctcLoss(logits: &Tensor, labels: &Array[Int], blank: Int) -> Result[Fl
 
 /** Generates a 2D normalized affine coordinate grid `[N, outH, outW, 2]` from `[N, 2, 3]` matrices. */
 @since("0.1.0")
-export fn affineGridGenerator(theta: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] { GridAndPool.affineGrid2d(theta, outH, outW) }
+export fn affineGridGenerator(theta: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] { GridAndPool.affineGrid2d(theta, outH, outW) }
 
 /** Bilinear 2D grid sampler over `[N, C, H, W]` input and `[N, outH, outW, 2]` normalized grid. */
 @since("0.1.0")
-export fn gridSampler2d(input: &Tensor, grid: &Tensor) -> Result[Tensor, KitError] { GridAndPool.gridSample2d(input, grid) }
-
-/// Bounds-checked voxel lookup for `gridSampler3d`.
-fn voxelAt(iv: &Array[Float64], off: Int, d: Int, h: Int, w: Int, z: Int, y: Int, x: Int) -> Float64 {
-  if z >= 0 && z < d && y >= 0 && y < h && x >= 0 && x < w { iv[off + (z * h + y) * w + x] } else { 0.0 }
-}
+export fn gridSampler2d(input: &Tensor, grid: &Tensor) -> Fallible[Tensor] { GridAndPool.gridSample2d(input, grid) }
 
 /** Trilinear 3D grid sampler over `[N, C, D, H, W]` input and `[N, outD, outH, outW, 3]` normalized coordinates. */
 @since("0.1.0")
-export fn gridSampler3d(input: &Tensor, grid: &Tensor) -> Result[Tensor, KitError] {
-  if Tensors.rank(input) != 5 || Tensors.rank(grid) != 5 || grid.shape[0] != input.shape[0] || grid.shape[4] != 3 {
-    return Error.fail(Error.ShapeMismatch, "gridSampler3d requires input [N,C,D,H,W] and grid [N,outD,outH,outW,3]")
-  }
-  let (n, c, d, h, w) = (input.shape[0], input.shape[1], input.shape[2], input.shape[3], input.shape[4])
-  let (outD, outH, outW) = (grid.shape[1], grid.shape[2], grid.shape[3])
-  let (iv, gv) = (Tensors.values(input), Tensors.values(grid))
-  var out: Array[Float64] = []
-  for bi in 0..n {
-    for ci in 0..c {
-      let volOff = (bi * c + ci) * d * h * w
-      for od in 0..outD {
-        for oh in 0..outH {
-          for ow in 0..outW {
-            let gOff = (((bi * outD + od) * outH + oh) * outW + ow) * 3
-            let (gx, gy, gz) = ((gv[gOff] + 1.0) * 0.5 * F.fromInt(w - 1), (gv[gOff + 1] + 1.0) * 0.5 * F.fromInt(h - 1), (gv[gOff + 2] + 1.0) * 0.5 * F.fromInt(d - 1))
-            let (x0, y0, z0) = (Option.unwrapOr(F.toInt(F.floor(gx)), 0), Option.unwrapOr(F.toInt(F.floor(gy)), 0), Option.unwrapOr(F.toInt(F.floor(gz)), 0))
-            let (wx, wy, wz) = (gx - F.fromInt(x0), gy - F.fromInt(y0), gz - F.fromInt(z0))
-            let c00 = voxelAt(&iv, volOff, d, h, w, z0, y0, x0) * (1.0 - wx) + voxelAt(&iv, volOff, d, h, w, z0, y0, x0 + 1) * wx
-            let c01 = voxelAt(&iv, volOff, d, h, w, z0, y0 + 1, x0) * (1.0 - wx) + voxelAt(&iv, volOff, d, h, w, z0, y0 + 1, x0 + 1) * wx
-            let c10 = voxelAt(&iv, volOff, d, h, w, z0 + 1, y0, x0) * (1.0 - wx) + voxelAt(&iv, volOff, d, h, w, z0 + 1, y0, x0 + 1) * wx
-            let c11 = voxelAt(&iv, volOff, d, h, w, z0 + 1, y0 + 1, x0) * (1.0 - wx) + voxelAt(&iv, volOff, d, h, w, z0 + 1, y0 + 1, x0 + 1) * wx
-            out = out.push((c00 * (1.0 - wy) + c01 * wy) * (1.0 - wz) + (c10 * (1.0 - wy) + c11 * wy) * wz)
-          }
-        }
-      }
-    }
-  }
-  Tensors.fromValues(&out, &[n, c, outD, outH, outW], input.dtype)
+export fn gridSampler3d(input: &Tensor, grid: &Tensor) -> Fallible[Tensor] {
+  if Tensors.rank(input) != 5 { return Error.fail(Error.ShapeMismatch, "gridSampler3d requires input [N,C,D,H,W]") }
+
+  Resample.sample(input, grid, Resample.Corners)
 }
 
 /** Stateless batch normalization returning `(output, saveMean, saveInvstd)`. */
 @since("0.1.0")
-export fn nativeBatchNorm(input: &Tensor, weight: &Option[Tensor], bias: &Option[Tensor], runningMean: &Tensor, runningVar: &Tensor, training: Bool, momentum: Float64, eps: Float64) -> Result[(Tensor, Tensor, Tensor), KitError] {
+export fn nativeBatchNorm(input: &Tensor, weight: &Option[Tensor], bias: &Option[Tensor], runningMean: &Tensor, runningVar: &Tensor, training: Bool, momentum: Float64, eps: Float64) -> Fallible[(Tensor, Tensor, Tensor)] {
   if !F.isFinite(momentum) || momentum < 0.0 || momentum > 1.0 { return Error.fail(Error.InvalidArgument, "nativeBatchNorm momentum must lie in [0, 1]") }
   let stats = if training {
     BatchNormOps.batchNormStats(input, eps)?
   } else {
     var invs: Array[Float64] = []
-    for v in Tensors.values(runningVar) { invs = invs.push(1.0 / Option.unwrapOr(F.sqrt(v + eps), 1.0)) }
+    for v in Tensors.values(runningVar) { invs = invs.push(1.0 / Elementary.sqrt(v + eps)) }
     BatchNormOps.BatchNormStats{mean: *runningMean, invstd: Tensors.fromValues(&invs, &runningVar.shape, runningVar.dtype)?}
   }
   let out = BatchNormOps.batchNormElemt(input, weight, bias, &stats.mean, &stats.invstd, eps)?
@@ -286,12 +261,12 @@ fn sliceStats(xv: &Array[Float64], start: Int, len: Int, eps: Float64) -> (Float
     let d = xv[start + k] - mu
     sq = sq + d * d
   }
-  (mu, 1.0 / Option.unwrapOr(F.sqrt(sq / F.fromInt(len) + eps), 1.0))
+  (mu, 1.0 / Elementary.sqrt(sq / F.fromInt(len) + eps))
 }
 
 /** Stateless group normalization over `[N, C, *spatial]` returning `(output, mean [N, G], rstd [N, G])`. */
 @since("0.1.0")
-export fn nativeGroupNorm(input: &Tensor, weight: &Option[Tensor], bias: &Option[Tensor], groups: Int, eps: Float64) -> Result[(Tensor, Tensor, Tensor), KitError] {
+export fn nativeGroupNorm(input: &Tensor, weight: &Option[Tensor], bias: &Option[Tensor], groups: Int, eps: Float64) -> Fallible[(Tensor, Tensor, Tensor)] {
   if Tensors.rank(input) < 2 || groups < 1 || input.shape[1] % groups != 0 || !F.isFinite(eps) || eps <= 0.0 {
     return Error.fail(Error.InvalidArgument, "nativeGroupNorm requires rank >= 2, valid groups dividing C, and eps > 0")
   }
@@ -318,7 +293,7 @@ export fn nativeGroupNorm(input: &Tensor, weight: &Option[Tensor], bias: &Option
 
 /** Stateless layer normalization over the trailing `normalizedDims` axes returning `(output, mean, rstd)`. */
 @since("0.1.0")
-export fn nativeLayerNorm(input: &Tensor, normalizedDims: Int, weight: &Option[Tensor], bias: &Option[Tensor], eps: Float64) -> Result[(Tensor, Tensor, Tensor), KitError] {
+export fn nativeLayerNorm(input: &Tensor, normalizedDims: Int, weight: &Option[Tensor], bias: &Option[Tensor], eps: Float64) -> Fallible[(Tensor, Tensor, Tensor)] {
   let rank = Tensors.rank(input)
   if normalizedDims < 1 || normalizedDims > rank || !F.isFinite(eps) || eps <= 0.0 {
     return Error.fail(Error.InvalidArgument, "nativeLayerNorm requires 1 <= normalizedDims <= rank and eps > 0")
@@ -343,7 +318,7 @@ export fn nativeLayerNorm(input: &Tensor, normalizedDims: Int, weight: &Option[T
     let mu = Lanes.sum(&row) * invN
     let centered = Lanes.addScalar(&row, -mu)
     let sqSum = Option.unwrapOr(Lanes.dot(&centered, &centered), 0.0)
-    let rstd = 1.0 / Option.unwrapOr(F.sqrt(sqSum * invN + eps), 1.0)
+    let rstd = 1.0 / Elementary.sqrt(sqSum * invN + eps)
     means = means.push(mu)
     rstds = rstds.push(rstd)
     var normRow = Lanes.scale(&centered, rstd)
@@ -357,11 +332,11 @@ export fn nativeLayerNorm(input: &Tensor, normalizedDims: Int, weight: &Option[T
 
 /** Permutes channels of a 4D NCHW tensor by splitting into `groups` and transposing `(groups, C / groups)`. */
 @since("0.1.0")
-export fn nativeChannelShuffle(input: &Tensor, groups: Int) -> Result[Tensor, KitError] { FunctionalExt.channelShuffle(input, groups) }
+export fn nativeChannelShuffle(input: &Tensor, groups: Int) -> Fallible[Tensor] { FunctionalExt.channelShuffle(input, groups) }
 
 /** Scaled grouped matrix multiplication computing `(scalesA[i] * lhs[i]) @ (scalesB[i] * rhs[i])` per group. */
 @since("0.1.0")
-export fn scaledGroupedMm(lhs: &Array[Tensor], rhs: &Array[Tensor], scalesA: &Array[Float64], scalesB: &Array[Float64]) -> Result[Array[Tensor], KitError] {
+export fn scaledGroupedMm(lhs: &Array[Tensor], rhs: &Array[Tensor], scalesA: &Array[Float64], scalesB: &Array[Float64]) -> Fallible[Array[Tensor]] {
   let n = lhs.length()
   if rhs.length() != n || scalesA.length() != n || scalesB.length() != n { return Error.fail(Error.ShapeMismatch, "scaledGroupedMm requires arrays of matching length") }
   var out: Array[Tensor] = []
@@ -369,16 +344,19 @@ export fn scaledGroupedMm(lhs: &Array[Tensor], rhs: &Array[Tensor], scalesA: &Ar
   Ok(out)
 }
 
-/** Affine-quantizes `x` into `[-128, 127]` using `ScalingAlgorithm`, `ScalingType`, and `SwizzleType` metadata tables. */
+/** Affine-quantizes finite `x` into `[-128, 127]` with one scale, which a `Dynamic` type takes from the largest magnitude. Other granularities and swizzled layouts are refused. */
 @since("0.1.0")
-export fn quantizeTensor(x: &Tensor, scale: Float64, zeroPoint: Int, algorithm: ScalingAlgorithm, scalingType: ScalingType, swizzle: SwizzleType) -> Result[(Tensor, Float64), KitError] {
+export fn quantizeTensor(x: &Tensor, scale: Float64, zeroPoint: Int, algorithm: ScalingAlgorithm, scalingType: ScalingType, swizzle: SwizzleType) -> Fallible[(Tensor, Float64)] {
   if !F.isFinite(scale) || scale <= 0.0 { return Error.fail(Error.InvalidArgument, "quantizeTensor scale must be finite and > 0") }
-  let _gran = Option.unwrapOr(SCALING_GRANULARITY.get(algorithm), 0)
+  if !Option.unwrapOr(ONE_SCALE.get(algorithm), false) { return Error.fail(Error.UnsupportedOperation, "quantizeTensor answers one scale, so it quantizes tensor-wise only") }
+  if !Option.unwrapOr(ROW_ORDER.get(swizzle), false) { return Error.fail(Error.UnsupportedOperation, "quantizeTensor writes codes in row order, without a swizzled layout") }
+  if zeroPoint < -128 || zeroPoint > 127 { return Error.fail(Error.InvalidArgument, "quantizeTensor zeroPoint must lie in [-128, 127]") }
   let isDynamic = Option.unwrapOr(SCALING_DYNAMIC.get(scalingType), false)
-  let _tile = Option.unwrapOr(SWIZZLE_TILE.get(swizzle), 1)
   let vals = Tensors.values(x)
   var maxAbs = 0.0
   for v in vals {
+    if !F.isFinite(v) { return Error.fail(Error.InvalidArgument, "quantizeTensor requires finite elements, got " + show(v)) }
+
     let a = F.abs(v)
     if a > maxAbs { maxAbs = a }
   }
@@ -386,7 +364,7 @@ export fn quantizeTensor(x: &Tensor, scale: Float64, zeroPoint: Int, algorithm: 
   let zp = F.fromInt(zeroPoint)
   var out: Array[Float64] = []
   for v in vals {
-    let q = F.round(v / effectiveScale) + zp
+    let q = Elementary.roundEven(v / effectiveScale) + zp
     out = out.push(if q < -128.0 { -128.0 } else if q > 127.0 { 127.0 } else { q })
   }
   Ok((Tensors.fromValues(&out, &x.shape, x.dtype)?, effectiveScale))
@@ -394,7 +372,7 @@ export fn quantizeTensor(x: &Tensor, scale: Float64, zeroPoint: Int, algorithm: 
 
 /** Produces a dual-quantized pair of `x` under two independent scales `scaleA` and `scaleB`. */
 @since("0.1.0")
-export fn quantizeTensorDual(x: &Tensor, scaleA: Float64, scaleB: Float64, zeroPoint: Int, algorithm: ScalingAlgorithm, scalingType: ScalingType, swizzle: SwizzleType) -> Result[(Tensor, Tensor), KitError] {
+export fn quantizeTensorDual(x: &Tensor, scaleA: Float64, scaleB: Float64, zeroPoint: Int, algorithm: ScalingAlgorithm, scalingType: ScalingType, swizzle: SwizzleType) -> Fallible[(Tensor, Tensor)] {
   let (qA, _) = quantizeTensor(x, scaleA, zeroPoint, algorithm, scalingType, swizzle)?
   let (qB, _) = quantizeTensor(x, scaleB, zeroPoint, algorithm, scalingType, swizzle)?
   Ok((qA, qB))
@@ -402,19 +380,18 @@ export fn quantizeTensorDual(x: &Tensor, scaleA: Float64, scaleB: Float64, zeroP
 
 /** 2D bilinear spatial upsampling of `[N, C, H, W]` to `[N, C, outH, outW]`. */
 @since("0.1.0")
-export fn upsamplingBilinear2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] { Spatial.interpolateBilinear2d(x, outH, outW) }
+export fn upsamplingBilinear2d(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] { Spatial.interpolateBilinear2d(x, outH, outW) }
 
 /** 2D nearest-neighbor spatial upsampling of `[N, C, H, W]` to `[N, C, outH, outW]`. */
 @since("0.1.0")
-export fn upsamplingNearest2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] { Spatial.interpolateNearest2d(x, outH, outW) }
+export fn upsamplingNearest2d(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] { Spatial.interpolateNearest2d(x, outH, outW) }
 
 /** Fused linear projection and mean cross-entropy loss with optional `ignoreIndex` and `labelSmoothing`. */
 @since("0.1.0")
-export fn linearCrossEntropyLoss(hidden: &Tensor, weight: &Tensor, targets: &Tensor, options: &LinearCrossEntropyOptions) -> Result[Float64, KitError] {
+export fn linearCrossEntropyLoss(hidden: &Tensor, weight: &Tensor, targets: &Tensor, options: &LinearCrossEntropyOptions) -> Fallible[Float64] {
   if !F.isFinite(options.labelSmoothing) || options.labelSmoothing < 0.0 || options.labelSmoothing >= 1.0 {
     return Error.fail(Error.InvalidArgument, "linearCrossEntropyLoss labelSmoothing must lie in [0, 1)")
   }
-  if options.ignoreIndex < 0 && options.labelSmoothing == 0.0 { return FunctionalFinal.linearCrossEntropy(hidden, weight, targets) }
   if Tensors.rank(hidden) != 2 || Tensors.rank(weight) != 2 || Tensors.rank(targets) != 1 {
     return Error.fail(Error.ShapeMismatch, "linearCrossEntropyLoss requires hidden [n, d], weight [c, d], targets [n]")
   }
@@ -428,24 +405,22 @@ export fn linearCrossEntropyLoss(hidden: &Tensor, weight: &Tensor, targets: &Ten
     if cls != options.ignoreIndex {
       if cls < 0 || cls >= c { return Error.fail(Error.OutOfBounds, "linearCrossEntropyLoss target class out of range") }
       let hOff = r * d
-      var (mx, sumExp, targetLogit, sumLogit) = (0.0, 0.0, 0.0, 0.0)
+      var logits: Array[Float64] = []
+      var sumLogit = 0.0
+
       for j in 0..c {
         var z = 0.0
+
         for k in 0..d { z = z + hv[hOff + k] * wv[j * d + k] }
+
+        logits = logits.push(z)
         sumLogit = sumLogit + z
-        if j == cls { targetLogit = z }
-        if j == 0 {
-          mx = z
-          sumExp = 1.0
-        } else if z > mx {
-          sumExp = sumExp * F.exp(mx - z) + 1.0
-          mx = z
-        } else {
-          sumExp = sumExp + F.exp(z - mx)
-        }
       }
-      let lse = mx + Option.unwrapOr(F.ln(sumExp), 0.0)
-      total = total + (1.0 - smooth) * (lse - targetLogit) + smooth * (lse - sumLogit / F.fromInt(c))
+
+      let lse = Elementary.logSumExp(&logits, 0, c)
+      let smoothed = if smooth == 0.0 { 0.0 } else { smooth * (lse - sumLogit / F.fromInt(c)) }
+
+      total = total + (1.0 - smooth) * (lse - logits[cls]) + smoothed
       kept = kept + 1
     }
   }
@@ -455,33 +430,33 @@ export fn linearCrossEntropyLoss(hidden: &Tensor, weight: &Tensor, targets: &Ten
 
 /** Fuses a 4D convolution kernel and bias with inference BatchNorm parameters. */
 @since("0.1.0")
-export fn fuseConvBnEval(w: &Tensor, b: &Tensor, runningMean: &Tensor, runningVar: &Tensor, bnWeight: &Tensor, bnBias: &Tensor, eps: Float64) -> Result[FusedWeights, KitError] {
+export fn fuseConvBnEval(w: &Tensor, b: &Tensor, runningMean: &Tensor, runningVar: &Tensor, bnWeight: &Tensor, bnBias: &Tensor, eps: Float64) -> Fallible[FusedWeights] {
   Utils.fuseConvBnWeights(w, b, runningMean, runningVar, bnWeight, bnBias, eps)
 }
 
 /** Fuses a 2D linear weight and bias with inference BatchNorm parameters. */
 @since("0.1.0")
-export fn fuseLinearBnEval(w: &Tensor, b: &Tensor, runningMean: &Tensor, runningVar: &Tensor, bnWeight: &Tensor, bnBias: &Tensor, eps: Float64) -> Result[FusedWeights, KitError] {
+export fn fuseLinearBnEval(w: &Tensor, b: &Tensor, runningMean: &Tensor, runningVar: &Tensor, bnWeight: &Tensor, bnBias: &Tensor, eps: Float64) -> Fallible[FusedWeights] {
   Pruning.fuseLinearBnWeights(w, b, runningMean, runningVar, bnWeight, bnBias, eps)
 }
 
 /** Converts a 4D Conv2d weight between contiguous `[O, I, H, W]` and channels-last `[O, H, W, I]` layouts. */
 @since("0.1.0")
-export fn convertConv2dWeightMemoryFormat(weight: &Tensor, toChannelsLast: Bool) -> Result[Tensor, KitError] {
+export fn convertConv2dWeightMemoryFormat(weight: &Tensor, toChannelsLast: Bool) -> Fallible[Tensor] {
   if Tensors.rank(weight) != 4 { return Error.fail(Error.ShapeMismatch, "convertConv2dWeightMemoryFormat requires a rank-4 weight tensor") }
   View.permute(weight, &if toChannelsLast { [0, 2, 3, 1] } else { [0, 3, 1, 2] })
 }
 
 /** Converts a 5D Conv3d weight between contiguous `[O, I, D, H, W]` and channels-last `[O, D, H, W, I]` layouts. */
 @since("0.1.0")
-export fn convertConv3dWeightMemoryFormat(weight: &Tensor, toChannelsLast: Bool) -> Result[Tensor, KitError] {
+export fn convertConv3dWeightMemoryFormat(weight: &Tensor, toChannelsLast: Bool) -> Fallible[Tensor] {
   if Tensors.rank(weight) != 5 { return Error.fail(Error.ShapeMismatch, "convertConv3dWeightMemoryFormat requires a rank-5 weight tensor") }
   View.permute(weight, &if toChannelsLast { [0, 2, 3, 4, 1] } else { [0, 4, 1, 2, 3] })
 }
 
 /** Stateless functional evaluation of `target` using an explicit parameter `Store` and input tensor. */
 @since("0.1.0")
-export fn functionalCall(target: &Module, params: &Store, input: &Tensor, training: Bool, seed: Int) -> Result[Tensor, KitError] {
+export fn functionalCall(target: &Module, params: &Store, input: &Tensor, training: Bool, seed: Int) -> Fallible[Tensor] {
   let tape0 = Tapes.empty()
   let (tape1, bound) = Stores.bind(&tape0, params)
   let (tape2, inputVar) = Tapes.leaf(&tape1, *input)

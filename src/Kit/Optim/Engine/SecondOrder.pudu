@@ -5,7 +5,7 @@ module Kit.Optim.Engine.SecondOrder
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Projection}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -56,9 +56,13 @@ export fn lbfgsStep(
   state: &LbfgsState,
   lr: Float64,
   historySize: Int
-) -> Result[(Tensor, LbfgsState), KitError] {
-  if param.shape != grad.shape || lr <= 0.0 || historySize < 1 {
+) -> Fallible[(Tensor, LbfgsState)] {
+  if param.shape != grad.shape || !(lr > 0.0) || historySize < 1 {
     return Error.fail(Error.InvalidArgument, "invalid lbfgsStep arguments")
+  }
+
+  if state.prevParam.shape != param.shape || state.prevGrad.shape != param.shape {
+    return Error.fail(Error.ShapeMismatch, "lbfgsStep needs a state of the parameter's shape")
   }
 
   let pv = Tensors.values(param)
@@ -154,7 +158,7 @@ export fn lbfgsStep(
  * @param state previous `AsgdState`
  * @param lr initial learning rate (`> 0`)
  * @param lambd decay term (`>= 0`)
- * @param alpha power for eta decay (`> 0`)
+ * @param alpha power for eta decay (`>= 0`)
  * @param t0 averaging start step (`>= 0`)
  * @returns `(updatedParam, nextState)`
  */
@@ -168,9 +172,12 @@ export fn asgdStep(
   lambd: Float64,
   alpha: Float64,
   t0: Float64
-) -> Result[(Tensor, AsgdState), KitError] {
-  if param.shape != grad.shape || param.shape != state.ax.shape || lr <= 0.0 {
-    return Error.fail(Error.InvalidArgument, "invalid asgdStep arguments")
+) -> Fallible[(Tensor, AsgdState)] {
+  if param.shape != grad.shape || param.shape != state.ax.shape {
+    return Error.fail(Error.InvalidArgument, "asgdStep needs a parameter, gradient, and average of one shape")
+  }
+  if !(lr > 0.0 && lambd >= 0.0 && alpha >= 0.0 && t0 >= 0.0) || !F.isFinite(lr + lambd + alpha + t0) {
+    return Error.fail(Error.InvalidArgument, "asgdStep needs a finite positive lr and finite non-negative lambd, alpha, and t0")
   }
 
   let t = state.step + 1
@@ -184,7 +191,7 @@ export fn asgdStep(
   var nextAx: Array[Float64] = []
 
   for i in 0..pv.length() {
-    let pNew = pv[i] - eta * gv[i]
+    let pNew = pv[i] * (1.0 - lambd * eta) - eta * gv[i]
     let axNew = if mu >= 1.0 { pNew } else { axv[i] + mu * (pNew - axv[i]) }
 
     nextP = nextP.push(pNew)

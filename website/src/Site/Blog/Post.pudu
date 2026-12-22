@@ -1,0 +1,76 @@
+/** @Site.Blog.Post — a post of the blog, read from what its Markdown file declares about itself */
+module Site.Blog.Post
+
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Std.Time.Format as Format
+import Std.Types {Omit, Overwrite}
+import Site.Reading as Reading
+import Site.Types {Table}
+
+/** @Site.Blog.Post.Category — what a post is about */
+export type Category = Announcement | Engineering | Community derives Show, Ord
+
+/** @Site.Blog.Post.CategoryInfo — the key a file names a category by, and the name readers see */
+export type CategoryInfo = { key: Str, label: Str }
+
+/** @Site.Blog.Post.Post — a post; `path` starts with a slash, `moment` counts milliseconds, and `body` is markup */
+export type Post = { path: Str, title: Str, summary: Str, author: Str, category: Category, moment: Int, minutes: Int, body: Str }
+
+/** @Site.Blog.Post.Draft — a post as its file declares it, before the date and the category are read */
+export type Draft = Overwrite[Omit[Post, #{moment, minutes}], #{category}, {category: Str, date: Str}]
+
+const ALL_CATEGORIES: Array[Category] = [Announcement, Engineering, Community]
+
+/// The facts of each category, prebuilt.
+const CATEGORIES: Table[Category, CategoryInfo] = mapOf([
+    (Announcement, CategoryInfo{key: "announcement", label: "Announcement"}),
+    (Engineering, CategoryInfo{key: "engineering", label: "Engineering"}),
+    (Community, CategoryInfo{key: "community", label: "Community"})
+  ])
+
+/// How a file writes its date, and the length of one written that way.
+const DATE_PATTERN: Str = "%Y-%m-%d"
+const DATE_LENGTH: Int = 10
+
+/// The facts of a category.
+export fn info(category: Category) -> CategoryInfo { Option.unwrapOr(CATEGORIES.get(category), CategoryInfo{key: "", label: ""}) }
+
+/// Categories by the key a file names them by.
+const BY_KEY: Map[Str, Category] = mapOf(ALL_CATEGORIES.map(|category: Category| (info(category).key, category)))
+
+/// The moment a written date starts, or none for a text that is not exactly one existing day.
+fn momentOf(date: Str) -> Option[Int] {
+  if date.length() != DATE_LENGTH { return None }
+
+  match Format.parse(DATE_PATTERN, date) {
+    case Ok(moment) => if Format.render(moment, DATE_PATTERN) == date { Some(moment) } else { None }
+    case Err(_) => None
+  }
+}
+
+/// The post a draft makes, or what the draft is missing.
+export fn read(draft: &Draft) -> Result[Post, Str] {
+  if draft.title.isEmpty() || draft.summary.isEmpty() { return Err(draft.path + ": a post needs a title and a description") }
+  if draft.author.isEmpty() { return Err(draft.path + ": a post needs an author") }
+
+  let Some(category) = BY_KEY.get(draft.category) else { return Err(draft.path + ": no category is called \"" + draft.category + "\"") }
+  let Some(moment) = momentOf(draft.date) else { return Err(draft.path + ": \"" + draft.date + "\" is not a date such as 2026-01-31") }
+
+  Ok(Post{path: draft.path, title: draft.title, summary: draft.summary, author: draft.author, category: category, moment: moment, minutes: Reading.minutesOf(draft.body), body: draft.body})
+}
+
+/// Posts with the newest first; posts of one day keep the order of their titles.
+export fn newest(posts: &Array[Post]) -> Array[Post] {
+  posts.sortBy(|left: Post, right: Post| if left.moment == right.moment { left.title < right.title } else { left.moment > right.moment })
+}
+
+/// The day of a post, as a machine reads it.
+export fn dayOf(post: &Post) -> Str { Format.render(post.moment, DATE_PATTERN) }
+
+/// The day of a post, as a reader reads it.
+export fn dateOf(post: &Post) -> Str { Format.render(post.moment, "%B %e, %Y") }
+
+/// The moment of a post, as feeds and search engines read it.
+export fn stampOf(post: &Post) -> Str { Format.toRfc3339(post.moment) }

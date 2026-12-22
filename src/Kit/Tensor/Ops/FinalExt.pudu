@@ -5,11 +5,13 @@ module Kit.Tensor.Ops.FinalExt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Decomp as Decomp
 import Kit.Tensor.Ops.Decomp {LuFactor}
+import Kit.Tensor.Ops.Direct as Direct
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.Math as Math
 import Kit.Tensor.Ops.Signal {ComplexPair}
@@ -41,7 +43,7 @@ export type EigenPair = { value: Float64, vector: Tensor }
  */
 
 @since("0.1.0")
-export fn histogram(tensor: &Tensor, bins: Int, rangeMin: Float64, rangeMax: Float64) -> Result[HistogramResult, KitError] {
+export fn histogram(tensor: &Tensor, bins: Int, rangeMin: Float64, rangeMax: Float64) -> Fallible[HistogramResult] {
   if bins < 1 || rangeMin >= rangeMax { return Error.fail(Error.InvalidArgument, "histogram requires bins >= 1 and rangeMin < rangeMax") }
 
   let span = rangeMax - rangeMin
@@ -75,7 +77,7 @@ export fn histogram(tensor: &Tensor, bins: Int, rangeMin: Float64, rangeMax: Flo
  */
 
 @since("0.1.0")
-export fn luUnpack(lu: &LuFactor) -> Result[LuUnpacked, KitError] {
+export fn luUnpack(lu: &LuFactor) -> Fallible[LuUnpacked] {
   let n = lu.pivot.length()
   var pVals: Array[Float64] = []
 
@@ -96,7 +98,7 @@ export fn luUnpack(lu: &LuFactor) -> Result[LuUnpacked, KitError] {
  */
 
 @since("0.1.0")
-export fn householderProduct(v: &Tensor, tau: Float64) -> Result[Tensor, KitError] {
+export fn householderProduct(v: &Tensor, tau: Float64) -> Fallible[Tensor] {
   if Tensors.rank(v) != 1 { return Error.fail(Error.ShapeMismatch, "householderProduct requires a rank-1 vector") }
 
   let n = v.shape[0]
@@ -115,55 +117,60 @@ export fn householderProduct(v: &Tensor, tau: Float64) -> Result[Tensor, KitErro
 }
 
 /**
- * Computes the dominant (largest-magnitude) eigenpair of a symmetric matrix via Rayleigh-Ritz power iteration.
+ * Computes the dominant (largest-magnitude) eigenpair of a symmetric matrix by power iteration.
  *
  * @param matrix symmetric square matrix `[n, n]`
  * @param maxIter positive iteration count
- * @param tol convergence tolerance (`>= 0`)
+ * @param tol largest accepted residual relative to the eigenvalue (`>= 0`)
  * @returns `EigenPair { value, vector }`
  */
 
 @since("0.1.0")
-export fn lobpcgTop1(matrix: &Tensor, maxIter: Int, tol: Float64) -> Result[EigenPair, KitError] {
+export fn lobpcgTop1(matrix: &Tensor, maxIter: Int, tol: Float64) -> Fallible[EigenPair] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
     return Error.fail(Error.ShapeMismatch, "lobpcgTop1 requires a non-empty square matrix")
   }
-  if maxIter < 1 || tol < 0.0 { return Error.fail(Error.InvalidArgument, "invalid lobpcgTop1 parameters") }
+  if maxIter < 1 || !(tol >= 0.0) { return Error.fail(Error.InvalidArgument, "invalid lobpcgTop1 parameters") }
 
   let n = matrix.shape[0]
-  var vArr: Array[Float64] = []
+  var v: Array[Float64] = []
 
-  for i in 0..n { vArr = vArr.push(1.0 / F.fromInt(i + 1)) }
+  // An irrational offset keeps the start from being orthogonal to an eigenvector with small whole entries.
+  for i in 0..n { v = v.push(1.0 / (F.fromInt(i) + F.sqrt2())) }
 
-  var v = Tensors.fromValues(&vArr, &[n], Dtypes.Float64)?
-  var prevLambda = 0.0
+  let firstSize = lengthOf(&v)
+
+  v = v.map(|x: Float64| x / firstSize)
 
   for _ in 0..maxIter {
-    let av = Linalg.matmul(matrix, &v)?
-    let avv = Tensors.values(&av)
-    let vv = Tensors.values(&v)
-    var num = 0.0
-    var normSq = 0.0
+    let image = Tensors.values(&Linalg.matmul(matrix, &Tensors.fromValues(&v, &[n], Dtypes.Float64)?)?)
+    var value = 0.0
 
-    for i in 0..n {
-      num = num + vv[i] * avv[i]
-      normSq = normSq + avv[i] * avv[i]
-    }
+    for i in 0..n { value = value + v[i] * image[i] }
 
-    let nrm = Option.unwrapOr(F.sqrt(normSq), 1.0)
-    let safeNrm = if nrm > 1e-15 { nrm } else { 1.0 }
-    var nextV: Array[Float64] = []
+    var residual: Array[Float64] = []
 
-    for i in 0..n { nextV = nextV.push(avv[i] / safeNrm) }
+    for i in 0..n { residual = residual.push(image[i] - value * v[i]) }
 
-    v = Tensors.fromValues(&nextV, &[n], Dtypes.Float64)?
+    if lengthOf(&residual) <= tol * F.abs(value) { return Ok(EigenPair{value: value, vector: Tensors.fromValues(&v, &[n], Dtypes.Float64)?}) }
 
-    if F.abs(num - prevLambda) <= tol { return Ok(EigenPair{value: num, vector: v}) }
+    let size = lengthOf(&image)
 
-    prevLambda = num
+    if size == 0.0 { break }
+
+    v = image.map(|x: Float64| x / size)
   }
 
-  Ok(EigenPair{value: prevLambda, vector: v})
+  Error.fail(Error.ResourceExhausted, "lobpcgTop1 did not converge in " + maxIter.toText() + " iterations")
+}
+
+/// Euclidean length.
+fn lengthOf(v: &Array[Float64]) -> Float64 {
+  var total = 0.0
+
+  for x in *v { total = total + x * x }
+
+  Elementary.sqrt(total)
 }
 
 /**
@@ -175,7 +182,7 @@ export fn lobpcgTop1(matrix: &Tensor, maxIter: Int, tol: Float64) -> Result[Eige
  */
 
 @since("0.1.0")
-export fn tensorinv(a: &Tensor, ind: Int) -> Result[Tensor, KitError] {
+export fn tensorinv(a: &Tensor, ind: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(a)
 
   if ind < 1 || ind >= r { return Error.fail(Error.InvalidArgument, "tensorinv ind out of range") }
@@ -210,7 +217,7 @@ export fn tensorinv(a: &Tensor, ind: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn tensorsolve(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn tensorsolve(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   let rb = Tensors.rank(b)
   let ra = Tensors.rank(a)
 
@@ -251,8 +258,8 @@ export fn tensorsolve(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn hfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Result[Tensor, KitError] {
-  let inv = SpectralExt.irfft2(real, imag, outCols)?
+export fn hfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Fallible[Tensor] {
+  let inv = SpectralExt.irfft2(real, &Direct.neg(imag)?, outCols)?
   let scale = F.fromInt(real.shape[0] * outCols)
   var out: Array[Float64] = []
 
@@ -269,7 +276,7 @@ export fn hfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn ihfft2(signal: &Tensor) -> Result[ComplexPair, KitError] {
+export fn ihfft2(signal: &Tensor) -> Fallible[ComplexPair] {
   let spec = SpectralExt.rfft2(signal)?
   let scale = 1.0 / F.fromInt(signal.shape[0] * signal.shape[1])
   var re: Array[Float64] = []
@@ -292,7 +299,7 @@ export fn ihfft2(signal: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn complexConj(z: &ComplexPair) -> Result[ComplexPair, KitError] {
+export fn complexConj(z: &ComplexPair) -> Fallible[ComplexPair] {
   var negIm: Array[Float64] = []
 
   for v in Tensors.values(&z.imag) { negIm = negIm.push(-v) }
@@ -310,7 +317,7 @@ export fn complexConj(z: &ComplexPair) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn complexAngle(z: &ComplexPair) -> Result[Tensor, KitError] { Math.binaryMath(Math.Atan2, &z.imag, &z.real) }
+export fn complexAngle(z: &ComplexPair) -> Fallible[Tensor] { Math.binaryMath(Math.Atan2, &z.imag, &z.real) }
 
 /**
  * Convenience accessor for 2D `fft2` magnitude spectrum `sqrt(real^2 + imag^2)`.
@@ -321,7 +328,7 @@ export fn complexAngle(z: &ComplexPair) -> Result[Tensor, KitError] { Math.binar
  */
 
 @since("0.1.0")
-export fn fft2Magnitude(real: &Tensor, imag: &Tensor) -> Result[Tensor, KitError] {
+export fn fft2Magnitude(real: &Tensor, imag: &Tensor) -> Fallible[Tensor] {
   let spec = Spectral.fft2(real, imag)?
 
   Math.binaryMath(Math.Hypot, &spec.real, &spec.imag)

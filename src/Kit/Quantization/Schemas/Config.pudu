@@ -2,7 +2,7 @@
 @since("0.1.0")
 module Kit.Quantization.Schemas.Config
 
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
 import Kit.Quantization.Schemes.Types {QuantConfig}
@@ -47,7 +47,7 @@ export fn validateConfig(config: &QuantConfig) -> Validation.ValidationResult {
  */
 
 @since("0.1.0")
-export fn enforceConfig(config: QuantConfig) -> Result[QuantConfig, KitError] {
+export fn enforceConfig(config: QuantConfig) -> Fallible[QuantConfig] {
   let schema = quantConfigSchema()
 
   Rules.enforce(&schema, config)

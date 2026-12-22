@@ -1,0 +1,166 @@
+/** @Site.Publish.Documents — the document of each page: its frame, its body, and what search engines are told */
+module Site.Publish.Documents
+
+import Std.Html as H
+import Std.Html {Html}
+import Std.Json {Json}
+import Std.List as List
+import PuduLangDocgen as Docgen
+import PuduLangDocgen.Navigation.Resolve as Resolve
+import Site.Blog.Post {Post}
+import Site.Constants as Constants
+import Site.Learn.Lesson {Lesson}
+import Site.Publish.Contents {Contents}
+import Site.Publish.Contents as Shelves
+import Site.Publish.Lessons as Lessons
+import Site.Seo as Seo
+import Site.Types {Link}
+import Site.View.Article as Article
+import Site.View.Blog as Blog
+import Site.View.Layout as Layout
+import Site.View.Learn as Learn
+
+/// Where an article is edited.
+const EDIT_URL: Str = Constants.REPOSITORY_URL + "/edit/dev/website/"
+
+/// The text of a table cell with its backquoted runs shown as code. A cell that already holds
+/// markup, or an odd number of quotes, is left alone.
+fn cell(text: Str) -> Str {
+  let pieces = text.split("`")
+
+  if text.contains("<") || pieces.length() < 3 || pieces.length() % 2 == 0 { return text }
+
+  var built: Array[Str] = []
+  var quoted = false
+
+  for piece in pieces {
+    built = built.push(if quoted { "<code>" + piece + "</code>" } else { piece })
+    quoted = !quoted
+  }
+
+  built.join("")
+}
+
+/// The body of a reference page, whose summary tables carry their backquotes as written.
+fn cells(body: Str) -> Str {
+  let parts = body.split("<td>")
+
+  parts.slice(0, 1).concat(parts.slice(1, parts.length()).map(fn(part: Str) -> Str {
+        let end = part.indexOf("</td>")
+
+        if end < 0 { part } else { cell(part.take(end)) + part.drop(end) }
+      })).join("<td>")
+}
+
+/// A page with its drawn body, if it has one. Anchors of the replaced body go with it.
+export fn completed(page: Docgen.Page, bodies: &Map[Str, Str]) -> Docgen.Page {
+  match bodies.get(page.path) {
+    case Some(body) => Docgen.Page{..page, body: body, headings: [], links: []}
+    case None => if page.kind == "article" { page } else { Docgen.Page{..page, body: cells(page.body)} }
+  }
+}
+
+/** @Site.Publish.Documents.Library — what the document of a page is drawn from */
+export type Library = { site: Layout.Site, shelves: Map[Str, Contents], posts: Array[Post], lessons: Array[Lesson] }
+
+/** @Site.Publish.Documents.Placed — a page in its frame, with what search engines are told of its place */
+type Placed = { frame: Layout.Frame, content: Html, structured: Json }
+
+/// The page for an address nothing answers.
+export const MISSING: Str = "404.html"
+
+/// A frame that fills the window.
+fn open(className: Str) -> Layout.Frame { Layout.Frame{className: className, preloads: []} }
+
+/// The headings a page lists beside its text.
+fn sectionsOf(page: &Docgen.Page) -> Array[Article.Section] {
+  page.headings.filter(|held: Docgen.Heading| held.level == 2 || held.level == 3).map(|held: Docgen.Heading| Article.Section{id: held.id, title: held.title, level: held.level})
+}
+
+/// Where an article is edited, or nothing for a page this program draws.
+fn editUrl(page: &Docgen.Page) -> Str { if page.kind == "article" && page.source.startsWith("docs/") { EDIT_URL + page.source } else { "" } }
+
+/// The address of a page.
+export fn addressOf(page: &Docgen.Page) -> Str { if page.path == "index.html" { "/" } else { "/" + Layout.clean(page.path) } }
+
+/// A page beside its contents. A tutorial opens with its banner, which carries the title.
+fn shelved(page: &Docgen.Page, contents: &Contents, library: &Library, description: Str) -> Placed {
+  let site = library.site
+  let lesson = library.lessons.filter(|held: Lesson| held.path == addressOf(page))
+  let (previous, next) = Resolve.neighbors(&contents.items, page.path)
+  let trail = Shelves.trailOf(contents, page)
+  let article = Article.Article {
+    path: addressOf(page),
+    heading: contents.heading,
+    entries: contents.entries,
+    trail: trail,
+    body: if lesson.isEmpty() { Layout.cleaned(page.body) } else { lesson[0].body },
+    sections: sectionsOf(page),
+    editUrl: editUrl(page),
+    previous: Shelves.neighbour(previous),
+    next: Shelves.neighbour(next)
+  }
+
+  Placed{frame: Layout.Frame{className: "kind-" + page.kind, preloads: []}, content: if lesson.isEmpty() { Article.page(&article) } else { Learn.page(&lesson[0], &article) }, structured: Seo.article(site.url, page.title, description, addressOf(page), &trail)}
+}
+
+/// A link to a post.
+fn linkTo(post: &Post) -> Link { Link{label: post.title, href: post.path} }
+
+/// A post between the ones published after and before it.
+fn posted(page: &Docgen.Page, library: &Library) -> Option[Placed] {
+  let posts = library.posts
+  let index = List.findIndex(&posts, |post: Post| post.path == addressOf(page))?
+  let post = posts[index]
+  let trail = [Shelves.HOME, Link{label: "Blog", href: "/blog/"}, linkTo(&post)]
+  let reading = Blog.Reading {
+    post: post,
+    trail: trail,
+    sections: sectionsOf(page),
+    newer: if index > 0 { Some(linkTo(&posts[index - 1])) } else { None },
+    older: if index + 1 < posts.length() { Some(linkTo(&posts[index + 1])) } else { None },
+    editUrl: editUrl(page)
+  }
+
+  Some(Placed{frame: open("blogged"), content: Blog.page(&reading), structured: Seo.posting(library.site.url, &post, &trail)})
+}
+
+/// A page that fills the window.
+fn wide(page: &Docgen.Page, site: &Layout.Site, description: Str) -> Placed {
+  let body = H.trusted(Layout.cleaned(page.body))
+  let trail = [Shelves.HOME, Link{label: page.title, href: addressOf(page)}]
+
+  if page.path == "index.html" {
+    Placed{frame: Layout.Frame{..open("home"), preloads: [Constants.HERO_PATH]}, content: body, structured: Seo.website(site.url)}
+  } else {
+    Placed{frame: open(if page.path == Lessons.INDEX { "blogged" } else { "wide" }), content: body, structured: Seo.article(site.url, page.title, description, addressOf(page), &trail)}
+  }
+}
+
+/// The place of a page: among the posts, on a shelf, or on its own.
+fn placed(page: &Docgen.Page, library: &Library, description: Str) -> Placed {
+  match posted(page, library) {
+    case Some(found) => found
+    case None => match library.shelves.get(Shelves.folderOf(page.path)) {
+      case Some(contents) => if page.path == Lessons.INDEX { wide(page, &library.site, description) } else { shelved(page, &contents, library, description) }
+      case None => wide(page, &library.site, description)
+    }
+  }
+}
+
+/// What a page is about, in one line.
+fn describe(page: &Docgen.Page) -> Str {
+  let summary = page.summary.replace("`", "").replace("\n", " ").trim()
+
+  if summary.isEmpty() { page.title + " in the core package of the " + Constants.SITE_NAME + ": signatures, parameters, and source." } else { summary }
+}
+
+/// The document of a page.
+export fn document(page: &Docgen.Page, library: &Library) -> Docgen.Artifact {
+  let description = describe(page)
+  let held = placed(page, library, description)
+  let known = page.path != MISSING
+  let facts = Seo.Facts{title: page.title, description: description, path: addressOf(page), indexable: known, structured: if known { Some(held.structured) } else { None }}
+
+  Docgen.Artifact{path: page.path, content: "<!doctype html>\n" + H.render(&Layout.page(&library.site, &facts, &held.frame, held.content)) + "\n"}
+}

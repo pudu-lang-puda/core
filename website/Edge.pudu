@@ -1,0 +1,72 @@
+/** @Website.Edge — renders one request over the catalogue
+ *
+ * Standard input holds the route and its text, parted by a tab. Standard output holds the HTTP
+ * status on the first line and the markup after it. The same program answers at the edge and in the
+ * search dialog of a browser.
+ */
+
+module Edge
+
+import Std.Html as H
+import Std.Html {Html}
+import Std.Io as Io
+import Site.Catalog.Filter as Filter
+import Site.Catalog.Filter {Found}
+import Site.Catalog.Store {Store}
+import Site.Catalog.Store as Stores
+import Site.View.Explorer as Explorer
+import Site.View.Suggest as Suggest
+
+/// The catalogue the publisher writes; the host answers for this one file.
+const CATALOGUE: Str = ".build/catalogue.tsv"
+
+/** @Website.Edge.Answer — an HTTP status and the markup that goes with it */
+type Answer = { status: Int, view: Html }
+
+/// How a route answers its text over the catalogue.
+template Route[Given, Reply] {
+  fn(Str, Given) -> Reply
+}
+
+type Handler = Route[Store, Answer]
+
+/// The explorer, asked with a query string.
+fn explore(written: Str, store: Store) -> Answer {
+  let asked = Filter.request(written)
+
+  Answer{status: 200, view: Explorer.page(&asked, &Filter.search(&store, &asked), &store.units)}
+}
+
+/// The options of the search dialog, asked with a query string.
+fn suggest(written: Str, store: Store) -> Answer {
+  let asked = Filter.request(written)
+
+  Answer{status: 200, view: Suggest.page(&asked, &Filter.search(&store, &asked))}
+}
+
+/// The not-found page, asked with the address that was missing.
+fn missing(path: Str, store: Store) -> Answer {
+  let words = Explorer.wordsOf(path)
+  let found = if words.isEmpty() { Filter.nothing() } else { Filter.search(&store, &Filter.Request{words: words, kind: "", unit: "", page: 1}) }
+
+  Answer{status: 404, view: Explorer.missing(path, &found)}
+}
+
+/// Every route the program answers.
+const ROUTES: Map[Str, Handler] = mapOf([("explore", explore), ("suggest", suggest), ("missing", missing)])
+
+/// Answers the request on standard input; a malformed one, or no catalogue, is refused with a status of 2.
+fn main() -> Int {
+  let Ok(Some(line)) = Io.readLineOrEnd() else { return 2 }
+  let request = line.split("\t")
+
+  if request.length() != 2 { return 2 }
+
+  let Some(handler) = ROUTES.get(request[0]) else { return 2 }
+  let Ok(text) = Io.read(CATALOGUE) else { return 2 }
+  let Some(store) = Stores.read(&text) else { return 2 }
+  let answer = handler(request[1], store)
+  let _ = Io.writeLine(answer.status.toText() + "\n" + H.render(&answer.view))
+
+  0
+}

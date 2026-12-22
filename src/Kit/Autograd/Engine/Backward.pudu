@@ -10,22 +10,30 @@
 @since("0.1.0")
 module Kit.Autograd.Engine.Backward
 
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Kit.Autograd.Graph.Op as Ops
+import Kit.Autograd.Graph.Tape {Node, Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Rules.Backward as Rules
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
 import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /** @Kit.Autograd.Engine.Backward.Gradients — the gradient of the output with respect to every variable it reached, by identity */
 @since("0.1.0")
 export type Gradients = { byId: Map[Int, Var] }
 
+/** @Kit.Autograd.Engine.Backward.VarHook — rewrites one variable's complete gradient, recording what it computes */
+@since("0.1.0")
+export type VarHook = Attempt[(Tape, Var)]
+
 /// Gradients of the single-element `output` with respect to everything it depends on.
 @since("0.1.0")
-export fn backward(tape: &Tape, output: &Var) -> Result[(Tape, Gradients), KitError] {
+export fn backward(tape: &Tape, output: &Var) -> Taped[Gradients] {
   if Tensors.count(&output.value) != 1 {
     return Error.fail(Error.InvalidArgument, "backward without a seed needs a single-element output, got " + Tensors.describe(&output.value))
   }
@@ -37,22 +45,46 @@ export fn backward(tape: &Tape, output: &Var) -> Result[(Tape, Gradients), KitEr
 
 /// Gradients of `output` weighted by `seed`, a gradient of the same shape.
 @since("0.1.0")
-export fn backwardFrom(tape: &Tape, output: &Var, seed: &Var) -> Result[(Tape, Gradients), KitError] {
+export fn backwardFrom(tape: &Tape, output: &Var, seed: &Var) -> Taped[Gradients] { walk(tape, output, seed, 0, &mapOf([])) }
+
+/// `backwardFrom` with each hook applied to the complete gradient of its variable before anything upstream reads it.
+@since("0.1.0")
+export fn backwardHooked(tape: &Tape, output: &Var, seed: &Var, hooks: &Map[Int, VarHook]) -> Taped[Gradients] { walk(tape, output, seed, 0, hooks) }
+
+/// `backwardFrom` over the nodes from position `first` on, leaving the gradients of whatever they read.
+@since("0.1.0")
+export fn backwardWithin(tape: &Tape, output: &Var, seed: &Var, first: Int) -> Taped[Gradients] { walk(tape, output, seed, first, &mapOf([])) }
+
+/// The one reverse walk that every entry shares.
+fn walk(tape: &Tape, output: &Var, seed: &Var, first: Int, hooks: &Map[Int, VarHook]) -> Taped[Gradients] {
   if seed.value.shape != output.value.shape {
     return Error.fail(Error.ShapeMismatch, "seed " + Tensors.describe(&seed.value) + " does not match output " + Tensors.describe(&output.value))
   }
 
-  var current = *tape
+  if tape.watched { refuseUndefinedValues(tape, first)? }
+
+  // Gradients keep the types their nodes were recorded in, so no region may cast the walk's own work.
+  var current = Tape{..*tape, lowered: None}
   var grads: Map[Int, Var] = mapOf([(output.id, *seed)])
+  var waiting = *hooks
   var position = Tapes.length(tape) - 1
 
-  while position >= 0 {
+  while position >= first {
     let node = tape.nodes[position]
+    let made = node.output.id
 
-    if let Some(incoming) = grads.get(node.output.id) {
-      let (next, inputs) = Rules.differentiate(Rules.Request{tape: current, node: node, grad: incoming})?
+    if let Some(incoming) = grads.get(made) {
+      // Every consumer of this output lies behind the walk, so its gradient is complete here.
+      let (ready, settled) = hookedGradient(&current, &waiting, made, &incoming)?
+
+      waiting = waiting.remove(made)
+      grads = grads.insert(made, settled)
+
+      let (next, inputs) = Rules.differentiate(Rules.Request{tape: ready, node: node, grad: settled})?
 
       current = next
+
+      if tape.watched { refuseUndefinedGradients(&node, position, &inputs)? }
 
       for index in 0..node.inputs.length() {
         let input = node.inputs[index]
@@ -69,11 +101,66 @@ export fn backwardFrom(tape: &Tape, output: &Var, seed: &Var) -> Result[(Tape, G
     position = position - 1
   }
 
-  Ok((current, Gradients{byId: grads}))
+  // What still waits belongs to variables that no visited node made.
+  for (id, _) in waiting {
+    if let Some(incoming) = grads.get(id) {
+      let (next, settled) = hookedGradient(&current, &waiting, id, &incoming)?
+
+      current = next
+      grads = grads.insert(id, settled)
+    }
+  }
+
+  Ok((Tape{..current, lowered: tape.lowered}, Gradients{byId: grads}))
+}
+
+/// Refuses the first operation from position `first` on that answered NaN.
+/// Values are searched before gradients: one NaN made on the way forward spoils every gradient, and the last operation
+/// would be blamed for it.
+fn refuseUndefinedValues(tape: &Tape, first: Int) -> Fallible[()] {
+  for position in first..Tapes.length(tape) {
+    let node = tape.nodes[position]
+
+    if holdsNan(&node.output.value) {
+      return Error.fail(Error.UndefinedResult, "`" + Ops.info(node.op).name + "` at node " + position.toText() + " answered NaN, " + Tensors.describe(&node.output.value))
+    }
+  }
+
+  Ok(())
+}
+
+/// Refuses gradients of `node` that hold NaN.
+fn refuseUndefinedGradients(node: &Node, position: Int, grads: &Array[Var]) -> Fallible[()] {
+  for index in 0..grads.length() {
+    if node.inputs[index].tracked && holdsNan(&grads[index].value) {
+      return Error.fail(Error.UndefinedResult, "the gradient of `" + Ops.info(node.op).name + "` at node " + position.toText() + " is NaN for input " + index.toText() + ", " + Tensors.describe(&grads[index].value))
+    }
+  }
+
+  Ok(())
+}
+
+/// The sum of the elements is cheap and NaN whenever one of them is, but also for infinities of both signs.
+fn holdsNan(tensor: &Tensor) -> Bool {
+  let lanes = Tensors.lanes(tensor)
+
+  F.isNan(Lanes.sum(&lanes)) && !Lanes.toArray(&lanes).filter(|value: Float64| F.isNan(value)).isEmpty()
+}
+
+/// The gradient of variable `id` after its hook, or unchanged when it has none.
+fn hookedGradient(tape: &Tape, hooks: &Map[Int, VarHook], id: Int, incoming: &Var) -> Taped[Var] {
+  let Some(hook) = hooks.get(id) else { return Ok((*tape, *incoming)) }
+  let (next, answer) = hook((*tape, *incoming))?
+
+  if answer.value.shape != incoming.value.shape {
+    return Error.fail(Error.ShapeMismatch, "hook turned gradient " + Tensors.describe(&incoming.value) + " into " + Tensors.describe(&answer.value))
+  }
+
+  Ok((next, answer))
 }
 
 /// `contribution` added to whatever gradient `input` already holds.
-fn accumulate(tape: &Tape, grads: &Map[Int, Var], input: &Var, contribution: &Var) -> Result[(Tape, Var), KitError] {
+fn accumulate(tape: &Tape, grads: &Map[Int, Var], input: &Var, contribution: &Var) -> Taped[Var] {
   match grads.get(input.id) {
     case Some(existing) => Arith.add(tape, &existing, contribution)
     case None => Ok((*tape, *contribution))
@@ -86,7 +173,7 @@ export fn gradOf(grads: &Gradients, variable: &Var) -> Option[Var] { grads.byId.
 
 /// The gradient of `output` with respect to each of `inputs`, zero for inputs it does not reach.
 @since("0.1.0")
-export fn grad(tape: &Tape, output: &Var, inputs: &Array[Var]) -> Result[(Tape, Array[Var]), KitError] {
+export fn grad(tape: &Tape, output: &Var, inputs: &Array[Var]) -> Taped[Array[Var]] {
   let (walked, grads) = backward(tape, output)?
   var current = walked
   var found: Array[Var] = []

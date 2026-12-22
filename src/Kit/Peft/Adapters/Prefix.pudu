@@ -1,0 +1,66 @@
+/** @Kit.Peft.Adapters.Prefix — learned rows in front of every embedded prompt
+ *
+ * The rows take the place of tokens that no vocabulary holds. Only they are trained, and the model
+ * behind them stays as it is.
+ */
+
+@since("0.1.0")
+module Kit.Peft.Adapters.Prefix
+
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Init.Schemes as Schemes
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Standard deviation of new rows, that of common token embeddings.
+const SPREAD: Float64 = 0.02
+
+/// The next stream and a store whose parameter `name` holds `length` new rows of `width` elements.
+@since("0.1.0")
+export fn create(stream: &Stream, name: Str, length: Int, width: Int, dtype: DType) -> Fallible[(Stream, Store)] {
+  if length < 1 || width < 1 { return Error.fail(Error.InvalidArgument, "a prefix needs at least one row and one column, not " + Shape.render(&[length, width])) }
+
+  let (next, drawn) = Schemes.draw(Schemes.StandardNormal, Schemes.Draw{stream: *stream, shape: [length, width], fanIn: length, fanOut: width, dtype: dtype})?
+
+  Ok((next, Stores.insert(&Stores.empty(), name, Elementwise.withScalar(Elementwise.Multiply, &drawn, SPREAD)?)?))
+}
+
+/// The rows of `prefix` before `embedded`, which is `[time, width]` or `[batch, time, width]`.
+@since("0.1.0")
+export fn prepend(tape: &Tape, prefix: &Var, embedded: &Var) -> Taped[Var] {
+  let rows = prefix.value.shape
+  let shape = embedded.value.shape
+  let axes = shape.length()
+
+  if rows.length() != 2 || axes < 2 || axes > 3 || shape[axes - 1] != rows[1] {
+    return Error.fail(Error.ShapeMismatch, "prefix " + Shape.render(&rows) + " does not fit embeddings " + Shape.render(&shape))
+  }
+  if axes == 2 { return Structure.concat(tape, &[*prefix, *embedded], 0) }
+
+  let (first, single) = Structure.reshape(tape, prefix, &[1, rows[0], rows[1]])?
+  let (second, repeated) = Structure.broadcastTo(&first, &single, &[shape[0], rows[0], rows[1]])?
+
+  Structure.concat(&second, &[repeated, *embedded], 1)
+}
+
+/// `output` without the first `length` positions of its time axis, the one before the last.
+@since("0.1.0")
+export fn withoutPrefix(tape: &Tape, output: &Var, length: Int) -> Taped[Var] {
+  let axes = Tensors.rank(&output.value)
+
+  if axes < 2 { return Error.fail(Error.ShapeMismatch, "an output needs a time axis before its last, not " + Shape.render(&output.value.shape)) }
+
+  let time = output.value.shape[axes - 2]
+
+  if length < 1 || length >= time { return Error.fail(Error.InvalidArgument, "a prefix of " + length.toText() + " leaves no position of " + time.toText()) }
+
+  Structure.sliceAxis(tape, output, axes - 2, length, time)
+}

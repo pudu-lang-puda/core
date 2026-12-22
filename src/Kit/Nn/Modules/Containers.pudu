@@ -4,7 +4,7 @@
 module Kit.Nn.Modules.Containers
 
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Modules.Module {Module}
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -45,7 +45,7 @@ export fn appendModule(list: &ModuleList, item: Module) -> ModuleList { ModuleLi
 
 /** Retrieves the module at zero-based `index`, or returns `OutOfBounds`. */
 @since("0.1.0")
-export fn moduleAt(list: &ModuleList, index: Int) -> Result[Module, KitError] {
+export fn moduleAt(list: &ModuleList, index: Int) -> Fallible[Module] {
   if index < 0 || index >= list.items.length() {
     return Error.fail(Error.OutOfBounds, "moduleAt index " + index.toText() + " out of range")
   }
@@ -71,7 +71,7 @@ export fn putModule(dict: &ModuleDict, key: Str, item: Module) -> ModuleDict {
 
 /** Looks up the module stored under `key`, or returns `InvalidArgument` if absent. */
 @since("0.1.0")
-export fn getModule(dict: &ModuleDict, key: Str) -> Result[Module, KitError] {
+export fn getModule(dict: &ModuleDict, key: Str) -> Fallible[Module] {
   match dict.entries.get(key) {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.InvalidArgument, "no module for key `" + key + "`")
@@ -92,7 +92,7 @@ export fn appendParam(list: &ParameterList, param: Tensor) -> ParameterList { Pa
 
 /** Retrieves the parameter tensor at zero-based `index`, or returns `OutOfBounds`. */
 @since("0.1.0")
-export fn paramAt(list: &ParameterList, index: Int) -> Result[Tensor, KitError] {
+export fn paramAt(list: &ParameterList, index: Int) -> Fallible[Tensor] {
   if index < 0 || index >= list.items.length() {
     return Error.fail(Error.OutOfBounds, "paramAt index " + index.toText() + " out of range")
   }
@@ -118,7 +118,7 @@ export fn putParam(dict: &ParameterDict, key: Str, param: Tensor) -> ParameterDi
 
 /** Looks up the parameter tensor stored under `key`, or returns `InvalidArgument` if absent. */
 @since("0.1.0")
-export fn getParam(dict: &ParameterDict, key: Str) -> Result[Tensor, KitError] {
+export fn getParam(dict: &ParameterDict, key: Str) -> Fallible[Tensor] {
   match dict.entries.get(key) {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.InvalidArgument, "no parameter for key `" + key + "`")
@@ -130,7 +130,7 @@ export fn getParam(dict: &ParameterDict, key: Str) -> Result[Tensor, KitError] {
 export fn paramKeys(dict: &ParameterDict) -> Array[Str] { dict.order }
 
 /// Computes descending-length sort permutation and its inverse.
-fn sortLengthIndices(lengths: &Array[Int], enforceSorted: Bool) -> Result[(Array[Int], Array[Int]), KitError] {
+fn sortLengthIndices(lengths: &Array[Int], enforceSorted: Bool) -> Fallible[(Array[Int], Array[Int])] {
   let batch = lengths.length()
 
   if enforceSorted {
@@ -180,7 +180,7 @@ fn prependShape(leading: &Array[Int], trailing: &Array[Int]) -> Array[Int] {
 
 /** Packs variable-length tensors `[L_i, *featureShape]` into a `PackedSequence`. */
 @since("0.1.0")
-export fn packSequence(sequences: &Array[Tensor], enforceSorted: Bool) -> Result[PackedSequence, KitError] {
+export fn packSequence(sequences: &Array[Tensor], enforceSorted: Bool) -> Fallible[PackedSequence] {
   if sequences.isEmpty() { return Error.fail(Error.InvalidArgument, "packSequence requires at least one sequence") }
 
   let first = sequences[0]
@@ -240,7 +240,7 @@ export fn packSequence(sequences: &Array[Tensor], enforceSorted: Bool) -> Result
 
 /** Packs a padded tensor `[B, maxT, *feat]` (`batchFirst == true`) or `[maxT, B, *feat]` using per-sequence `lengths`. */
 @since("0.1.0")
-export fn packPaddedSequence(padded: &Tensor, lengths: &Array[Int], batchFirst: Bool, enforceSorted: Bool) -> Result[PackedSequence, KitError] {
+export fn packPaddedSequence(padded: &Tensor, lengths: &Array[Int], batchFirst: Bool, enforceSorted: Bool) -> Fallible[PackedSequence] {
   if Tensors.rank(padded) < 2 { return Error.fail(Error.ShapeMismatch, "packPaddedSequence requires rank >= 2") }
 
   let batch = if batchFirst { padded.shape[0] } else { padded.shape[1] }
@@ -291,7 +291,7 @@ export fn packPaddedSequence(padded: &Tensor, lengths: &Array[Int], batchFirst: 
 
 /** Unpacks a `PackedSequence` into a padded tensor and original per-sequence length array. */
 @since("0.1.0")
-export fn padPackedSequence(packed: &PackedSequence, batchFirst: Bool, paddingValue: Float64) -> Result[(Tensor, Array[Int]), KitError] {
+export fn padPackedSequence(packed: &PackedSequence, batchFirst: Bool, paddingValue: Float64) -> Fallible[(Tensor, Array[Int])] {
   let maxT = packed.batchSizes.length()
   let batch = packed.sortedIndices.length()
 
@@ -347,7 +347,7 @@ export fn padPackedSequence(packed: &PackedSequence, batchFirst: Bool, paddingVa
 
 /** Unpacks a `PackedSequence` into an array of unpadded sequence tensors in original batch order. */
 @since("0.1.0")
-export fn unpackSequence(packed: &PackedSequence) -> Result[Array[Tensor], KitError] {
+export fn unpackSequence(packed: &PackedSequence) -> Fallible[Array[Tensor]] {
   let maxT = packed.batchSizes.length()
   let batch = packed.sortedIndices.length()
 

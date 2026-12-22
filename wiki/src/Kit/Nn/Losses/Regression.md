@@ -22,9 +22,9 @@ Provides differentiable scalar regression losses. Every loss is composed of reco
 ### Signatures
 
 ```pudu
-export fn mse(tape: &Tape, prediction: &Var, target: &Var) -> Result[(Tape, Var), KitError]
-export fn mae(tape: &Tape, prediction: &Var, target: &Var) -> Result[(Tape, Var), KitError]
-export fn huber(tape: &Tape, prediction: &Var, target: &Var, delta: Float64) -> Result[(Tape, Var), KitError]
+export fn mse(tape: &Tape, prediction: &Var, target: &Var) -> Taped[Var]
+export fn mae(tape: &Tape, prediction: &Var, target: &Var) -> Taped[Var]
+export fn huber(tape: &Tape, prediction: &Var, target: &Var, delta: Float64) -> Taped[Var]
 ```
 
 ### Governance

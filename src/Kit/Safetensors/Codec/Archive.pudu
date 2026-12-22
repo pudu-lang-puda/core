@@ -1,21 +1,18 @@
-/** @Kit.Safetensors.Codec.Archive — Safetensors archive writer (8-byte space-padded JSON header) and validated reader */
+/** @Kit.Safetensors.Codec.Archive — Safetensors archives in memory and on disk, in the interchange binary layout */
 @since("0.1.0")
 module Kit.Safetensors.Codec.Archive
 
+import Std.Bytes as Bytes
 import Std.Io as Io
-import Std.Json {Decode, Encode}
-import Std.Json as Json
-import Std.Map as Map
 import Std.Option as Option
-import Std.Order {Ord}
-import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
-import Kit.Core.Types.Shape as Shape
+import Kit.Safetensors.Codec.Binary as Binary
 import Kit.Safetensors.Format.Header {HeaderMeta, MetaPair, TensorEntry}
 import Kit.Safetensors.Format.Header as Headers
 import Kit.Safetensors.Schemas.Header as HeaderSchemas
+import Kit.Tensor.Storage.Codec as Codec
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -23,12 +20,21 @@ import Kit.Tensor.Storage.Tensor as Tensors
 @since("0.1.0")
 export type NamedTensor = { name: Str, tensor: Tensor }
 
-/** @Kit.Safetensors.Codec.Archive.Archive — serialized safetensors archive with 8-byte aligned JSON header */
+/** @Kit.Safetensors.Codec.Archive.Archive — one archive: its interchange header and raw data section
+ *
+ * @field headerBytes UTF-8 length of `headerJson`, a multiple of 8
+ * @field headerJson  padded interchange header object
+ * @field entries     tensors in header order; offsets are relative to `payload`
+ * @field metadata    string pairs stored beside the tensors
+ * @field dataBytes   length of `payload`
+ * @field payload     native-width little-endian tensor data
+ */
+
 @since("0.1.0")
-export type Archive = { headerBytes: Int, headerJson: Str, entries: Array[TensorEntry], metadata: Array[MetaPair], dataBytes: Int, payload: Array[Float64] } derives Show, Ord, Encode, Decode
+export type Archive = { headerBytes: Int, headerJson: Str, entries: Array[TensorEntry], metadata: Array[MetaPair], dataBytes: Int, payload: Bytes }
 
 /**
- * Serializes `tensors` and optional `metadata` into a validated, 8-byte space-padded Safetensors `Archive`.
+ * Serializes `tensors` and optional `metadata` into a validated `Archive`.
  *
  * @param tensors ordered array of named tensors
  * @param metadata flat string-to-string metadata pairs
@@ -36,123 +42,122 @@ export type Archive = { headerBytes: Int, headerJson: Str, entries: Array[Tensor
  */
 
 @since("0.1.0")
-export fn writeArchive(tensors: &Array[NamedTensor], metadata: &Array[MetaPair]) -> Result[Archive, KitError] {
+export fn writeArchive(tensors: &Array[NamedTensor], metadata: &Array[MetaPair]) -> Fallible[Archive] {
   var entries: Array[TensorEntry] = []
-  var payload: Array[Float64] = []
-  var byteCursor = 0
+  var sections: Array[Bytes] = []
+  var cursor = 0
 
   for item in *tensors {
-    let info = Dtypes.info(item.tensor.dtype)
-    let vals = Tensors.values(&item.tensor)
-    let span = vals.length() * info.bytes
+    let section = Codec.encode(&Tensors.lanes(&item.tensor), item.tensor.dtype)?
+    let end = cursor + Bytes.length(&section)
 
-    entries = entries.push(TensorEntry{name: item.name, dtype: info.interchange, shape: item.tensor.shape, beginOffset: byteCursor, endOffset: byteCursor + span})
-    payload = payload.concat(vals)
-    byteCursor = byteCursor + span
+    entries = entries.push(TensorEntry{name: item.name, dtype: Dtypes.info(item.tensor.dtype).interchange, shape: item.tensor.shape, beginOffset: cursor, endOffset: end})
+    sections = sections.push(section)
+    cursor = end
   }
 
-  let meta = HeaderSchemas.enforceHeader(HeaderMeta{entries: entries, metadata: *metadata, dataBytes: byteCursor})?
+  let meta = HeaderSchemas.enforceHeader(HeaderMeta{entries: entries, metadata: *metadata, dataBytes: cursor})?
 
   Headers.validateTiling(&meta.entries, meta.dataBytes)?
 
-  let encoded = meta.encode()
-  let rawJson = Json.encode(&encoded)
-  let paddedJson = padToEight(rawJson)
-  let headerBytes = paddedJson.length()
+  let headerJson = Headers.renderHeader(&meta)
+  let headerBytes = Bytes.length(&Bytes.fromText(headerJson))
 
   if headerBytes > Headers.MAX_HEADER_BYTES {
     return Error.fail(Error.CorruptArtifact, "safetensors header exceeds 100 MB limit")
   }
 
-  Ok(Archive{headerBytes: headerBytes, headerJson: paddedJson, entries: meta.entries, metadata: meta.metadata, dataBytes: meta.dataBytes, payload: payload})
+  Ok(Archive{headerBytes: headerBytes, headerJson: headerJson, entries: meta.entries, metadata: meta.metadata, dataBytes: cursor, payload: Bytes.join(&sections)})
 }
 
 /**
- * Validates security bounds and offset tiling of `archive`, then reconstructs every named tensor.
+ * Validates bounds and offset tiling of `archive`, then reconstructs every tensor from its offsets.
  *
  * @param archive safetensors archive to read
- * @returns array of reconstructed `NamedTensor` values or `KitError`
+ * @returns named tensors in header order or `KitError`
  */
 
 @since("0.1.0")
-export fn readArchive(archive: &Archive) -> Result[Array[NamedTensor], KitError] {
+export fn readArchive(archive: &Archive) -> Fallible[Array[NamedTensor]] {
+  let meta = validated(archive)?
+  var out: Array[NamedTensor] = []
+
+  for entry in meta.entries {
+    out = out.push(NamedTensor{name: entry.name, tensor: Binary.decodeTensor(&archive.payload, &entry)?})
+  }
+
+  Ok(out)
+}
+
+/**
+ * Writes `archive` in the interchange file layout: header length, header, data.
+ *
+ * @param archive validated safetensors archive
+ * @returns complete file contents
+ */
+
+@since("0.1.0")
+export fn toBytes(archive: &Archive) -> Bytes {
+  let header = Bytes.fromText(archive.headerJson)
+  let size = Option.unwrapOr(convertInteger[UInt64](Bytes.length(&header)), 0u64)
+
+  Bytes.join(&[Bytes.putU64Le(size), header, archive.payload])
+}
+
+/**
+ * Reads the interchange file layout, checking the header, every span, and the exact tiling.
+ *
+ * @param source complete file contents
+ * @returns validated `Archive` or `KitError`
+ */
+
+@since("0.1.0")
+export fn fromBytes(source: &Bytes) -> Fallible[Archive] {
+  let frame = Binary.openFrame(source)?
+  let meta = Headers.parseHeader(frame.headerJson)?
+  let archive = Archive{headerBytes: frame.headerBytes, headerJson: frame.headerJson, entries: meta.entries, metadata: meta.metadata, dataBytes: Bytes.length(&frame.payload), payload: frame.payload}
+  let _ = validated(&archive)?
+
+  Ok(archive)
+}
+
+fn validated(archive: &Archive) -> Fallible[HeaderMeta] {
   if archive.headerBytes < 2 || archive.headerBytes > Headers.MAX_HEADER_BYTES {
     return Error.fail(Error.CorruptArtifact, "safetensors headerBytes " + archive.headerBytes.toText() + " out of allowed bounds")
   }
   if !archive.headerJson.startsWith("\{") {
     return Error.fail(Error.CorruptArtifact, "safetensors JSON header must begin with opening brace")
   }
+  if archive.dataBytes != Bytes.length(&archive.payload) {
+    return Error.fail(Error.CorruptArtifact, "safetensors data section holds " + Bytes.length(&archive.payload).toText() + " of " + archive.dataBytes.toText() + " bytes")
+  }
 
   let meta = HeaderSchemas.enforceHeader(HeaderMeta{entries: archive.entries, metadata: archive.metadata, dataBytes: archive.dataBytes})?
 
   Headers.validateTiling(&meta.entries, meta.dataBytes)?
 
-  var out: Array[NamedTensor] = []
-  var elemCursor = 0
-
-  for entry in meta.entries {
-    let Some(dt) = Dtypes.fromInterchange(entry.dtype) else {
-      return Error.fail(Error.UnsupportedDType, "unknown dtype `" + entry.dtype + "`")
-    }
-    let count = Shape.count(&entry.shape)
-
-    if elemCursor + count > archive.payload.length() {
-      return Error.fail(Error.CorruptArtifact, "safetensors payload truncated at `" + entry.name + "`")
-    }
-
-    let slice = archive.payload.slice(elemCursor, elemCursor + count)
-    let tensor = Tensors.fromValues(&slice, &entry.shape, dt)?
-
-    out = out.push(NamedTensor{name: entry.name, tensor: tensor})
-    elemCursor = elemCursor + count
-  }
-
-  Ok(out)
+  Ok(meta)
 }
 
-/// Printable ASCII byte range `32..126` for Safetensors JSON header wire encoding.
-const ASCII_PRINTABLE: Array[Str] = [
-  " ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
-  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
-  "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
-  "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\", "]", "^", "_",
-  "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
-  "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "\{", "|", "\}", "~"
-]
-
 /**
- * Encodes an 8-byte little-endian `u64` length prefix followed by the 8-byte space-padded
- * ASCII JSON header bytes according to the Safetensors binary wire specification.
+ * Encodes an 8-byte little-endian `u64` length prefix followed by the padded UTF-8 header.
  *
  * @param archive validated safetensors archive
  * @returns byte array `[u64_le_header_len (8 bytes), padded_json_bytes...]`
  */
 
 @since("0.1.0")
-export fn encodeWireHeader(archive: &Archive) -> Result[Array[Int], KitError] {
-  let padded = padToEight(archive.headerJson)
-  let headerLen = padded.length()
+export fn encodeWireHeader(archive: &Archive) -> Fallible[Array[Int]] {
+  let header = Bytes.fromText(archive.headerJson)
+  let size = Bytes.length(&header)
 
-  if headerLen < 2 || headerLen > Headers.MAX_HEADER_BYTES {
+  if size < 2 || size > Headers.MAX_HEADER_BYTES || size % 8 != 0 {
     return Error.fail(Error.CorruptArtifact, "wire header length out of allowed bounds")
   }
 
-  var asciiMap: Map[Str, Int] = Map.empty()
+  let prefix = Bytes.putU64Le(Option.unwrapOr(convertInteger[UInt64](size), 0u64))
 
-  for i in 0..ASCII_PRINTABLE.length() { asciiMap = Map.insert(&asciiMap, ASCII_PRINTABLE[i], 32 + i) }
-
-  var out = writeU64Le(headerLen)
-
-  for ch in padded.chars() {
-    let key = ch.toText()
-    let Some(b) = Map.get(&asciiMap, key) else {
-      return Error.fail(Error.CorruptArtifact, "non-ASCII character in safetensors wire header")
-    }
-
-    out = out.push(b)
-  }
-
-  Ok(out)
+  Ok(Bytes.toArray(&Bytes.concat(&prefix, &header)).map(|octet: UInt8| Option.unwrapOr(convertInteger[Int](octet), 0)))
 }
 
 /**
@@ -165,7 +170,7 @@ export fn encodeWireHeader(archive: &Archive) -> Result[Array[Int], KitError] {
  */
 
 @since("0.1.0")
-export fn decodeWireHeader(bytes: &Array[Int]) -> Result[(Int, Str), KitError] {
+export fn decodeWireHeader(bytes: &Array[Int]) -> Fallible[(Int, Str)] {
   if bytes.length() < 10 { return Error.fail(Error.CorruptArtifact, "wire header shorter than 10 bytes") }
 
   let headerLen = readU64Le(bytes, 0)
@@ -177,16 +182,19 @@ export fn decodeWireHeader(bytes: &Array[Int]) -> Result[(Int, Str), KitError] {
     return Error.fail(Error.CorruptArtifact, "wire buffer truncated before end of JSON header")
   }
 
-  var json = ""
+  let window = bytes.slice(8, 8 + headerLen)
+  var octets: Array[UInt8] = []
 
-  for i in 0..headerLen {
-    let b = bytes[8 + i]
-
-    if b < 32 || b > 126 {
-      return Error.fail(Error.CorruptArtifact, "invalid ASCII byte " + b.toText() + " in wire header")
+  for value in window {
+    let Some(octet) = convertInteger[UInt8](value) else {
+      return Error.fail(Error.CorruptArtifact, "invalid byte " + value.toText() + " in wire header")
     }
 
-    json = json + ASCII_PRINTABLE[b - 32]
+    octets = octets.push(octet)
+  }
+
+  let Ok(json) = Bytes.toText(&Bytes.fromArray(&octets)) else {
+    return Error.fail(Error.CorruptArtifact, "wire header is not valid UTF-8")
   }
 
   if !json.startsWith("\{") {
@@ -197,7 +205,7 @@ export fn decodeWireHeader(bytes: &Array[Int]) -> Result[(Int, Str), KitError] {
 }
 
 /**
- * Persists a validated Safetensors `Archive` to disk at `path`.
+ * Writes `archive` to `path` as an interchange binary Safetensors file.
  *
  * @param path destination file path
  * @param archive validated safetensors archive
@@ -205,51 +213,27 @@ export fn decodeWireHeader(bytes: &Array[Int]) -> Result[(Int, Str), KitError] {
  */
 
 @since("0.1.0")
-export fn saveFile(path: Str, archive: &Archive) -> Result[Int, KitError] {
+export fn saveFile(path: Str, archive: &Archive) -> Fallible[Int] {
   if path.isEmpty() { return Error.fail(Error.InvalidArgument, "saveFile requires a non-empty path") }
 
-  let encoded = archive.encode()
-  let payload = Json.encode(&encoded)
-  let Ok(_) = Io.write(path, payload) else {
+  let contents = toBytes(archive)
+  let Ok(_) = Io.writeAllBytes(path, &contents) else {
     return Error.fail(Error.CorruptArtifact, "failed to write safetensors file `" + path + "`")
   }
 
-  Ok(payload.length())
+  Ok(Bytes.length(&contents))
 }
 
 /**
- * Loads and validates a Safetensors `Archive` from disk at `path`.
+ * Reads and validates a binary Safetensors file from `path`.
  *
  * @param path source file path
  * @returns validated `Archive` or `KitError`
  */
 
 @since("0.1.0")
-export fn loadFile(path: Str) -> Result[Archive, KitError] {
-  let Ok(payload) = Io.read(path) else {
-    return Error.fail(Error.CorruptArtifact, "failed to read safetensors file `" + path + "`")
-  }
-  let Ok(parsed) = Json.decode(payload) else {
-    return Error.fail(Error.CorruptArtifact, "failed to parse safetensors file JSON")
-  }
-  let Ok(arch) = Archive.decode(&parsed) else {
-    return Error.fail(Error.CorruptArtifact, "file payload does not match Archive schema")
-  }
-  let _ = readArchive(&arch)?
-
-  Ok(arch)
-}
-
-fn writeU64Le(val: Int) -> Array[Int] {
-  var v = val
-  var out: Array[Int] = []
-
-  for _ in 0..8 {
-    out = out.push(v % 256)
-    v = v / 256
-  }
-
-  out
+export fn loadFile(path: Str) -> Fallible[Archive] {
+  fromBytes(&Binary.loadBinaryFile(path)?)
 }
 
 fn readU64Le(bytes: &Array[Int], offset: Int) -> Int {
@@ -264,17 +248,4 @@ fn readU64Le(bytes: &Array[Int], offset: Int) -> Int {
   }
 
   acc
-}
-
-/// Pads `text` with trailing ASCII spaces so its length is a multiple of 8 bytes.
-fn padToEight(text: Str) -> Str {
-  let rem = text.length() % 8
-
-  if rem == 0 { return text }
-
-  var out = text
-
-  for _ in 0..8 - rem { out = out + " " }
-
-  out
 }

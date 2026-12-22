@@ -9,7 +9,7 @@ import Std.Test as Test
 import Kit.Apps.Agents.Orchestrator as Orch
 import Kit.Apps.Agents.Orchestrator {PlanStep}
 import Kit.Arch.Modalities.DiffusionRl as DiffRl
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Data.Pipeline.Engineering as DataEng
@@ -63,7 +63,7 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
   worst
 }
 
-fn runResearchScenario() -> Result[ResearchFacts, KitError] {
+fn runResearchScenario() -> Fallible[ResearchFacts] {
   // 1. Probabilistic / Bayesian ML
   let zero2 = tensor([0.0, 0.0], [2])
   let lp = Bayes.normalLogProb(&zero2, &zero2, &zero2)?
@@ -114,7 +114,7 @@ fn runResearchScenario() -> Result[ResearchFacts, KitError] {
     })
 }
 
-fn runToolingScenario() -> Result[ToolingFacts, KitError] {
+fn runToolingScenario() -> Fallible[ToolingFacts] {
   // 1. Flow Matching ODE exact linear transport
   let x0 = tensor([0.0, 0.0], [2])
   let x1 = tensor([4.0, -2.0], [2])

@@ -1,0 +1,167 @@
+/** @Kit.Serving.Answers.Desk — takes requests on, one generation at a time, over weights that are never reloaded */
+@since("0.1.0")
+module Kit.Serving.Answers.Desk
+
+import Std.Concurrent as Concurrent
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Result as Result
+import Std.Show {Show}
+import Std.Sync as Sync
+import Kit.Core.Errors.Error {Fallible, KitError}
+import Kit.Core.Functions.Callback {Gate, Mapper}
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Engine.Generator as Generator
+import Kit.Nn.State.Store {Store}
+import Kit.Serving.Answers.Flow {Flow}
+import Kit.Serving.Answers.Flow as Flows
+import Kit.Serving.Models.Catalog {Catalog, Choice}
+import Kit.Serving.Models.Catalog as Catalogs
+import Kit.Serving.Protocol.Refusal {Answerable}
+import Kit.Serving.Protocol.Refusal as Refusals
+import Kit.Serving.Protocol.Request {Ask, Form}
+import Kit.Serving.Protocol.Request as Requests
+
+/** @Kit.Serving.Answers.Desk.Desk — the catalog, the turn to generate, the last adapted weights, and the requests taken on */
+@since("0.1.0")
+export type Desk = { catalog: Catalog, admitted: Int, tokens: Int, turn: Sync.Mutex, adapted: Sync.Cell[Option[Adapted]], active: Sync.AtomicInt }
+
+/** @Kit.Serving.Answers.Desk.Adapted — weights with an adapter, kept for the next request that chooses it */
+@since("0.1.0")
+export type Adapted = { name: Str, weights: Store }
+
+/** @Kit.Serving.Answers.Desk.Plan — a request that has passed every check */
+@since("0.1.0")
+export type Plan = { choice: Choice, prompt: Array[Int], config: GenerationConfig, stops: Array[Str] }
+
+/** @Kit.Serving.Answers.Desk.Ending — why an answer ended */
+@since("0.1.0")
+export type Ending = Finished | Limited | Gone derives Show, Ord, Encode, Decode
+
+/** @Kit.Serving.Answers.Desk.Answer — a whole answer; the tokens made include the one that ended it */
+@since("0.1.0")
+export type Answer = { text: Str, ending: Ending, promptTokens: Int, answerTokens: Int } derives Show, Ord, Encode, Decode
+
+const ENDINGS: Map[Ending, Str] = mapOf([(Finished, "stop"), (Limited, "length"), (Gone, "cancelled")])
+
+/// Milliseconds between tokens. Threads of a compiled program take turns, and only a pause lets the other workers answer.
+const PAUSE: Int = 1
+
+type Progress = { flow: Flow, text: Str, ended: Bool, gone: Bool }
+
+/// A desk over `catalog` that takes on `admitted` requests at once, with `tokens` for an answer whose request names no limit.
+@since("0.1.0")
+export fn desk(catalog: Catalog, admitted: Int, tokens: Int) -> Desk {
+  Desk{catalog: catalog, admitted: admitted, tokens: tokens, turn: Sync.mutex(), adapted: Sync.cell(None), active: Sync.atomicInt(0)}
+}
+
+/// The word a reply uses for `ending`.
+@since("0.1.0")
+export fn endingName(ending: Ending) -> Str { Option.unwrapOr(ENDINGS.get(ending), "stop") }
+
+/// How many requests are taken on now.
+@since("0.1.0")
+export fn activeCount(held: &Desk) -> Int { Result.unwrapOr(Sync.atomicIntLoad(&held.active), 0) }
+
+/// Runs `work` as one of the admitted requests, or refuses at once when there are enough.
+@since("0.1.0")
+export fn admit[T](held: &Desk, work: fn() -> Answerable[T]) -> Answerable[T] {
+  let before = Result.unwrapOr(Sync.atomicIntFetchAdd(&held.active, 1), held.admitted)
+  let done = if before >= held.admitted { Refusals.refuseAll(Refusals.Busy, "the server is busy with " + held.admitted.toText() + " requests; try again later") } else { work() }
+  let _left = Sync.atomicIntFetchAdd(&held.active, -1)
+
+  done
+}
+
+/// Everything that can be wrong with `ask` is found here, before any part of an answer is sent.
+@since("0.1.0")
+export fn prepare(held: &Desk, form: Form, ask: &Ask, chance: Int) -> Answerable[Plan] {
+  let place = Requests.promptField(form)
+  let Some(choice) = Catalogs.find(&held.catalog, ask.model) else { return Refusals.refuse(Refusals.UnknownModel, "model", "this server has no model `" + ask.model + "`") }
+  let codec = choice.model.codec
+  let encoded = match ask.prompt {
+    case Requests.Plain(text) => (codec.encode)(text)
+    case Requests.Talk(messages) => (codec.talk)(messages)
+  }
+  let prompt = Result.mapErr(encoded, |fault: KitError| Refusals.fromError(place, &fault))?
+  let context = choice.model.config.maxSeqLen
+  let room = context - prompt.length()
+
+  if prompt.isEmpty() { return Refusals.refuse(Refusals.Malformed, place, "`" + place + "` holds no token") }
+  if room < 1 { return Refusals.refuse(Refusals.Malformed, place, "`" + place + "` has " + prompt.length().toText() + " tokens, which leaves no room in a context of " + context.toText()) }
+
+  let wanted = Option.unwrapOr(ask.tokens, if held.tokens < room { held.tokens } else { room })
+
+  if wanted > room {
+    return Refusals.refuse(Refusals.Malformed, "max_tokens", "`max_tokens` is " + wanted.toText() + ", but a prompt of " + prompt.length().toText() + " tokens leaves room for " + room.toText())
+  }
+
+  let config = GenerationConfig {
+    ..GenCfg.GREEDY_DEFAULT,
+    strategy: if ask.temperature == 0.0 { GenCfg.Greedy } else { GenCfg.Sample },
+    maxNewTokens: wanted,
+    temperature: ask.temperature,
+    topK: ask.topK,
+    topP: ask.topP,
+    repetitionPenalty: ask.penalty,
+    seed: Option.unwrapOr(ask.seed, chance)
+  }
+
+  Ok(Plan{choice: choice, prompt: prompt, config: config, stops: ask.stops})
+}
+
+/// Generates the answer to `plan` when its turn comes. `onPiece` gets each piece of text and answers whether anyone still listens.
+@since("0.1.0")
+export fn produce(held: &Desk, plan: &Plan, onPiece: Gate[Str]) -> Answerable[Answer] {
+  match Sync.withLock(&held.turn, || generated(held, plan, onPiece)) {
+    case Ok(Ok(answer)) => Ok(answer)
+    case Ok(Err(fault)) => Refusals.refuseAll(Refusals.Failed, fault.message)
+    case Err(_) => Refusals.refuseAll(Refusals.Failed, "the turn to generate could not be taken")
+  }
+}
+
+fn generated(held: &Desk, plan: &Plan, onPiece: Gate[Str]) -> Fallible[Answer] {
+  let model = plan.choice.model
+  let words = model.codec.words
+  let weights = weightsFor(held, &plan.choice)?
+  let begun = Progress{flow: Flows.start(&plan.stops), text: "", ended: false, gone: false}
+  let onToken = |now: Progress, token: Int| {
+    let _paused = Concurrent.sleep(PAUSE)
+    let next = advanced(now, token, &model.ends, words, onPiece)?
+
+    Ok((next, !(next.ended || next.gone)))
+  }
+  let (result, reached) = Generator.generateWith(&model.config, &weights, &plan.prompt, plan.config, begun, onToken)?
+  let rest = Flows.finish(&reached.flow, words)?
+  let gone = reached.gone || (!rest.text.isEmpty() && !onPiece(rest.text))
+  let ending = if gone { Gone } else if reached.ended || rest.flow.over { Finished } else { Limited }
+
+  Ok(Answer{text: reached.text + rest.text, ending: ending, promptTokens: result.metrics.promptTokens, answerTokens: result.metrics.generatedTokens})
+}
+
+/// An end token adds no text.
+fn advanced(now: Progress, token: Int, ends: &Array[Int], words: Mapper[Array[Int], Fallible[Str]], onPiece: Gate[Str]) -> Fallible[Progress] {
+  if ends.contains(token) { return Ok(Progress{..now, ended: true}) }
+
+  let step = Flows.add(&now.flow, token, words)?
+  let heard = step.text.isEmpty() || onPiece(step.text)
+
+  Ok(Progress{flow: step.flow, text: now.text + step.text, ended: step.flow.over, gone: !heard})
+}
+
+/// The caller holds the turn, so nobody else changes the kept weights. The old ones are let go before new ones are made.
+fn weightsFor(held: &Desk, choice: &Choice) -> Fallible[Store] {
+  if Option.isNone(&choice.adapter) { return Ok(choice.model.weights) }
+
+  if let Ok(Some(kept)) = Sync.get(&held.adapted) {
+    if kept.name == choice.name { return Ok(kept.weights) }
+  }
+
+  let _freed = Sync.set(&held.adapted, None)
+  let weights = Catalogs.weightsOf(choice)?
+  let _kept = Sync.set(&held.adapted, Some(Adapted{name: choice.name, weights: weights}))
+
+  Ok(weights)
+}

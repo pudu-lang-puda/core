@@ -23,11 +23,11 @@ Validates recorded functions by comparing the analytic gradient of the summed ou
 
 ```pudu
 export type Inputs = { tape: Tape, vars: Array[Var] }
-export type Subject = Mapper[Inputs, Result[(Tape, Var), KitError]]
+export type Subject = Mapper[Inputs, Taped[Var]]
 export type Verdict = { worst: Float64, probes: Int, passed: Bool }
 export const STEP: Float64
 export const TOLERANCE: Float64
-export fn check(subject: Subject, points: &Array[Tensor], step: Float64, tolerance: Float64) -> Result[Verdict, KitError]
+export fn check(subject: Subject, points: &Array[Tensor], step: Float64, tolerance: Float64) -> Fallible[Verdict]
 ```
 
 ### Governance

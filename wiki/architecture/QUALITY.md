@@ -60,6 +60,8 @@ The continuous integration workflow in `.github/workflows/ci.yml` runs on pushes
 | Unit dependency graph suite | `pudu test tools/DagTest.pudu` |
 | Test | `pudu test test` |
 
+Text is stored and checked out with LF on every platform through `.gitattributes`, so the lock file and the formatter compare equal bytes on Windows.
+
 A failing step is never hidden, skipped, or marked as expected. The local run reproduces the same sequence before a pull request is opened, see [CONTRIBUTING](../../CONTRIBUTING.md).
 
 ## Evidence before claims

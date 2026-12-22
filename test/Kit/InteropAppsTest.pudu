@@ -11,7 +11,7 @@ import Kit.Apps.Pipelines.Runner as Pipelines
 import Kit.Apps.Retrieval.VectorStore {Document}
 import Kit.Apps.Retrieval.VectorStore as VectorStore
 import Kit.Arch.Language.Transformer as Transformer
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Inference.Config.Generation as GenCfg
 import Kit.Inference.Config.Generation {GenerationConfig}
@@ -31,7 +31,7 @@ import PuduLangValidator.Validator as Validator
 type InteropFacts = { ggufV3Ok: Bool, q4Len: Int, q4First: Float64, graphValid: Bool, badGraphRefused: Bool, traversalRefused: Bool, checksumMismatchRefused: Bool }
 type AppsFacts = { topHitId: Str, ragTokens: Int, ragHits: Int, agentSteps: Int, agentAnswer: Str, unknownToolRefused: Bool }
 
-fn runInteropScenario() -> Result[InteropFacts, KitError] {
+fn runInteropScenario() -> Fallible[InteropFacts] {
   let hdrBytes = [71, 71, 85, 70, 3, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
   let hdr = Gguf.inspectHeader(&hdrBytes)?
   var packed: Array[Int] = []
@@ -69,7 +69,7 @@ fn runInteropScenario() -> Result[InteropFacts, KitError] {
     })
 }
 
-fn runAppsScenario() -> Result[AppsFacts, KitError] {
+fn runAppsScenario() -> Fallible[AppsFacts] {
   let idx0 = VectorStore.empty(2)?
   let idx1 = VectorStore.add(&idx0, Document{id: "d1", text: "cat", embedding: [1.0, 0.0]})?
   let idx2 = VectorStore.add(&idx1, Document{id: "d2", text: "dog", embedding: [0.0, 1.0]})?

@@ -1,0 +1,179 @@
+/** @Test.Kit.GradientControlTest — hooks, recomputed blocks, and custom rules act during the backward walk */
+module GradientControlTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Engine.Control as Control
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type ControlFacts = { hooks: Array[Str], blocks: Array[Str], rules: Array[Str] }
+
+fn row(values: Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(&values, &[values.length()], Dtypes.Float64) }
+
+/// Empty when the values agree within `1e-12`, else a line naming the difference.
+fn unlike(label: Str, actual: &Var, expected: Array[Float64]) -> Array[Str] {
+  let values = Tensors.values(&actual.value)
+  var agree = values.length() == expected.length()
+
+  if agree {
+    for i in 0..values.length() {
+      if !(F.abs(values[i] - expected[i]) <= 1e-12) { agree = false }
+    }
+  }
+
+  if agree { [] } else { [label + " is " + show(values)] }
+}
+
+/// `sum(x^4)` by two squarings, the first of which `hooks` can watch.
+fn hooked(hookLeaf: Bool, hookMiddle: Bool, hook: Control.Hook) -> Fallible[Array[Var]] {
+  let (first, x) = Tapes.leaf(&Tapes.empty(), row([1.0, 2.0])?)
+  let (second, middle) = Arith.multiply(&first, &x, &x)?
+  let (third, fourth) = Arith.multiply(&second, &middle, &middle)?
+  let (last, end) = Structure.sum(&third, &fourth)?
+  var hooks = Control.emptyHooks()
+
+  if hookLeaf { hooks = Control.registerHook(&hooks, &x, hook) }
+  if hookMiddle { hooks = Control.registerHook(&hooks, &middle, hook) }
+
+  let (walked, grads) = Control.backward(&last, &end, &hooks)?
+  let slope = Option.unwrapOr(Engine.gradOf(&grads, &x), x)
+  let (summed, scalar) = Structure.sum(&walked, &slope)?
+  let (_, bend) = Engine.grad(&summed, &scalar, &[x])?
+
+  Ok([slope, bend[0]])
+}
+
+fn halve(pair: (Tape, Var)) -> Taped[Var] { Arith.scale(&pair[0], &pair[1], 0.5) }
+
+fn square(pair: (Tape, Var)) -> Taped[Var] { Arith.multiply(&pair[0], &pair[1], &pair[1]) }
+
+fn total(pair: (Tape, Var)) -> Taped[Var] { Structure.sum(&pair[0], &pair[1]) }
+
+fn hookFailures() -> Fallible[Array[Str]] {
+  let plain = hooked(false, false, halve)?
+  let leaf = hooked(true, false, halve)?
+  let middle = hooked(false, true, halve)?
+  let both = hooked(true, true, halve)?
+  // Squaring the finished leaf gradient 4x^3 answers 16x^6; squaring each partial term would not.
+  let squared = hooked(true, false, square)?
+  var failed = unlike("plain slope", &plain[0], [4.0, 32.0])
+
+  failed = failed.concat(unlike("leaf hook", &leaf[0], [2.0, 16.0]))
+  failed = failed.concat(unlike("middle hook", &middle[0], [2.0, 16.0]))
+  failed = failed.concat(unlike("both hooks", &both[0], [1.0, 8.0]))
+  failed = failed.concat(unlike("complete gradient", &squared[0], [16.0, 1024.0]))
+  failed = failed.concat(unlike("second derivative through a hook", &squared[1], [96.0, 3072.0]))
+
+  if Result.isOk(&hooked(true, false, total)) { failed = failed.push("a hook may change the shape") }
+
+  Ok(failed)
+}
+
+/// `sum(a^2 b)` by four operations.
+fn heavy(pair: (Tape, Array[Var])) -> Taped[Var] {
+  let (first, power) = Arith.multiply(&pair[0], &pair[1][0], &pair[1][0])?
+  let (second, product) = Arith.multiply(&first, &power, &pair[1][1])?
+  let (third, twice) = Arith.scale(&second, &product, 2.0)?
+  let (fourth, once) = Arith.scale(&third, &twice, 0.5)?
+
+  Structure.sum(&fourth, &once)
+}
+
+fn blockFailures() -> Fallible[Array[Str]] {
+  let (first, a) = Tapes.leaf(&Tapes.empty(), row([1.0, 3.0])?)
+  let (start, b) = Tapes.leaf(&first, row([2.0, -1.0])?)
+  let (tape, out) = Control.checkpoint(&start, &[a, b], heavy)?
+  let (walked, slopes) = Engine.grad(&tape, &out, &[a, b])?
+  let (summed, scalar) = Structure.sum(&walked, &slopes[0])?
+  let (_, second) = Engine.grad(&summed, &scalar, &[a, b])?
+  let (light, resting) = Engine.grad(&Tapes.pause(&tape), &out, &[a, b])?
+  var failed = unlike("value", &out, [-7.0])
+
+  if Tapes.length(&tape) != 1 { failed = failed.push("a block keeps " + show(Tapes.length(&tape)) + " nodes") }
+  if Tapes.length(&light) != 1 { failed = failed.push("a paused walk leaves " + show(Tapes.length(&light)) + " nodes") }
+  if light.recording { failed = failed.push("a paused walk resumes recording") }
+
+  failed = failed.concat(unlike("first slope", &slopes[0], [4.0, -6.0]))
+  failed = failed.concat(unlike("second slope", &slopes[1], [1.0, 9.0]))
+  failed = failed.concat(unlike("paused slope", &resting[0], [4.0, -6.0]))
+  failed = failed.concat(unlike("second derivative", &second[0], [4.0, -2.0]))
+  failed = failed.concat(unlike("mixed derivative", &second[1], [2.0, 6.0]))
+
+  // One variable in both places gives sum(a^3), whose slope must not be counted twice.
+  let (twice, cube) = Control.checkpoint(&start, &[a, a], heavy)?
+  let (_, repeated) = Engine.grad(&twice, &cube, &[a])?
+
+  failed = failed.concat(unlike("repeated input", &repeated[0], [3.0, 27.0]))
+
+  // The block reaches `b` on its own, so its gradient has no way out of the node.
+  let (hidden, lost) = Control.checkpoint(&start, &[a], |pair: (Tape, Array[Var])| heavy((pair[0], [pair[1][0], b])))?
+
+  if Result.isOk(&Engine.backward(&hidden, &lost)) { failed = failed.push("an unlisted variable loses its gradient") }
+
+  let (idle, still) = Control.checkpoint(&Tapes.pause(&start), &[a, b], heavy)?
+
+  if still.tracked || idle.recording { failed = failed.push("a paused tape records a block") }
+
+  Ok(failed)
+}
+
+fn ruleFailures() -> Fallible[Array[Str]] {
+  let (start, x) = Tapes.leaf(&Tapes.empty(), row([1.0, 3.0])?)
+  // The value rounds, and the rule passes three times the gradient straight through.
+  let (tape, rounded) = Control.customBackward(&start, &x, row([1.0, 4.0])?, |pair: (Tape, Var)| Arith.scale(&pair[0], &pair[1], 3.0))?
+  let (squared, product) = Arith.multiply(&tape, &rounded, &rounded)?
+  let (last, scalar) = Structure.sum(&squared, &product)?
+  let (walked, slopes) = Engine.grad(&last, &scalar, &[x])?
+  let (summed, again) = Structure.sum(&walked, &slopes[0])?
+  let (_, second) = Engine.grad(&summed, &again, &[x])?
+  var failed = unlike("custom slope", &slopes[0], [6.0, 24.0])
+
+  failed = failed.concat(unlike("custom second derivative", &second[0], [18.0, 18.0]))
+
+  let (broken, wrong) = Control.customBackward(&start, &x, row([1.0, 4.0])?, total)?
+  let (closed, end) = Structure.sum(&broken, &wrong)?
+
+  if Result.isOk(&Engine.backward(&closed, &end)) { failed = failed.push("a rule may answer the wrong shape") }
+
+  Ok(failed)
+}
+
+/// The failures of one part, or the reason that it could not run.
+fn linesOf(part: Fallible[Array[Str]]) -> Array[Str] {
+  match part {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn controlSchema() -> Validator.Validator[ControlFacts] {
+  Rules.schema([
+      Rules.check("hooks", |f: ControlFacts| f.hooks, |v: Array[Str]| v.isEmpty(), "Hooks", "Hooks see complete gradients and change what lies upstream."),
+      Rules.check("blocks", |f: ControlFacts| f.blocks, |v: Array[Str]| v.isEmpty(), "Blocks", "A recomputed block keeps one node and exact gradients."),
+      Rules.check("rules", |f: ControlFacts| f.rules, |v: Array[Str]| v.isEmpty(), "Rules", "A custom rule replaces the gradient of its node.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = ControlFacts{hooks: linesOf(hookFailures()), blocks: linesOf(blockFailures()), rules: linesOf(ruleFailures())}
+  let ran = Test.run(&Test.suite("GradientControl", &[Test.that("control acts during the walk", Rules.holds(&controlSchema(), facts))]))
+
+  for line in facts.hooks.concat(facts.blocks).concat(facts.rules) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

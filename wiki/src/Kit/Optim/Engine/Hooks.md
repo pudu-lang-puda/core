@@ -27,7 +27,7 @@ Functional, immutable optimizer lifecycle hook registry supporting pre- and post
 - **Q**: What happens if `removeOptimHook` is called twice with the same handle or with an unknown handle ID?
   **A**: Removal filters by handle ID on the targeted kind's array, making repeated or unknown removals idempotent no-ops that return an unchanged registry.
 - **Q**: How does `runStepHooks` propagate hook failures?
-  **A**: Pre-hooks, the step callback, and post-hooks all return `Result[..., KitError]` and compose with `?`, so any error short-circuits immediately and prevents subsequent hooks or the step from running on invalid state.
+  **A**: Pre-hooks, the step callback, and post-hooks all return `Fallible[...]` and compose with `?`, so any error short-circuits immediately and prevents subsequent hooks or the step from running on invalid state.
 
 ## Referenced by
 

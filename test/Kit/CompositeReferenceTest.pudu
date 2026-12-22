@@ -1,0 +1,400 @@
+/** @Test.Kit.CompositeReferenceTest — sparse forms, complex pairs, derivatives, stacks, and text graphs equal closed forms */
+module CompositeReferenceTest
+
+import Std.Bytes as Bytes
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Test as Test
+import Kit.Arch.Modalities.AudioClip as Audio
+import Kit.Arch.Modalities.ImagePreprocess as Images
+import Kit.Autograd.Engine.DualApi as DualApi
+import Kit.Autograd.Engine.Forward {Dual}
+import Kit.Autograd.Engine.Forward as Forward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Core.Numeric.Gamma as Gamma
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Interop.Onnx.SchemaParser as Parser
+import Kit.Nn.Layers.FunctionalSurface as Surface
+import Kit.Nn.Layers.LazyModules as Lazy
+import Kit.Nn.Layers.LazyModules {LazyBatchNorm1d, LazyModuleMixin}
+import Kit.Nn.Layers.PadOps as Pads
+import Kit.Nn.Layers.Spatial as Spatial
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.Recurrent.TransformerModules as Stacks
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Peft.Adapters.Lora as Adapters
+import Kit.Peft.Adapters.Lora {LoraAdapter, LoraBundle}
+import Kit.Peft.Config.Lora as Lora
+import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Research.Probabilistic.Bayes as Bayes
+import Kit.Research.Probabilistic.Distributions as Distributions
+import Kit.Safetensors.Codec.Binary as Binary
+import Kit.Tensor.Layout.View as Views
+import Kit.Tensor.Ops.CastsAndMeta as Casts
+import Kit.Tensor.Ops.CopyViews as Copies
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Ops.FinalCompat as Complex
+import Kit.Tensor.Ops.Scale as Scale
+import Kit.Tensor.Ops.SymOps as Sizes
+import Kit.Tensor.Ops.TensorMeta as Meta
+import Kit.Tensor.Sparse.BlockFormats as Blocks
+import Kit.Tensor.Sparse.Formats as Formats
+import Kit.Tensor.Sparse.SparseCopy as Resizes
+import Kit.Tensor.Sparse.SparseOps {CooMatrix}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Metrics.Eval as Eval
+import Kit.Training.Metrics.Ranking as Ranking
+import Kit.Training.Metrics.Text as Texts
+import Kit.Training.Precision.Scaler {GradScaler}
+import Kit.Training.Precision.Scaler as Scaler
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type CompositeFacts = { broken: Array[Str], accepted: Array[Str] }
+
+const NAN: Float64 = 0.0 / 0.0
+
+const TOLERANCE: Float64 = 1e-9
+
+const GRAPH: Str = "graph main(%x: Tensor, %w: Tensor):\n  %1 = mul(%x, %w)\n  %2 = relu(%1)\n  return (%2)\n"
+
+fn real(values: Array[Float64], dims: Array[Int]) -> Fallible[Tensor] { Tensors.fromValues(&values, &dims, Dtypes.Float64) }
+
+fn near(found: &Array[Float64], wanted: &Array[Float64], within: Float64) -> Bool {
+  if found.length() != wanted.length() { return false }
+
+  for i in 0..found.length() {
+    if !(F.abs(found[i] - wanted[i]) <= within) { return false }
+  }
+
+  true
+}
+
+/// `[[0, 5, 0], [7, 0, -2]]` is one matrix, whichever way it is stored.
+fn sparse() -> Fallible[Bool] {
+  let dense = real([0.0, 5.0, 0.0, 7.0, 0.0, -2.0], [2, 3])?
+  let rows = Formats.sparseCsrTensor(&[0, 1, 3], &[1, 0, 2], &[5.0, 7.0, -2.0], 2, 3, Dtypes.Float64)?
+  let columns = Formats.sparseCscTensor(&[0, 1, 2, 3], &[1, 0, 1], &[7.0, 5.0, -2.0], 2, 3, Dtypes.Float64)?
+  let pairs = Formats.toSparseCoo(&dense)?
+  let swapped = CooMatrix{..pairs, rowIndices: [1, 0, 1], colIndices: [0, 1, 2]}
+  let blocks = Blocks.sparseBscTensor(&real([1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0], [2, 4])?, 2, 2)?
+
+  Ok(Formats.toSparseCsr(&dense)? == rows && Tensors.values(&Formats.cscToDense(&columns)?) == Tensors.values(&dense)
+      && Formats.rowIndices(&columns) == [1, 0, 1] && Formats.isSparseCsr(&rows) && Blocks.checkSparseTensorInvariants(&rows)?
+      && Blocks.isCoalesced(&pairs) && !Blocks.isCoalesced(&swapped)
+      && blocks.ccolIndices == [0, 1, 1] && blocks.rowIndices == [0] && blocks.values == [1.0, 0.0, 0.0, 2.0])
+}
+
+/// `(1 + 2i)(3 - i) = 5 + 5i`, and a pair survives the trip through its interleaved form.
+fn complexPairs() -> Fallible[Bool] {
+  let left = Tensors.complexFromParts(real([1.0], [1])?, real([2.0], [1])?)?
+  let right = Tensors.complexFromParts(real([3.0], [1])?, real([-1.0], [1])?)?
+  let product = Tensors.complexMul(&left, &right)?
+  let laid = real([1.0, 2.0, 3.0, -4.0], [2, 2])?
+  let pair = Complex.viewAsComplex(&laid)?
+  let turned = Meta.resolveConj(&Complex.conj(&pair)?)?
+
+  Ok(Tensors.values(&product.real) == [5.0] && Tensors.values(&product.imag) == [5.0]
+      && Tensors.values(&pair.real) == [1.0, 3.0] && Tensors.values(&turned.imag) == [-2.0, 4.0]
+      && Tensors.values(&Complex.viewAsReal(&pair)?) == Tensors.values(&laid)
+      && Tensors.values(&Copies.viewAsRealCopy(&Copies.viewAsComplexCopy(&laid)?)?) == Tensors.values(&laid))
+}
+
+fn copiesAndCasts() -> Fallible[Bool] {
+  let wide = real([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])?
+  let turned = Views.transpose(&wide, 0, 1)?
+  let whole = Meta.asTensor(&[1.0], &[1], Dtypes.Int32)?
+  let copied = Copies.aliasCopy(&turned)
+
+  Ok(Tensors.values(&copied) == [1.0, 4.0, 2.0, 5.0, 3.0, 6.0] && Casts.strideOf(&copied) == [2, 1] && Casts.strideOf(&turned) == [1, 3]
+      && Tensors.values(&Copies.detachCopy(&turned)) == Tensors.values(&turned) && Casts.ndimension(&wide) == 2
+      && Casts.resultType(&whole, &Tensors.cast(&wide, Dtypes.Float32)) == Dtypes.Float32
+      && Casts.canCast(Dtypes.Int32, Dtypes.Float32) && !Casts.canCast(Dtypes.Float32, Dtypes.Int32)
+      && !Casts.isComplex(&wide) && Casts.isComplex(&Sizes.cdouble(&wide)) && Meta.getDevice(&wide) == -1)
+}
+
+fn sizes() -> Fallible[Bool] {
+  let (next, id) = Sizes.symFreshSize(4)?
+
+  Ok(Sizes.symInt(-2.9)? == -2 && Sizes.symSqrt(9.0)? == 3.0 && Sizes.symFloat(3) == 3.0 && Sizes.symIte(false, 1, 2) == 2
+      && Sizes.symMin(3, -4) == -4 && Sizes.symMax(3, -4) == 3 && Sizes.symSum(&[1, 2, 3]) == 6 && !Sizes.symNot(true)
+      && Sizes.symConstrainRange(5, Some(5), None)? == 5 && Sizes.symConstrainRangeForSize(0, None, Some(3))? == 0 && next == 5 && id == 4)
+}
+
+/// `f(x) = x * x - x` has the diagonal derivative `2x - 1`.
+fn derivatives() -> Fallible[Bool] {
+  let at = real([0.5, -2.0], [2])?
+  let exact = DualApi.getAnalyticalJacobian(|x: Dual| Forward.sub(&Forward.mul(&x, &x)?, &x), &at)?
+  let measured = DualApi.getNumericalJacobian(|x: &Tensor| real(Tensors.values(x).map(|v: Float64| v * v - v), [2]), &at, 1e-5)?
+
+  Ok(Tensors.values(&exact) == [0.0, 0.0, 0.0, -5.0] && near(&Tensors.values(&measured), &Tensors.values(&exact), 1e-6))
+}
+
+/// The parameters under `kept`, with zeros everywhere else.
+fn silenced(params: &Store, kept: Str) -> Fallible[Store] {
+  var out = *params
+
+  for name in Stores.names(params) {
+    if !name.startsWith(kept) { out = Stores.replace(&out, name, Copies.zero(&Stores.get(params, name)?)?)? }
+  }
+
+  Ok(out)
+}
+
+/// `[1, 2, 3, 6]` and `[2, 0, 0, -2]` normalized over their last axis.
+fn normalized() -> Array[Float64] {
+  let a = 1.0 / Option.unwrapOr(F.sqrt(3.5 + 1e-5), 0.0)
+  let b = 1.0 / Option.unwrapOr(F.sqrt(2.0 + 1e-5), 0.0)
+
+  [-2.0 * a, -a, 0.0, 3.0 * a, 2.0 * b, 0.0, 0.0, -2.0 * b]
+}
+
+/// With every branch silent, a stack is its last normalization, so each residual path carries its input unchanged.
+fn stacks() -> Fallible[Bool] {
+  let source = real([1.0, 2.0, 3.0, 6.0, 2.0, 0.0, 0.0, -2.0], [1, 2, 4])?
+  let (_, encoder) = Stacks.createTransformerEncoder(&Streams.seeded(1), "e", 2, 4, 2, 8, 0.0, true, Dtypes.Float64)?
+  let (bare, bound) = Stores.bind(&Tapes.empty(), &silenced(&Modules.assemble(&encoder.inner), "e.norm.")?)
+  let (taped, src) = Tapes.leaf(&bare, source)
+  let (_, encoded) = Stacks.transformerEncoderForward(&encoder, &Modules.begin(&taped, &bound, Modules.EVALUATION, Streams.seeded(1)), &src)?
+  let (_, decoder) = Stacks.createTransformerDecoder(&Streams.seeded(1), "d", 2, 4, 2, 8, 0.0, true, Dtypes.Float64)?
+  let (empty, held) = Stores.bind(&Tapes.empty(), &silenced(&Stacks.decoderParams(&decoder)?, "d.norm.")?)
+  let (started, tgt) = Tapes.leaf(&empty, source)
+  let (_, decoded) = Stacks.transformerDecoderForward(&decoder, &Modules.begin(&started, &held, Modules.EVALUATION, Streams.seeded(1)), &tgt, &tgt)?
+
+  Ok(near(&Tensors.values(&encoded.value), &normalized(), TOLERANCE) && near(&Tensors.values(&decoded.value), &normalized(), TOLERANCE))
+}
+
+/// One decoder layer over a target whose last step is `last`.
+fn decode(last: Float64) -> Fallible[Array[Float64]] {
+  let (_, layer) = Stacks.createTransformerDecoderLayer(&Streams.seeded(5), "l", 4, 2, 8, 0.0, true, Dtypes.Float64)?
+  let (bare, bound) = Stores.bind(&Tapes.empty(), &Stacks.decoderLayerParams(&layer)?)
+  let (first, tgt) = Tapes.leaf(&bare, real([1.0, 2.0, 3.0, 6.0, last, 0.0, 0.0, -2.0], [1, 2, 4])?)
+  let (second, memory) = Tapes.leaf(&first, real([0.5, -1.0, 2.0, 1.0], [1, 1, 4])?)
+  let (_, out) = Stacks.transformerDecoderLayerForward(&layer, &Modules.begin(&second, &bound, Modules.EVALUATION, Streams.seeded(1)), &tgt, &memory)?
+
+  Ok(Tensors.values(&out.value))
+}
+
+/// An encoder layer reads every step, a decoder layer only the steps before.
+fn order() -> Fallible[Bool] {
+  let (one, other) = (decode(2.0)?, decode(9.0)?)
+  let encode = |last: Float64| -> Fallible[Array[Float64]] {
+    let (_, layer) = Stacks.createTransformerEncoderLayer(&Streams.seeded(5), "l", 4, 2, 8, 0.0, true, Dtypes.Float64)?
+    let (bare, bound) = Stores.bind(&Tapes.empty(), &Modules.assemble(&layer.inner))
+    let (taped, src) = Tapes.leaf(&bare, real([1.0, 2.0, 3.0, 6.0, last, 0.0, 0.0, -2.0], [1, 2, 4])?)
+    let (_, out) = Stacks.transformerEncoderLayerForward(&layer, &Modules.begin(&taped, &bound, Modules.EVALUATION, Streams.seeded(1)), &src)?
+
+    Ok(Tensors.values(&out.value))
+  }
+
+  Ok(near(&one.slice(0, 4), &other.slice(0, 4), TOLERANCE) && !near(&one.slice(4, 8), &other.slice(4, 8), TOLERANCE)
+      && !near(&encode(2.0)?.slice(0, 4), &encode(9.0)?.slice(0, 4), TOLERANCE))
+}
+
+fn synchronized(means: Option[Tensor], deviations: Option[Tensor]) -> Fallible[Tensor] {
+  let layer = Lazy.createSyncBatchNorm("s", 1, 0.1, 1e-12, 2, Dtypes.Float64)?
+  let zero = real([0.0], [1])?
+
+  Lazy.syncBatchNormForward(&layer, &real([1.0, 3.0], [2, 1])?, &None, &None, &zero, &zero, &means, &deviations, 2)
+}
+
+/// Workers holding `[1, 3]` and `[5, 7]` share the mean 4 and the variance 5.
+fn statistics() -> Fallible[Bool] {
+  let together = synchronized(Some(real([2.0, 6.0], [2, 1])?), Some(real([1.0, 1.0], [2, 1])?))?
+  let alone = synchronized(None, None)?
+  let spread = 1.0 / Option.unwrapOr(F.sqrt(5.0), 0.0)
+  let spec = LazyBatchNorm1d{mixin: LazyModuleMixin{name: "b", dtype: Dtypes.Float64, initialized: false, materialized: None}, momentum: 0.1, eps: 1e-5}
+  let (made, built) = Lazy.materializeLazyBatchNorm1d(&spec, &real([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [2, 3])?)?
+
+  Ok(near(&Tensors.values(&together), &[-3.0 * spread, -spread], TOLERANCE) && near(&Tensors.values(&alone), &[-1.0, 1.0], TOLERANCE)
+      && built.channels == 3 && Lazy.isLazyInitialized(&made.mixin) && !Lazy.isLazyInitialized(&spec.mixin))
+}
+
+/// Equal logits cost `ln 2` in each recorded loss.
+fn recorded() -> Fallible[Bool] {
+  let (one, logits) = Tapes.leaf(&Tapes.empty(), real([0.0, 0.0], [1, 2])?)
+  let (two, soft) = Tapes.constant(&one, real([1.0, 0.0], [1, 2])?)
+  let (three, index) = Tapes.constant(&two, real([1.0], [1])?)
+  let (_, a) = Lazy.bceLossForward(&Lazy.BCELoss{fromLogits: true}, &three, &logits, &soft)?
+  let (_, b) = Lazy.crossEntropyLossForward(&Lazy.CrossEntropyLoss{indexTargets: false}, &three, &logits, &soft)?
+  let (_, c) = Lazy.crossEntropyLossForward(&Lazy.CrossEntropyLoss{indexTargets: true}, &three, &logits, &index)?
+
+  Ok(near(&Tensors.values(&a.value).concat(Tensors.values(&b.value)).concat(Tensors.values(&c.value)), &[F.ln2(), F.ln2(), F.ln2()], TOLERANCE))
+}
+
+fn closedForms() -> Fallible[Bool] {
+  let waves = Tensors.values(&Audio.sinusoidalPositions(2, 4)?)
+  let odds = Distributions.probsToLogits(&real([0.5, 0.8, NAN], [3])?)?
+  let back = Tensors.values(&Distributions.logitsToProbs(&odds)?)
+  let (_, drawn) = Bayes.reparameterize(&Streams.seeded(1), &real([3.0], [1])?, &real([-2000.0], [1])?)?
+
+  Ok(near(&waves, &[0.0, 1.0, 0.0, 1.0, F.sin(1.0), F.cos(1.0), F.sin(0.01), F.cos(0.01)], TOLERANCE)
+      && near(&Tensors.values(&odds).slice(0, 2), &[0.0, 2.0 * F.ln2()], TOLERANCE) && F.isNan(Tensors.values(&odds)[2])
+      && near(&back.slice(0, 2), &[0.5, 0.8], TOLERANCE) && F.isNan(back[2]) && Tensors.values(&drawn) == [3.0]
+      && near(&[Bayes.gaussianKlStandard(&real([1.0, 0.0], [2])?, &real([0.0, F.ln2()], [2])?)?], &[0.5 + 0.5 * (1.0 - F.ln2())], TOLERANCE)
+      && Eval.maeMetric(&[1.0, 5.0], &[2.0, 2.0])? == 2.0)
+}
+
+/// Eight frozen weights beside an adapter of rank one over `[2, 4]`.
+fn adapters() -> Fallible[Bool] {
+  let base = Stores.freeze(&Stores.insert(&Stores.empty(), "w", Copies.zero(&real([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [2, 4])?)?)?, "w")?
+  let config = LoraConfig{rank: 4, alpha: 8.0, rule: Lora.PerRank, targetSuffixes: ["w"], freezeBase: true, seed: 1}
+  let adapter = LoraAdapter{name: "w", rank: 1, alpha: 8.0, a: real([0.0, 0.0, 0.0, 0.0], [1, 4])?, b: real([0.0, 0.0], [2, 1])?}
+  let stats = Adapters.parameterStats(&base, &LoraBundle{config: config, adapters: [adapter]})
+
+  Ok(Lora.adapterAlpha(&config) == 8.0 && near(&[Lora.adapterAlpha(&LoraConfig{..config, rule: Lora.PerRootRank})], &[16.0], TOLERANCE)
+      && stats.totalParams == 14 && stats.frozenParams == 8 && stats.trainableParams == 6 && stats.adapterParams == 6)
+}
+
+/// A two-pixel image widened to four, and grids that hit every pixel, answer straight lines between neighbours.
+fn images() -> Fallible[Bool] {
+  let line = real([0.0, 3.0], [1, 1, 1, 2])?
+  let square = real([1.0, 2.0, 3.0, 4.0], [1, 1, 2, 2])?
+  let still = Surface.affineGridGenerator(&real([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [1, 2, 3])?, 2, 2)?
+  let pixels = (0..27).toArray().map(|at: Int| F.fromInt(at))
+
+  Ok(Images.resizeBilinearRgb(&[0.0, 0.0, 0.0, 4.0, 4.0, 4.0], 1, 2, 1, 4)? == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0]
+      && Images.centerCropRgb(&pixels, 3, 3, 1, 1)? == [12.0, 13.0, 14.0]
+      && Tensors.values(&Spatial.interpolateNearest2d(&line, 1, 4)?) == [0.0, 0.0, 3.0, 3.0]
+      && near(&Tensors.values(&Surface.upsamplingBilinear2d(&line, 1, 4)?), &[0.0, 1.0, 2.0, 3.0], TOLERANCE)
+      && near(&Tensors.values(&Surface.gridSampler2d(&square, &still)?), &Tensors.values(&square), TOLERANCE)
+      && Tensors.values(&Surface.nativeChannelShuffle(&real([0.0, 1.0, 2.0, 3.0], [1, 4, 1, 1])?, 2)?) == [0.0, 2.0, 1.0, 3.0]
+      && Tensors.values(&Pads.zeroPad1d(&real([5.0, 6.0], [1, 1, 2])?, 1, 2)?) == [0.0, 5.0, 6.0, 0.0, 0.0])
+}
+
+fn scalars() -> Fallible[Bool] {
+  let low = -1.0 / 0.0
+
+  Ok(Elementary.isSignNegative(-0.0) && !Elementary.isSignNegative(0.0) && Elementary.copySign(3.0, -0.0) == -3.0
+      && near(&[Elementary.logAddExp(F.ln2(), F.ln2()), Gamma.logGamma(5.0)], &[2.0 * F.ln2(), Elementary.log(24.0)], TOLERANCE)
+      && Elementary.logAddExp(low, low) == low && Elementary.logAddExp(low, 1.0) == 1.0 && F.isNan(Elementary.logAddExp(NAN, 1.0))
+      && [0.5, 1.5, 2.5].map(|v: Float64| Elementary.roundEven(v)) == [0.0, 2.0, 2.0] && [0.5, 1.5, -2.5].map(|v: Float64| Precision.halfEven(v)) == [0.0, 2.0, -2.0]
+      && Scale.binaryScale(&real([-6.0, 1.0], [2])?, "scale")? == 4.0 && Scale.binaryScale(&real([0.3], [1])?, "scale")? == 0.25)
+}
+
+fn scores() -> Fallible[Bool] {
+  let steps = Ranking.thresholds(&[0.5, 0.9, 0.5], &[false, true, true])?
+  let scaler = GradScaler{enabled: true, scale: 4.0, growthFactor: 2.0, backoffFactor: 0.5, growthInterval: 10, cleanSteps: 0, overflows: 0}
+  let (small, clean) = Scaler.unscaleGrads(&scaler, &Stores.insert(&Stores.empty(), "w", real([8.0], [1])?)?)?
+  let (_, spoiled) = Scaler.unscaleGrads(&scaler, &Stores.insert(&Stores.empty(), "w", real([NAN], [1])?)?)?
+
+  Ok(steps == [Ranking.Threshold{score: 0.9, relevant: 1, other: 0}, Ranking.Threshold{score: 0.5, relevant: 2, other: 1}]
+      && Texts.editDistance(&["k", "i", "t", "t", "e", "n"], &["s", "i", "t", "t", "i", "n", "g"]) == 3 && Texts.editDistance(&[], &["a", "b"]) == 2
+      && Tensors.values(&Stores.get(&small, "w")?) == [2.0] && !clean && spoiled)
+}
+
+/// A triangle holds its eigenvalues on the diagonal, and a resized matrix keeps its entries.
+fn matrices() -> Fallible[Bool] {
+  let triangle = Eigen.realSchur(&real([2.0, 1.0, 0.0, 3.0], [2, 2])?, 200)?
+  let pairs = Formats.toSparseCoo(&real([0.0, 5.0], [1, 2])?)?
+  let wider = Resizes.sparseResize(&pairs, 2, 3)?
+
+  Ok(near(&Tensors.values(&triangle.values), &[2.0, 3.0], 1e-6) && wider.rows == 2 && wider.cols == 3 && wider.values == [5.0]
+      && Resizes.resizeAsSparse(&pairs, &wider)? == wider && Resizes.sparseResizeAndClear(&pairs, 4, 4)?.values.isEmpty())
+}
+
+fn textGraphs() -> Fallible[Bool] {
+  let graph = Parser.parseIr(GRAPH)?
+  let comment = Parser.parseTypeComment("# type: (Tensor, Tuple[int, int]) -> Tensor")?
+
+  Ok(graph.name == "main" && graph.inputs.length() == 2 && graph.outputs.length() == 1 && graph.nodeCount == 2
+      && Parser.importIrModuleFromBuffer(GRAPH)? == graph && comment.argTypes == ["Tensor", "Tuple[int, int]"] && comment.returnType == "Tensor")
+}
+
+fn claims() -> Array[Claim] {
+  [
+    Claim{name: "sparse forms", seen: sparse()},
+    Claim{name: "complex pairs", seen: complexPairs()},
+    Claim{name: "copies and casts", seen: copiesAndCasts()},
+    Claim{name: "symbolic sizes", seen: sizes()},
+    Claim{name: "matrix derivatives", seen: derivatives()},
+    Claim{name: "silent stacks", seen: stacks()},
+    Claim{name: "the order of steps", seen: order()},
+    Claim{name: "gathered statistics", seen: statistics()},
+    Claim{name: "recorded losses", seen: recorded()},
+    Claim{name: "closed forms", seen: closedForms()},
+    Claim{name: "adapter counts", seen: adapters()},
+    Claim{name: "images and padding", seen: images()},
+    Claim{name: "scalar limits", seen: scalars()},
+    Claim{name: "scores", seen: scores()},
+    Claim{name: "eigenvalues and resized matrices", seen: matrices()},
+    Claim{name: "text graphs", seen: textGraphs()}
+  ]
+}
+
+fn refused[A](name: Str, seen: Fallible[A], word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn accepted() -> Fallible[Array[Str]] {
+  let (one, two) = (real([1.0], [1])?, real([1.0, 2.0], [2])?)
+  let blob = Bytes.repeat(&Bytes.fromText("\0"), 24)
+
+  Ok(refused("a column outside", Formats.sparseCsrTensor(&[0, 1], &[3], &[1.0], 1, 3, Dtypes.Float64), "out of bounds")
+      .concat(refused("row offsets that fall", Formats.sparseCsrTensor(&[0, 2, 1], &[0], &[1.0], 2, 3, Dtypes.Float64), "decreasing"))
+      .concat(refused("parts of two shapes", Tensors.complexFromParts(one, two), "shapes"))
+      .concat(refused("factors of two shapes", Tensors.complexMul(&Tensors.ComplexTensor{real: one, imag: two}, &Tensors.ComplexTensor{real: one, imag: one}), "shapes"))
+      .concat(refused("means without deviations", synchronized(Some(real([2.0, 6.0], [2, 1])?), None), "together"))
+      .concat(refused("an undefined size", Sizes.symInt(NAN), "finite"))
+      .concat(refused("a size below its bound", Sizes.symConstrainRange(1, Some(2), None), "below"))
+      .concat(refused("bounds that cross", Sizes.symConstrainRange(1, Some(2), Some(0)), "minVal <= maxVal"))
+      .concat(refused("a negative size", Sizes.symConstrainRangeForSize(-1, None, None), "non-negative"))
+      .concat(refused("an odd embedding width", Audio.sinusoidalPositions(2, 3), "even"))
+      .concat(refused("a slice between lanes", Binary.loadLanesSlice(&blob, 4, 8), "multiples"))
+      .concat(refused("a slice past the end", Binary.loadLanesSlice(&blob, 16, 16), "outside"))
+      .concat(refused("a matrix smaller than its entries", Resizes.sparseResize(&Formats.toSparseCoo(&real([0.0, 5.0], [1, 2])?)?, 1, 1), "shrink"))
+      .concat(refused("eigenvalues of a rotation", Eigen.realSchur(&real([0.0, -1.0, 1.0, 0.0], [2, 2])?, 50), "complex"))
+      .concat(refused("undefined ranked scores", Ranking.thresholds(&[NAN], &[true]), "NaN"))
+      .concat(refused("a file without a header", Binary.openFrame(&blob), "header length"))
+      .concat(refused("a graph without a header", Parser.parseIr("%1 = relu(%0)"), "header"))
+      .concat(refused("a comment without an arrow", Parser.parseTypeComment("# type: (Tensor)"), "->")))
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn compositeSchema() -> Validator.Validator[CompositeFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: CompositeFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Composite functions equal their closed forms."),
+      Rules.check("accepted", |f: CompositeFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Malformed parts are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let refusals = match accepted() {
+    case Ok(found) => found
+    case Err(problem) => ["refusals did not run: " + problem.message]
+  }
+  let facts = CompositeFacts{broken: broken(), accepted: refusals}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("CompositeReference", &[Test.that("composite functions equal closed forms", Rules.holds(&compositeSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

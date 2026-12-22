@@ -7,7 +7,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Apps.Retrieval.VectorStore {SearchHit, VectorIndex}
 import Kit.Apps.Retrieval.VectorStore as VectorStore
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Inference.Config.Generation {GenerationConfig}
 import Kit.Inference.Engine.Generator as Generator
 import Kit.Models.Config.Spec {ModelConfig}
@@ -37,7 +37,7 @@ export fn textGeneration(
   weights: &Store,
   prompt: Str,
   genCfg: GenerationConfig
-) -> Result[(Str, Array[Int]), KitError] {
+) -> Fallible[(Str, Array[Int])] {
   let encoded = Tokenizers.encode(tokenizer, prompt, Tokenizers.DEFAULT_OPTIONS)
   let result = Generator.generate(modelCfg, weights, &encoded.ids, genCfg, &[], |tok: Int| tok >= 0)?
   let text = Tokenizers.decode(tokenizer, &result.tokens, true)
@@ -70,7 +70,7 @@ export fn ragAnswer(
   queryEmbedding: &Array[Float64],
   topK: Int,
   genCfg: GenerationConfig
-) -> Result[RagResult, KitError] {
+) -> Fallible[RagResult] {
   let hits = VectorStore.search(index, queryEmbedding, topK, VectorStore.Cosine)?
   var context = ""
 

@@ -32,14 +32,14 @@ type Capability = { name: Str, device: Device, available: Bool, dtypes: Array[DT
 
 trait Backend {
   fn capability(self: &Self) -> Capability
-  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Result[Tensor, KitError]
-  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError]
-  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
-  fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
-  fn download(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
+  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Fallible[Tensor]
+  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor]
+  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Fallible[Tensor]
+  fn upload(self: &Self, tensor: &Tensor) -> Fallible[Tensor]
+  fn download(self: &Self, tensor: &Tensor) -> Fallible[Tensor]
 }
 
 fn supports(capability: &Capability, operation: Operation, dtype: DType) -> Bool
@@ -49,7 +49,7 @@ fn supports(capability: &Capability, operation: Operation, dtype: DType) -> Bool
 
 ### Governance
 
-- Every operation returns `Result[Tensor, KitError]`. Failure is an `Err`, never a panic or a sentinel tensor.
+- Every operation returns `Fallible[Tensor]`. Failure is an `Err`, never a panic or a sentinel tensor.
 - `Operation` is a closed union. Adding a family is a contract change and requires a walk of `## Referenced by` in the same task.
 - `supports` is the only acceptance predicate. Dispatch decides by calling it and makes no other availability check.
 - `capability` is the only way a backend describes itself to the runtime.

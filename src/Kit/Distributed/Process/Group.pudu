@@ -1,0 +1,345 @@
+/** @Kit.Distributed.Process.Group — processes that find their ranks and exchange tensors
+ *
+ * Rank zero listens and every other process keeps one connection to it. In an exchange each rank
+ * shares a tensor, rank zero combines the shares in the order of the ranks, and all receive its
+ * answer. Every share is read before any is judged, so a refusal reaches all ranks and leaves the
+ * group usable. A process that is lost ends the group, and every rank learns which one it was.
+ */
+
+@since("0.1.0")
+module Kit.Distributed.Process.Group
+
+import Std.Concurrent as Concurrent
+import Std.Net as Net
+import Std.Net.Transport as Transport
+import Std.Option as Option
+import Std.Sync as Sync
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible, KitError}
+import Kit.Distributed.Config.Group {GroupOptions}
+import Kit.Distributed.Process.Frame {Call, Frame, Header}
+import Kit.Distributed.Process.Frame as Frames
+import Kit.Distributed.Schemas.Group as Schemas
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Distributed.Process.Group.Group — one process's view of its group
+ *
+ * @field peers the connection to every other rank in order at rank zero, and the one to rank zero elsewhere
+ */
+
+@since("0.1.0")
+export type Group = { rank: Int, size: Int, patience: Int, peers: Array[Net.Connection] }
+
+/** @Kit.Distributed.Process.Group.Host — rank zero while it waits for the others; `port` is the one it listens on */
+@since("0.1.0")
+export type Host = { options: GroupOptions, listener: Net.Listener, port: Int }
+
+/** @Kit.Distributed.Process.Group.Combine — how rank zero makes one answer of the shares, given in the order of the ranks */
+@since("0.1.0")
+export type Combine = fn(Array[Option[Tensor]]) -> Fallible[Option[Tensor]]
+
+/// A process that said a valid hello, and the rank it asked for.
+type Member = { connection: Net.Connection, wanted: Option[Int] }
+
+/// Longest wait for the first words of a new connection, so that a silent one cannot hold up the rest.
+const GREETING: Int = 2000
+
+/// Milliseconds between two looks at a condition that nothing announces.
+const PAUSE: Int = 20
+
+/// Milliseconds spent on telling each process that the group has ended.
+const FAREWELL: Int = 1000
+
+/// Listens for the other processes of a group.
+@since("0.1.0")
+export fn open(options: GroupOptions) -> Fallible[Host] {
+  let checked = Schemas.enforceGroupOptions(options)?
+
+  if Option.unwrapOr(checked.rank, 0) != 0 { return Error.fail(Error.InvalidArgument, "the process that opens a group is rank 0") }
+
+  let place = checked.host + ":" + checked.port.toText()
+  let Ok(listener) = Net.listen(checked.host, checked.port) else { return Error.fail(Error.IoFailure, "cannot listen on " + place) }
+  let Ok(port) = Net.portOf(&listener) else { return Error.fail(Error.IoFailure, "cannot tell the port of " + place) }
+
+  Ok(Host{options: checked, listener: listener, port: port})
+}
+
+/// Waits until every process has joined and gives each its rank.
+@since("0.1.0")
+export fn gather(host: &Host) -> Fallible[Group] {
+  let expires = Frames.after(host.options.patience)
+  let finished = Sync.atomicBool(false)
+  let watcher = Concurrent.start(|| wake(host, &finished, expires))
+  var members: Array[Member] = []
+
+  while members.length() < host.options.size - 1 && Frames.left(expires) > 0 {
+    if let Ok(connection) = Net.accept(&host.listener) {
+      match admitted(&connection, &host.options, &members, expires) {
+        case Some(member) => members = members.push(member)
+        case None => { let _closed = Net.close(&connection) }
+      }
+    }
+  }
+
+  let _told = Sync.atomicBoolStore(&finished, true)
+
+  if let Ok(started) = watcher { let _joined = Concurrent.join(&started) }
+
+  let _disposed = Sync.disposeAtomicBool(&finished)
+  let _closed = Net.closeListener(&host.listener)
+
+  if members.length() < host.options.size - 1 {
+    let problem = Error.raise(Error.PeerLost, "only " + (members.length() + 1).toText() + " of " + host.options.size.toText() + " processes joined in " + host.options.patience.toText() + " ms")
+
+    dismiss(&members.map(|member: Member| member.connection), refusal(&problem))
+
+    return Err(problem)
+  }
+
+  welcomed(&host.options, &seated(&members))
+}
+
+/// Joins the group that listens at the address of `options`, trying again until patience runs out.
+@since("0.1.0")
+export fn join(options: GroupOptions) -> Fallible[Group] {
+  let checked = Schemas.enforceGroupOptions(options)?
+
+  if checked.rank == Some(0) || checked.size == 1 { return Error.fail(Error.InvalidArgument, "rank 0 opens a group and cannot join it") }
+  if checked.port == 0 { return Error.fail(Error.InvalidArgument, "joining a group needs the port that rank 0 listens on") }
+
+  let connection = reached(&checked, Frames.after(checked.patience))?
+  let hello = Header{..Frames.plain(Frames.Hello), rank: Option.unwrapOr(checked.rank, -1), size: checked.size, note: checked.name}
+  let expires = Frames.after(2 * checked.patience)
+  let _immediate = Transport.setNoDelay(&connection, true)
+
+  match introduced(&connection, hello, expires) {
+    case Ok(rank) => Ok(Group{rank: rank, size: checked.size, patience: checked.patience, peers: [connection]})
+    case Err(problem) => {
+      let _closed = Net.close(&connection)
+
+      Err(problem)
+    }
+  }
+}
+
+/// Ends the part of this process in its group.
+@since("0.1.0")
+export fn close(group: &Group) -> () {
+  for peer in group.peers { let _closed = Net.close(&peer) }
+}
+
+/// Shares a tensor with the group and answers what `combine` makes of all shares at rank zero.
+/// Every rank gives the same `call`; one that gives another is refused at every rank.
+@since("0.1.0")
+export fn exchange(group: &Group, call: Call, share: Option[Tensor], combine: Combine) -> Fallible[Option[Tensor]] {
+  if group.size == 1 { return combine([share]) }
+  if group.rank == 0 { lead(group, call, share, combine) } else { follow(group, call, share) }
+}
+
+fn lead(group: &Group, call: Call, share: Option[Tensor], combine: Combine) -> Fallible[Option[Tensor]] {
+  let expires = Frames.after(group.patience)
+  var shares = [share]
+  var disagreement: Option[KitError] = None
+
+  for at in 0..group.peers.length() {
+    match shared(&group.peers[at], expires) {
+      case Ok(frame) => {
+        if frame.header.call != Some(call) && disagreement == None {
+          disagreement = Some(Error.raise(Error.InvalidArgument, "rank " + (at + 1).toText() + " called " + named(frame.header.call) + " while rank 0 called " + named(Some(call))))
+        }
+
+        shares = shares.push(frame.tensor)
+      }
+      case Err(problem) => { return abandon(group, at + 1, &problem) }
+    }
+  }
+
+  let outcome = match disagreement {
+    case Some(problem) => Err(problem)
+    case None => combine(shares)
+  }
+  let packed = Frames.pack(&match outcome {
+      case Ok(tensor) => Frames.carrying(Frames.plain(Frames.Answer), tensor)
+      case Err(problem) => refusal(&problem)
+    })?
+  let sent = Frames.after(group.patience)
+
+  for at in 0..group.peers.length() {
+    if let Err(problem) = Frames.post(&group.peers[at], &packed, sent) { return abandon(group, at + 1, &problem) }
+  }
+
+  outcome
+}
+
+/// Members wait twice as long as rank zero, so that they hear from it which rank was lost.
+fn follow(group: &Group, call: Call, share: Option[Tensor]) -> Fallible[Option[Tensor]] {
+  let expires = Frames.after(2 * group.patience)
+  let header = Header{..Frames.plain(Frames.Share), rank: group.rank, size: group.size, call: Some(call)}
+  // A share that cannot be sent may mean that rank zero has already said why the group ended.
+  let _sent = Frames.post(&group.peers[0], &Frames.pack(&Frames.carrying(header, share))?, expires)
+
+  match Frames.receive(&group.peers[0], expires) {
+    case Ok(frame) => match frame.header.kind {
+      case Frames.Answer => Ok(frame.tensor)
+      case Frames.Refusal => refusedBy(&frame.header)
+      case _ => {
+        close(group)
+        refusedBy(&frame.header)
+      }
+    }
+    case Err(problem) => {
+      close(group)
+      Error.fail(Error.PeerLost, "rank 0 was lost: " + problem.message)
+    }
+  }
+}
+
+fn shared(connection: &Net.Connection, expires: Int) -> Fallible[Frame] {
+  let frame = Frames.receive(connection, expires)?
+
+  if frame.header.kind == Frames.Share { Ok(frame) } else { Error.fail(Error.CorruptArtifact, "sent something other than a share") }
+}
+
+/// Tells the remaining ranks which one was lost and ends the group.
+fn abandon(group: &Group, lost: Int, problem: &KitError) -> Fallible[Option[Tensor]] {
+  let cause = Error.raise(Error.PeerLost, "rank " + lost.toText() + " was lost: " + problem.message)
+  var others: Array[Net.Connection] = []
+
+  for at in 0..group.peers.length() {
+    if at + 1 == lost { let _closed = Net.close(&group.peers[at]) } else { others = others.push(group.peers[at]) }
+  }
+
+  let farewell = refusal(&cause)
+
+  dismiss(&others, Frame{..farewell, header: Header{..farewell.header, kind: Frames.Lost, rank: lost}})
+
+  Err(cause)
+}
+
+fn dismiss(connections: &Array[Net.Connection], farewell: Frame) -> () {
+  for connection in connections {
+    let _sent = Frames.send(&connection, &farewell, Frames.after(FAREWELL))
+    let _closed = Net.close(&connection)
+  }
+}
+
+fn refusal(problem: &KitError) -> Frame {
+  Frames.carrying(Header{..Frames.plain(Frames.Refusal), note: problem.message, fault: Some(problem.kind)}, None)
+}
+
+fn refusedBy[T](header: &Header) -> Fallible[T] {
+  match header.fault {
+    case Some(kind) => Error.fail(kind, header.note)
+    case None => Error.fail(Error.CorruptArtifact, "rank 0 sent something other than an answer")
+  }
+}
+
+fn named(call: Option[Call]) -> Str {
+  match call {
+    case Some(known) => Frames.describe(&known)
+    case None => "nothing"
+  }
+}
+
+/// A blocked accept cannot be interrupted, so once time runs out this connects to the host's own port.
+fn wake(host: &Host, finished: &Sync.AtomicBool, expires: Int) -> () {
+  while Frames.left(expires) > 0 {
+    if Sync.atomicBoolLoad(finished) == Ok(true) { return () }
+
+    let ahead = Frames.left(expires)
+    let _slept = Concurrent.sleep(if ahead < PAUSE { ahead } else { PAUSE })
+  }
+
+  if let Ok(connection) = Net.connectWithin(if host.options.host == "0.0.0.0" { "127.0.0.1" } else { host.options.host }, host.port, GREETING) {
+    let _closed = Net.close(&connection)
+  }
+}
+
+/// The member behind a new connection, or none when it says nothing valid or is told why it cannot join.
+fn admitted(connection: &Net.Connection, options: &GroupOptions, members: &Array[Member], expires: Int) -> Option[Member] {
+  let greeting = Frames.after(GREETING)
+  let limit = if greeting < expires { greeting } else { expires }
+  let _immediate = Transport.setNoDelay(connection, true)
+  let Ok(frame) = Frames.receive(connection, limit) else { return None }
+
+  if frame.header.kind != Frames.Hello { return None }
+
+  match objection(&frame.header, options, members) {
+    case Some(reason) => {
+      let _sent = Frames.send(connection, &refusal(&Error.raise(Error.InvalidArgument, reason)), limit)
+
+      None
+    }
+    case None => Some(Member{connection: *connection, wanted: if frame.header.rank < 0 { None } else { Some(frame.header.rank) }})
+  }
+}
+
+fn objection(hello: &Header, options: &GroupOptions, members: &Array[Member]) -> Option[Str] {
+  if hello.note != options.name { return Some("this is group `" + options.name + "`, not `" + hello.note + "`") }
+  if hello.size != options.size { return Some("group `" + options.name + "` has size " + options.size.toText() + ", not " + hello.size.toText()) }
+  if hello.rank == 0 || hello.rank >= options.size { return Some("rank " + hello.rank.toText() + " cannot join group `" + options.name + "`") }
+  if hello.rank > 0 && !members.filter(|member: Member| member.wanted == Some(hello.rank)).isEmpty() { return Some("rank " + hello.rank.toText() + " is already taken") }
+
+  None
+}
+
+/// The connections in the order of their ranks: wanted ranks as asked, and free ranks by arrival.
+fn seated(members: &Array[Member]) -> Array[Net.Connection] {
+  let free = members.filter(|member: Member| member.wanted == None)
+  var next = 0
+  var order: Array[Net.Connection] = []
+
+  for rank in 1..members.length() + 1 {
+    let asked = members.filter(|member: Member| member.wanted == Some(rank))
+
+    if asked.isEmpty() {
+      order = order.push(free[next].connection)
+      next = next + 1
+    } else {
+      order = order.push(asked[0].connection)
+    }
+  }
+
+  order
+}
+
+fn welcomed(options: &GroupOptions, peers: &Array[Net.Connection]) -> Fallible[Group] {
+  let group = Group{rank: 0, size: options.size, patience: options.patience, peers: *peers}
+  let expires = Frames.after(options.patience)
+
+  for at in 0..peers.length() {
+    let welcome = Frames.carrying(Header{..Frames.plain(Frames.Welcome), rank: at + 1, size: options.size}, None)
+
+    if let Err(problem) = Frames.send(&peers[at], &welcome, expires) {
+      let _ended = abandon(&group, at + 1, &problem)
+
+      return Error.fail(Error.PeerLost, "rank " + (at + 1).toText() + " was lost: " + problem.message)
+    }
+  }
+
+  Ok(group)
+}
+
+fn reached(options: &GroupOptions, expires: Int) -> Fallible[Net.Connection] {
+  let place = options.host + ":" + options.port.toText()
+
+  while Frames.left(expires) > 0 {
+    match Net.connectWithin(options.host, options.port, Frames.left(expires)) {
+      case Ok(connection) => { return Ok(connection) }
+      case Err(Net.Unresolved(_)) => { return Error.fail(Error.InvalidArgument, "no address is known for " + place) }
+      case Err(_) => { let _slept = Concurrent.sleep(PAUSE) }
+    }
+  }
+
+  Error.fail(Error.PeerLost, "rank 0 was not reached at " + place + " in " + options.patience.toText() + " ms")
+}
+
+/// Says hello and answers the rank that rank zero gives.
+fn introduced(connection: &Net.Connection, hello: Header, expires: Int) -> Fallible[Int] {
+  Frames.send(connection, &Frames.carrying(hello, None), expires)?
+
+  match Frames.receive(connection, expires) {
+    case Ok(frame) => if frame.header.kind == Frames.Welcome { Ok(frame.header.rank) } else { refusedBy(&frame.header) }
+    case Err(problem) => Error.fail(problem.kind, "rank 0 was lost before the group was complete: " + problem.message)
+  }
+}

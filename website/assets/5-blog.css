@@ -1,0 +1,82 @@
+/* The blog: a banner over every post, cards in the index, one reading column in a post. */
+.banner { position: relative; overflow: hidden; background: var(--deep); color: #fff; }
+.banner::before { content: ""; position: absolute; inset: 0; background: url("/public/position-encoding.png?v={{version}}") right / cover; image-rendering: pixelated; }
+.banner::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, #08142fe6 12%, #08142fa6 48%, #08142f1a 84%); }
+.banner > * { position: relative; z-index: 1; }
+.category { color: var(--link); font: 400 14px/20px var(--font-display); }
+.dated { display: flex; flex-wrap: wrap; gap: 2px 18px; color: var(--text-soft); font-size: 14.5px; line-height: 22px; }
+
+.blog { padding-top: 52px; padding-bottom: 88px; }
+.blog-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 32px; align-items: end; margin-bottom: 36px; padding-bottom: 28px; border-bottom: 1px solid var(--line); }
+.blog-head h1 { margin-bottom: 10px; color: var(--heading); font: 400 42px/1.2 var(--font-display); }
+.blog-head p { grid-column: 1; max-width: 620px; color: var(--text-soft); font-size: 18px; line-height: 28px; }
+.feed { padding: 10px 0; text-decoration: underline; text-underline-offset: 3px; }
+.cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 36px 28px; margin: 0; padding: 0; list-style: none; }
+.card { position: relative; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
+.card:hover { border-color: var(--line-strong); }
+.card:focus-within { outline: 2px solid var(--link); outline-offset: 2px; }
+.cover { display: grid; place-items: center start; aspect-ratio: 16 / 8; padding: 0 28px; }
+.cover img { width: min(204px, 70%); height: auto; }
+.card-text { padding: 24px 28px 26px; }
+.card h2 { margin: 8px 0 12px; color: var(--heading); font: 400 24px/36px var(--font-display); }
+.card h2 a { color: inherit; outline: 0; }
+.card h2 a::after { content: ""; position: absolute; inset: 0; z-index: 2; }
+.card:hover h2 a { color: var(--link); text-decoration: none; }
+.excerpt { margin-bottom: 16px; color: var(--text-soft); font-size: 18px; line-height: 28px; }
+.is-first { grid-column: 1 / -1; }
+.is-first article { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); min-height: 380px; }
+.is-first .cover { aspect-ratio: auto; padding: 0 48px; }
+.is-first .cover img { width: min(300px, 70%); }
+.is-first .card-text { align-self: center; padding: 40px 44px; }
+.is-first h2 { font-size: 32px; line-height: 1.28; }
+
+.opening-post { padding-top: 52px; padding-bottom: 56px; }
+.opening-post .category { color: var(--on-frame-link); font-size: 15px; }
+.opening-post h1 { max-width: 860px; margin: 10px 0 20px; font: 400 42px/52px var(--font-display); overflow-wrap: break-word; }
+.opening-post :is(.byline, .dated) { color: #dfe5ee; font-size: 16px; line-height: 26px; }
+.post-body { display: grid; grid-template-columns: minmax(0, 740px) 230px; gap: 80px; justify-content: space-between; padding-top: 30px; padding-bottom: 88px; }
+.post-text .lead { margin-bottom: 34px; color: var(--heading); font-size: 21px; line-height: 33px; }
+.post .content { font-size: 18px; line-height: 28px; }
+.post .content h2 { color: var(--heading); font: 400 32px/44px var(--font-display); }
+.post .content h3 { color: var(--heading); font: 400 25px/36px var(--font-display); }
+.post .content p { margin-bottom: 22px; }
+.post .content pre { font-size: 14px; }
+.post .sections { padding-right: 0; }
+.post .trail li:last-child { display: none; }
+.post .content td:not(:first-child) { white-space: nowrap; }
+
+@media (max-width: 1080px) {
+  .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .post-body { grid-template-columns: minmax(0, 740px); justify-content: center; }
+}
+@media (max-width: 760px) {
+  .blog { padding-top: 32px; padding-bottom: 56px; }
+  .blog-head { grid-template-columns: minmax(0, 1fr); }
+  .blog-head h1 { font-size: 32px; }
+  .cards, .is-first article { grid-template-columns: minmax(0, 1fr); }
+  .is-first article { min-height: 0; }
+  .is-first .cover { aspect-ratio: 16 / 8; padding: 0 24px; }
+  .is-first .card-text, .card-text { padding: 22px 22px 24px; }
+  .is-first h2 { font-size: 25px; }
+  .opening-post { padding-top: 34px; padding-bottom: 38px; }
+  .opening-post h1 { font-size: 32px; line-height: 42px; }
+  .post-body { padding-top: 22px; padding-bottom: 56px; }
+  .post-text .lead { font-size: 19px; line-height: 30px; }
+  .post .content h2 { font-size: 26px; line-height: 36px; }
+}
+@media print { .post-banner { color: #000; background: none; } .post-banner::before, .post-banner::after { display: none; } }
+
+/* The tutorials: the same cards by level, and the same banner over a page beside its contents. */
+.learn .level { margin-bottom: 64px; scroll-margin-top: 96px; }
+.level h2 { margin-bottom: 8px; color: var(--heading); font: 400 32px/44px var(--font-display); }
+.level-lead { max-width: 720px; margin-bottom: 26px; color: var(--text-soft); font-size: 18px; line-height: 28px; }
+.level-links { display: flex; flex-wrap: wrap; gap: 4px 24px; grid-column: 1 / -1; margin-top: 18px; }
+.level-links a { padding: 8px 0; text-decoration: underline; text-underline-offset: 3px; }
+.card h3 { margin: 8px 0 12px; color: var(--heading); font: 400 24px/36px var(--font-display); }
+.card h3 a { color: inherit; outline: 0; }
+.card h3 a::after { content: ""; position: absolute; inset: 0; z-index: 2; }
+.card:hover h3 a { color: var(--link); text-decoration: none; }
+.learn .cover { aspect-ratio: 16 / 6; }
+.lesson .opening-post { padding-top: 40px; padding-bottom: 44px; }
+.lesson .byline { max-width: 760px; margin-bottom: 14px; }
+@media (max-width: 760px) { .learn .level { margin-bottom: 44px; } .level h2 { font-size: 26px; line-height: 36px; } }

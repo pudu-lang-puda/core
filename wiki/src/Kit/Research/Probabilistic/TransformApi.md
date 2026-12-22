@@ -16,7 +16,7 @@ High-level constraint and transform helpers for probabilistic modeling: `Depende
 
 ## Grill Log
 
-- **Q**: Why does `dependent` return `Result[DependentConstraint, KitError]` instead of clamping negative `eventDim` to zero?
+- **Q**: Why does `dependent` return `Fallible[DependentConstraint]` instead of clamping negative `eventDim` to zero?
   **A**: Validators refuse invalid inputs rather than silently supplying defaults; negative event dimensions are rejected with `InvalidArgument`.
 - **Q**: Why do `transformTo` and `broadcastAll` delegate to `Transforms.bijectTo` and `ShapeOps.broadcastTensors`?
   **A**: Keeping a single source of truth for constraint bijections and shape broadcasting prevents behavioral drift across tiers.

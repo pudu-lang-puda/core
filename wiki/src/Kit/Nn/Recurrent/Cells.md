@@ -13,6 +13,10 @@ Stateless single-step recurrent cells (`rnnCell`, `gruCell`, `lstmCell`) operati
 
 - `rnnCell`, `gruCell`, `lstmCell`
 
+## Governance
+
+- The rectified state of `rnnCell` reads `Elementary.larger`, so an undefined pre-activation stays undefined rather than becoming zero.
+
 ## Grill Log
 
 - **Q**: Why expose stateless `Cells` alongside tape-recorded `Recurrent`?

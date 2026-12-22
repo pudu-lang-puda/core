@@ -5,9 +5,10 @@ module Kit.Nn.State.Pruning
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Ops.Analytics as Analytics
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -30,7 +31,7 @@ export type FusedWeights = { weight: Tensor, bias: Tensor }
  */
 
 @since("0.1.0")
-export fn customFromMask(param: &Tensor, mask: &Tensor) -> Result[PrunedResult, KitError] {
+export fn customFromMask(param: &Tensor, mask: &Tensor) -> Fallible[PrunedResult] {
   if param.shape != mask.shape { return Error.fail(Error.ShapeMismatch, "customFromMask requires matching param and mask shapes") }
 
   let pv = Tensors.values(param)
@@ -45,6 +46,52 @@ export fn customFromMask(param: &Tensor, mask: &Tensor) -> Result[PrunedResult, 
 }
 
 /**
+ * The number of entries that a fraction `amount` of `total` names, rounded to the nearest and ties to even.
+ *
+ * Rounding absorbs the binary error of a fraction: `0.29` of a hundred is 29.
+ *
+ * @param amount fraction in `[0.0, 1.0]`
+ * @param total number of entries
+ * @returns the count, or `InvalidArgument` outside the range
+ */
+
+@since("0.1.0")
+export fn pruneCount(amount: Float64, total: Int) -> Fallible[Int] {
+  if !(amount >= 0.0 && amount <= 1.0) {
+    return Error.fail(Error.InvalidArgument, "a pruned fraction must lie in [0, 1], got " + amount.toText())
+  }
+
+  Ok(Option.unwrapOr(F.toInt(Elementary.roundEven(amount * F.fromInt(total))), 0))
+}
+
+/**
+ * A `{0, 1}` mask that drops the `count` lowest `scores`, where each score rules `run` consecutive entries.
+ *
+ * @param scores one score per group of entries
+ * @param count number of groups to drop
+ * @param run entries in each group
+ * @param shape shape of the mask, holding `scores.length() * run` entries
+ * @returns the mask
+ */
+
+@since("0.1.0")
+export fn lowestMask(scores: &Array[Float64], count: Int, run: Int, shape: &Array[Int]) -> Fallible[Tensor] {
+  let ranked = Analytics.sort(&Tensors.fromValues(scores, &[scores.length()], Dtypes.Float64)?, false)?
+  let order = Tensors.values(&ranked.indices)
+  var kept = scores.map(|_score: Float64| 1.0)
+
+  for place in 0..count { kept[Option.unwrapOr(F.toInt(order[place]), 0)] = 0.0 }
+
+  var mask: Array[Float64] = []
+
+  for flag in kept {
+    for _ in 0..run { mask = mask.push(flag) }
+  }
+
+  Tensors.fromValues(&mask, shape, Dtypes.Float64)
+}
+
+/**
  * Unstructured L1 magnitude pruning: zeroes the smallest `amount` fraction (in `[0, 1]`) of weights by `|w|`.
  *
  * @param param parameter tensor
@@ -53,35 +100,15 @@ export fn customFromMask(param: &Tensor, mask: &Tensor) -> Result[PrunedResult, 
  */
 
 @since("0.1.0")
-export fn l1Unstructured(param: &Tensor, amount: Float64) -> Result[PrunedResult, KitError] {
-  if amount < 0.0 || amount > 1.0 { return Error.fail(Error.InvalidArgument, "l1Unstructured amount must be in [0, 1]") }
+export fn l1Unstructured(param: &Tensor, amount: Float64) -> Fallible[PrunedResult] {
+  let scores = Tensors.values(param).map(|value: Float64| F.abs(value))
+  let mask = lowestMask(&scores, pruneCount(amount, scores.length())?, 1, &param.shape)?
 
-  let pv = Tensors.values(param)
-  let n = pv.length()
-  let k = Option.unwrapOr(F.toInt(F.floor(amount * F.fromInt(n))), 0)
-  var mags: Array[Float64] = []
-
-  for v in pv { mags = mags.push(F.abs(v)) }
-
-  let magT = Tensors.fromValues(&mags, &[n], Dtypes.Float64)?
-  let sorted = Analytics.sort(&magT, false)?
-  let idxs = Tensors.values(&sorted.indices)
-  var keep: Array[Float64] = []
-
-  for _ in 0..n { keep = keep.push(1.0) }
-  for i in 0..k {
-    let idx = Option.unwrapOr(F.toInt(F.trunc(idxs[i])), 0)
-
-    keep[idx] = 0.0
-  }
-
-  let maskT = Tensors.fromValues(&keep, &param.shape, Dtypes.Float64)?
-
-  customFromMask(param, &maskT)
+  customFromMask(param, &mask)
 }
 
 /**
- * Unstructured random pruning: zeroes an independent `amount` fraction of weights using `stream`.
+ * Unstructured random pruning: zeroes a uniformly drawn set holding exactly the `amount` fraction of the weights.
  *
  * @param stream random stream
  * @param param parameter tensor
@@ -90,19 +117,13 @@ export fn l1Unstructured(param: &Tensor, amount: Float64) -> Result[PrunedResult
  */
 
 @since("0.1.0")
-export fn randomUnstructured(stream: &Stream, param: &Tensor, amount: Float64) -> Result[(Stream, PrunedResult), KitError] {
-  if amount < 0.0 || amount > 1.0 { return Error.fail(Error.InvalidArgument, "randomUnstructured amount must be in [0, 1]") }
+export fn randomUnstructured(stream: &Stream, param: &Tensor, amount: Float64) -> Drawn[PrunedResult] {
+  let total = Tensors.count(param)
+  let count = pruneCount(amount, total)?
+  let (next, draws) = Streams.many(stream, total, |s: &Stream| Streams.between(s, 0.0, 1.0))
+  let mask = lowestMask(&draws, count, 1, &param.shape)?
 
-  let n = Tensors.count(param)
-  let (next, draws) = Streams.many(stream, n, |s: &Stream| Streams.between(s, 0.0, 1.0))
-  var maskVals: Array[Float64] = []
-
-  for u in draws { maskVals = maskVals.push(if u < amount { 0.0 } else { 1.0 }) }
-
-  let maskT = Tensors.fromValues(&maskVals, &param.shape, Dtypes.Float64)?
-  let res = customFromMask(param, &maskT)?
-
-  Ok((next, res))
+  Ok((next, customFromMask(param, &mask)?))
 }
 
 /**
@@ -115,9 +136,9 @@ export fn randomUnstructured(stream: &Stream, param: &Tensor, amount: Float64) -
  */
 
 @since("0.1.0")
-export fn lnStructured(matrix: &Tensor, amount: Float64, p: Float64) -> Result[PrunedResult, KitError] {
-  if Tensors.rank(matrix) != 2 || amount < 0.0 || amount > 1.0 || p < 1.0 {
-    return Error.fail(Error.InvalidArgument, "lnStructured requires rank-2 matrix, amount in [0,1], p >= 1")
+export fn lnStructured(matrix: &Tensor, amount: Float64, p: Float64) -> Fallible[PrunedResult] {
+  if Tensors.rank(matrix) != 2 || !(p >= 1.0) {
+    return Error.fail(Error.InvalidArgument, "lnStructured requires a rank-2 matrix and p >= 1")
   }
 
   let rows = matrix.shape[0]
@@ -128,47 +149,78 @@ export fn lnStructured(matrix: &Tensor, amount: Float64, p: Float64) -> Result[P
   for r in 0..rows {
     var acc = 0.0
 
-    for c in 0..cols { acc = acc + Option.unwrapOr(F.powf(F.abs(vals[r * cols + c]), p), 0.0) }
+    for c in 0..cols { acc = acc + Elementary.power(F.abs(vals[r * cols + c]), p) }
 
-    rowNorms = rowNorms.push(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+    rowNorms = rowNorms.push(Elementary.power(acc, 1.0 / p))
   }
 
-  let normT = Tensors.fromValues(&rowNorms, &[rows], Dtypes.Float64)?
-  let sorted = Analytics.sort(&normT, false)?
-  let idxs = Tensors.values(&sorted.indices)
-  let k = Option.unwrapOr(F.toInt(F.floor(amount * F.fromInt(rows))), 0)
-  var rowKeep: Array[Bool] = []
+  let mask = lowestMask(&rowNorms, pruneCount(amount, rows)?, cols, &matrix.shape)?
 
-  for _ in 0..rows { rowKeep = rowKeep.push(true) }
-  for i in 0..k {
-    let rIdx = Option.unwrapOr(F.toInt(F.trunc(idxs[i])), 0)
-
-    rowKeep[rIdx] = false
-  }
-
-  var maskVals: Array[Float64] = []
-
-  for r in 0..rows {
-    let m = if rowKeep[r] { 1.0 } else { 0.0 }
-
-    for _ in 0..cols { maskVals = maskVals.push(m) }
-  }
-
-  let maskT = Tensors.fromValues(&maskVals, &[rows, cols], Dtypes.Float64)?
-
-  customFromMask(matrix, &maskT)
+  customFromMask(matrix, &mask)
 }
 
 /**
- * Fuses a Linear layer `(w [out, in], b [out])` with an inference BatchNorm `(mean, var, gamma, beta, eps)` into equivalent `(wFused, bFused)`.
+ * Folds an inference BatchNorm into the weight and bias of the layer before it.
  *
- * @param w `[out, in]` linear weight matrix
- * @param b `[out]` linear bias vector
+ * Output `o` of the layer becomes `(y - mean[o]) / sqrt(var[o] + eps) * gamma[o] + beta[o]`,
+ * which is again a weight and a bias. Any weight whose first axis is the output fits.
+ *
+ * @param w `[out, ...]` weight
+ * @param b `[out]` bias
  * @param runningMean `[out]` batch-norm running mean
  * @param runningVar `[out]` batch-norm running variance
  * @param bnWeight `[out]` batch-norm gamma
  * @param bnBias `[out]` batch-norm beta
  * @param eps positive batch-norm epsilon
+ * @returns `FusedWeights { weight, bias }`
+ */
+
+@since("0.1.0")
+export fn foldNorm(
+  w: &Tensor,
+  b: &Tensor,
+  runningMean: &Tensor,
+  runningVar: &Tensor,
+  bnWeight: &Tensor,
+  bnBias: &Tensor,
+  eps: Float64
+) -> Fallible[FusedWeights] {
+  if Tensors.rank(w) < 2 { return Error.fail(Error.ShapeMismatch, "a fused weight needs an output axis and an input axis") }
+  if !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "a fused epsilon must be positive, got " + eps.toText()) }
+
+  let outputs = w.shape[0]
+
+  for part in [b, runningMean, runningVar, bnWeight, bnBias] {
+    if part.shape != [outputs] {
+      return Error.fail(Error.ShapeMismatch, "fusion needs one bias, mean, variance, scale, and shift for each of " + outputs.toText() + " outputs")
+    }
+  }
+
+  let weights = Tensors.values(w)
+  let (biases, means, variances) = (Tensors.values(b), Tensors.values(runningMean), Tensors.values(runningVar))
+  let (gammas, betas) = (Tensors.values(bnWeight), Tensors.values(bnBias))
+  let run = if outputs == 0 { 0 } else { weights.length() / outputs }
+  var fusedW: Array[Float64] = []
+  var fusedB: Array[Float64] = []
+
+  for o in 0..outputs {
+    let spread = variances[o] + eps
+
+    if !(spread > 0.0) { return Error.fail(Error.InvalidArgument, "a running variance must not be negative, got " + variances[o].toText()) }
+
+    let scale = gammas[o] / Option.unwrapOr(F.sqrt(spread), 1.0)
+
+    fusedB = fusedB.push((biases[o] - means[o]) * scale + betas[o])
+
+    for i in 0..run { fusedW = fusedW.push(weights[o * run + i] * scale) }
+  }
+
+  Ok(FusedWeights{weight: Tensors.fromValues(&fusedW, &w.shape, w.dtype)?, bias: Tensors.fromValues(&fusedB, &[outputs], b.dtype)?})
+}
+
+/**
+ * Fuses a Linear layer `(w [out, in], b [out])` with an inference BatchNorm through `foldNorm`.
+ *
  * @returns `FusedWeights { weight, bias }`
  */
 
@@ -181,33 +233,8 @@ export fn fuseLinearBnWeights(
   bnWeight: &Tensor,
   bnBias: &Tensor,
   eps: Float64
-) -> Result[FusedWeights, KitError] {
-  if Tensors.rank(w) != 2 || Tensors.rank(b) != 1 || w.shape[0] != b.shape[0] || eps <= 0.0 {
-    return Error.fail(Error.InvalidArgument, "invalid fuseLinearBnWeights shapes or eps")
-  }
+) -> Fallible[FusedWeights] {
+  if Tensors.rank(w) != 2 { return Error.fail(Error.ShapeMismatch, "fuseLinearBnWeights requires a rank-2 weight") }
 
-  let outF = w.shape[0]
-  let inF = w.shape[1]
-  let wv = Tensors.values(w)
-  let bv = Tensors.values(b)
-  let mv = Tensors.values(runningMean)
-  let vv = Tensors.values(runningVar)
-  let gv = Tensors.values(bnWeight)
-  let betav = Tensors.values(bnBias)
-  var fusedW: Array[Float64] = []
-  var fusedB: Array[Float64] = []
-
-  for o in 0..outF {
-    let invStd = 1.0 / Option.unwrapOr(F.sqrt(vv[o] + eps), 1.0)
-    let scale = gv[o] * invStd
-
-    fusedB = fusedB.push((bv[o] - mv[o]) * scale + betav[o])
-
-    for i in 0..inF { fusedW = fusedW.push(wv[o * inF + i] * scale) }
-  }
-
-  let wT = Tensors.fromValues(&fusedW, &[outF, inF], w.dtype)?
-  let bT = Tensors.fromValues(&fusedB, &[outF], b.dtype)?
-
-  Ok(FusedWeights{weight: wT, bias: bT})
+  foldNorm(w, b, runningMean, runningVar, bnWeight, bnBias, eps)
 }

@@ -1,0 +1,80 @@
+/** @Test.Kit.RequestRoutingTest — requests split between two versions by their key, evenly and repeatably */
+module RequestRoutingTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Hash as Hash
+import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Serving.Production as Production
+import Kit.Inference.Serving.Production {RolloutConfig}
+import PuduLangValidator.Validator as Validator
+
+/// Distinct keys routed at each setting.
+const KEYS: Int = 2000
+
+/// Largest accepted distance between the measured and the configured share, in percent.
+const SHARE_TOLERANCE: Float64 = 3.0
+
+type RoutingFacts = { shareErrors: Array[Str], stable: Bool, monotone: Bool, digestExact: Bool, refused: Bool }
+
+fn rollout(percent: Int) -> RolloutConfig { RolloutConfig{primaryVersion: "v1", canaryVersion: "v2", canaryPercent: percent} }
+
+fn toCanary(percent: Int, key: Str) -> Fallible[Bool] { Ok(Production.routeRequest(&rollout(percent), key)? == "v2") }
+
+fn runRouting() -> Fallible[RoutingFacts] {
+  var shareErrors: Array[Str] = []
+
+  for percent in [0, 10, 50, 100] {
+    var chosen = 0
+
+    for i in 0..KEYS {
+      if toCanary(percent, "user-" + (1000 + i).toText())? { chosen = chosen + 1 }
+    }
+
+    let share = 100.0 * F.fromInt(chosen) / F.fromInt(KEYS)
+
+    if F.abs(share - F.fromInt(percent)) > SHARE_TOLERANCE {
+      shareErrors = shareErrors.push(percent.toText() + " percent routed " + show(share))
+    }
+  }
+
+  var monotone = true
+
+  for i in 0..200 {
+    let key = "session-" + i.toText()
+
+    if toCanary(20, key)? && !toCanary(60, key)? { monotone = false }
+  }
+
+  Ok(RoutingFacts {
+      shareErrors: shareErrors,
+      stable: toCanary(50, "user-7")? == toCanary(50, "user-7")?,
+      monotone: monotone,
+      digestExact: Hash.fnv64("") == 0xcbf29ce484222325u64 && Hash.fnv64("a") == 0xaf63dc4c8601ec8cu64 && Hash.fnv64("foobar") == 0x85944171f73967e8u64,
+      refused: Result.isErr(&toCanary(101, "k")) && Result.isErr(&toCanary(-1, "k"))
+    })
+}
+
+fn routingSchema() -> Validator.Validator[RoutingFacts] {
+  Rules.schema([
+      Rules.check("share", |f: RoutingFacts| f.shareErrors, |e: Array[Str]| e.isEmpty(), "Share", "The canary share follows its setting."),
+      Rules.check("stable", |f: RoutingFacts| f.stable, Rules.isTrue, "Stable", "One key always reaches one version."),
+      Rules.check("monotone", |f: RoutingFacts| f.monotone, Rules.isTrue, "Monotone", "Raising the share keeps canary keys on the canary."),
+      Rules.check("digest", |f: RoutingFacts| f.digestExact, Rules.isTrue, "Digest", "The digest answers the published values."),
+      Rules.check("refused", |f: RoutingFacts| f.refused, Rules.isTrue, "Refused", "Shares outside 0 to 100 are refused.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runRouting(), RoutingFacts{shareErrors: ["scenario failed"], stable: false, monotone: false, digestExact: false, refused: false})
+  let ran = Test.run(&Test.suite("RequestRouting", &[Test.that("requests split by key", Rules.holds(&routingSchema(), facts))]))
+
+  for line in facts.shareErrors { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

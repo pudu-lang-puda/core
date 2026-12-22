@@ -8,9 +8,9 @@ import Std.Math.Float as F
 import Std.Time as Time
 import Kit.Arch.Language.Trainable as Trainable
 import Kit.Arch.Language.Transformer as Transformer
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Taped, Var}
 import Kit.Autograd.Ops.Structure as Structure
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Data.Loader.Dataset {Batch}
 import Kit.Inference.Config.Generation as GenCfg
@@ -42,7 +42,7 @@ fn elapsedMs(startNs: Int) -> Float64 {
   F.fromInt(Time.monotonicNanos() - startNs) / 1000000.0
 }
 
-fn makeSeqBatch(ids: &Array[Int], vocabSize: Int) -> Result[Batch, KitError] {
+fn makeSeqBatch(ids: &Array[Int], vocabSize: Int) -> Fallible[Batch] {
   let seqLen = ids.length() - 1
   var xVals: Array[Float64] = []
   var yVals: Array[Float64] = []
@@ -61,7 +61,7 @@ fn makeSeqBatch(ids: &Array[Int], vocabSize: Int) -> Result[Batch, KitError] {
   Ok(Batch{features: features, labels: labels, size: 1})
 }
 
-fn lmCrossEntropy(input: LossInput) -> Result[(Tape, Var), KitError] {
+fn lmCrossEntropy(input: LossInput) -> Taped[Var] {
   let vocab = input.prediction.value.shape[2]
   let seqLen = input.prediction.value.shape[1]
   let (t1, flat) = Structure.reshape(&input.tape, &input.prediction, &[seqLen, vocab])?
@@ -69,7 +69,7 @@ fn lmCrossEntropy(input: LossInput) -> Result[(Tape, Var), KitError] {
   Classification.crossEntropy(&t1, &flat, &input.target)
 }
 
-fn runProjectB() -> Result[Array[Str], KitError] {
+fn runProjectB() -> Fallible[Array[Str]] {
   let tTotal = Time.monotonicNanos()
 
   // 1. TinyStories-style corpus + native BPE tokenizer training

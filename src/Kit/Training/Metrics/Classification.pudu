@@ -1,0 +1,316 @@
+/** @Kit.Training.Metrics.Classification — decisions over any number of classes, gathered in a table that batches add to
+ *
+ * A `Confusion` table is the only state, so metrics over many batches equal metrics over all rows at once.
+ * A class that was never predicted has precision zero, and one that never occurs has recall zero.
+ */
+
+@since("0.1.0")
+module Kit.Training.Metrics.Classification
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Metrics.Eval {ClassificationMetrics}
+
+/** @Kit.Training.Metrics.Classification.Confusion — counts by true class, then by predicted class */
+@since("0.1.0")
+export type Confusion = { classes: Int, counts: Array[Int] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Metrics.Classification.ClassScore — how one class was recognised
+ *
+ * @field support  rows that belong to the class
+ */
+
+@since("0.1.0")
+export type ClassScore = { precision: Float64, recall: Float64, f1: Float64, support: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Metrics.Classification.Average — how class scores become one score
+ *
+ * `Macro` counts every class alike, `Weighted` by its rows, and `Micro` counts every decision alike.
+ */
+
+@since("0.1.0")
+export type Average =
+  | Macro
+  | Weighted
+  | Micro
+derives Show, Ord, Encode, Decode
+
+/// Turns a table into precision, recall, and F1.
+type Averager = fn(&Confusion) -> (Float64, Float64, Float64)
+
+const AVERAGERS: Map[Average, Averager] = mapOf([(Macro, macroOf), (Weighted, weightedOf), (Micro, microOf)])
+
+/// A table of `classes` classes without decisions.
+@since("0.1.0")
+export fn empty(classes: Int) -> Fallible[Confusion] {
+  if classes < 1 { return Error.fail(Error.InvalidArgument, "a confusion table needs a class, got " + classes.toText()) }
+
+  Ok(Confusion{classes: classes, counts: (0..classes * classes).toArray().map(|_at: Int| 0)})
+}
+
+/// `table` with one more batch of decisions.
+@since("0.1.0")
+export fn observe(table: &Confusion, predicted: &Array[Int], actual: &Array[Int]) -> Fallible[Confusion] {
+  if predicted.length() != actual.length() {
+    return Error.fail(Error.ShapeMismatch, "a table needs one prediction per row, got " + predicted.length().toText() + " for " + actual.length().toText())
+  }
+
+  var counts = table.counts
+
+  for row in 0..predicted.length() {
+    let (guess, truth) = (predicted[row], actual[row])
+
+    if guess < 0 || guess >= table.classes || truth < 0 || truth >= table.classes {
+      return Error.fail(Error.OutOfBounds, "row " + row.toText() + " names a class outside 0.." + table.classes.toText())
+    }
+
+    counts[truth * table.classes + guess] = counts[truth * table.classes + guess] + 1
+  }
+
+  Ok(Confusion{..*table, counts: counts})
+}
+
+/// The decisions of both tables, as from two replicas.
+@since("0.1.0")
+export fn merge(left: &Confusion, right: &Confusion) -> Fallible[Confusion] {
+  if left.classes != right.classes { return Error.fail(Error.ShapeMismatch, "tables of " + left.classes.toText() + " and " + right.classes.toText() + " classes cannot be merged") }
+
+  Ok(Confusion{..*left, counts: (0..left.counts.length()).toArray().map(|at: Int| left.counts[at] + right.counts[at])})
+}
+
+/// The scores of every class.
+@since("0.1.0")
+export fn perClass(table: &Confusion) -> Array[ClassScore] { (0..table.classes).toArray().map(|class_: Int| scoreOf(table, class_)) }
+
+/// Accuracy, with precision, recall, and F1 averaged as asked.
+@since("0.1.0")
+export fn summarize(table: &Confusion, average: Average) -> Fallible[ClassificationMetrics] {
+  let rows = decided(table)?
+  let averager = Option.unwrapOr(AVERAGERS.get(average), macroOf)
+  let (precision, recall, f1) = averager(table)
+
+  Ok(ClassificationMetrics{accuracy: ratio(correct(table), rows), precision: precision, recall: recall, f1: f1})
+}
+
+/// Mean recall over the classes that occur.
+@since("0.1.0")
+export fn balancedAccuracy(table: &Confusion) -> Fallible[Float64] {
+  let _rows = decided(table)?
+  let present = perClass(table).filter(|score: ClassScore| score.support > 0)
+
+  Ok(mean(&present.map(|score: ClassScore| score.recall)))
+}
+
+/// The correlation between predicted and true classes, in `[-1, 1]`. Zero when either never varies.
+@since("0.1.0")
+export fn correlation(table: &Confusion) -> Fallible[Float64] {
+  let rows = F.fromInt(decided(table)?)
+  var (joint, guesses, truths) = (0.0, 0.0, 0.0)
+
+  for class_ in 0..table.classes {
+    let (guessed, true_) = (F.fromInt(predictedAs(table, class_)), F.fromInt(supportOf(table, class_)))
+
+    joint = joint + guessed * true_
+    guesses = guesses + guessed * guessed
+    truths = truths + true_ * true_
+  }
+
+  let spread = Option.unwrapOr(F.sqrt((rows * rows - guesses) * (rows * rows - truths)), 0.0)
+
+  if spread == 0.0 { return Ok(0.0) }
+
+  Ok((F.fromInt(correct(table)) * rows - joint) / spread)
+}
+
+/// The share of rows whose class is among the `count` best of `scores`, `[rows, classes]`.
+/// Of equal scores the lower class ranks first.
+@since("0.1.0")
+export fn topAccuracy(scores: &Tensor, actual: &Array[Int], count: Int) -> Fallible[Float64] {
+  let classes = classesOf(scores, actual)?
+
+  if count < 1 || count > classes { return Error.fail(Error.InvalidArgument, "the best " + count.toText() + " of " + classes.toText() + " classes are not defined") }
+
+  let values = Tensors.values(scores)
+  var hits = 0
+
+  for row in 0..actual.length() {
+    let own = values[row * classes + actual[row]]
+    var ahead = 0
+
+    for class_ in 0..classes {
+      let other = values[row * classes + class_]
+
+      if other > own || other == own && class_ < actual[row] { ahead = ahead + 1 }
+    }
+
+    if ahead < count { hits = hits + 1 }
+  }
+
+  Ok(ratio(hits, actual.length()))
+}
+
+/// Mean negative logarithm of the chance given to the true class. A chance of zero answers infinity.
+@since("0.1.0")
+export fn logLoss(chances: &Tensor, actual: &Array[Int]) -> Fallible[Float64] {
+  let classes = chancesOf(chances, actual)?
+  let values = Tensors.values(chances)
+  var total = 0.0
+
+  for row in 0..actual.length() { total = total - Option.unwrapOr(F.ln(values[row * classes + actual[row]]), -1.0 / 0.0) }
+
+  Ok(total / F.fromInt(actual.length()))
+}
+
+/// The gap between confidence and accuracy over `bins` equal ranges of confidence, weighed by rows.
+/// A range holds its upper end.
+@since("0.1.0")
+export fn calibrationError(chances: &Tensor, actual: &Array[Int], bins: Int) -> Fallible[Float64] {
+  let classes = chancesOf(chances, actual)?
+
+  if bins < 1 { return Error.fail(Error.InvalidArgument, "calibration needs a range, got " + bins.toText()) }
+
+  let values = Tensors.values(chances)
+  var gaps = (0..bins).toArray().map(|_bin: Int| 0.0)
+
+  for row in 0..actual.length() {
+    var best = 0
+
+    for class_ in 1..classes {
+      if values[row * classes + class_] > values[row * classes + best] { best = class_ }
+    }
+
+    let confidence = values[row * classes + best]
+    let bin = binOf(confidence, bins)
+
+    gaps[bin] = gaps[bin] + confidence - (if best == actual[row] { 1.0 } else { 0.0 })
+  }
+
+  var total = 0.0
+
+  for gap in gaps { total = total + F.abs(gap) }
+
+  Ok(total / F.fromInt(actual.length()))
+}
+
+/// The range holding `confidence`, whose ends are `bin / bins` and `(bin + 1) / bins`.
+fn binOf(confidence: Float64, bins: Int) -> Int {
+  let above = Option.unwrapOr(F.toInt(F.ceil(confidence * F.fromInt(bins))), 1) - 1
+
+  if above < 0 { 0 } else if above >= bins { bins - 1 } else { above }
+}
+
+/// The class count of `[rows, classes]` scores that are defined and have one true class per row.
+fn classesOf(scores: &Tensor, actual: &Array[Int]) -> Fallible[Int] {
+  if Tensors.rank(scores) != 2 || scores.shape[0] != actual.length() || actual.isEmpty() {
+    return Error.fail(Error.ShapeMismatch, "scores must be [rows, classes] with one true class per row")
+  }
+
+  let classes = scores.shape[1]
+
+  if !actual.filter(|class_: Int| class_ < 0 || class_ >= classes).isEmpty() { return Error.fail(Error.OutOfBounds, "a true class lies outside 0.." + classes.toText()) }
+  if !Tensors.values(scores).filter(|value: Float64| value != value).isEmpty() { return Error.fail(Error.InvalidArgument, "scores must not be NaN") }
+
+  Ok(classes)
+}
+
+/// The class count of scores that all lie in `[0, 1]`.
+fn chancesOf(chances: &Tensor, actual: &Array[Int]) -> Fallible[Int] {
+  let classes = classesOf(chances, actual)?
+
+  if !Tensors.values(chances).filter(|value: Float64| !(value >= 0.0 && value <= 1.0)).isEmpty() { return Error.fail(Error.InvalidArgument, "chances must lie in [0, 1]") }
+
+  Ok(classes)
+}
+
+fn macroOf(table: &Confusion) -> (Float64, Float64, Float64) {
+  let scores = perClass(table)
+
+  (mean(&scores.map(|s: ClassScore| s.precision)), mean(&scores.map(|s: ClassScore| s.recall)), mean(&scores.map(|s: ClassScore| s.f1)))
+}
+
+fn weightedOf(table: &Confusion) -> (Float64, Float64, Float64) {
+  var (precision, recall, f1, rows) = (0.0, 0.0, 0.0, 0.0)
+
+  for score in perClass(table) {
+    let weight = F.fromInt(score.support)
+
+    precision = precision + weight * score.precision
+    recall = recall + weight * score.recall
+    f1 = f1 + weight * score.f1
+    rows = rows + weight
+  }
+
+  (precision / rows, recall / rows, f1 / rows)
+}
+
+/// Over single-class decisions every wrong row is one false positive and one false negative, so all three agree.
+fn microOf(table: &Confusion) -> (Float64, Float64, Float64) {
+  let share = ratio(correct(table), decisions(table))
+
+  (share, share, share)
+}
+
+fn scoreOf(table: &Confusion, class_: Int) -> ClassScore {
+  let hits = table.counts[class_ * table.classes + class_]
+  let (guessed, support) = (predictedAs(table, class_), supportOf(table, class_))
+
+  ClassScore{precision: ratio(hits, guessed), recall: ratio(hits, support), f1: ratio(2 * hits, guessed + support), support: support}
+}
+
+fn supportOf(table: &Confusion, class_: Int) -> Int {
+  var sum = 0
+
+  for guess in 0..table.classes { sum = sum + table.counts[class_ * table.classes + guess] }
+
+  sum
+}
+
+fn predictedAs(table: &Confusion, class_: Int) -> Int {
+  var sum = 0
+
+  for truth in 0..table.classes { sum = sum + table.counts[truth * table.classes + class_] }
+
+  sum
+}
+
+fn correct(table: &Confusion) -> Int {
+  var sum = 0
+
+  for class_ in 0..table.classes { sum = sum + table.counts[class_ * table.classes + class_] }
+
+  sum
+}
+
+fn decisions(table: &Confusion) -> Int {
+  var sum = 0
+
+  for count in table.counts { sum = sum + count }
+
+  sum
+}
+
+/// The number of decisions, refusing a table without any.
+fn decided(table: &Confusion) -> Fallible[Int] {
+  let rows = decisions(table)
+
+  if rows == 0 { return Error.fail(Error.InvalidArgument, "a table without decisions has no metrics") }
+
+  Ok(rows)
+}
+
+fn ratio(part: Int, whole: Int) -> Float64 { if whole == 0 { 0.0 } else { F.fromInt(part) / F.fromInt(whole) } }
+
+fn mean(values: &Array[Float64]) -> Float64 {
+  var sum = 0.0
+
+  for value in *values { sum = sum + value }
+
+  sum / F.fromInt(values.length())
+}

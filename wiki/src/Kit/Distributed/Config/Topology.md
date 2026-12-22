@@ -17,4 +17,4 @@ tags: [module, distributed, topology]
   **A:** `dataParallel * tensorParallel * pipelineParallel`. _Rationale:_ orthogonal 3D parallelism product. _Rejected:_ flat rank count only. **RESOLVED**
 
 ## Referenced by
-[[src/Kit/Distributed/Schemas/Topology]] · [[src/Kit/Distributed/Collectives/Comm]] · [[src/Kit/Distributed/Parallel/Sharding]]
+[[src/Kit/Distributed/Schemas/Topology]] · [[src/Kit/Distributed/Collectives/Comm]] · [[src/Kit/Distributed/Parallel/Sharding]] · [[src/Kit/Distributed/Process/Frame]] · [[src/Kit/Distributed/Process/Group]] · [[src/Kit/Distributed/Process/Collective]]

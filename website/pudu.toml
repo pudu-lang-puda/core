@@ -1,0 +1,11 @@
+[package]
+name = "@pudu-lang-puda/website"
+version = "0.1.0"
+description = "The PUDA Foundation website: articles, the core API reference, and an explorer rendered at the edge"
+license = "Apache-2.0"
+language = ">=0.1.5 <0.2.0"
+source = "src"
+root = "Site"
+
+[dependencies]
+"@chrismichaelps/pudu-lang-docgen" = { git = "https://github.com/chrismichaelps/pudu-lang-docgen.git", rev = "1fa14533b9d32ee13aa14642d9b6439e032f2ec6" }

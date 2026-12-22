@@ -6,8 +6,8 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Autograd.Graph.Tape {Tape, Var}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Autograd.Graph.Tape {Taped, Var}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Data.Loader.Dataset {Batch}
@@ -25,6 +25,7 @@ import Kit.Peft.Adapters.Lora {LoraAdapter, LoraBundle}
 import Kit.Peft.Adapters.Provider as AdapterProvider
 import Kit.Peft.Adapters.Trainer as LoraTrainer
 import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Peft.Config.Lora as LoraConfigs
 import Kit.Quantization.Engine.Codec as QuantCodec
 import Kit.Quantization.Schemes.Types as QTypes
 import Kit.Quantization.Schemes.Types {QuantConfig}
@@ -77,11 +78,11 @@ fn maxDiff(a: &Tensor, b: &Tensor) -> Float64 {
   worst
 }
 
-fn checkPeftPipeline() -> Result[PeftFacts, KitError] {
+fn checkPeftPipeline() -> Fallible[PeftFacts] {
   let baseW = tensor([0.2, -0.3, 0.5, 0.1, -0.4, 0.2, 0.3, 0.6, -0.1, 0.2, 0.4, -0.2], [4, 3])
   let x = tensor([1.0, -0.5, 0.25, 0.8, -0.4, 0.7, 0.3, -0.2], [2, 4])
   let baseStore = Stores.insert(&Stores.empty(), "proj.weight", baseW)?
-  let cfg = LoraConfig{rank: 2, alpha: 4.0, targetSuffixes: ["proj.weight"], freezeBase: true, seed: 5}
+  let cfg = LoraConfig{rank: 2, alpha: 4.0, rule: LoraConfigs.PerRank, targetSuffixes: ["proj.weight"], freezeBase: true, seed: 5}
   let (frozenStore, bundle) = Lora.attach(&baseStore, cfg)?
   let ad0 = bundle.adapters[0]
   let bNonZero = tensor([0.1, -0.2, 0.15, -0.05, 0.2, -0.1], [2, 3])
@@ -175,11 +176,11 @@ fn peftSchema() -> Validator.Validator[PeftFacts] {
     ])
 }
 
-fn mseLoss(input: LossInput) -> Result[(Tape, Var), KitError] {
+fn mseLoss(input: LossInput) -> Taped[Var] {
   Regression.mse(&input.tape, &input.prediction, &input.target)
 }
 
-fn checkResumeAndTransfer() -> Result[ResumeAndTransferFacts, KitError] {
+fn checkResumeAndTransfer() -> Fallible[ResumeAndTransferFacts] {
   let (_, lin) = Linear.create(&Streams.seeded(3), "lin", 3, 2, true, Dtypes.Float64)?
   let initParams = Compose.prefixed("lin.", &lin.params)?
   let x = tensor([1.0, 0.0, -1.0, 0.5, 1.0, 0.5], [2, 3])

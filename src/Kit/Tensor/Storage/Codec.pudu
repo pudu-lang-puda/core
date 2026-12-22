@@ -1,0 +1,304 @@
+/** @Kit.Tensor.Storage.Codec — the exact little-endian byte layout of every real dtype
+ *
+ * A lane holds a binary64 value that already belongs to its dtype's value set, so narrowing its
+ * bits loses nothing: subnormals, signed zero, infinities, and NaN all survive. Every consumer of
+ * native-width bytes reads and writes through this one table.
+ */
+
+@since("0.1.0")
+module Kit.Tensor.Storage.Codec
+
+import Std.Bytes as Bytes
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Functions.Callback {Mapper, OptMapper}
+import Kit.Core.Numeric.Rounding as Rounding
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+
+/** @Kit.Tensor.Storage.Codec.Layout — the field widths of one binary interchange floating format
+ *
+ * @field shift fraction bits that binary64 has beyond the format's
+ * @field sign  the sign bit
+ * @field top   bits of positive infinity
+ * @field up    what a value whose bits were moved into binary64 is multiplied by to undo the difference in bias
+ * @field down  the inverse of `up`
+ */
+
+type Layout = { shift: Int, sign: UInt64, top: UInt64, up: Float64, down: Float64 }
+
+/** @Kit.Tensor.Storage.Codec.Cell — how one element becomes the low bits of a word and returns
+ *
+ * @field write bits of a value that belongs to the dtype
+ * @field read  value of the bits, absent when binary64 cannot hold it exactly
+ */
+
+type Cell = { write: Mapper[Float64, UInt64], read: OptMapper[UInt64, Float64] }
+
+const BINARY16: Layout = Layout{shift: 42, sign: 0x8000u64, top: 0x7C00u64, up: 2.7430620343968443e+303, down: 3.645561009778199e-304}
+const BRAIN16: Layout = Layout{shift: 45, sign: 0x8000u64, top: 0x7F80u64, up: 5.282945311356653e+269, down: 1.8928834978668395e-270}
+const BINARY32: Layout = Layout{shift: 29, sign: 0x80000000u64, top: 0x7F800000u64, up: 5.282945311356653e+269, down: 1.8928834978668395e-270}
+
+/// Fraction bits of a binary64 word.
+const FRACTION: UInt64 = 0xFFFFFFFFFFFFFu64
+
+/// Bits of binary64 infinity.
+const WIDE_TOP: UInt64 = 0x7FF0000000000000u64
+
+/// Every bit of a binary64 word but its sign.
+const MAGNITUDE: UInt64 = 0x7FFFFFFFFFFFFFFFu64
+
+/// Every bit of a word set; the base of two's complement negation.
+const ALL_ONES: UInt64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// Smallest magnitude above which binary64 skips whole numbers.
+const EXACT_LIMIT: UInt64 = 0x20000000000000u64
+
+/// The layout of every floating dtype narrower than a lane.
+const LAYOUTS: Map[DType, Layout] = mapOf([(DType.Float16, BINARY16), (DType.BFloat16, BRAIN16), (DType.Float32, BINARY32)])
+
+/// The element codec of every whole dtype; a complex element does not fit one lane and has none.
+const CELLS: Map[DType, Cell] = mapOf([
+    (DType.Bool, Cell{write: writeWhole, read: readTruth}),
+    (DType.Int8, Cell{write: writeWhole, read: readInt8}),
+    (DType.Int16, Cell{write: writeWhole, read: readInt16}),
+    (DType.Int32, Cell{write: writeWhole, read: readInt32}),
+    (DType.Int64, Cell{write: writeWhole, read: readInt64}),
+    (DType.UInt8, Cell{write: writeWhole, read: readUnsigned}),
+    (DType.UInt16, Cell{write: writeWhole, read: readUnsigned}),
+    (DType.UInt32, Cell{write: writeWhole, read: readUnsigned}),
+    (DType.UInt64, Cell{write: writeWhole, read: readUnsigned})
+  ])
+
+/**
+ * Writes every lane at the native width of `dtype`, little-endian.
+ *
+ * @param lanes elements to write; a value outside the dtype's value set is rounded onto it first
+ * @param dtype element type of the bytes
+ * @returns packed bytes, or `UnsupportedDType` for a complex dtype
+ */
+
+@since("0.1.0")
+export fn encode(lanes: &Lanes.Lanes, dtype: DType) -> Fallible[Bytes] {
+  if dtype == Dtypes.Float64 { return Ok(Lanes.toBytes(lanes)) }
+
+  if let Some(layout) = LAYOUTS.get(dtype) { return Ok(encodeFloats(&Rounding.roundLanes(lanes, dtype), &layout)) }
+
+  let cell = cellOf(dtype)?
+  let write = cell.write
+  let width = Dtypes.bytes(dtype)
+  let step = width * 8
+  let mask = ALL_ONES >> (64 - step)
+  var words: Array[Float64] = []
+  var gathered = 0u64
+  var place = 0
+
+  for value in Lanes.toArray(&Rounding.roundLanes(lanes, dtype)) {
+    gathered = gathered | ((write(value) & mask) << place)
+    place = place + step
+
+    if place == 64 {
+      words = words.push(F.fromBits(gathered))
+      gathered = 0u64
+      place = 0
+    }
+  }
+  if place > 0 { words = words.push(F.fromBits(gathered)) }
+
+  Ok(Lanes.toBytes(&Lanes.fromArray(&words)).take(Lanes.count(lanes) * width))
+}
+
+/**
+ * Reads native-width little-endian `bytes` back into lanes; the exact inverse of `encode`.
+ *
+ * @param bytes packed elements
+ * @param dtype element type of the bytes
+ * @returns decoded lanes, or `CorruptArtifact` when the length is not whole or an integer has no exact lane
+ */
+
+@since("0.1.0")
+export fn decode(bytes: &Bytes, dtype: DType) -> Fallible[Lanes.Lanes] {
+  let width = Dtypes.bytes(dtype)
+  let size = Bytes.length(bytes)
+
+  if size % width != 0 {
+    return Error.fail(Error.CorruptArtifact, size.toText() + " bytes do not hold whole " + Dtypes.name(dtype) + " elements")
+  }
+  if dtype == Dtypes.Float64 {
+    if let Some(shared) = Lanes.fromBytes(*bytes) { return Ok(shared) }
+  }
+
+  if let Some(layout) = LAYOUTS.get(dtype) { return Ok(decodeFloats(bytes, &layout)) }
+
+  let cell = cellOf(dtype)?
+  let read = cell.read
+  let count = size / width
+  let step = width * 8
+  let mask = ALL_ONES >> (64 - step)
+  var elements: Array[Float64] = []
+  var at = 0
+
+  for packed in Lanes.toArray(&wordsOf(bytes)) {
+    var rest = F.toBits(packed)
+    var place = 0
+
+    while place < 64 && at < count {
+      let Some(value) = read(rest & mask) else {
+        return Error.fail(Error.CorruptArtifact, Dtypes.name(dtype) + " element " + at.toText() + " has no exact binary64 value")
+      }
+
+      elements = elements.push(value)
+      at = at + 1
+      rest = if step == 64 { 0u64 } else { rest >> step }
+      place = place + step
+    }
+  }
+
+  Ok(Lanes.fromArray(&elements))
+}
+
+/// The bytes as 64-bit words, the last one filled up with zeros.
+fn wordsOf(bytes: &Bytes) -> Lanes.Lanes {
+  let over = bytes.length() % 8
+  let filled = if over == 0 { *bytes } else { bytes.concat(Bytes.fromArray(&(over..8).toArray().map(|_at: Int| 0u8))) }
+
+  Option.unwrapOr(Lanes.fromBytes(filled), Lanes.fromArray(&[]))
+}
+
+fn cellOf(dtype: DType) -> Fallible[Cell] {
+  match CELLS.get(dtype) {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.UnsupportedDType, "dtype " + Dtypes.name(dtype) + " has no byte layout over real lanes")
+  }
+}
+
+fn whole(bits: UInt64) -> Int { Option.unwrapOr(convertInteger[Int](bits), 0) }
+
+fn encodeFloats(lanes: &Lanes.Lanes, layout: &Layout) -> Bytes {
+  let (shift, sign, top, down) = (layout.shift, layout.sign, layout.top, layout.down)
+  let step = widthOf(sign)
+  var words: Array[Float64] = []
+  var gathered = 0u64
+  var place = 0
+
+  for value in Lanes.toArray(lanes) {
+    gathered = gathered | (narrow(value, shift, sign, top, down) << place)
+    place = place + step
+
+    if place == 64 {
+      words = words.push(F.fromBits(gathered))
+      gathered = 0u64
+      place = 0
+    }
+  }
+  if place > 0 { words = words.push(F.fromBits(gathered)) }
+
+  Lanes.toBytes(&Lanes.fromArray(&words)).take(Lanes.count(lanes) * step / 8)
+}
+
+fn decodeFloats(bytes: &Bytes, layout: &Layout) -> Lanes.Lanes {
+  let (shift, sign, top, up) = (layout.shift, layout.sign, layout.top, layout.up)
+  let step = widthOf(sign)
+  let mask = (sign << 1) - 1u64
+  let count = bytes.length() * 8 / step
+  var elements: Array[Float64] = []
+  var at = 0
+
+  for packed in Lanes.toArray(&wordsOf(bytes)) {
+    let bits = F.toBits(packed)
+    var place = 0
+
+    while place < 64 && at < count {
+      elements = elements.push(widen((bits >> place) & mask, shift, sign, top, up))
+      at = at + 1
+      place = place + step
+    }
+  }
+
+  Lanes.fromArray(&elements)
+}
+
+/// Bits of an element, from its sign bit.
+fn widthOf(sign: UInt64) -> Int { if sign == 0x8000u64 { 16 } else { 32 } }
+
+/// The bits of `value`, a member of the format, in the format's own layout.
+/// Scaling moves the exponent onto the format's bias; its subnormals become binary64 subnormals, which is still exact.
+/// This and `widen` take plain numbers because such a call needs no frame of its own.
+fn narrow(value: Float64, shift: Int, sign: UInt64, top: UInt64, down: Float64) -> UInt64 {
+  let bits = F.toBits(value)
+  let own = if bits > MAGNITUDE { sign } else { 0u64 }
+  let magnitude = bits & MAGNITUDE
+
+  if magnitude < WIDE_TOP { return own | (F.toBits(F.fromBits(magnitude) * down) >> shift) }
+
+  let fraction = bits & FRACTION
+  let quiet = if fraction == 0u64 { 0u64 } else { 1u64 << (51 - shift) }
+
+  own | top | (fraction >> shift) | quiet
+}
+
+/// The binary64 value of `bits` read in a layout.
+fn widen(bits: UInt64, shift: Int, sign: UInt64, top: UInt64, up: Float64) -> Float64 {
+  let magnitude = bits & (sign - 1u64)
+  let value = if magnitude < top { F.fromBits(magnitude << shift) * up } else { F.fromBits(WIDE_TOP | (magnitude << shift)) }
+
+  if bits < sign { value } else { F.fromBits(F.toBits(value) | (1u64 << 63)) }
+}
+
+fn readTruth(bits: UInt64) -> Option[Float64] { Some(if bits == 0u64 { 0.0 } else { 1.0 }) }
+
+/// A whole number as a two's complement word; the low bytes are the narrower integer.
+fn writeWhole(value: Float64) -> UInt64 {
+  let magnitude = magnitudeOf(F.abs(value))
+
+  if value < 0.0 && magnitude != 0u64 { return ALL_ONES - magnitude + 1u64 }
+
+  magnitude
+}
+
+/// The integer part of a non-negative value below two to the 64.
+fn magnitudeOf(value: Float64) -> UInt64 {
+  if value < 1.0 { return 0u64 }
+
+  let bits = F.toBits(value)
+  let exponent = whole((bits >> 52) & 0x7FFu64) - 1023
+  let significand = (1u64 << 52) | (bits & FRACTION)
+
+  if exponent >= 52 { significand << (exponent - 52) } else { significand >> (52 - exponent) }
+}
+
+fn readInt8(bits: UInt64) -> Option[Float64] { Some(signExtended(bits, 8)) }
+
+fn readInt16(bits: UInt64) -> Option[Float64] { Some(signExtended(bits, 16)) }
+
+fn readInt32(bits: UInt64) -> Option[Float64] { Some(signExtended(bits, 32)) }
+
+fn readInt64(bits: UInt64) -> Option[Float64] {
+  if bits >> 63 == 0u64 { return readUnsigned(bits) }
+
+  Option.map(readUnsigned(ALL_ONES - bits + 1u64), |magnitude: Float64| -magnitude)
+}
+
+fn signExtended(bits: UInt64, width: Int) -> Float64 {
+  let value = whole(bits)
+
+  F.fromInt(if bits >> (width - 1) == 0u64 { value } else { value - whole(1u64 << width) })
+}
+
+/// A word as a lane value, absent when its significant bits exceed the 53 that binary64 keeps.
+fn readUnsigned(bits: UInt64) -> Option[Float64] {
+  var significand = bits
+  var scale = 1.0
+
+  while significand > EXACT_LIMIT {
+    if significand & 1u64 == 1u64 { return None }
+
+    significand = significand >> 1
+    scale = scale * 2.0
+  }
+
+  Some(F.fromInt(whole(significand)) * scale)
+}

@@ -5,7 +5,8 @@ module Kit.Tensor.Ops.Access
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -23,7 +24,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn maskedScatter(tensor: &Tensor, mask: &Tensor, source: &Tensor) -> Result[Tensor, KitError] {
+export fn maskedScatter(tensor: &Tensor, mask: &Tensor, source: &Tensor) -> Fallible[Tensor] {
   if tensor.shape != mask.shape { return Error.fail(Error.ShapeMismatch, "maskedScatter requires matching tensor and mask shapes") }
 
   var out = Tensors.values(tensor)
@@ -52,7 +53,7 @@ export fn maskedScatter(tensor: &Tensor, mask: &Tensor, source: &Tensor) -> Resu
  */
 
 @since("0.1.0")
-export fn expandAs(tensor: &Tensor, other: &Tensor) -> Result[Tensor, KitError] { View.expand(tensor, &other.shape) }
+export fn expandAs(tensor: &Tensor, other: &Tensor) -> Fallible[Tensor] { View.expand(tensor, &other.shape) }
 
 /**
  * Inverts a 0-based permutation vector `perm` of `0 .. n - 1` so `inv[perm[i]] == i`.
@@ -62,7 +63,7 @@ export fn expandAs(tensor: &Tensor, other: &Tensor) -> Result[Tensor, KitError] 
  */
 
 @since("0.1.0")
-export fn invertPermutation(perm: &Tensor) -> Result[Tensor, KitError] {
+export fn invertPermutation(perm: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(perm) != 1 { return Error.fail(Error.ShapeMismatch, "invertPermutation requires a rank-1 tensor") }
 
   let pv = Tensors.values(perm)
@@ -90,7 +91,7 @@ export fn invertPermutation(perm: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn broadcastShapes(shapes: &Array[Array[Int]]) -> Result[Array[Int], KitError] {
+export fn broadcastShapes(shapes: &Array[Array[Int]]) -> Fallible[Array[Int]] {
   if shapes.isEmpty() { return Error.fail(Error.InvalidArgument, "broadcastShapes requires at least one shape") }
 
   var acc = shapes[0]
@@ -109,7 +110,7 @@ export fn broadcastShapes(shapes: &Array[Array[Int]]) -> Result[Array[Int], KitE
  */
 
 @since("0.1.0")
-export fn dot(a: &Tensor, b: &Tensor) -> Result[Float64, KitError] {
+export fn dot(a: &Tensor, b: &Tensor) -> Fallible[Float64] {
   if Tensors.rank(a) != 1 || Tensors.rank(b) != 1 || a.shape[0] != b.shape[0] {
     return Error.fail(Error.ShapeMismatch, "dot requires equal-length rank-1 vectors")
   }
@@ -132,7 +133,7 @@ export fn dot(a: &Tensor, b: &Tensor) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn ger(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Decomp.outer(a, b) }
+export fn ger(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Decomp.outer(a, b) }
 
 /**
  * Minkowski `p`-norm distance `||a - b||_p` between two matching-shape tensors.
@@ -144,8 +145,8 @@ export fn ger(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Decomp.outer
  */
 
 @since("0.1.0")
-export fn dist(a: &Tensor, b: &Tensor, p: Float64) -> Result[Float64, KitError] {
-  if a.shape != b.shape || p < 1.0 { return Error.fail(Error.InvalidArgument, "dist requires matching shapes and p >= 1.0") }
+export fn dist(a: &Tensor, b: &Tensor, p: Float64) -> Fallible[Float64] {
+  if a.shape != b.shape || !(p >= 1.0) { return Error.fail(Error.InvalidArgument, "dist requires matching shapes and p >= 1.0") }
 
   let av = Tensors.values(a)
   let bv = Tensors.values(b)
@@ -154,13 +155,13 @@ export fn dist(a: &Tensor, b: &Tensor, p: Float64) -> Result[Float64, KitError] 
   for i in 0..av.length() {
     let d = F.abs(av[i] - bv[i])
 
-    acc = acc + if p == 2.0 { d * d } else if p == 1.0 { d } else { Option.unwrapOr(F.powf(d, p), 0.0) }
+    acc = acc + if p == 2.0 { d * d } else if p == 1.0 { d } else { Elementary.power(d, p) }
   }
 
-  if p == 2.0 { return Ok(Option.unwrapOr(F.sqrt(acc), 0.0)) }
+  if p == 2.0 { return Ok(Elementary.sqrt(acc)) }
   if p == 1.0 { return Ok(acc) }
 
-  Ok(Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0))
+  Ok(Elementary.power(acc, 1.0 / p))
 }
 
 /**
@@ -171,7 +172,7 @@ export fn dist(a: &Tensor, b: &Tensor, p: Float64) -> Result[Float64, KitError] 
  */
 
 @since("0.1.0")
-export fn cov(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn cov(matrix: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(matrix) != 2 || matrix.shape[1] < 2 { return Error.fail(Error.ShapeMismatch, "cov requires rank-2 [vars, obs] with obs >= 2") }
 
   let vars = matrix.shape[0]
@@ -211,13 +212,13 @@ export fn cov(matrix: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn corrcoef(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn corrcoef(matrix: &Tensor) -> Fallible[Tensor] {
   let cMat = cov(matrix)?
   let n = cMat.shape[0]
   let cv = Tensors.values(&cMat)
   var stds: Array[Float64] = []
 
-  for i in 0..n { stds = stds.push(Option.unwrapOr(F.sqrt(cv[i * n + i]), 0.0)) }
+  for i in 0..n { stds = stds.push(Elementary.sqrt(cv[i * n + i])) }
 
   var out: Array[Float64] = []
 

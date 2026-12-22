@@ -21,6 +21,7 @@ The front door to the vault. Start here, then follow the Maps of Content (MOCs).
 | [[seams/_MOC]] | Seam registry: backend and validation boundaries. |
 | [[subsystems/_MOC]] | Bounded contexts, one per layer group or gate. |
 | [[decisions/_MOC]] | Architecture decision records. |
+| [[website/_MOC]] | The public site under `website/`: brand, catalogue, views, programs, and the edge host. |
 
 ## Governance pages
 
@@ -28,7 +29,8 @@ The front door to the vault. Start here, then follow the Maps of Content (MOCs).
 | --- | --- |
 | [[grammar/pudu]] | Pudu language laws observed in this repository. |
 | [[CHANGELOG]] | Dated ledger of logic deltas. |
-| [[handoffs/2026-12-16-foundation|Foundation handoff]] | The active continuity page and its exact next action. |
+| [[handoffs/2026-12-16-foundation|Foundation handoff]] | The foundation continuity page and its exact next action. |
+| [[handoffs/2026-12-21-website|Website handoff]] | The active continuity page for the website and its exact next action. |
 
 ## Reading order for a new contributor
 

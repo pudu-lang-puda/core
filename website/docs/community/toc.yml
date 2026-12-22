@@ -1,0 +1,6 @@
+- name: Contributing
+  href: contributing.md
+- name: Security
+  href: security.md
+- name: Code of conduct
+  href: conduct.md

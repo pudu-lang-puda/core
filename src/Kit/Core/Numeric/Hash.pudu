@@ -1,0 +1,35 @@
+/** @Kit.Core.Numeric.Hash — a stable digest of text for checksums and bucketing
+ *
+ * The digest covers the UTF-8 bytes, so it is the same on every platform and distinguishes any
+ * two characters. It detects accidents and spreads keys; it offers no protection against forgery.
+ */
+
+@since("0.1.0")
+module Kit.Core.Numeric.Hash
+
+import Std.Bytes as Bytes
+
+/// FNV-1a 64-bit offset basis.
+const FNV_OFFSET: UInt64 = 0xcbf29ce484222325u64
+
+/// FNV-1a 64-bit prime.
+const FNV_PRIME: UInt64 = 0x100000001b3u64
+
+/// The 64-bit FNV-1a digest of `text`'s UTF-8 bytes.
+@since("0.1.0")
+export fn fnv64(text: Str) -> UInt64 {
+  let raw = Bytes.fromText(text)
+  var digest = FNV_OFFSET
+
+  for octet in Bytes.toArray(&raw) { digest = (digest ^ widened(octet)) &* FNV_PRIME }
+
+  digest
+}
+
+/// `octet` as a 64-bit word; the conversion always fits.
+fn widened(octet: UInt8) -> UInt64 {
+  match convertInteger[UInt64](octet) {
+    case Some(word) => word
+    case None => 0u64
+  }
+}

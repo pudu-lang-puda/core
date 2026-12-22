@@ -1,0 +1,117 @@
+/** @Site.Catalog.Words — the words a name is made of, and the known word a misspelled one stands for */
+module Site.Catalog.Words
+
+import Std.Char as Char
+
+/// Shortest word one slip is forgiven in, and shortest word two are.
+const ONE_SLIP: Int = 4
+const TWO_SLIPS: Int = 8
+
+/// Whether a new word starts between two characters of a name: at a capital after a small letter
+/// or a digit, and at the last capital of a run that a small letter follows.
+fn parts(before: Char, here: Char, after: Option[Char]) -> Bool {
+  if !Char.isUpper(here) { return false }
+  if !Char.isUpper(before) { return true }
+
+  match after {
+    case Some(next) => Char.isLower(next)
+    case None => false
+  }
+}
+
+/// The lowered words of a name: `batchedMatmul` holds two, `Kit.KVCache` three.
+export fn of(name: Str) -> Array[Str] {
+  let letters = name.chars()
+  var words: Array[Str] = []
+  var start = 0
+  var index = 0
+
+  for letter in letters {
+    let solid = Char.isAlphanumeric(letter)
+    let after = if index + 1 < letters.length() { Some(letters[index + 1]) } else { None }
+
+    if !solid || (index > start && parts(letters[index - 1], letter, after)) {
+      if index > start { words = words.push(name.slice(start, index).toLower()) }
+
+      start = if solid { index } else { index + 1 }
+    }
+
+    index = index + 1
+  }
+
+  if index > start { words.push(name.slice(start, index).toLower()) } else { words }
+}
+
+/// How many slips a word of this length may hold.
+fn allowance(length: Int) -> Int { if length >= TWO_SLIPS { 2 } else if length >= ONE_SLIP { 1 } else { 0 } }
+
+fn least(left: Int, right: Int) -> Int { if left < right { left } else { right } }
+
+/// The fewest slips that turn `word` into the start of `known`, or one more than `limit`. A slip is
+/// a letter added, left out, or replaced, or two neighbours swapped.
+fn slips(word: &Array[Char], known: &Array[Char], limit: Int) -> Int {
+  let width = least(known.length(), word.length() + limit)
+  var above: Array[Int] = []
+  var row: Array[Int] = []
+
+  for column in 0..(width + 1) { row = row.push(column) }
+
+  for line in 0..word.length() {
+    var next: Array[Int] = [line + 1]
+    var best = line + 1
+
+    for column in 0..width {
+      let same = word[line] == known[column]
+      let replaced = row[column] + (if same { 0 } else { 1 })
+      let shifted = least(row[column + 1], next[column]) + 1
+      let swapped = line > 0 && column > 0 && word[line] == known[column - 1] && word[line - 1] == known[column]
+      let cost = least(least(replaced, shifted), if swapped { above[column - 1] + 1 } else { replaced })
+
+      next = next.push(cost)
+      best = least(best, cost)
+    }
+
+    if best > limit { return limit + 1 }
+
+    above = row
+    row = next
+  }
+
+  var fewest = limit + 1
+
+  for cost in row { fewest = least(fewest, cost) }
+
+  fewest
+}
+
+fn apart(left: Int, right: Int) -> Int { if left < right { right - left } else { left - right } }
+
+/// The known word closest to `word`, or `word` itself when none is close enough. Of two words the
+/// same number of slips away the one nearer in length is taken, then the more frequent one, which
+/// `vocabulary` lists first. The first letter has to be right: that is where a slip is rarest, and it spares most of the comparisons.
+export fn nearest(word: Str, vocabulary: &Array[Str]) -> Str {
+  let limit = allowance(word.length())
+
+  if limit == 0 { return word }
+
+  let letters = word.chars()
+  let first = word.take(1)
+  var found = word
+  var fewest = limit + 1
+  var gap = 0
+
+  for known in *vocabulary {
+    if known.startsWith(first) && known.length() + limit >= word.length() {
+      let cost = slips(&letters, &known.chars(), least(fewest, limit))
+      let away = apart(known.length(), word.length())
+
+      if cost <= limit && (cost < fewest || (cost == fewest && away < gap)) {
+        found = known
+        fewest = cost
+        gap = away
+      }
+    }
+  }
+
+  found
+}

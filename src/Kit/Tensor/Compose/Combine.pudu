@@ -5,7 +5,8 @@ module Kit.Tensor.Compose.Combine
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Compose.Join as Join
 import Kit.Tensor.Construct.Factories as Factories
@@ -22,7 +23,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn vstack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
+export fn vstack(tensors: &Array[Tensor]) -> Fallible[Tensor] {
   if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "vstack requires at least one tensor") }
 
   var promoted: Array[Tensor] = []
@@ -40,7 +41,7 @@ export fn vstack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn hstack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
+export fn hstack(tensors: &Array[Tensor]) -> Fallible[Tensor] {
   if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "hstack requires at least one tensor") }
 
   var promoted: Array[Tensor] = []
@@ -60,7 +61,7 @@ export fn hstack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn dstack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
+export fn dstack(tensors: &Array[Tensor]) -> Fallible[Tensor] {
   if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "dstack requires at least one tensor") }
 
   var promoted: Array[Tensor] = []
@@ -79,7 +80,7 @@ export fn dstack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn maskedSelect(tensor: &Tensor, mask: &Tensor) -> Result[Tensor, KitError] {
+export fn maskedSelect(tensor: &Tensor, mask: &Tensor) -> Fallible[Tensor] {
   let target = Shape.broadcast(&tensor.shape, &mask.shape)?
   let tv = Tensors.values(&View.expand(tensor, &target)?)
   let mv = Tensors.values(&View.expand(mask, &target)?)
@@ -102,7 +103,7 @@ export fn maskedSelect(tensor: &Tensor, mask: &Tensor) -> Result[Tensor, KitErro
  */
 
 @since("0.1.0")
-export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Result[Tensor, KitError] {
+export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Fallible[Tensor] {
   let target = Shape.broadcast(&tensor.shape, &mask.shape)?
   let tv = Tensors.values(&View.expand(tensor, &target)?)
   let mv = Tensors.values(&View.expand(mask, &target)?)
@@ -123,7 +124,7 @@ export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Result[T
  */
 
 @since("0.1.0")
-export fn gather(tensor: &Tensor, dim: Int, indices: &Tensor) -> Result[Tensor, KitError] {
+export fn gather(tensor: &Tensor, dim: Int, indices: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 2 || Tensors.rank(indices) != 2 {
     return Error.fail(Error.ShapeMismatch, "gather requires rank-2 tensor and indices")
   }
@@ -164,7 +165,7 @@ export fn gather(tensor: &Tensor, dim: Int, indices: &Tensor) -> Result[Tensor, 
  */
 
 @since("0.1.0")
-export fn scatter(tensor: &Tensor, dim: Int, indices: &Tensor, src: &Tensor) -> Result[Tensor, KitError] {
+export fn scatter(tensor: &Tensor, dim: Int, indices: &Tensor, src: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 2 || Tensors.rank(indices) != 2 || Tensors.rank(src) != 2 {
     return Error.fail(Error.ShapeMismatch, "scatter requires rank-2 tensor, indices, and src")
   }
@@ -204,7 +205,7 @@ export fn scatter(tensor: &Tensor, dim: Int, indices: &Tensor, src: &Tensor) -> 
  */
 
 @since("0.1.0")
-export fn kron(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn kron(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(a) != 2 || Tensors.rank(b) != 2 { return Error.fail(Error.ShapeMismatch, "kron requires rank-2 matrices") }
 
   let m = a.shape[0]
@@ -239,7 +240,7 @@ export fn kron(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn cross(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn cross(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   if a.shape != b.shape { return Error.fail(Error.ShapeMismatch, "cross operands must have identical shape") }
 
   let r = Tensors.rank(a)
@@ -281,7 +282,7 @@ export fn cross(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn vdot(a: &Tensor, b: &Tensor) -> Result[Float64, KitError] {
+export fn vdot(a: &Tensor, b: &Tensor) -> Fallible[Float64] {
   if Tensors.rank(a) != 1 || Tensors.rank(b) != 1 || a.shape[0] != b.shape[0] {
     return Error.fail(Error.ShapeMismatch, "vdot requires equal-length rank-1 vectors")
   }
@@ -305,11 +306,11 @@ export fn vdot(a: &Tensor, b: &Tensor) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn cdist(x1: &Tensor, x2: &Tensor, p: Float64) -> Result[Tensor, KitError] {
+export fn cdist(x1: &Tensor, x2: &Tensor, p: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x1) != 2 || Tensors.rank(x2) != 2 || x1.shape[1] != x2.shape[1] {
     return Error.fail(Error.ShapeMismatch, "cdist requires rank-2 inputs with matching feature dimension")
   }
-  if p < 1.0 { return Error.fail(Error.InvalidArgument, "cdist requires p >= 1.0") }
+  if !(p >= 1.0) { return Error.fail(Error.InvalidArgument, "cdist requires p >= 1.0") }
 
   let m = x1.shape[0]
   let n = x2.shape[0]
@@ -325,10 +326,10 @@ export fn cdist(x1: &Tensor, x2: &Tensor, p: Float64) -> Result[Tensor, KitError
       for k in 0..d {
         let diff = F.abs(v1[i * d + k] - v2[j * d + k])
 
-        acc = acc + if p == 2.0 { diff * diff } else if p == 1.0 { diff } else { Option.unwrapOr(F.powf(diff, p), 0.0) }
+        acc = acc + if p == 2.0 { diff * diff } else if p == 1.0 { diff } else { Elementary.power(diff, p) }
       }
 
-      let dist = if p == 2.0 { Option.unwrapOr(F.sqrt(acc), 0.0) } else if p == 1.0 { acc } else { Option.unwrapOr(F.powf(acc, 1.0 / p), 0.0) }
+      let dist = if p == 2.0 { Elementary.sqrt(acc) } else if p == 1.0 { acc } else { Elementary.power(acc, 1.0 / p) }
 
       out = out.push(dist)
     }
@@ -346,7 +347,7 @@ export fn cdist(x1: &Tensor, x2: &Tensor, p: Float64) -> Result[Tensor, KitError
  */
 
 @since("0.1.0")
-export fn pdist(x: &Tensor, p: Float64) -> Result[Tensor, KitError] {
+export fn pdist(x: &Tensor, p: Float64) -> Fallible[Tensor] {
   let full = cdist(x, x, p)?
   let m = x.shape[0]
   let fv = Tensors.values(&full)
@@ -369,7 +370,7 @@ export fn pdist(x: &Tensor, p: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn tensordot(a: &Tensor, b: &Tensor, dims: Int) -> Result[Tensor, KitError] {
+export fn tensordot(a: &Tensor, b: &Tensor, dims: Int) -> Fallible[Tensor] {
   let ra = Tensors.rank(a)
   let rb = Tensors.rank(b)
 

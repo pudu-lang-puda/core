@@ -1,0 +1,44 @@
+/** @Site.Assets — the one stylesheet and the one script, named by what they hold */
+module Site.Assets
+
+import Std.Bytes as Bytes
+import Std.Crypto as Crypto
+
+/** @Site.Assets.Bundle — the addresses a page loads and the inline script it carries
+ *
+ * `version` changes whenever a file of `public/` does, so those files may be kept forever too.
+ * `search` lists what the search dialog loads: its worker, the program, and the catalogue.
+ */
+
+export type Bundle = { style: Str, script: Str, theme: Str, version: Str, search: Array[Str] }
+
+/// How much of a digest names a file.
+const NAME_LENGTH: Int = 12
+
+/// A short name for some text.
+export fn nameOf(text: Str) -> Str { Crypto.sha256Hex(text).take(NAME_LENGTH) }
+
+/// An address that changes with the version of the public files.
+export fn versioned(path: Str, version: Str) -> Str { path + "?v=" + version }
+
+/// A stylesheet without its comments and its layout. No rule here holds a comment mark in a string.
+export fn compact(css: Str) -> Str {
+  let bare = css.split("/*").map(fn(piece: Str) -> Str {
+      let end = piece.indexOf("*/")
+
+      if end < 0 { piece } else { piece.drop(end + 2) }
+    }).join("")
+
+  bare.split("\n").map(|line: Str| line.trim()).filter(|line: Str| !line.isEmpty()).join("\n")
+}
+
+/// The stylesheets joined in order, with the version of the public files put in.
+export fn style(sheets: &Array[Str], version: Str) -> Str { compact(sheets.join("\n")).replace("\{\{version\}\}", version) + "\n" }
+
+/// The source expression that lets a page run exactly this inline script.
+export fn allowance(script: Str) -> Str {
+  match Bytes.decodeHex(Crypto.sha256Hex(script)) {
+    case Ok(digest) => "'sha256-" + Bytes.encodeBase64(&digest) + "'"
+    case Err(_) => ""
+  }
+}

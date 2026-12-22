@@ -220,6 +220,15 @@ external = ["PuduLangValidator"]
 tiers = ["Config", "Schemas", "Registry", "Checkpoint"]
 
 [[unit]]
+name = "classical"
+module = "Kit.Classical"
+layer = 7
+status = "active"
+summary = "Estimators for tables of numbers: linear models, trees and their ensembles, neighbours, clusters, components, naive Bayes, and model selection"
+requires = ["core", "random", "tensor"]
+tiers = ["Data", "Prepare", "Linear", "Trees", "Geometry", "Selection"]
+
+[[unit]]
 name = "training"
 module = "Kit.Training"
 layer = 8
@@ -262,8 +271,8 @@ name = "peft"
 module = "Kit.Peft"
 layer = 11
 status = "active"
-summary = "LoRA and QLoRA parameter-efficient fine-tuning with merge/unmerge and independent adapter persistence"
-requires = ["core", "random", "tensor", "nn", "quantization"]
+summary = "Low-rank, quantised, and weight-decomposed adapters and learned prefixes: parameter-efficient fine-tuning with merge/unmerge and independent adapter persistence"
+requires = ["core", "random", "tensor", "autograd", "nn", "quantization"]
 external = ["PuduLangValidator"]
 tiers = ["Config", "Schemas", "Adapters"]
 
@@ -272,18 +281,18 @@ name = "distributed"
 module = "Kit.Distributed"
 layer = 12
 status = "active"
-summary = "Collectives (AllReduce, Broadcast, AllGather, ReduceScatter), data parallelism, tensor parallelism, and 1F1B pipeline schedules"
-requires = ["core", "tensor", "nn"]
+summary = "Collectives (AllReduce, Broadcast, AllGather, ReduceScatter), process groups over sockets, data parallelism, replicated training steps, tensor parallelism, and 1F1B pipeline schedules"
+requires = ["core", "random", "tensor", "autograd", "nn", "data", "training"]
 external = ["PuduLangValidator"]
-tiers = ["Config", "Schemas", "Collectives", "Parallel"]
+tiers = ["Config", "Schemas", "Collectives", "Process", "Parallel"]
 
 [[unit]]
 name = "interop"
 module = "Kit.Interop"
 layer = 13
 status = "active"
-summary = "GGUF header/Q4_0 codec, portable computation graph IR validation, and safe artifact bundle verification"
-requires = ["core"]
+summary = "Quantised model archives, portable computation graph IR validation, and safe artifact bundle verification"
+requires = ["core", "tensor"]
 external = ["PuduLangValidator"]
 tiers = ["Gguf", "Onnx", "Schemas", "Bundle"]
 
@@ -295,6 +304,16 @@ status = "active"
 summary = "Vector retrieval, embeddings similarity, text-generation and RAG pipelines, and tool-using agent loops"
 requires = ["core", "nn", "tokenizers", "models", "inference"]
 tiers = ["Retrieval", "Pipelines", "Agents"]
+
+[[unit]]
+name = "serving"
+module = "Kit.Serving"
+layer = 14
+status = "active"
+summary = "Completions and conversations over HTTP, streamed or whole, with adapters chosen by request over one copy of the base weights"
+requires = ["core", "tensor", "nn", "tokenizers", "models", "inference", "peft"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Protocol", "Models", "Answers", "Http"]
 
 [[unit]]
 name = "entry"

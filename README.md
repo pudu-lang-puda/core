@@ -7,7 +7,7 @@ All public interfaces are exposed under the `Kit` module root. Design records an
 ## 1. Installation
 
 ```bash
-pudu add @pudu-lang-puda/core
+pudu install @pudu-lang-puda/core
 ```
 
 Requires Pudu `>=0.1.5 <0.2.0`.
@@ -24,44 +24,61 @@ At run time `Kit.Metal.Backend.Metal` selects an execution mode from a constant 
 
 ## 2. Measurements
 
-Measured on an Apple M1 (8 GB unified memory) with `pudu build --native`. The CPU baseline is the `Std.Lanes` implementation in `Kit.Tensor`. Parity is the maximum absolute difference between accelerated and baseline outputs.
+Measured on an Apple M1 (8 GB unified memory), on AC power, in two runs. Table A is the median of 15 samples of float32 CPU kernels, with the same program run by `pudu run` and built with `--native` (`tools/Measure.pudu`). Table B compares the CPU kernels with the Apple GPU, both built with `--native` (`tools/BenchMetalGpu.pudu`).
 
-| Workload | Accelerated | CPU baseline | Ratio | Parity |
+**Table A: CPU kernels, float32**
+
+| Workload | `pudu run` | `--native` |
+|---|---:|---:|
+| add, 4,096 elements | 0.147 ms | 0.043 ms |
+| multiply, 4,096 elements | 0.147 ms | 0.046 ms |
+| exp, 4,096 elements | 3.47 ms | 0.275 ms |
+| softmax, 64 × 64 | 5.25 ms | 0.366 ms |
+| matmul, 64 × 64 | 1.86 ms | 0.056 ms |
+| matmul, 128 × 128 | 7.92 ms | 0.197 ms |
+| matmul, 256 × 256 | 47.2 ms | 0.825 ms |
+| matmul, 512 × 512 | 239 ms | 4.35 ms |
+| matmul, [4, 576] × [576, 1536] | 3.14 ms | 0.142 ms |
+
+**Table B: CPU kernels against the Apple GPU, both `--native`**
+
+| Workload | CPU kernels | GPU, weights sent each call | GPU, weights resident in FP16 | Largest difference |
 |---|---:|---:|---:|---:|
-| elementwise add / mul 4096 (`Std.Lanes`, `--native`) | 0.0046 ms | 0.0526 ms (interp) | 11.3 | exact |
-| LayerNorm 64 × 64 (`Std.Lanes`, `--native`) | 0.071 ms | 35.32 ms (interp) | 500.3 | exact |
-| softmax 64 × 64 (`vDSP` + `vvexp`, `--native`) | 0.073 ms | 9.79 ms (interp) | 134.3 | exact |
-| matmul 64 × 64 (AMX `cblas_dgemm`) | 0.072 ms | 2.983 ms | 41.5 | 5.7e-8 |
-| matmul 128 × 128 | 0.243 ms | 12.132 ms | 49.9 | 3.0e-8 |
-| matmul 256 × 256 | 1.005 ms | 49.113 ms | 48.9 | 1.5e-8 |
-| matmul 512 × 512, resident FP16 | 0.638 ms | 222.561 ms | 349.0 | 6.9e-6 |
-| SmolLM2 FFN, [4, 576] × [576, 1536] | 0.294 ms | 5.048 ms | 17.1 | 5.9e-8 |
-| SmolLM2 LM head, [4, 576] × [576, 49152], resident FP16 | 1.988 ms | 161.810 ms | 81.4 | 1.7e-6 |
-| 6-op FFN block (batched GPU command buffer vs per-op sync) | 0.396 ms | 1.719 ms | 4.3 | 7.7e-7 |
-| SmolLM2-135M (30 layers, 134.5M params) through `RuntimeForward` | 573 ms prefill / 3.22 tok/s | — | — | cos 0.9999999, exact next token |
-| Qwen2.5-0.5B-Instruct (24 layers, 494M params, batched FP16 GPU) | 846 ms load / 3.89 tok/s | — | — | 2,312 GPU ops, exact decode |
+| matmul, 512 × 512 | 4.36 ms | 4.50 ms | 0.63 ms | 6.9e-6 |
+| matmul, [4, 576] × [576, 49152] (SmolLM2 output layer) | 25.5 ms | 19.4 ms | 1.57 ms | 1.7e-6 |
+
+Table C: a block of six GPU operations takes 0.33 to 0.43 ms in one command buffer and 1.28 to 1.77 ms with a wait after each, about 4 times (`tools/QualifyMetalBackend.pudu`, largest difference 7.2e-7).
+
+Table D: pretrained models on the GPU (`tools/QualifyMetalBackend.pudu` and `tools/RunQwen25Metal.pudu`).
+
+| Model | Load | Prefill | Decoding | GPU operations | Agreement |
+|---|---:|---:|---:|---:|---|
+| SmolLM2-135M (30 layers, 134.5M params) | 0.49 to 0.56 s | 224 to 255 ms | 8.0 to 8.9 tokens/s | 452 | Same next token; logits cosine 1.0000000 |
+| Qwen2.5-0.5B-Instruct (24 layers, 494M params) | 0.28 to 0.52 s | 186 to 221 ms (15 tokens) | 4.0 to 4.2 tokens/s | 2,312 | Answers "The capital of France is Paris." |
+
+BERT-Tiny's masked-token choice equals the reference (cosine 0.9999999), and MobileNetV2's head class equals the reference.
 
 Notes on interpretation:
 
-- "Resident" means the weight matrix is uploaded to device memory once and reused, which removes the dominant transfer cost for repeated inference.
-- Matrix multiplication, transposed matmul, elementwise ops, reductions, softmax, RMSNorm, LayerNorm, SwiGLU, and split-half RoPE execute on Metal GPU; `RuntimeForward` dispatches 362 operators across all 30 SmolLM2-135M layers with zero fallback events.
-- Independent execution contexts (`Kit.Metal.Backend.Context`) isolate command queues, staging buffers, and resident memory budgets, and support asynchronous command batching (`batchBegin` / `batchCommitWait`).
-- Small matrices are dispatched to the Accelerate FP64 path, and large ones to the GPU, using an empirically determined threshold (`withStrictGpu()` disables hybrid dispatch and refuses any fallback).
+- "Resident" means the weight matrix is uploaded to device memory once and reused. The difference between the two GPU columns in Table B is mostly the cost of moving the weights.
+- Below 33,554,432 multiply-adds the Metal backend calls the Accelerate routine through its native library instead of the GPU. For a 256 × 256 product that takes 1.48 ms, against 0.84 ms for the CPU kernels, which call the same routine directly.
+- On macOS a dense CPU product calls `cblas_dgemm` from Accelerate. On Linux and Windows it uses the `Std.Lanes` kernels, which are not measured here.
+- The figures are for this machine and load. Other work on the machine changes them, and no comparison with other software is made.
 
-Reproduce with `pudu build tools/BenchMetalGpu.pudu --native` and `pudu build tools/QualifyMetalBackend.pudu --native`. GPU access is blocked in macOS sandboxes, so hardware benchmarks must run in a normal user session.
+Reproduce with `pudu run tools/Measure.pudu`, or `pudu build tools/Measure.pudu --native -o measure` then `./measure`. After `bash native/metal/build.sh`, build the GPU programs the same way, from the root of the checkout. The model runs also need model weights and reference files that are not in the repository. GPU access is blocked in macOS sandboxes, so run these in a normal user session.
 
 ## 3. Scope and limitations
 
 Supported execution targets:
 
-- CPU on macOS, Linux, and Windows, through vectorized `Std.Lanes` kernels (verified in CI on `ubuntu-24.04`, `macos-14`, and `windows-latest`).
+- CPU on macOS, Linux, and Windows, through vectorized `Std.Lanes` kernels (verified in CI on `ubuntu-24.04`, `macos-15`, and `windows-latest`).
 - Apple Silicon GPU and AMX/vDSP on macOS, through `native/metal/kit_metal.m` and `Kit.Metal.Backend.AccelerateOps`.
 
 Known limitations:
 
 - **No CUDA support.** NVIDIA GPUs are not supported. A CUDA backend would follow the same structure as the Metal one (an isolated foreign-function library selected through a constant factory table) and requires access to NVIDIA hardware for numerical qualification.
 - **Storage width.** Reduced-precision types (`Float32`, `Float16`, `BFloat16`, `Int8`) are rounded exactly to their value sets, while default host tensors are held in 64-bit lanes. Compact native-width packing is available through `Kit.Tensor.Storage.Physical`, and device-resident buffers use the native width.
-- **Distributed execution.** Process grids, collectives, tensor and pipeline parallel schedules, and gradient averaging run in a single process. No multi-node transport is implemented.
+- **Distributed execution.** Replicas and the tensor and pipeline parallel schedules run in one process. `Kit.Distributed.Process` runs collectives between processes on one machine, over sockets, with the same results as the in-process collectives. Nothing is qualified across several machines.
 - **Scale.** The reference machine has 8 GB of memory; pretrained-model validation covers models up to ~5 × 10^8 parameters (`Qwen2.5-0.5B-Instruct`).
 
 ## 4. Quick start
@@ -107,7 +124,7 @@ Examples under `examples/` are illustrative programs and are not part of the pub
 
 ## 6. Architecture
 
-The package contains 24 units in 16 layers (0–15) across 1,279 verified dependency edges, declared in [`units.toml`](units.toml), and verified by 28 test suites (90 assertions). A unit may depend only on units in lower layers, and modules inside a unit may import only their own folder tier or a lower one. `pudu run tools/Dag.pudu check` verifies both rules, together with cycle freedom, against declared and observed imports. Each directory under `src/Kit/` has its own `README.md`.
+The package contains 26 units in 16 layers (0–15) across 1,279 verified dependency edges, declared in [`units.toml`](units.toml), and verified by 28 test suites (90 assertions). A unit may depend only on units in lower layers, and modules inside a unit may import only their own folder tier or a lower one. `pudu run tools/Dag.pudu check` verifies both rules, together with cycle freedom, against declared and observed imports. Each directory under `src/Kit/` has its own `README.md`.
 
 | Layer | Unit | Module | Contents |
 | --- | --- | --- | --- |
@@ -125,15 +142,17 @@ The package contains 24 units in 16 layers (0–15) across 1,279 verified depend
 | 6 | data | `Kit.Data` | Datasets, streaming, columnar tables, CSV/JSONL/Parquet, deduplication, lineage, feature store |
 | 7 | safetensors | `Kit.Safetensors` | Bounded header parsing, tiling validation, binary wire format, file persistence |
 | 7 | quantization | `Kit.Quantization` | Int8, 4-bit affine and NF4, GPTQ, blockwise FP8, MXFP4 with Hadamard rotation |
+| 7 | classical | `Kit.Classical` | Linear and logistic models, trees, forests, boosting, neighbours, clusters, components, naive Bayes, scaling, encoding, folds and grid search |
 | 7 | models | `Kit.Models` | Config parsers, pinned manifests, key remapping, tied weights, signed runs, checkpoints |
 | 8 | training | `Kit.Training` | Trainer with resumption, transfer learning, loss scaling, qualification reports, experiment tracking |
 | 9 | arch | `Kit.Arch` | GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5, MobileNet, latent attention, MoE, SSD, DeltaNet, vision, audio, diffusion, RL |
 | 9 | research | `Kit.Research` | Variational inference, distributions and bijective transforms, graph networks, self-supervised and meta-learning, continual learning, causal models, Fourier neural operators |
 | 10 | inference | `Kit.Inference` | KV-cache decoding, prefix cache, chunked-prefill scheduling, pruning, distillation, drift detection |
 | 11 | peft | `Kit.Peft` | Trait-keyed adapter provider, LoRA/QLoRA, analytical gradients, adapter persistence |
-| 12 | distributed | `Kit.Distributed` | Collectives, data parallel averaging, tensor and pipeline parallel schedules (single process) |
+| 12 | distributed | `Kit.Distributed` | Collectives, data parallel averaging, tensor and pipeline parallel schedules (single process for the schedules; `Process` collectives over sockets on one machine) |
 | 13 | interop | `Kit.Interop` | GGUF header and Q4_0 codec, portable graph validation, operator-schema and IR parser, artifact bundle checks |
 | 14 | apps | `Kit.Apps` | Vector store, retrieval pipelines, agent memory, durable multi-agent workflows |
+| 14 | serving | `Kit.Serving` | Completions and conversations over HTTP, whole or streamed, with a bounded desk, checked requests, and adapters merged into a copy of the weights |
 | 15 | entry | `Kit` | `version`, `runtime`, `capabilities` |
 
 ## 7. Verification

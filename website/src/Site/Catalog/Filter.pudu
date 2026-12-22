@@ -1,0 +1,177 @@
+/** @Site.Catalog.Filter — a request read from a query string, and the one page of catalogue lines that answers it */
+module Site.Catalog.Filter
+
+import Std.Num as Num
+import Std.Option as Option
+import Std.Url as Url
+import Site.Catalog.Entry as Entries
+import Site.Catalog.Entry {Entry}
+import Site.Catalog.Kind as Kind
+import Site.Catalog.Store {Store}
+import Site.Catalog.Words as Words
+import Site.Types {Answered}
+
+/** @Site.Catalog.Filter.Request — what the reader asked for; empty text means no restriction */
+export type Request = { words: Str, kind: Str, unit: Str, page: Int }
+
+/** @Site.Catalog.Filter.Notes — the lowered words the entries were found by, and whether they differ from the ones typed */
+type Notes = { words: Array[Str], corrected: Bool }
+
+/** @Site.Catalog.Filter.Found — one page of matches, best first, with the size of the whole answer */
+export type Found = Answered[Entry, Notes]
+
+/// Entries on one page.
+export const PAGE_SIZE: Int = 40
+
+/// Longest search text considered.
+const WORDS_LIMIT: Int = 80
+
+/// The value of a query key, or empty text.
+fn valueOf(pairs: &Array[(Str, Str)], wanted: Str) -> Str {
+  for (key, value) in *pairs {
+    if key == wanted { return value.trim() }
+  }
+
+  ""
+}
+
+/// The request a query string makes. An unknown kind restricts nothing, and a page below one is the first.
+export fn request(written: Str) -> Request {
+  let pairs = Url.parseQuery(written)
+  let kind = valueOf(&pairs, "kind")
+  let known = Option.isSome(&Kind.parse(kind))
+  let page = Option.unwrapOr(Num.parseInt(valueOf(&pairs, "page")), 1)
+
+  Request{words: valueOf(&pairs, "q").slice(0, WORDS_LIMIT), kind: if known { kind } else { "" }, unit: valueOf(&pairs, "unit"), page: if page < 1 { 1 } else { page }}
+}
+
+/// The query string of a request, leaving out everything that is unrestricted.
+export fn query(asked: &Request) -> Str {
+  var pairs: Array[(Str, Str)] = []
+
+  if !asked.words.isEmpty() { pairs = pairs.push(("q", asked.words)) }
+  if !asked.kind.isEmpty() { pairs = pairs.push(("kind", asked.kind)) }
+  if !asked.unit.isEmpty() { pairs = pairs.push(("unit", asked.unit)) }
+  if asked.page > 1 { pairs = pairs.push(("page", asked.page.toText())) }
+
+  Url.renderQuery(&pairs)
+}
+
+/** @Site.Catalog.Filter.Pattern — a lowered word as it is looked for: anywhere, where a word starts, and as a whole word */
+type Pattern = { inside: Str, start: Str, whole: Str }
+
+/// How far a match is from the exact name. The levels of several words add up.
+const EXACT: Int = 0
+const NAME_START: Int = 1
+const NAME_WORD: Int = 2
+const WORD_START: Int = 3
+const NAME_INSIDE: Int = 4
+const BESIDE: Int = 6
+
+/// Between two matches of one level the shorter name wins, up to this length.
+const LENGTHS: Int = 64
+
+fn pattern(word: Str) -> Pattern { Pattern{inside: word, start: " " + word, whole: " " + word + " "} }
+
+/// How closely the name part of a line answers one word that the line is known to hold.
+fn level(name: Str, word: &Pattern) -> Int {
+  if !name.contains(word.inside) { return BESIDE }
+  if name.startsWith(word.start) { return NAME_START }
+  if name.contains(word.whole) { return NAME_WORD }
+  if name.contains(word.start) { WORD_START } else { NAME_INSIDE }
+}
+
+/// Whether a line holds every word in the text a search reads. The whole line is asked first: most
+/// lines fail there, before anything is cut out of them.
+fn holds(line: Str, words: &Array[Pattern]) -> Bool {
+  for word in *words {
+    if !line.contains(word.inside) { return false }
+  }
+
+  let text = Entries.text(line)
+
+  for word in *words {
+    if !text.contains(word.inside) { return false }
+  }
+
+  true
+}
+
+/// The order of a match, lowest first.
+fn place(line: Str, words: &Array[Pattern], exact: Str) -> Int {
+  let name = Entries.named(line)
+  let length = if name.length() < LENGTHS { name.length() } else { LENGTHS - 1 }
+
+  if name.startsWith(exact) { return EXACT * LENGTHS + length }
+
+  var far = 0
+
+  for word in *words { far = far + level(name, &word) }
+
+  far * LENGTHS + length
+}
+
+/// The lines that hold every word, closest names first. Words typed apart also find the name that joins them.
+fn closest(lines: &Array[Str], words: &Array[Str]) -> Array[Str] {
+  let patterns = words.map(|word: Str| pattern(word))
+  let exact = " " + words.join("") + " "
+  var found: Array[(Int, Str)] = []
+
+  for line in *lines {
+    if holds(line, &patterns) { found = found.push((place(line, &patterns, exact), line)) }
+  }
+
+  found.sortBy(|left: (Int, Str), right: (Int, Str)| left[0] < right[0]).map(|held: (Int, Str)| held[1])
+}
+
+/// The words with punctuation and joined names taken apart, each corrected to the closest known one.
+fn corrected(words: &Array[Str], vocabulary: &Array[Str]) -> Array[Str] {
+  var kept: Array[Str] = []
+
+  for word in *words {
+    for part in Words.of(word) { kept = kept.push(Words.nearest(part, vocabulary)) }
+  }
+
+  kept
+}
+
+/// The lines that answer the words and the words they answer. Only when nothing holds the words as
+/// typed are they corrected, so a correct search never pays for the correction.
+fn answer(lines: &Array[Str], words: &Array[Str], vocabulary: &Array[Str]) -> (Array[Str], Array[Str]) {
+  if words.isEmpty() { return (*lines, *words) }
+
+  let strict = closest(lines, words)
+
+  if !strict.isEmpty() { return (strict, *words) }
+
+  let other = corrected(words, vocabulary)
+
+  if other.isEmpty() || other == *words { (strict, *words) } else { (closest(lines, &other), other) }
+}
+
+/// The page of the catalogue that answers `asked`: the kind and unit first, then the words, then
+/// their order. Only the lines of that page are decoded, so many matches cost little more than few.
+export fn search(store: &Store, asked: &Request) -> Found {
+  let words = asked.words.toLower().split(" ").filter(|word: Str| !word.isEmpty())
+  let open = asked.kind.isEmpty() && asked.unit.isEmpty()
+  let within = if open { store.lines } else { store.lines.filter(|line: Str| Entries.belongs(line, asked.kind, asked.unit)) }
+  let (matched, answered) = answer(&within, &words, &store.vocabulary)
+  let total = matched.length()
+  let pages = if total == 0 { 1 } else { (total + PAGE_SIZE - 1) / PAGE_SIZE }
+  let page = if asked.page > pages { pages } else { asked.page }
+  let from = (page - 1) * PAGE_SIZE
+  let to = if from + PAGE_SIZE > total { total } else { from + PAGE_SIZE }
+  var entries: Array[Entry] = []
+
+  for line in matched.slice(from, to) {
+    match Entries.decode(line) {
+      case Some(entry) => { entries = entries.push(entry) }
+      case None => {}
+    }
+  }
+
+  Found{entries: entries, total: total, page: page, pages: pages, words: answered, corrected: total > 0 && answered != words}
+}
+
+/// The answer that holds nothing.
+export fn nothing() -> Found { Found{entries: [], total: 0, page: 1, pages: 1, words: [], corrected: false} }

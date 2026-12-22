@@ -14,35 +14,52 @@ import Kit.Autograd.Graph.Tape {Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Layers.Patches as Patches
-import Kit.Nn.Layers.Patches {Window}
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Layers.Patches {Rounding, Window}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store as Stores
 import Kit.Tensor.Storage.Tensor as Tensors
 
+/** @Kit.Nn.Layers.Pool.PoolSpec — the windows of a pooling layer, with one extent per spatial axis
+ *
+ * @field kernel    window extents
+ * @field stride    steps between windows
+ * @field padding   positions added at both ends, which never win and never count
+ * @field rounding  whether a window that hangs over the end is kept
+ */
+
+@since("0.1.0")
+export type PoolSpec = { kernel: Array[Int], stride: Array[Int], padding: Array[Int], rounding: Rounding }
+
+/// A max-pooling module with the windows of `spec`.
+@since("0.1.0")
+export fn maxPoolOf(name: Str, spec: &PoolSpec) -> Module {
+  let shared = *spec
+
+  Modules.build(name, Stores.empty(), |call: Call| maxStep(call, &shared))
+}
+
+/// An average-pooling module with the windows of `spec`.
+@since("0.1.0")
+export fn avgPoolOf(name: Str, spec: &PoolSpec) -> Module {
+  let shared = *spec
+
+  Modules.build(name, Stores.empty(), |call: Call| avgStep(call, &shared))
+}
+
 /// A max-pooling module over `[N, C, *spatial]` inputs.
 @since("0.1.0")
 export fn maxPool(name: Str, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Module {
-  let kernels = *kernel
-  let strides = *stride
-  let paddings = *padding
-  let step = |call: Call| maxStep(call, &kernels, &strides, &paddings)
-
-  Modules.build(name, Stores.empty(), step)
+  maxPoolOf(name, &PoolSpec{kernel: *kernel, stride: *stride, padding: *padding, rounding: Patches.Down})
 }
 
 /// An average-pooling module over `[N, C, *spatial]` inputs.
 @since("0.1.0")
 export fn avgPool(name: Str, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Module {
-  let kernels = *kernel
-  let strides = *stride
-  let paddings = *padding
-  let step = |call: Call| avgStep(call, &kernels, &strides, &paddings)
-
-  Modules.build(name, Stores.empty(), step)
+  avgPoolOf(name, &PoolSpec{kernel: *kernel, stride: *stride, padding: *padding, rounding: Patches.Down})
 }
 
 /// A one-dimensional max-pooling module.
@@ -82,11 +99,11 @@ export fn avgPool3d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module
 }
 
 /// Selects the first largest valid input element of each window through recorded gather.
-fn maxStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Result[(Pass, Var), KitError] {
+fn maxStep(call: Call, spec: &PoolSpec) -> Passed[Var] {
   let pass = call.pass
   let shape = call.input.value.shape
   let dilation = unitDilation(shape.length())
-  let window = Patches.windows(&shape, kernel, stride, padding, &dilation)?
+  let window = Patches.roundedWindows(&shape, &spec.kernel, &spec.stride, &spec.padding, &dilation, spec.rounding)?
   let values = Tensors.values(&call.input.value)
   let chosen = maxIndices(&window, &values)?
   let total = Shape.count(&shape)
@@ -99,11 +116,11 @@ fn maxStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array
 }
 
 /// Averages each window over its valid positions with a constant weight mask and recorded sum.
-fn avgStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Result[(Pass, Var), KitError] {
+fn avgStep(call: Call, spec: &PoolSpec) -> Passed[Var] {
   let pass = call.pass
   let shape = call.input.value.shape
   let dilation = unitDilation(shape.length())
-  let window = Patches.windows(&shape, kernel, stride, padding, &dilation)?
+  let window = Patches.roundedWindows(&shape, &spec.kernel, &spec.stride, &spec.padding, &dilation, spec.rounding)?
   let weights = averageWeights(&window)?
   let weightTensor = Tensors.fromValues(&weights, &[window.positions, window.span], call.input.value.dtype)?
   let total = Tensors.count(&call.input.value)
@@ -122,7 +139,7 @@ fn avgStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array
 }
 
 /// The first valid maximum of every channel plane and window position.
-fn maxIndices(window: &Window, values: &Array[Float64]) -> Result[Array[Int], KitError] {
+fn maxIndices(window: &Window, values: &Array[Float64]) -> Fallible[Array[Int]] {
   let planes = window.indices.length() / (window.positions * window.span)
   var chosen: Array[Int] = []
 
@@ -160,7 +177,7 @@ fn maxIndices(window: &Window, values: &Array[Float64]) -> Result[Array[Int], Ki
 }
 
 /// One over each position's valid count at valid mask entries, zero elsewhere.
-fn averageWeights(window: &Window) -> Result[Array[Float64], KitError] {
+fn averageWeights(window: &Window) -> Fallible[Array[Float64]] {
   var weights: Array[Float64] = []
 
   for position in 0..window.positions {

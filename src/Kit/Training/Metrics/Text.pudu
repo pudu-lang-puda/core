@@ -1,0 +1,199 @@
+/** @Kit.Training.Metrics.Text — overlap and edit distance between produced and expected token sequences
+ *
+ * Callers choose the tokens. Scores over a corpus divide summed counts, never average per-sentence scores.
+ */
+
+@since("0.1.0")
+module Kit.Training.Metrics.Text
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+
+/** @Kit.Training.Metrics.Text.Overlaps — n-gram counts summed over a corpus
+ *
+ * @field matched   produced n-grams found in a reference, by order from one
+ * @field total     produced n-grams, by order from one
+ * @field produced  tokens produced
+ * @field expected  tokens of the reference closest in length, the shorter of two equally close
+ */
+
+@since("0.1.0")
+export type Overlaps = { matched: Array[Int], total: Array[Int], produced: Int, expected: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Training.Metrics.Text.Recovery — how much was right, how much was found, and their harmonic mean */
+@since("0.1.0")
+export type Recovery = { precision: Float64, recall: Float64, f1: Float64 } derives Show, Ord, Encode, Decode
+
+/// How often each n-gram occurs.
+type Grams = Map[Array[Str], Int]
+
+/// Counts for n-grams up to `order` tokens, before any sentence.
+@since("0.1.0")
+export fn overlaps(order: Int) -> Fallible[Overlaps] {
+  if order < 1 { return Error.fail(Error.InvalidArgument, "n-grams need a token, got order " + order.toText()) }
+
+  let none = (0..order).toArray().map(|_at: Int| 0)
+
+  Ok(Overlaps{matched: none, total: none, produced: 0, expected: 0})
+}
+
+/// `seen` with one more sentence and its references. An n-gram matches as often as in the reference that has most of it.
+@since("0.1.0")
+export fn compare(seen: &Overlaps, produced: &Array[Str], references: &Array[Array[Str]]) -> Fallible[Overlaps] {
+  if references.isEmpty() { return Error.fail(Error.InvalidArgument, "a sentence needs a reference") }
+
+  var (matched, total) = (seen.matched, seen.total)
+
+  for at in 0..matched.length() {
+    let own = grams(produced, at + 1)
+    let known = references.map(|reference: Array[Str]| grams(&reference, at + 1))
+
+    for (gram, count) in own.entries() {
+      var most = 0
+
+      for reference in known {
+        let there = Option.unwrapOr(reference.get(gram), 0)
+
+        if there > most { most = there }
+      }
+
+      matched[at] = matched[at] + (if count < most { count } else { most })
+      total[at] = total[at] + count
+    }
+  }
+
+  Ok(Overlaps{matched: matched, total: total, produced: seen.produced + produced.length(), expected: seen.expected + closest(produced.length(), references)})
+}
+
+/// The geometric mean of n-gram precisions, times a penalty for being short.
+/// Zero as soon as one order has no match, because nothing is smoothed.
+@since("0.1.0")
+export fn bleu(seen: &Overlaps) -> Float64 {
+  var logs = 0.0
+
+  for at in 0..seen.matched.length() {
+    if seen.matched[at] == 0 { return 0.0 }
+
+    logs = logs + Option.unwrapOr(F.ln(F.fromInt(seen.matched[at]) / F.fromInt(seen.total[at])), 0.0)
+  }
+
+  let penalty = if seen.produced >= seen.expected { 0.0 } else { 1.0 - F.fromInt(seen.expected) / F.fromInt(seen.produced) }
+
+  F.exp(penalty + logs / F.fromInt(seen.matched.length()))
+}
+
+/// Shared n-grams of `order` tokens between a summary and its reference.
+@since("0.1.0")
+export fn rouge(produced: &Array[Str], reference: &Array[Str], order: Int) -> Fallible[Recovery] {
+  if order < 1 { return Error.fail(Error.InvalidArgument, "n-grams need a token, got order " + order.toText()) }
+
+  let known = grams(reference, order)
+  var shared = 0
+
+  for (gram, count) in grams(produced, order).entries() {
+    let there = Option.unwrapOr(known.get(gram), 0)
+
+    shared = shared + (if count < there { count } else { there })
+  }
+
+  Ok(recovery(shared, produced.length() - order + 1, reference.length() - order + 1))
+}
+
+/// The longest sequence of tokens that both have in the same order, with gaps allowed.
+@since("0.1.0")
+export fn rougeLongest(produced: &Array[Str], reference: &Array[Str]) -> Fallible[Recovery] {
+  if produced.isEmpty() && reference.isEmpty() { return Error.fail(Error.InvalidArgument, "two empty sequences have no overlap to measure") }
+
+  var above = (0..reference.length() + 1).toArray().map(|_at: Int| 0)
+
+  for token in *produced {
+    var row = [0]
+
+    for at in 0..reference.length() {
+      let best = if token == reference[at] { above[at] + 1 } else if above[at + 1] > row[at] { above[at + 1] } else { row[at] }
+
+      row = row.push(best)
+    }
+
+    above = row
+  }
+
+  Ok(recovery(above[reference.length()], produced.length(), reference.length()))
+}
+
+/// The fewest insertions, deletions, and replacements that turn `produced` into `reference`.
+@since("0.1.0")
+export fn editDistance(produced: &Array[Str], reference: &Array[Str]) -> Int {
+  var above = (0..reference.length() + 1).toArray()
+
+  for line in 0..produced.length() {
+    var row = [line + 1]
+
+    for at in 0..reference.length() {
+      let replaced = above[at] + (if produced[line] == reference[at] { 0 } else { 1 })
+      let gap = (if above[at + 1] < row[at] { above[at + 1] } else { row[at] }) + 1
+
+      row = row.push(if replaced < gap { replaced } else { gap })
+    }
+
+    above = row
+  }
+
+  above[reference.length()]
+}
+
+/// Edits over the whole corpus, per reference token. Exceeds one when more is produced than expected.
+@since("0.1.0")
+export fn wordErrorRate(produced: &Array[Array[Str]], references: &Array[Array[Str]]) -> Fallible[Float64] {
+  if produced.length() != references.length() {
+    return Error.fail(Error.ShapeMismatch, "word errors need one reference per sentence, got " + references.length().toText() + " for " + produced.length().toText())
+  }
+
+  var (edits, tokens) = (0, 0)
+
+  for at in 0..references.length() {
+    edits = edits + editDistance(&produced[at], &references[at])
+    tokens = tokens + references[at].length()
+  }
+
+  if tokens == 0 { return Error.fail(Error.InvalidArgument, "word errors need a reference token") }
+
+  Ok(F.fromInt(edits) / F.fromInt(tokens))
+}
+
+fn grams(tokens: &Array[Str], order: Int) -> Grams {
+  var found: Grams = mapOf([])
+
+  for start in 0..tokens.length() - order + 1 {
+    let gram = tokens.slice(start, start + order)
+
+    found = found.insert(gram, Option.unwrapOr(found.get(gram), 0) + 1)
+  }
+
+  found
+}
+
+fn closest(length: Int, references: &Array[Array[Str]]) -> Int {
+  var best = references[0].length()
+
+  for reference in *references {
+    let (own, held) = (distance(reference.length(), length), distance(best, length))
+
+    if own < held || own == held && reference.length() < best { best = reference.length() }
+  }
+
+  best
+}
+
+fn distance(left: Int, right: Int) -> Int { if left > right { left - right } else { right - left } }
+
+fn recovery(shared: Int, produced: Int, expected: Int) -> Recovery {
+  if shared == 0 { return Recovery{precision: 0.0, recall: 0.0, f1: 0.0} }
+
+  Recovery{precision: F.fromInt(shared) / F.fromInt(produced), recall: F.fromInt(shared) / F.fromInt(expected), f1: 2.0 * F.fromInt(shared) / F.fromInt(produced + expected)}
+}

@@ -2,11 +2,12 @@
 @since("0.1.0")
 module Kit.Tokenizers.Pipeline.Tokenizer
 
+import Std.Bytes as Bytes
 import Std.Json {Decode, Encode}
 import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tokenizers.Models.Subword as Subword
 import Kit.Tokenizers.Models.Subword {VocabSpec}
 import Kit.Tokenizers.Schemas.Spec as SpecSchemas
@@ -39,7 +40,7 @@ export const DEFAULT_OPTIONS: BatchOptions = BatchOptions{maxLength: 0, padToMax
  */
 
 @since("0.1.0")
-export fn create(spec: VocabSpec, normalizers: Array[NormalizerKind], preTokenizer: PreTokenizerKind) -> Result[Tokenizer, KitError] {
+export fn create(spec: VocabSpec, normalizers: Array[NormalizerKind], preTokenizer: PreTokenizerKind) -> Fallible[Tokenizer] {
   let accepted = SpecSchemas.enforceSpec(spec)?
 
   Ok(Tokenizer{spec: accepted, normalizers: normalizers, preTokenizer: preTokenizer})
@@ -58,17 +59,34 @@ export fn create(spec: VocabSpec, normalizers: Array[NormalizerKind], preTokeniz
 export fn encode(tokenizer: &Tokenizer, text: Str, options: BatchOptions) -> Encoding {
   let clean = Preprocess.normalize(&tokenizer.normalizers, text)
   let pieces = Preprocess.pretokenize(tokenizer.preTokenizer, clean)
+  let bosOpt = if options.addSpecialTokens { Subword.tokenToId(&tokenizer.spec, tokenizer.spec.bosToken) } else { None }
+  let eosOpt = if options.addSpecialTokens { Subword.tokenToId(&tokenizer.spec, tokenizer.spec.eosToken) } else { None }
+  let words = Subword.lexicon(&tokenizer.spec, Subword.PLAIN)
+  var bodyIds: Array[Int] = []
+
+  for piece in pieces { bodyIds = bodyIds.concat(Subword.encodeAtomic(&words, piece)) }
+
+  if options.truncate && options.maxLength > 0 {
+    let bosCount = match bosOpt {
+      case Some(_) => 1
+      case None => 0
+    }
+    let eosCount = match eosOpt {
+      case Some(_) => 1
+      case None => 0
+    }
+    let maxBody = options.maxLength - bosCount - eosCount
+    let keptBody = if maxBody < 0 { 0 } else { maxBody }
+
+    if bodyIds.length() > keptBody { bodyIds = bodyIds.slice(0, keptBody) }
+  }
+
   var ids: Array[Int] = []
 
-  if options.addSpecialTokens {
-    if let Some(bos) = Subword.tokenToId(&tokenizer.spec, tokenizer.spec.bosToken) { ids = ids.push(bos) }
-  }
+  if let Some(bos) = bosOpt { ids = ids.push(bos) }
 
-  for piece in pieces { ids = ids.concat(Subword.encodePiece(&tokenizer.spec, piece)) }
-
-  if options.addSpecialTokens {
-    if let Some(eos) = Subword.tokenToId(&tokenizer.spec, tokenizer.spec.eosToken) { ids = ids.push(eos) }
-  }
+  ids = ids.concat(bodyIds)
+  if let Some(eos) = eosOpt { ids = ids.push(eos) }
 
   if options.truncate && options.maxLength > 0 && ids.length() > options.maxLength {
     ids = ids.slice(0, options.maxLength)
@@ -148,14 +166,42 @@ export fn encodeBatch(tokenizer: &Tokenizer, texts: &Array[Str], options: BatchO
 
 @since("0.1.0")
 export fn decode(tokenizer: &Tokenizer, ids: &Array[Int], skipSpecial: Bool) -> Str {
-  if !skipSpecial { return Subword.decodeIds(&tokenizer.spec, ids) }
+  let kept = if !skipSpecial {
+    *ids
+  } else {
+    let bosId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.bosToken), -1)
+    let eosId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.eosToken), -1)
+    let padId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.padToken), -1)
 
-  let bosId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.bosToken), -1)
-  let eosId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.eosToken), -1)
-  let padId = Option.unwrapOr(Subword.tokenToId(&tokenizer.spec, tokenizer.spec.padToken), -1)
-  let kept = ids.filter(|id: Int| id != bosId && id != eosId && id != padId)
+    ids.filter(|id: Int| id != bosId && id != eosId && id != padId)
+  }
+
+  if tokenizer.preTokenizer == Preprocess.ByteLevel && tokenizer.spec.kind != Subword.WordPiece {
+    if let Some(decoded) = decodeByteLevel(&tokenizer.spec, &kept) { return decoded }
+  }
 
   Subword.decodeIds(&tokenizer.spec, &kept)
+}
+
+fn decodeByteLevel(spec: &VocabSpec, ids: &Array[Int]) -> Option[Str] {
+  var joined = ""
+
+  for id in *ids {
+    if let Some(tok) = Subword.idToToken(spec, id) { joined = joined + tok }
+  }
+
+  let Ok(rawBytes) = Preprocess.unicodeToBytes(joined) else { return None }
+  var octets: Array[UInt8] = []
+
+  for b in rawBytes {
+    let Some(u) = convertInteger[UInt8](b) else { return None }
+
+    octets = octets.push(u)
+  }
+
+  let Ok(text) = Bytes.toText(&Bytes.fromArray(&octets)) else { return None }
+
+  Some(text.trim())
 }
 
 fn filledInts(count: Int, value: Int) -> Array[Int] {

@@ -23,19 +23,19 @@ Computes exact directional derivatives (Jacobian-vector products) in a single fo
 
 ```pudu
 export type Dual = { primal: Tensor, tangent: Tensor }
-export fn dual(primal: Tensor, tangent: Tensor) -> Result[Dual, KitError]
-export fn constant(primal: Tensor) -> Result[Dual, KitError]
-export fn add(a: &Dual, b: &Dual) -> Result[Dual, KitError]
-export fn sub(a: &Dual, b: &Dual) -> Result[Dual, KitError]
-export fn mul(a: &Dual, b: &Dual) -> Result[Dual, KitError]
-export fn div(a: &Dual, b: &Dual) -> Result[Dual, KitError]
-export fn exp(x: &Dual) -> Result[Dual, KitError]
-export fn log(x: &Dual) -> Result[Dual, KitError]
-export fn tanh(x: &Dual) -> Result[Dual, KitError]
-export fn sigmoid(x: &Dual) -> Result[Dual, KitError]
-export fn matmul(a: &Dual, b: &Dual) -> Result[Dual, KitError]
-export fn sum(x: &Dual) -> Result[Dual, KitError]
-export fn jvp(f: Mapper[Dual, Result[Dual, KitError]], primal: Tensor, tangent: Tensor) -> Result[Dual, KitError]
+export fn dual(primal: Tensor, tangent: Tensor) -> Fallible[Dual]
+export fn constant(primal: Tensor) -> Fallible[Dual]
+export fn add(a: &Dual, b: &Dual) -> Fallible[Dual]
+export fn sub(a: &Dual, b: &Dual) -> Fallible[Dual]
+export fn mul(a: &Dual, b: &Dual) -> Fallible[Dual]
+export fn div(a: &Dual, b: &Dual) -> Fallible[Dual]
+export fn exp(x: &Dual) -> Fallible[Dual]
+export fn log(x: &Dual) -> Fallible[Dual]
+export fn tanh(x: &Dual) -> Fallible[Dual]
+export fn sigmoid(x: &Dual) -> Fallible[Dual]
+export fn matmul(a: &Dual, b: &Dual) -> Fallible[Dual]
+export fn sum(x: &Dual) -> Fallible[Dual]
+export fn jvp(f: Mapper[Dual, Fallible[Dual]], primal: Tensor, tangent: Tensor) -> Fallible[Dual]
 ```
 
 ### Linkage

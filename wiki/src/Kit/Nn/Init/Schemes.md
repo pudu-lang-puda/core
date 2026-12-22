@@ -24,7 +24,7 @@ Draws starting parameter tensors from a seeded stream so a model built twice fro
 ```pudu
 export type Scheme = | Zeros | Ones | FanInUniform | GlorotUniform | StandardNormal
 export type Draw = { stream: Stream, shape: Array[Int], fanIn: Int, fanOut: Int, dtype: DType }
-export fn draw(scheme: Scheme, request: Draw) -> Result[(Stream, Tensor), KitError]
+export fn draw(scheme: Scheme, request: Draw) -> Drawn[Tensor]
 ```
 
 ### Governance

@@ -12,11 +12,11 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Std.Sys.Native as Sys
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /// Expected native C ABI version exported by `kit_metal_abi_version()`.
 @since("0.1.0")
-export const EXPECTED_ABI_VERSION: Int = 2
+export const EXPECTED_ABI_VERSION: Int = 3
 
 /// Relative path to the compiled macOS Metal + MPS + Accelerate dynamic library.
 const METAL_DYLIB_PATH: Str = "native/metal/libkit_metal.dylib"
@@ -158,10 +158,10 @@ export fn hardwareInfo() -> GpuHardwareInfo {
 
 /// Uploads a frozen weight matrix `[rows, cols]` once to a default-context resident `MTLBuffer`.
 @since("0.1.0")
-export fn uploadResident(weight: &Lanes.Lanes, rows: Int, cols: Int, fp16: Bool) -> Result[Int, KitError] {
+export fn uploadResident(weight: &Lanes.Lanes, rows: Int, cols: Int, fp16: Bool) -> Fallible[Int] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(weight)?
+  stageA(weight, rows * cols)?
 
   var handle: Int32 = -1i32
 
@@ -184,10 +184,10 @@ export fn releaseResident(handle: Int) -> () {
 
 /// Executes `left [m, k] @ residentB [k, n]` on the GPU without re-uploading `B`.
 @since("0.1.0")
-export fn matmulResidentGpu(left: &Lanes.Lanes, handleB: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError] {
+export fn matmulResidentGpu(left: &Lanes.Lanes, handleB: Int, m: Int, k: Int, n: Int) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(left)?
+  stageA(left, m * k)?
 
   var rc: Int32 = -1i32
 
@@ -199,10 +199,10 @@ export fn matmulResidentGpu(left: &Lanes.Lanes, handleB: Int, m: Int, k: Int, n:
 
 /// Executes `left [m, k] @ residentB [k, n]` on the GPU and returns the last-row argmax column index.
 @since("0.1.0")
-export fn matmulResidentArgmaxGpu(left: &Lanes.Lanes, handleB: Int, m: Int, k: Int, n: Int) -> Result[Int, KitError] {
+export fn matmulResidentArgmaxGpu(left: &Lanes.Lanes, handleB: Int, m: Int, k: Int, n: Int) -> Fallible[Int] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(left)?
+  stageA(left, m * k)?
 
   var best: Int32 = -1i32
 
@@ -217,13 +217,13 @@ export fn matmulResidentArgmaxGpu(left: &Lanes.Lanes, handleB: Int, m: Int, k: I
 
 /// Executes exact binary64 vector binary op (`0=add, 1=sub, 2=mul, 3=div`) via Apple Accelerate vDSP.
 @since("0.1.0")
-export fn vdspBinaryF64(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Result[Lanes.Lanes, KitError] {
+export fn vdspBinaryF64(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Fallible[Lanes.Lanes] {
   if !isAccelerateAvailable() { return Error.fail(Error.DeviceUnavailable, "Apple Accelerate library is unavailable") }
 
-  stageA(left)?
-  stageB(right)?
-
   let count = Lanes.count(left)
+
+  stageA(left, count)?
+  stageB(right, count)?
   var rc: Int32 = -1i32
 
   unsafe(foreign) { rc = metalVdspBinaryRaw(Sys.intToI32(opCode), Sys.intToI32(count)) }
@@ -234,17 +234,17 @@ export fn vdspBinaryF64(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) ->
 
 /// Executes exact binary64 GEMM via Apple Accelerate `cblas_dgemm`.
 @since("0.1.0")
-export fn amxMatmulF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError] {
+export fn amxMatmulF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Fallible[Lanes.Lanes] {
   amxMatmulTF64(left, right, batches, m, k, n, false)
 }
 
 /// Executes exact binary64 GEMM (`left @ right` or `left @ right^T`) via Apple Accelerate `cblas_dgemm`.
 @since("0.1.0")
-export fn amxMatmulTF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int, transposeB: Bool) -> Result[Lanes.Lanes, KitError] {
+export fn amxMatmulTF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int, transposeB: Bool) -> Fallible[Lanes.Lanes] {
   if !isAccelerateAvailable() { return Error.fail(Error.DeviceUnavailable, "Apple Accelerate library is unavailable") }
 
-  stageA(left)?
-  stageB(right)?
+  stageA(left, batches * m * k)?
+  stageB(right, batches * k * n)?
 
   var rc: Int32 = -1i32
 
@@ -256,17 +256,17 @@ export fn amxMatmulTF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m
 
 /// Executes FP32 MPS GEMM `[batches, m, k] @ [batches, k, n]` on the Metal GPU.
 @since("0.1.0")
-export fn matmulGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError] {
+export fn matmulGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Fallible[Lanes.Lanes] {
   matmulTGpu(left, right, batches, m, k, n, false)
 }
 
 /// Executes FP32 MPS GEMM (`left @ right` or `left @ right^T`) on the Metal GPU.
 @since("0.1.0")
-export fn matmulTGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int, transposeB: Bool) -> Result[Lanes.Lanes, KitError] {
+export fn matmulTGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int, transposeB: Bool) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(left)?
-  stageB(right)?
+  stageA(left, batches * m * k)?
+  stageB(right, batches * k * n)?
 
   var rc: Int32 = -1i32
 
@@ -278,13 +278,13 @@ export fn matmulTGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: I
 
 /// Executes an elementwise binary op (`0=add..5=min`) on the Metal GPU.
 @since("0.1.0")
-export fn binaryGpu(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Result[Lanes.Lanes, KitError] {
+export fn binaryGpu(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(left)?
-  stageB(right)?
-
   let count = Lanes.count(left)
+
+  stageA(left, count)?
+  stageB(right, count)?
   var rc: Int32 = -1i32
 
   unsafe(foreign) { rc = metalBinaryRaw(Sys.intToI32(opCode), Sys.intToI32(count)) }
@@ -295,10 +295,10 @@ export fn binaryGpu(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Res
 
 /// Executes an elementwise unary op (`0=neg..8=gelu`) on the Metal GPU.
 @since("0.1.0")
-export fn unaryGpu(opCode: Int, input: &Lanes.Lanes) -> Result[Lanes.Lanes, KitError] {
+export fn unaryGpu(opCode: Int, input: &Lanes.Lanes) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(input)?
+  stageA(input, Lanes.count(input))?
 
   let count = Lanes.count(input)
   var rc: Int32 = -1i32
@@ -311,13 +311,13 @@ export fn unaryGpu(opCode: Int, input: &Lanes.Lanes) -> Result[Lanes.Lanes, KitE
 
 /// Executes fused SwiGLU `silu(gate) * up` on the Metal GPU.
 @since("0.1.0")
-export fn swigluGpu(gate: &Lanes.Lanes, up: &Lanes.Lanes) -> Result[Lanes.Lanes, KitError] {
+export fn swigluGpu(gate: &Lanes.Lanes, up: &Lanes.Lanes) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(gate)?
-  stageB(up)?
-
   let count = Lanes.count(gate)
+
+  stageA(gate, count)?
+  stageB(up, count)?
   var rc: Int32 = -1i32
 
   unsafe(foreign) { rc = metalSwigluRaw(Sys.intToI32(count)) }
@@ -328,10 +328,10 @@ export fn swigluGpu(gate: &Lanes.Lanes, up: &Lanes.Lanes) -> Result[Lanes.Lanes,
 
 /// Executes SIMD-group stabilized row-wise softmax on the Metal GPU.
 @since("0.1.0")
-export fn softmaxRowsGpu(input: &Lanes.Lanes, rows: Int, cols: Int) -> Result[Lanes.Lanes, KitError] {
+export fn softmaxRowsGpu(input: &Lanes.Lanes, rows: Int, cols: Int) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(input)?
+  stageA(input, rows * cols)?
 
   var rc: Int32 = -1i32
 
@@ -343,11 +343,11 @@ export fn softmaxRowsGpu(input: &Lanes.Lanes, rows: Int, cols: Int) -> Result[La
 
 /// Executes SIMD-group fused row-wise RMSNorm on the Metal GPU.
 @since("0.1.0")
-export fn rmsNormRowsGpu(input: &Lanes.Lanes, weight: &Lanes.Lanes, rows: Int, cols: Int, eps: Float64) -> Result[Lanes.Lanes, KitError] {
+export fn rmsNormRowsGpu(input: &Lanes.Lanes, weight: &Lanes.Lanes, rows: Int, cols: Int, eps: Float64) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(input)?
-  stageB(weight)?
+  stageA(input, rows * cols)?
+  stageB(weight, cols)?
 
   var rc: Int32 = -1i32
 
@@ -359,11 +359,11 @@ export fn rmsNormRowsGpu(input: &Lanes.Lanes, weight: &Lanes.Lanes, rows: Int, c
 
 /// Executes SIMD-group fused row-wise LayerNorm (`weightBeta` = `[gamma; beta]` of length `2 * cols`) on the Metal GPU.
 @since("0.1.0")
-export fn layerNormRowsGpu(input: &Lanes.Lanes, weightBeta: &Lanes.Lanes, rows: Int, cols: Int, eps: Float64) -> Result[Lanes.Lanes, KitError] {
+export fn layerNormRowsGpu(input: &Lanes.Lanes, weightBeta: &Lanes.Lanes, rows: Int, cols: Int, eps: Float64) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(input)?
-  stageB(weightBeta)?
+  stageA(input, rows * cols)?
+  stageB(weightBeta, 2 * cols)?
 
   var rc: Int32 = -1i32
 
@@ -375,10 +375,10 @@ export fn layerNormRowsGpu(input: &Lanes.Lanes, weightBeta: &Lanes.Lanes, rows: 
 
 /// Executes SIMD-group row reduction (`0=sum, 1=mean, 2=max, 3=min`) on the Metal GPU.
 @since("0.1.0")
-export fn reduceRowsGpu(opCode: Int, input: &Lanes.Lanes, rows: Int, cols: Int) -> Result[Lanes.Lanes, KitError] {
+export fn reduceRowsGpu(opCode: Int, input: &Lanes.Lanes, rows: Int, cols: Int) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(input)?
+  stageA(input, rows * cols)?
 
   var rc: Int32 = -1i32
 
@@ -390,10 +390,10 @@ export fn reduceRowsGpu(opCode: Int, input: &Lanes.Lanes, rows: Int, cols: Int) 
 
 /// Executes fused split-half RoPE on `[seqLen, heads, headDim]` on the Metal GPU.
 @since("0.1.0")
-export fn ropeGpu(input: &Lanes.Lanes, seqLen: Int, heads: Int, headDim: Int, posOffset: Int, theta: Float64) -> Result[Lanes.Lanes, KitError] {
+export fn ropeGpu(input: &Lanes.Lanes, seqLen: Int, heads: Int, headDim: Int, posOffset: Int, theta: Float64) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(input)?
+  stageA(input, seqLen * heads * headDim)?
 
   var rc: Int32 = -1i32
 
@@ -415,11 +415,11 @@ export fn sdpaCausalGpu(
   headDim: Int,
   pastLen: Int,
   causal: Bool
-) -> Result[Lanes.Lanes, KitError] {
+) -> Fallible[Lanes.Lanes] {
   if !isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
-  stageA(q)?
-  stageB(kvPacked)?
+  stageA(q, qLen * numHeads * headDim)?
+  stageB(kvPacked, 2 * kvLen * numKvHeads * headDim)?
 
   var rc: Int32 = -1i32
 
@@ -439,7 +439,7 @@ export fn sdpaCausalGpu(
   readOutputLanes(qLen * numHeads * headDim)
 }
 
-fn checkRc(rc: Int32, op: Str) -> Result[(), KitError] {
+fn checkRc(rc: Int32, op: Str) -> Fallible[()] {
   let code = Sys.i32ToInt(rc)
 
   if code == 0 { return Ok(()) }
@@ -449,11 +449,15 @@ fn checkRc(rc: Int32, op: Str) -> Result[(), KitError] {
   Error.fail(kind, op + ": " + errorMessage(code))
 }
 
-fn stageA(lanes: &Lanes.Lanes) -> Result[(), KitError] { stageSlot(lanes, false) }
-fn stageB(lanes: &Lanes.Lanes) -> Result[(), KitError] { stageSlot(lanes, true) }
+fn stageA(lanes: &Lanes.Lanes, expected: Int) -> Fallible[()] { stageSlot(lanes, expected, false) }
+fn stageB(lanes: &Lanes.Lanes, expected: Int) -> Fallible[()] { stageSlot(lanes, expected, true) }
 
-fn stageSlot(lanes: &Lanes.Lanes, isB: Bool) -> Result[(), KitError] {
+/// Copies one operand into native memory. The kernels read as many elements as the call names, so the count must agree.
+fn stageSlot(lanes: &Lanes.Lanes, expected: Int, isB: Bool) -> Fallible[()] {
   let count = Lanes.count(lanes)
+
+  if count != expected { return Error.fail(Error.ShapeMismatch, count.toText() + " values staged where the call names " + expected.toText()) }
+
   let byteCount = count * 8
   var copied: Int64 = 0i64
 
@@ -468,7 +472,7 @@ fn stageSlot(lanes: &Lanes.Lanes, isB: Bool) -> Result[(), KitError] {
   Ok(())
 }
 
-fn readOutputLanes(count: Int) -> Result[Lanes.Lanes, KitError] {
+fn readOutputLanes(count: Int) -> Fallible[Lanes.Lanes] {
   var ptr: UInt64 = 0u64
 
   unsafe(foreign) { ptr = metalOutputPtrRaw() }

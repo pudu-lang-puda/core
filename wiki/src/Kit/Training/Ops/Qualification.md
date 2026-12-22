@@ -31,8 +31,8 @@ export type CapabilityMatrix = { configParsing: Bool, safetensorsLoad: Bool, sha
 export type QualificationReport = { modelId: Str, status: QualificationStatus, statusText: Str, stages: Array[StageParity], memory: MemoryAccounting, limitations: Array[Str], notes: Str }
 
 export fn statusLabel(status: QualificationStatus) -> Str
-export fn compareTensors(actual: &Tensor, reference: &Tensor) -> Result[ParityMetrics, KitError]
-export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> Result[ParityMetrics, KitError]
+export fn compareTensors(actual: &Tensor, reference: &Tensor) -> Fallible[ParityMetrics]
+export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> Fallible[ParityMetrics]
 export fn withinTolerance(metrics: &ParityMetrics, tol: &ToleranceSpec) -> Bool
 export fn reportToJson(report: &QualificationReport) -> Str
 ```
@@ -42,6 +42,9 @@ export fn reportToJson(report: &QualificationReport) -> Str
 - `QualificationStatus` maps to canonical report labels through a `const` factory table (`STATUS_LABELS`).
 - Any non-zero `nanCount` or `infCount` automatically fails `withinTolerance`.
 - `compareTensors` requires identical shapes and non-empty tensors, returning `ShapeMismatch` or `InvalidArgument` otherwise.
+- `compareArrays` averages over the finite pairs only. A pair with a NaN or an infinite value on either side is excluded and counted in `nanCount` or `infCount`. Inputs with no finite pair are refused with `InvalidArgument`.
+
+- The root-mean-square error and the cosine denominator read `Elementary.sqrt`, so an undefined element gives an undefined error or similarity.
 
 ### Linkage
 

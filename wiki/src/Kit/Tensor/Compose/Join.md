@@ -22,12 +22,12 @@ Combines tensors along an axis and splits or selects from them. This is the top 
 ### Signatures
 
 ```pudu
-export fn concat(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitError]
-export fn stack(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitError]
-export fn split(tensor: &Tensor, axis: Int, sizes: &Array[Int]) -> Result[Array[Tensor], KitError]
-export fn pad(tensor: &Tensor, axis: Int, before: Int, after: Int, value: Float64) -> Result[Tensor, KitError]
-export fn indexSelect(tensor: &Tensor, axis: Int, indices: &Array[Int]) -> Result[Tensor, KitError]
-export fn indexAdd(source: &Tensor, indices: &Array[Int], extent: Int) -> Result[Tensor, KitError]
+export fn concat(parts: &Array[Tensor], axis: Int) -> Fallible[Tensor]
+export fn stack(parts: &Array[Tensor], axis: Int) -> Fallible[Tensor]
+export fn split(tensor: &Tensor, axis: Int, sizes: &Array[Int]) -> Fallible[Array[Tensor]]
+export fn pad(tensor: &Tensor, axis: Int, before: Int, after: Int, value: Float64) -> Fallible[Tensor]
+export fn indexSelect(tensor: &Tensor, axis: Int, indices: &Array[Int]) -> Fallible[Tensor]
+export fn indexAdd(source: &Tensor, indices: &Array[Int], extent: Int) -> Fallible[Tensor]
 ```
 
 ### Governance

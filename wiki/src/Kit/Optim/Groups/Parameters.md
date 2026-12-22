@@ -29,12 +29,12 @@ export type Assignment = { name: Str, hyper: Hyper }
 export const DEFAULT: Hyper
 export fn validateHyper(hyper: &Hyper) -> Validation.ValidationResult
 export fn validateGroups(groups: &Array[Group]) -> Validation.ValidationResult
-export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Result[Array[Assignment], KitError]
+export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Fallible[Array[Assignment]]
 ```
 
 ### Governance
 
-- Hyperparameters carry rule codes `OPT0301`–`OPT0306`: learning rate finite and positive; weight decay finite and non-negative; momentum finite in `[0, 1)`; beta1 finite in `[0, 1)`; beta2 finite in `[0, 1)`; epsilon finite and positive.
+- Hyperparameters carry rule codes `OPT0301`–`OPT0306`: learning rate finite and non-negative (`OPT0301`); weight decay finite and non-negative; momentum finite in `[0, 1)`; beta1 finite in `[0, 1)`; beta2 finite in `[0, 1)`; epsilon finite and positive.
 - `hyperValidator` is private and returned by `impl HasValidator for Hyper`. `validateHyper` delegates to Provider `validate(hyper)`.
 - Group validation has two checks: unique non-empty names per group (`OPT0310`) and valid hyperparameters for every group (`OPT0311`). Prefix arrays are not separately validated.
 - `Array[Group]` cannot implement `HasValidator` under Pudu's orphan rule, so `groupsValidator` is an explicit validator and `validateGroups` runs it through Provider `run`.
@@ -77,6 +77,7 @@ DEPTH MODERATE. Validation, prefix matching, and first-match assignment live her
 
 - **Q:** Why match prefixes in order instead of by longest prefix? **A:** Ordered first-match is predictable and lets callers place a broad fallback last. _Rationale:_ one rule with no ambiguity. _Rejected:_ longest-prefix selection, which hides ordering intent. **RESOLVED**
 - **Q:** Why store hyperparameters in every assignment rather than a group index? **A:** The optimizer step reads one record per parameter with no lookup chain. _Rationale:_ assignment happens once per step before walking parameters. _Rejected:_ group indices into the group array. **RESOLVED**
+- **Q:** Why allow a learning rate of zero? **A:** A schedule may end at zero, and a step at rate zero is well defined: it moves nothing. _Rationale:_ the final step of a schedule stays valid. _Rejected:_ requiring a positive rate, which would reject that step. **RESOLVED**
 
 ## Variants
 
@@ -84,4 +85,4 @@ DEPTH MODERATE. Validation, prefix matching, and first-match assignment live her
 
 ## Referenced by
 
-[[Optimizers]] · [[src/Kit/Core/Validation/Provider|Provider]] · [[Kit.OptimTest]]
+[[Optimizers]] · [[src/Kit/Core/Validation/Provider|Provider]] · [[Kit.OptimTest]] · [[test/Kit/ModuleHooksTest]]

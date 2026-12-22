@@ -5,14 +5,13 @@ module Kit.Autograd.Engine.TensorHooks
 import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryTransform}
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Functions.Combinators as Combinators
 import Kit.Tensor.Storage.Tensor {Tensor}
 
 /** @Kit.Autograd.Engine.TensorHooks.PostAccumulateGradHook — fallible callback invoked after a variable's gradient has been accumulated */
 @since("0.1.0")
-export type PostAccumulateGradHook = TryTransform[Tensor, KitError]
+export type PostAccumulateGradHook = Attempt[Tensor]
 
 /** @Kit.Autograd.Engine.TensorHooks.PostAccumulateHookHandle — opaque handle identifying a registered post-accumulate gradient hook
  *
@@ -141,7 +140,7 @@ export fn runPostAccumulateGradHooks(
   registry: &PostAccumulateHookRegistry,
   varId: Int,
   grad: &Tensor
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let matching = Combinators.filterBy(&registry.entries, |entry: &(PostAccumulateHookHandle, PostAccumulateGradHook)| {
       let (handle, _) = *entry
 

@@ -1,0 +1,60 @@
+/** @Site.View.Suggest — what the search dialog shows while someone types
+ *
+ * The dialog's field keeps the focus and names the active option, so the options are links that
+ * the Tab key skips. Their ids count from zero, the way the dialog's script moves through them.
+ */
+
+module Site.View.Suggest
+
+import Std.Html as H
+import Std.Html {Html}
+import Site.Catalog.Entry {Entry}
+import Site.Catalog.Filter as Filter
+import Site.Catalog.Filter {Found, Request}
+import Site.Catalog.Kind as Kind
+import Site.View.Explorer as Explorer
+import Site.View.Parts as Parts
+
+/// Options the dialog lists before the one that leads to every match.
+const LISTED: Int = 8
+
+/// An option at a place in the list.
+fn option(index: Int, href: Str, className: Str, children: Array[Html]) -> Html {
+  H.element("a", &[("role", "option"), ("id", "option-" + index.toText()), ("aria-selected", "false"), ("tabindex", "-1"), ("class", className), ("href", href)], &children)
+}
+
+/// A match: its name with the typed words marked, what it is, and where it is declared or what it
+/// covers.
+fn suggestion(index: Int, entry: &Entry, words: &Array[Str]) -> Html {
+  option(index, "/" + entry.href, "option", [
+      Parts.tile(entry.kind),
+      H.element("span", &[("class", "option-name")], &[Parts.marked(entry.name, words)]),
+      H.element("span", &[("class", "option-text")], &(if entry.owner.isEmpty() && !entry.summary.isEmpty() { [H.text(Kind.named(entry.kind).label + ": "), Parts.prose(entry.summary)] } else { [H.text(Parts.placed(entry.kind, entry.owner))] }))
+    ])
+}
+
+/// What the dialog says above the options, read aloud when it changes.
+fn told(asked: &Request, found: &Found) -> Str {
+  let within = if asked.kind.isEmpty() { "" } else { " in " + Kind.named(asked.kind).plural.toLower() }
+
+  if found.total == 0 { return "Nothing matches " + asked.words + within }
+  if found.corrected { return "Showing matches for " + found.words.join(" ") }
+
+  Explorer.count(found)
+}
+
+/// The answer to what has been typed so far.
+export fn page(asked: &Request, found: &Found) -> Html {
+  let shown = found.entries.slice(0, if found.entries.length() < LISTED { found.entries.length() } else { LISTED })
+  var options: Array[Html] = []
+
+  for entry in shown { options = options.push(suggestion(options.length(), &entry, &found.words)) }
+
+  if found.total > shown.length() { options = options.push(option(options.length(), Explorer.address(asked), "option is-all", [H.text("See all " + found.total.toText() + " matches")])) }
+
+  H.fragment(&[
+      H.element("p", &[("class", "told"), ("role", "status")], &[H.text(told(asked, found))]),
+      H.when(options.isEmpty(), Parts.words("p", "advice", "Try fewer words, or a part of the name.")),
+      H.whenBuilt(!options.isEmpty(), || H.element("div", &[("role", "listbox"), ("id", "options"), ("aria-label", "Matches")], &options))
+    ])
+}

@@ -4,11 +4,12 @@ module Kit.Tensor.Storage.Physical
 
 import Std.Bytes as Bytes
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Storage.Codec as Codec
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -17,51 +18,38 @@ import Kit.Tensor.Storage.Tensor as Tensors
 export type PhysicalBuffer = { dtype: DType, shape: Array[Int], count: Int, bytes: Bytes }
 
 /**
- * Encodes `tensor` into a compact `PhysicalBuffer` using the exact byte width of `tensor.dtype`
- * (`Float64`: 8 B, `Float32`: 4 B, `BFloat16`/`Float16`: 2 B, `Int8`/`UInt8`/`Bool`: 1 B).
+ * Encodes `tensor` into a compact `PhysicalBuffer` at the exact byte width of `tensor.dtype`.
  *
  * @param tensor source tensor
- * @returns byte-packed `PhysicalBuffer`
+ * @returns byte-packed `PhysicalBuffer`, or `UnsupportedDType` for a complex dtype
  */
 
 @since("0.1.0")
-export fn pack(tensor: &Tensor) -> Result[PhysicalBuffer, KitError] {
-  let vals = Tensors.values(tensor)
-  let dt = tensor.dtype
-  let width = Dtypes.bytes(dt)
-  var raw: Array[UInt8] = []
+export fn pack(tensor: &Tensor) -> Fallible[PhysicalBuffer] {
+  let bytes = Codec.encode(&Tensors.lanes(tensor), tensor.dtype)?
 
-  for v in vals {
-    raw = appendEncoded(raw, v, dt, width)
-  }
-
-  Ok(PhysicalBuffer{dtype: dt, shape: tensor.shape, count: vals.length(), bytes: Bytes.fromArray(&raw)})
+  Ok(PhysicalBuffer{dtype: tensor.dtype, shape: tensor.shape, count: Tensors.count(tensor), bytes: bytes})
 }
 
 /**
  * Decodes `buf` back into a `Tensor` with its original `dtype` and `shape`.
  *
  * @param buf byte-packed physical buffer
- * @returns reconstructed `Tensor`
+ * @returns reconstructed `Tensor`, or `CorruptArtifact` when shape, count, and bytes disagree
  */
 
 @since("0.1.0")
-export fn unpack(buf: &PhysicalBuffer) -> Result[Tensor, KitError] {
-  let width = Dtypes.bytes(buf.dtype)
-  let expectedBytes = buf.count * width
+export fn unpack(buf: &PhysicalBuffer) -> Fallible[Tensor] {
+  let elements = Shape.validate(&buf.shape)?
+  let expected = elements * Dtypes.bytes(buf.dtype)
 
-  if Bytes.length(&buf.bytes) != expectedBytes {
-    return Error.fail(Error.CorruptArtifact, "PhysicalBuffer byte length mismatch: expected " + expectedBytes.toText())
+  if elements != buf.count || Bytes.length(&buf.bytes) != expected {
+    return Error.fail(Error.CorruptArtifact, "PhysicalBuffer of shape " + Shape.render(&buf.shape) + " needs " + expected.toText() + " bytes, holds " + Bytes.length(&buf.bytes).toText())
   }
 
-  let raw = Bytes.toArray(&buf.bytes)
-  var vals: Array[Float64] = []
+  let lanes = Codec.decode(&buf.bytes, buf.dtype)?
 
-  for i in 0..buf.count {
-    vals = vals.push(decodeElem(&raw, i * width, buf.dtype))
-  }
-
-  Tensors.fromValues(&vals, &buf.shape, buf.dtype)
+  Ok(Tensors.wrap(lanes, buf.shape, buf.dtype))
 }
 
 /**
@@ -88,160 +76,4 @@ export fn compressionRatio(buf: &PhysicalBuffer) -> Float64 {
   if phys <= 0 { return 1.0 }
 
   F.fromInt(buf.count * 8) / F.fromInt(phys)
-}
-
-fn pushU8(arr: Array[UInt8], n: Int) -> Array[UInt8] {
-  let clamped = if n < 0 { 0 } else if n > 255 { 255 } else { n }
-  let u = Option.unwrapOr(convertInteger[UInt8](clamped), 0u8)
-
-  arr.push(u)
-}
-
-fn u8ToInt(b: UInt8) -> Int { Option.unwrapOr(convertInteger[Int](b), 0) }
-
-fn f32BitsFromF64(v: Float64) -> Int {
-  if F.isNan(v) { return 2143289344 }
-  if v == 0.0 { return 0 }
-
-  let sign = if v < 0.0 { 1 } else { 0 }
-  let av = F.abs(v)
-
-  if F.isInfinite(av) { return sign * 2147483648 + 2139095040 }
-
-  let log2v = Option.unwrapOr(F.ln(av), 0.0) / Option.unwrapOr(F.ln(2.0), 1.0)
-  var exp = Option.unwrapOr(F.toInt(F.floor(log2v)), 0)
-  var mant = av / Option.unwrapOr(F.powf(2.0, F.fromInt(exp)), 1.0)
-
-  if mant >= 2.0 {
-    mant = mant * 0.5
-    exp = exp + 1
-  }
-  if mant < 1.0 {
-    mant = mant * 2.0
-    exp = exp - 1
-  }
-
-  let biased = exp + 127
-
-  if biased <= 0 { return sign * 2147483648 }
-  if biased >= 255 { return sign * 2147483648 + 2139095040 }
-
-  let frac = Option.unwrapOr(F.toInt(F.round((mant - 1.0) * 8388608.0)), 0)
-
-  sign * 2147483648 + biased * 8388608 + (if frac >= 8388608 { 8388607 } else if frac < 0 { 0 } else { frac })
-}
-
-fn f64FromF32Bits(bits: Int) -> Float64 {
-  let sign = if bits >= 2147483648 { -1.0 } else { 1.0 }
-  let rem = bits % 2147483648
-  let exp = rem / 8388608
-  let frac = rem % 8388608
-
-  if exp == 0 && frac == 0 { return 0.0 }
-  if exp == 255 { return if frac == 0 { sign * (1.0 / 0.0) } else { 0.0 / 0.0 } }
-
-  let mant = 1.0 + F.fromInt(frac) / 8388608.0
-
-  sign * mant * Option.unwrapOr(F.powf(2.0, F.fromInt(exp - 127)), 0.0)
-}
-
-fn appendEncoded(raw: Array[UInt8], v: Float64, dt: DType, width: Int) -> Array[UInt8] {
-  if dt == Dtypes.Float32 {
-    let b = f32BitsFromF64(v)
-    let r0 = pushU8(raw, b % 256)
-    let r1 = pushU8(r0, (b / 256) % 256)
-    let r2 = pushU8(r1, (b / 65536) % 256)
-
-    return pushU8(r2, (b / 16777216) % 256)
-  }
-  if dt == Dtypes.BFloat16 {
-    let b = f32BitsFromF64(v) / 65536
-    let r0 = pushU8(raw, b % 256)
-
-    return pushU8(r0, (b / 256) % 256)
-  }
-  if dt == Dtypes.Float16 {
-    let b32 = f32BitsFromF64(v)
-    let sign = if b32 >= 2147483648 { 1 } else { 0 }
-    let rem = b32 % 2147483648
-    let exp32 = rem / 8388608
-    let frac32 = rem % 8388608
-    let h = if exp32 == 0 {
-      sign * 32768
-    } else {
-      let e16 = exp32 - 127 + 15
-
-      if e16 <= 0 {
-        sign * 32768
-      } else if e16 >= 31 {
-        sign * 32768 + 31744
-      } else {
-        sign * 32768 + e16 * 1024 + (frac32 / 8192)
-      }
-    }
-    let r0 = pushU8(raw, h % 256)
-
-    return pushU8(r0, (h / 256) % 256)
-  }
-  if dt == Dtypes.Bool {
-    return pushU8(raw, if v != 0.0 { 1 } else { 0 })
-  }
-  if dt == Dtypes.Int8 {
-    let iv = Option.unwrapOr(F.toInt(F.round(v)), 0)
-    let clamped = if iv < -128 { -128 } else if iv > 127 { 127 } else { iv }
-
-    return pushU8(raw, if clamped < 0 { clamped + 256 } else { clamped })
-  }
-  if dt == Dtypes.UInt8 {
-    let iv = Option.unwrapOr(F.toInt(F.round(v)), 0)
-
-    return pushU8(raw, iv)
-  }
-
-  let b32 = f32BitsFromF64(v)
-  var out = raw
-  var acc = b32
-
-  for i in 0..width {
-    out = pushU8(out, if i < 4 { acc % 256 } else { 0 })
-    acc = acc / 256
-  }
-
-  out
-}
-
-fn decodeElem(raw: &Array[UInt8], off: Int, dt: DType) -> Float64 {
-  if dt == Dtypes.Float32 {
-    let b = u8ToInt(raw[off]) + u8ToInt(raw[off + 1]) * 256 + u8ToInt(raw[off + 2]) * 65536 + u8ToInt(raw[off + 3]) * 16777216
-
-    return f64FromF32Bits(b)
-  }
-  if dt == Dtypes.BFloat16 {
-    let b16 = u8ToInt(raw[off]) + u8ToInt(raw[off + 1]) * 256
-
-    return f64FromF32Bits(b16 * 65536)
-  }
-  if dt == Dtypes.Float16 {
-    let h = u8ToInt(raw[off]) + u8ToInt(raw[off + 1]) * 256
-    let sign = if h >= 32768 { -1.0 } else { 1.0 }
-    let rem = h % 32768
-    let exp = rem / 1024
-    let frac = rem % 1024
-
-    if exp == 0 && frac == 0 { return 0.0 }
-    if exp == 31 { return sign * (1.0 / 0.0) }
-
-    return sign * (1.0 + F.fromInt(frac) / 1024.0) * Option.unwrapOr(F.powf(2.0, F.fromInt(exp - 15)), 0.0)
-  }
-  if dt == Dtypes.Bool { return if u8ToInt(raw[off]) != 0 { 1.0 } else { 0.0 } }
-  if dt == Dtypes.Int8 {
-    let u = u8ToInt(raw[off])
-
-    return F.fromInt(if u >= 128 { u - 256 } else { u })
-  }
-  if dt == Dtypes.UInt8 { return F.fromInt(u8ToInt(raw[off])) }
-
-  let b = u8ToInt(raw[off]) + u8ToInt(raw[off + 1]) * 256 + u8ToInt(raw[off + 2]) * 65536 + u8ToInt(raw[off + 3]) * 16777216
-
-  f64FromF32Bits(b)
 }

@@ -1,0 +1,11 @@
+{
+  "build": {
+    "content": [
+      { "files": ["**/*.md", "**/*.yml"], "src": "docs" },
+      { "files": ["**/*.md"], "src": "pages" }
+    ],
+    "output": "_site",
+    "template": ["default", "template"],
+    "globalMetadata": { "_lang": "en", "_enableSearch": false }
+  }
+}

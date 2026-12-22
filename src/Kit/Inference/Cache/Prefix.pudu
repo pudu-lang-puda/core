@@ -6,11 +6,11 @@ import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
-/** @Kit.Inference.Cache.Prefix.CachedBlock — one full cached prompt block with chained hash and LRU tick */
+/** @Kit.Inference.Cache.Prefix.CachedBlock — one full cached prompt block with chained hash, exact tokens, and LRU tick */
 @since("0.1.0")
-export type CachedBlock = { hash: Int, parentHash: Int, tokenCount: Int, lastUsed: Int } derives Show, Ord, Encode, Decode
+export type CachedBlock = { hash: Int, parentHash: Int, tokens: Array[Int], tokenCount: Int, lastUsed: Int } derives Show, Ord, Encode, Decode
 
 /** @Kit.Inference.Cache.Prefix.PrefixCache — bounded LRU block table for automatic prefix reuse */
 @since("0.1.0")
@@ -25,7 +25,7 @@ export type PrefixCache = { blockSize: Int, maxBlocks: Int, tick: Int, blocks: A
  */
 
 @since("0.1.0")
-export fn create(blockSize: Int, maxBlocks: Int) -> Result[PrefixCache, KitError] {
+export fn create(blockSize: Int, maxBlocks: Int) -> Fallible[PrefixCache] {
   if blockSize <= 0 || maxBlocks <= 0 {
     return Error.fail(Error.InvalidArgument, "PrefixCache requires positive blockSize and maxBlocks")
   }
@@ -57,7 +57,7 @@ export fn lookupAndInsert(cache: &PrefixCache, promptIds: &Array[Int]) -> (Prefi
 
     current = PrefixCache{..current, tick: current.tick + 1}
 
-    let foundIdx = findHash(&current.blocks, h)
+    let foundIdx = findBlock(&current.blocks, h, parent, &chunk)
 
     if foundIdx >= 0 {
       var updatedBlocks = current.blocks
@@ -71,7 +71,7 @@ export fn lookupAndInsert(cache: &PrefixCache, promptIds: &Array[Int]) -> (Prefi
       }
     } else {
       matching = false
-      current = insertBlock(&current, CachedBlock{hash: h, parentHash: parent, tokenCount: current.blockSize, lastUsed: current.tick})
+      current = insertBlock(&current, CachedBlock{hash: h, parentHash: parent, tokens: chunk, tokenCount: current.blockSize, lastUsed: current.tick})
     }
 
     parent = h
@@ -88,9 +88,11 @@ fn hashBlock(parentHash: Int, tokens: &Array[Int]) -> Int {
   if h < 0 { -h } else { h }
 }
 
-fn findHash(blocks: &Array[CachedBlock], hash: Int) -> Int {
+fn findBlock(blocks: &Array[CachedBlock], hash: Int, parentHash: Int, tokens: &Array[Int]) -> Int {
   for i in 0..blocks.length() {
-    if blocks[i].hash == hash { return i }
+    if blocks[i].hash == hash && blocks[i].parentHash == parentHash && blocks[i].tokens == *tokens {
+      return i
+    }
   }
 
   -1

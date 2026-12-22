@@ -8,7 +8,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Interop.Onnx.Graph as Graph
 import Kit.Interop.Onnx.Graph {GraphSpec, OpType}
 
@@ -45,7 +45,7 @@ const OP_NAMES: Map[OpType, Str] = mapOf([
  */
 
 @since("0.1.0")
-export fn parseSchema(signature: Str) -> Result[ParsedSchema, KitError] {
+export fn parseSchema(signature: Str) -> Fallible[ParsedSchema] {
   let trimmed = signature.trim()
 
   if trimmed.isEmpty() { return Error.fail(Error.InvalidArgument, "operator schema signature cannot be empty") }
@@ -74,7 +74,7 @@ export fn parseSchema(signature: Str) -> Result[ParsedSchema, KitError] {
  */
 
 @since("0.1.0")
-export fn parseIr(source: Str) -> Result[IrModule, KitError] {
+export fn parseIr(source: Str) -> Fallible[IrModule] {
   if source.trim().isEmpty() { return Error.fail(Error.CorruptArtifact, "IR source cannot be empty") }
 
   let lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -120,7 +120,7 @@ export fn parseIr(source: Str) -> Result[IrModule, KitError] {
  */
 
 @since("0.1.0")
-export fn importIrModule(path: Str) -> Result[IrModule, KitError] {
+export fn importIrModule(path: Str) -> Fallible[IrModule] {
   let cleanPath = path.trim()
 
   if cleanPath.isEmpty() { return Error.fail(Error.InvalidArgument, "IR module path cannot be empty") }
@@ -140,7 +140,7 @@ export fn importIrModule(path: Str) -> Result[IrModule, KitError] {
  */
 
 @since("0.1.0")
-export fn importIrModuleFromBuffer(buffer: Str) -> Result[IrModule, KitError] {
+export fn importIrModuleFromBuffer(buffer: Str) -> Fallible[IrModule] {
   if buffer.trim().isEmpty() { return Error.fail(Error.CorruptArtifact, "IR buffer cannot be empty") }
 
   parseIr(buffer)
@@ -153,7 +153,7 @@ export fn importIrModuleFromBuffer(buffer: Str) -> Result[IrModule, KitError] {
  */
 
 @since("0.1.0")
-export fn parseTypeComment(comment: Str) -> Result[TypeComment, KitError] {
+export fn parseTypeComment(comment: Str) -> Fallible[TypeComment] {
   var body = comment.trim()
 
   if body.startsWith("#") { body = body.slice(1, body.length()).trim() }
@@ -185,7 +185,7 @@ export fn parseTypeComment(comment: Str) -> Result[TypeComment, KitError] {
  */
 
 @since("0.1.0")
-export fn mergeTypeFromTypeComment(schema: &ParsedSchema, comment: &TypeComment) -> Result[ParsedSchema, KitError] {
+export fn mergeTypeFromTypeComment(schema: &ParsedSchema, comment: &TypeComment) -> Fallible[ParsedSchema] {
   if comment.argTypes.length() != schema.argNames.length() {
     return Error.fail(Error.InvalidArgument, "type comment argument count does not match schema parameter count")
   }
@@ -228,14 +228,14 @@ export fn getInlineSkeleton(graph: &GraphSpec) -> Str {
  */
 
 @since("0.1.0")
-export fn getModelInfo(graph: &GraphSpec) -> Result[ModelDumpInfo, KitError] {
+export fn getModelInfo(graph: &GraphSpec) -> Fallible[ModelDumpInfo] {
   Graph.validateGraph(graph)?
 
   Ok(ModelDumpInfo{name: graph.name, nodeCount: graph.nodes.length(), inputNames: graph.inputs, outputNames: graph.outputs, skeleton: getInlineSkeleton(graph)})
 }
 
 /// Splits `header` into `(name, overload)` around the first `.` separator.
-fn parseNameAndOverload(header: Str) -> Result[(Str, Str), KitError] {
+fn parseNameAndOverload(header: Str) -> Fallible[(Str, Str)] {
   if header.isEmpty() { return Error.fail(Error.InvalidArgument, "operator schema missing operator name") }
 
   let Some(dotIdx) = findTopLevel(header, ".") else { return Ok((header, "")) }
@@ -250,7 +250,7 @@ fn parseNameAndOverload(header: Str) -> Result[(Str, Str), KitError] {
 }
 
 /// Parses a comma-separated parameter list into parallel `(argNames, argTypes)` arrays.
-fn parseArgumentList(argBody: Str) -> Result[(Array[Str], Array[Str]), KitError] {
+fn parseArgumentList(argBody: Str) -> Fallible[(Array[Str], Array[Str])] {
   var names: Array[Str] = []
   var types: Array[Str] = []
 
@@ -271,7 +271,7 @@ fn parseArgumentList(argBody: Str) -> Result[(Array[Str], Array[Str]), KitError]
 }
 
 /// Parses one parameter entry such as `"Tensor a"`, `"int b=0"`, or `"Tensor"`.
-fn parseOneArg(raw: Str) -> Result[(Str, Str), KitError] {
+fn parseOneArg(raw: Str) -> Fallible[(Str, Str)] {
   let clean = match findTopLevel(raw, "=") {
     case Some(eqIdx) => raw.slice(0, eqIdx).trim()
     case None => raw.trim()
@@ -289,7 +289,7 @@ fn parseOneArg(raw: Str) -> Result[(Str, Str), KitError] {
 }
 
 /// Parses a single or parenthesized tuple return type list.
-fn parseReturnList(raw: Str) -> Result[Array[Str], KitError] {
+fn parseReturnList(raw: Str) -> Fallible[Array[Str]] {
   let trimmed = raw.trim()
 
   if trimmed.isEmpty() { return Error.fail(Error.InvalidArgument, "operator schema missing return type") }
@@ -310,7 +310,7 @@ fn parseReturnList(raw: Str) -> Result[Array[Str], KitError] {
 }
 
 /// Parses `graph [name](%a : T, %b)` into `(name, inputs)`.
-fn parseGraphHeader(line: Str) -> Result[(Str, Array[Str]), KitError] {
+fn parseGraphHeader(line: Str) -> Fallible[(Str, Array[Str])] {
   let Some(openIdx) = findTopLevel(line, "(") else {
     return Error.fail(Error.CorruptArtifact, "IR graph header missing `(`")
   }

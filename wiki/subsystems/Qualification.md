@@ -23,7 +23,7 @@ Each suite follows the fact-record pattern in [[architecture/QUALITY]].
 
 ## Gates
 
-The workflow runs check, format, lint, the dependency graph and its suite, and the tests, in that order. See [[architecture/QUALITY]].
+The workflow runs check, format, lint, the dependency graph and its suite, and the tests, in that order. Text is checked out with LF on every platform through `.gitattributes`, so the lock file and the formatter compare equal bytes on Windows. See [[architecture/QUALITY]].
 
 ## Referenced by
 

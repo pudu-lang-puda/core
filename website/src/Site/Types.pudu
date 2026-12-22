@@ -1,0 +1,22 @@
+/** @Site.Types — record shapes more than one module of the site is built from */
+module Site.Types
+
+import Std.Types {Merge}
+
+/** @Site.Types.Link — a named address */
+export type Link = { label: Str, href: Str }
+
+/// The facts of a closed kind, one entry for each of its cases.
+export template Table[Kind, Facts] {
+  Map[Kind, Facts]
+}
+
+/// One page of a longer list, with the size of the whole.
+export template Paged[Item] {
+  { entries: Array[Item], total: Int, page: Int, pages: Int }
+}
+
+/// A page of answers with what else the search has to say about them.
+export template Answered[Item, Notes] {
+  Merge[Paged[Item], Notes]
+}

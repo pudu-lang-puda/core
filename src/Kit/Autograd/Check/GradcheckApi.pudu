@@ -7,9 +7,8 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Autograd.Engine.ForwardAdApi as ForwardAdApi
 import Kit.Autograd.Engine.ForwardAdApi {FunctionCtx}
+import Kit.Core.Errors.Error {AttemptOn, AttemptWith, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryBiMapper, TryProjection}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -31,7 +30,7 @@ export type GradcheckError = {
 } derives Show, Ord, Encode, Decode
 
 /// Perturbs a single flat element `index` of `base` by `delta` while preserving `shape` and `dtype`.
-fn perturbElement(base: &Array[Float64], shape: &Array[Int], dtype: Dtypes.DType, index: Int, delta: Float64) -> Result[Tensor, KitError] {
+fn perturbElement(base: &Array[Float64], shape: &Array[Int], dtype: Dtypes.DType, index: Int, delta: Float64) -> Fallible[Tensor] {
   var copy = *base
 
   copy[index] = copy[index] + delta
@@ -50,10 +49,10 @@ fn perturbElement(base: &Array[Float64], shape: &Array[Int], dtype: Dtypes.DType
 
 @since("0.1.0")
 export fn getNumericalJacobianWrtSpecificInput(
-  f: TryProjection[Tensor, Tensor, KitError],
+  f: AttemptOn[Tensor],
   input: &Tensor,
   eps: Float64
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   if !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "getNumericalJacobianWrtSpecificInput requires eps > 0") }
 
   let inNumel = Tensors.count(input)
@@ -92,7 +91,7 @@ export fn getNumericalJacobianWrtSpecificInput(
  *
  * @param ctx custom-function context (must have `version == 0` on first backward)
  * @param gradOutput incoming output gradient tensor
- * @param backward custom backward callback `(ctx, gradOutput) -> Result[Tensor, KitError]`
+ * @param backward custom backward callback `(ctx, gradOutput) -> Fallible[Tensor]`
  * @returns updated `FunctionCtx` with incremented version and computed input gradient
  */
 
@@ -100,8 +99,8 @@ export fn getNumericalJacobianWrtSpecificInput(
 export fn onceDifferentiable(
   ctx: &FunctionCtx,
   gradOutput: &Tensor,
-  backward: TryBiMapper[FunctionCtx, Tensor, Tensor, KitError]
-) -> Result[(FunctionCtx, Tensor), KitError] {
+  backward: AttemptWith[FunctionCtx, Tensor]
+) -> Fallible[(FunctionCtx, Tensor)] {
   if ctx.version > 0 {
     return Error.fail(Error.UnsupportedOperation, "function marked onceDifferentiable cannot be differentiated more than once")
   }

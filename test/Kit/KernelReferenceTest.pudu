@@ -1,0 +1,95 @@
+/** @Test.Kit.KernelReferenceTest — native kernels agree with their reference definitions on special values */
+module KernelReferenceTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type KernelFacts = { unary: Array[Str], binary: Array[Str] }
+
+/// NaN, both infinities, both zeros, a subnormal, and ordinary values.
+fn specials() -> Array[Float64] { [0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, 0.0, -0.0, 5e-324, 1.5, -2.25] }
+
+fn same(a: Float64, b: Float64) -> Bool { a == b || (F.isNan(a) && F.isNan(b)) }
+
+fn row(values: &Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(values, &[values.length()], Dtypes.Float64) }
+
+fn unaryMismatches() -> Fallible[Array[Str]] {
+  let input = specials()
+  var found: Array[Str] = []
+
+  for op in [Elementwise.Negate, Elementwise.Absolute, Elementwise.SquareRoot, Elementwise.Floor, Elementwise.Relu] {
+    let actual = Tensors.values(&Elementwise.unary(op, &row(&input)?)?)
+
+    for i in 0..input.length() {
+      let expected = Elementwise.referenceUnary(op, input[i])?
+
+      if !same(actual[i], expected) {
+        found = found.push(show(op) + " of " + show(input[i]) + " is " + show(actual[i]) + ", expected " + show(expected))
+      }
+    }
+  }
+
+  Ok(found)
+}
+
+fn binaryMismatches() -> Fallible[Array[Str]] {
+  var left: Array[Float64] = []
+  var right: Array[Float64] = []
+
+  for a in specials() {
+    for b in specials() {
+      left = left.push(a)
+      right = right.push(b)
+    }
+  }
+
+  var found: Array[Str] = []
+
+  for op in [Elementwise.Add, Elementwise.Subtract, Elementwise.Multiply, Elementwise.Divide, Elementwise.Maximum, Elementwise.Minimum] {
+    let actual = Tensors.values(&Elementwise.binary(op, &row(&left)?, &row(&right)?)?)
+
+    for i in 0..left.length() {
+      let expected = Elementwise.referenceBinary(op, left[i], right[i])?
+
+      if !same(actual[i], expected) {
+        found = found.push(show(op) + " of " + show(left[i]) + " and " + show(right[i]) + " is " + show(actual[i]) + ", expected " + show(expected))
+      }
+    }
+  }
+
+  Ok(found)
+}
+
+/// The mismatches of one part, or the reason that it could not run.
+fn linesOf(part: Fallible[Array[Str]]) -> Array[Str] {
+  match part {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn kernelSchema() -> Validator.Validator[KernelFacts] {
+  Rules.schema([
+      Rules.check("unary", |f: KernelFacts| f.unary, |v: Array[Str]| v.isEmpty(), "Unary", "Native unary kernels match their references."),
+      Rules.check("binary", |f: KernelFacts| f.binary, |v: Array[Str]| v.isEmpty(), "Binary", "Native binary kernels match their references.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = KernelFacts{unary: linesOf(unaryMismatches()), binary: linesOf(binaryMismatches())}
+  let ran = Test.run(&Test.suite("KernelReference", &[Test.that("native kernels match their references", Rules.holds(&kernelSchema(), facts))]))
+
+  for line in facts.unary.concat(facts.binary) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

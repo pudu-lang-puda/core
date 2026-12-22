@@ -5,7 +5,7 @@ module Kit.Research.Graph.Gnn
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Ops.Linalg as Linalg
@@ -31,7 +31,7 @@ export type EgnnOutput = { features: Tensor, coords: Tensor }
  */
 
 @since("0.1.0")
-export fn gcnLayer(graph: &Graph, nodeFeatures: &Tensor, weight: &Tensor) -> Result[Tensor, KitError] {
+export fn gcnLayer(graph: &Graph, nodeFeatures: &Tensor, weight: &Tensor) -> Fallible[Tensor] {
   validateGraph(graph, nodeFeatures)?
 
   let n = graph.numNodes
@@ -96,7 +96,7 @@ export fn gatLayer(
   nodeFeatures: &Tensor,
   weight: &Tensor,
   attnVec: &Tensor
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   validateGraph(graph, nodeFeatures)?
 
   let n = graph.numNodes
@@ -183,7 +183,7 @@ export fn egnnLayer(
   nodeFeatures: &Tensor,
   coords: &Tensor,
   coordStep: Float64
-) -> Result[EgnnOutput, KitError] {
+) -> Fallible[EgnnOutput] {
   validateGraph(graph, nodeFeatures)?
 
   let n = graph.numNodes
@@ -231,7 +231,7 @@ export fn egnnLayer(
   Ok(EgnnOutput{features: outF, coords: outC})
 }
 
-fn validateGraph(graph: &Graph, features: &Tensor) -> Result[Bool, KitError] {
+fn validateGraph(graph: &Graph, features: &Tensor) -> Fallible[Bool] {
   if graph.numNodes < 1 || graph.edgeSrc.length() != graph.edgeDst.length() {
     return Error.fail(Error.InvalidArgument, "invalid Graph numNodes or mismatched edgeSrc/edgeDst lengths")
   }

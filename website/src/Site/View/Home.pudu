@@ -1,0 +1,175 @@
+/** @Site.View.Home — the home page: what the package is, how it is built, and where to start */
+module Site.View.Home
+
+import Std.Html as H
+import Std.Html {Html}
+import Site.Blog.Post {Post}
+import Site.Blog.Post as Posts
+import Site.Constants as Constants
+import Site.View.Parts as Parts
+
+/** @Site.View.Home.Item — a linked item of a section; `origin` says where it comes from, if that helps */
+type Item = { origin: Str, title: Str, summary: Str, href: Str, label: Str }
+
+/** @Site.View.Home.Target — a backend the install panel gives commands for */
+type Target = { key: Str, label: Str, note: Str, commands: Array[Str] }
+
+/// The backends of the install panel, the first one chosen.
+const TARGETS: Array[Target] = [
+  Target {
+    key: "cpu",
+    label: "CPU",
+    note: "Run it inside a Pudu project folder. The CPU kernels need nothing else.",
+    commands: ["pudu install https://github.com/pudu-lang-puda/core.git"]
+  },
+  Target {
+    key: "metal",
+    label: "Apple GPU",
+    note: "Needs macOS on Apple silicon. Programs find the native library from the folder they run in, so work from a checkout.",
+    commands: ["git clone https://github.com/pudu-lang-puda/core.git", "cd core", "bash native/metal/build.sh"]
+  }
+]
+
+/// Tutorials shown beside the newest post.
+const TUTORIALS: Array[Item] = [
+  Item{origin: "Tutorial", title: "Train a small model", summary: "Build a model, choose an optimizer, and follow the loss through a training loop you can read.", href: "/learn/training", label: "Read the tutorial"},
+  Item{origin: "Tutorial", title: "Generate text from a model", summary: "Load weights, keep a key-value cache, and sample the next token on the backend you have.", href: "/learn/inference", label: "Read the tutorial"}
+]
+
+/// What sets the package apart.
+const FEATURES: Array[Item] = [
+  Item{origin: "", title: "One package", summary: "Tensors, training, tokenizers, inference, and fine-tuning share one set of types and one error type.", href: "/reference", label: "See every unit"},
+  Item{origin: "", title: "Gradients to any order", summary: "Operations are recorded on a tape and can be differentiated again. Forward mode and gradient checking are included.", href: "/learn/differentiation", label: "Read about gradients"},
+  Item{origin: "", title: "CPU and Apple GPU", summary: "Packed SIMD kernels run everywhere. On a Mac, larger work moves to Metal, with a fallback when no GPU is present.", href: "/learn/backends", label: "Compare backends"},
+  Item{origin: "", title: "Errors you can read", summary: "Every operation that can fail returns a result, and its message names the shapes or the dtype that did not fit.", href: "/learn/tensors", label: "See an example"}
+]
+
+/// Measured rows: the workload, its time interpreted, built natively, and on the GPU with resident weights.
+const MEASURED: Array[(Str, Str, Str, Str)] = [
+  ("Matrix product, 64 × 64", "1.86 ms", "0.056 ms", "–"),
+  ("Matrix product, 256 × 256", "47.2 ms", "0.825 ms", "–"),
+  ("Matrix product, 512 × 512", "239 ms", "4.35 ms", "0.63 ms"),
+  ("SmolLM2 feed-forward, [4, 576] × [576, 1536]", "3.14 ms", "0.142 ms", "–")
+]
+
+/// The operating systems of the install panel. An Apple GPU needs the first.
+const SYSTEMS: Array[(Str, Str)] = [("mac", "macOS"), ("linux", "Linux"), ("windows", "Windows")]
+
+/// The notice that no release exists yet.
+fn notice() -> Html {
+  H.element("aside", &[("class", "notice"), ("aria-label", "Release status")], &[H.tag("p", &[H.text("No release is published yet. The package installs from source. "), Parts.link("/foundation/status", "", "Project status")])])
+}
+
+/// The opening of the page.
+fn hero() -> Html {
+  Parts.box("header", "hero", [
+      Parts.box("div", "hero-text wrap", [
+          Parts.words("h1", "", "Native machine learning, written in Pudu"),
+          Parts.words("p", "", "From the matrix kernel to the trained model, in one open package you can read from top to bottom."),
+          Parts.box("div", "buttons", [Parts.button("/learn/get-started", Parts.Solid, "Get started"), Parts.button("/reference", Parts.Outline, "API reference")])
+        ])
+    ])
+}
+
+/// The shortest way to a first run.
+fn start() -> Html {
+  Parts.box("section", "start", [Parts.box("div", "wrap", [Parts.words("p", "", "New here? Start with a tensor, then differentiate it, then train a model."), Parts.button("/learn/tensors", Parts.Solid, "Open the first tutorial")])])
+}
+
+/// An item of a row of columns.
+fn column(item: &Item) -> Html {
+  H.tag("li", &[H.when(!item.origin.isEmpty(), Parts.words("p", "origin", item.origin)), Parts.words("h3", "", item.title), Parts.words("p", "", item.summary), Parts.link(item.href, "more", item.label)])
+}
+
+/// The newest post, then the tutorials.
+fn stories(posts: &Array[Post]) -> Html {
+  let newest = posts.slice(0, if posts.isEmpty() { 0 } else { 1 }).map(|post: Post| Item{origin: "Blog, " + Posts.dateOf(&post), title: post.title, summary: post.summary, href: post.path, label: "Read the post"})
+
+  H.element("section", &[("class", "section"), ("aria-label", "From the blog and the tutorials")], &[Parts.box("div", "wrap", [Parts.words("h2", "skip", "From the blog and the tutorials"), Parts.box("ul", "columns is-three is-stories", newest.concat(TUTORIALS).map(|item: Item| column(&item)))])])
+}
+
+/// The invitation to take part.
+fn invitation() -> Html {
+  Parts.box("section", "band", [
+      Parts.box("div", "wrap", [
+          Parts.words("h2", "", "Help build PUDA"),
+          Parts.words("p", "", "The design records and the review rules are public. Report what breaks, propose a change, or take a unit and make it faster."),
+          Parts.button("/community/", Parts.Solid, "Take part")
+        ])
+    ])
+}
+
+/// What sets the package apart.
+fn features() -> Html {
+  Parts.box("section", "section", [Parts.box("div", "wrap", [Parts.opening("What you get", "Every part is an ordinary Pudu module. Use one tensor function or the whole training loop."), Parts.box("ul", "columns is-four", FEATURES.map(|item: Item| column(&item)))])])
+}
+
+/// One option of a row; the stylesheet follows the one that is checked.
+fn option(group: Str, key: Str, label: Str, chosen: Bool) -> Html {
+  let id = group + "-" + key
+  let base = [("type", "radio"), ("name", group), ("id", id), ("value", key)]
+
+  H.fragment(&[H.input(&(if chosen { base.push(H.flag("checked")) } else { base })), H.element("label", &[("for", id)], &[H.text(label)])])
+}
+
+/// A row of options under one question.
+fn question(title: Str, options: Array[Html]) -> Html { H.tag("fieldset", &[Parts.words("legend", "", title), Parts.box("div", "options", options)]) }
+
+/// The commands for one backend.
+fn commands(target: &Target) -> Html {
+  Parts.box("div", "command is-" + target.key, [Parts.words("div", "chooser-label", "Run this"), H.element("pre", &[("tabindex", "0")], &[Parts.words("code", "", target.commands.join("\n"))]), Parts.words("p", "", target.note)])
+}
+
+/// The install panel.
+fn install() -> Html {
+  Parts.box("section", "section is-pale", [
+      Parts.box("div", "wrap install", [
+          Parts.opening("Install PUDA core", "Choose your system and where the kernels should run. The package needs Pudu 0.1.5."),
+          Parts.box("div", "chooser", [
+              question("Your system", SYSTEMS.map(|system: (Str, Str)| option("os", system[0], system[1], system[0] == SYSTEMS[0][0]))),
+              question("Run on", TARGETS.map(|target: Target| option("on", target.key, target.label, target.key == TARGETS[0].key))),
+              H.fragment(&TARGETS.map(|target: Target| commands(&target)))
+            ]),
+          Parts.button("/learn/get-started", Parts.Dark, "Full install steps")
+        ])
+    ])
+}
+
+/// A row of the measurements.
+fn measured(row: (Str, Str, Str, Str)) -> Html {
+  let (workload, interpreted, native, gpu) = row
+
+  H.tag("tr", &[H.element("th", &[("scope", "row")], &[H.text(workload)]), Parts.words("td", "", interpreted), Parts.words("td", "", native), Parts.words("td", "", gpu)])
+}
+
+/// The heads of the measurements table.
+fn heads() -> Html {
+  H.tag("thead", &[H.tag("tr", &["Workload", "Interpreted", "Native", "Apple GPU"].map(|name: Str| H.element("th", &[("scope", "col")], &[H.text(name)])))])
+}
+
+/// The measurements.
+fn measurements() -> Html {
+  Parts.box("section", "section", [
+      Parts.box("div", "wrap", [
+          Parts.opening("Measured on an Apple M1", "The same program interpreted, built natively, and on the GPU with its weights already there in half precision. The machine has 8 GB of memory."),
+          H.element("div", &[("class", "figures"), ("tabindex", "0"), ("role", "region"), ("aria-label", "Measurements")], &[H.tag("table", &[heads(), H.tag("tbody", &MEASURED.map(measured))])]),
+          Parts.link("/learn/measurements", "more", "All measurements and how to repeat them")
+        ])
+    ])
+}
+
+/// The three ways on from here.
+fn onward() -> Html {
+  let ways = [
+    Item{origin: "", title: "Docs", summary: "Every public function, type, and module of the core package.", href: "/reference", label: "View the reference"},
+    Item{origin: "", title: "Tutorials", summary: "From a first tensor to training over replicas, with programs you can run.", href: "/learn/", label: "View the tutorials"},
+    Item{origin: "", title: "Source", summary: "The code, its design records, and the checks each change has to pass.", href: Constants.REPOSITORY_URL, label: "View the repository"}
+  ]
+
+  H.element("section", &[("class", "onward"), ("aria-label", "Where to go next")], &[Parts.box("div", "wrap", [Parts.words("h2", "skip", "Where to go next"), Parts.box("ul", "columns is-three", ways.map(|item: Item| column(&item)))])])
+}
+
+/// The home page.
+export fn page(posts: &Array[Post]) -> Html {
+  H.fragment(&[notice(), hero(), start(), stories(posts), invitation(), features(), install(), measurements(), onward()])
+}

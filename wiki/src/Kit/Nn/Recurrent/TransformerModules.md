@@ -16,8 +16,16 @@ High-level multi-head attention, transformer encoder/decoder stacks, and stacked
 - `TransformerEncoder`, `createTransformerEncoder`, `transformerEncoderForward`
 - `TransformerDecoderLayer`, `createTransformerDecoderLayer`, `transformerDecoderLayerForward`, `decoderLayerParams`
 - `TransformerDecoder`, `createTransformerDecoder`, `transformerDecoderForward`, `decoderParams`
-- `Transformer`, `createTransformer`, `transformerForward`, `transformerParams`
+- `Transformer`, `createTransformer`, `transformerForward`, `transformerForwardMasked`, `transformerParams`
 - `RnnNonlinearity`, `RNNBase`, `RNN`, `createRnn`, `rnnForward`
+
+## Masking
+
+- Every decoder layer's self-attention uses kind `Causal` from [[Masks]], so a target step reads only the target steps at or before its own position.
+- Encoder self-attention reads the source padding from the pass visibility, and the decoder's cross-attention reads the memory steps that the source padding holds.
+- `transformerForwardMasked` takes `seenSource` and `seenTarget`, each a bool `[batch, time]` mask of the steps that exist. The source mask governs the encoder and the cross-attention. The target mask governs the decoder's self-attention.
+- `transformerForward` is `transformerForwardMasked` with no padding on either side.
+- The pass that leaves `transformerForwardMasked` carries the visibility it arrived with, so the caller's pass is unchanged.
 
 ## Grill Log
 
@@ -31,3 +39,4 @@ High-level multi-head attention, transformer encoder/decoder stacks, and stacked
 ## Referenced by
 
 - [[src/Kit/Nn/README]]
+- [[test/Kit/AttentionMaskTest]]

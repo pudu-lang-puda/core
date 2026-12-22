@@ -4,7 +4,7 @@ module Kit.Arch.Modalities.Vision
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Ops.Linalg as Linalg
@@ -22,7 +22,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn vitPatchEmbed(image: &Tensor, patchSize: Int, projWeight: &Tensor) -> Result[Tensor, KitError] {
+export fn vitPatchEmbed(image: &Tensor, patchSize: Int, projWeight: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(image) != 3 { return Error.fail(Error.ShapeMismatch, "vitPatchEmbed requires rank-3 [C, H, W] image") }
 
   let c = image.shape[0]
@@ -71,7 +71,7 @@ export fn vitPatchEmbed(image: &Tensor, patchSize: Int, projWeight: &Tensor) -> 
  */
 
 @since("0.1.0")
-export fn resnetBlock(x: &Tensor, w1: &Tensor, w2: &Tensor) -> Result[Tensor, KitError] {
+export fn resnetBlock(x: &Tensor, w1: &Tensor, w2: &Tensor) -> Fallible[Tensor] {
   let h1 = Linalg.matmul(x, w1)?
   let a1 = Elementwise.unary(Elementwise.Relu, &h1)?
   let h2 = Linalg.matmul(&a1, w2)?
@@ -91,7 +91,7 @@ export fn resnetBlock(x: &Tensor, w1: &Tensor, w2: &Tensor) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn invertedResidualBlock(x: &Tensor, wExpand: &Tensor, dwScale: &Tensor, wProject: &Tensor) -> Result[Tensor, KitError] {
+export fn invertedResidualBlock(x: &Tensor, wExpand: &Tensor, dwScale: &Tensor, wProject: &Tensor) -> Fallible[Tensor] {
   let expanded = Linalg.matmul(x, wExpand)?
   let act1 = relu6(&expanded)?
   let dw = Elementwise.binary(Elementwise.Multiply, &act1, dwScale)?
@@ -109,7 +109,7 @@ export fn invertedResidualBlock(x: &Tensor, wExpand: &Tensor, dwScale: &Tensor, 
  */
 
 @since("0.1.0")
-export fn globalAvgPool(tokens: &Tensor) -> Result[Tensor, KitError] {
+export fn globalAvgPool(tokens: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tokens) != 2 || tokens.shape[0] == 0 {
     return Error.fail(Error.ShapeMismatch, "globalAvgPool requires non-empty rank-2 [N, D] tensor")
   }
@@ -130,7 +130,7 @@ export fn globalAvgPool(tokens: &Tensor) -> Result[Tensor, KitError] {
   Tensors.fromValues(&out, &[1, d], Dtypes.Float64)
 }
 
-fn relu6(x: &Tensor) -> Result[Tensor, KitError] {
+fn relu6(x: &Tensor) -> Fallible[Tensor] {
   let vals = Tensors.values(x).map(|v: Float64| if v < 0.0 { 0.0 } else if v > 6.0 { 6.0 } else { v })
 
   Tensors.fromValues(&vals, &x.shape, Dtypes.Float64)

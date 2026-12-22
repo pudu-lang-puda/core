@@ -1,0 +1,148 @@
+/** @Site.Seo — what a page tells search engines and link previews about itself
+ *
+ * A canonical address, a preview image, and structured data need the address the site is served
+ * at. Without one they are left out: an address is never guessed.
+ */
+
+module Site.Seo
+
+import Std.Html.Build {Building}
+import Std.Html.Build as H
+import Std.Json {Json}
+import Std.Json as JsonText
+import Site.Blog.Post {Post}
+import Site.Blog.Post as Posts
+import Site.Constants as Constants
+import Site.Types {Link}
+
+/** @Site.Seo.Facts — what the metadata of one page is written from; `path` starts with a slash */
+export type Facts = { title: Str, description: Str, path: Str, indexable: Bool, structured: Option[Json] }
+
+/// The document's title. The home page puts the name first.
+fn titled(facts: &Facts) -> Str { if facts.path == "/" { Constants.SITE_NAME + " | " + facts.title } else { facts.title + " | " + Constants.SITE_NAME } }
+
+/// A property of the link-preview vocabulary.
+fn property(name: Str, content: Str) -> H.Node { H.meta().at("property", name).at("content", content) }
+
+/// The metadata of a page on the site at `siteUrl`, which has no closing slash and may be empty.
+export fn head(siteUrl: Str, facts: &Facts) -> Array[H.Node] {
+  let title = titled(facts)
+  var nodes = [
+    H.tag("title").says(title),
+    H.meta().name("description").at("content", facts.description),
+    H.meta().name("robots").at("content", if facts.indexable { "index,follow,max-image-preview:large" } else { "noindex,follow" }),
+    property("og:type", if facts.path == "/" { "website" } else { "article" }),
+    property("og:site_name", Constants.SITE_NAME),
+    property("og:title", title),
+    property("og:description", facts.description),
+    H.meta().name("twitter:card").at("content", "summary_large_image")
+  ]
+
+  if siteUrl.isEmpty() { return nodes }
+
+  let image = siteUrl + Constants.SOCIAL_IMAGE_PATH
+
+  if facts.indexable { nodes = nodes.concat([H.link().rel("canonical").href(siteUrl + facts.path), property("og:url", siteUrl + facts.path)]) }
+
+  nodes = nodes.concat([property("og:image", image), property("og:image:width", "1200"), property("og:image:height", "630"), property("og:image:alt", "The PUDA Foundation logo")])
+
+  match facts.structured {
+    case Some(value) => nodes.push(H.script().kind("application/ld+json").raw(JsonText.encode(&value).replace("</", "<\\/")))
+    case None => nodes
+  }
+}
+
+/// A typed structured-data object.
+fn thing(kind: Str, fields: Array[(Str, Json)]) -> Json { JsonText.object(&[("@type", JsonText.Text(kind))].concat(fields)) }
+
+/// Structured data as a document of its own.
+fn graph(things: Array[Json]) -> Json { JsonText.object(&[("@context", JsonText.Text("https://schema.org")), ("@graph", JsonText.list(&things))]) }
+
+/// The site, the organization behind it, and how to search it.
+export fn website(siteUrl: Str) -> Json {
+  let organization = siteUrl + "/#organization"
+
+  graph([
+      thing("Organization", [("@id", JsonText.Text(organization)), ("name", JsonText.Text(Constants.SITE_NAME)), ("url", JsonText.Text(siteUrl + "/")), ("logo", JsonText.Text(siteUrl + Constants.LARGE_ICON_PATH)), ("sameAs", JsonText.list(&[JsonText.Text(Constants.ORGANIZATION_URL)]))]),
+      thing("WebSite", [
+          ("@id", JsonText.Text(siteUrl + "/#website")),
+          ("name", JsonText.Text(Constants.SITE_NAME)),
+          ("url", JsonText.Text(siteUrl + "/")),
+          ("description", JsonText.Text(Constants.SITE_DESCRIPTION)),
+          ("publisher", JsonText.object(&[("@id", JsonText.Text(organization))])),
+          ("potentialAction", thing("SearchAction", [("target", JsonText.Text(siteUrl + Constants.EXPLORER_PATH + "?q=\{search_term_string\}")), ("query-input", JsonText.Text("required name=search_term_string"))]))
+        ]),
+      thing("SoftwareSourceCode", [("name", JsonText.Text("core")), ("description", JsonText.Text(Constants.SITE_DESCRIPTION)), ("codeRepository", JsonText.Text(Constants.REPOSITORY_URL)), ("programmingLanguage", JsonText.Text("Pudu")), ("license", JsonText.Text(Constants.LICENSE_URL))])
+    ])
+}
+
+/// The trail of names and addresses that leads to a page, itself last.
+fn breadcrumbs(siteUrl: Str, trail: &Array[Link]) -> Json {
+  var steps: Array[Json] = []
+
+  for step in *trail {
+    if !step.href.isEmpty() { steps = steps.push(thing("ListItem", [("position", JsonText.Number(steps.length() + 1)), ("name", JsonText.Text(step.label)), ("item", JsonText.Text(siteUrl + step.href))])) }
+  }
+
+  thing("BreadcrumbList", [("itemListElement", JsonText.list(&steps))])
+}
+
+/// A post of the blog. The foundation publishes it, whoever wrote it.
+export fn posting(siteUrl: Str, post: &Post, trail: &Array[Link]) -> Json {
+  let stamp = JsonText.Text(Posts.stampOf(post))
+  let publisher = thing("Organization", [("@id", JsonText.Text(siteUrl + "/#organization")), ("name", JsonText.Text(Constants.SITE_NAME)), ("url", JsonText.Text(siteUrl + "/")), ("logo", JsonText.Text(siteUrl + Constants.LARGE_ICON_PATH))])
+  let author = if post.author == Constants.SITE_NAME { JsonText.object(&[("@id", JsonText.Text(siteUrl + "/#organization"))]) } else { thing("Person", [("name", JsonText.Text(post.author))]) }
+
+  graph([
+      thing("BlogPosting", [
+          ("headline", JsonText.Text(post.title)),
+          ("description", JsonText.Text(post.summary)),
+          ("url", JsonText.Text(siteUrl + post.path)),
+          ("mainEntityOfPage", JsonText.Text(siteUrl + post.path)),
+          ("image", JsonText.Text(siteUrl + Constants.SOCIAL_IMAGE_PATH)),
+          ("datePublished", stamp),
+          ("dateModified", stamp),
+          ("articleSection", JsonText.Text(Posts.info(post.category).label)),
+          ("author", author),
+          ("publisher", publisher)
+        ]),
+      breadcrumbs(siteUrl, trail)
+    ])
+}
+
+/// An article with the trail of names and paths that leads to it, itself last.
+export fn article(siteUrl: Str, title: Str, description: Str, path: Str, trail: &Array[Link]) -> Json {
+  graph([
+      thing("TechArticle", [("headline", JsonText.Text(title)), ("description", JsonText.Text(description)), ("url", JsonText.Text(siteUrl + path)), ("isPartOf", JsonText.object(&[("@id", JsonText.Text(siteUrl + "/#website"))]))]),
+      breadcrumbs(siteUrl, trail)
+    ])
+}
+
+/** @Site.Seo.Listed — a page of the sitemap; `changed` is a day, or empty when no one recorded it */
+export type Listed = { path: Str, changed: Str }
+
+/// The sitemap. A day is given only where it is known: crawlers stop trusting a site that guesses.
+export fn sitemap(siteUrl: Str, pages: &Array[Listed]) -> Str {
+  let rows = pages.map(|page: Listed| "  <url><loc>" + siteUrl + page.path + "</loc>" + (if page.changed.isEmpty() { "" } else { "<lastmod>" + page.changed + "</lastmod>" }) + "</url>\n")
+
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n" + rows.join("") + "</urlset>\n"
+}
+
+/// The manifest: the name, colours, and icons of the site when it is kept on a home screen.
+export fn manifest() -> Str {
+  let icon = |path: Str, size: Str, purpose: Str| JsonText.object(&[("src", JsonText.Text(path)), ("sizes", JsonText.Text(size)), ("type", JsonText.Text("image/png")), ("purpose", JsonText.Text(purpose))])
+
+  JsonText.encodePretty(&JsonText.object(&[
+        ("name", JsonText.Text(Constants.SITE_NAME)),
+        ("short_name", JsonText.Text("PUDA")),
+        ("description", JsonText.Text(Constants.SITE_DESCRIPTION)),
+        ("start_url", JsonText.Text("/")),
+        ("display", JsonText.Text("browser")),
+        ("background_color", JsonText.Text(Constants.THEME_COLOR)),
+        ("theme_color", JsonText.Text(Constants.THEME_COLOR)),
+        ("icons", JsonText.list(&[icon(Constants.SMALL_ICON_PATH, "192x192", "any"), icon(Constants.LARGE_ICON_PATH, "512x512", "any"), icon(Constants.LARGE_ICON_PATH, "512x512", "maskable")]))
+      ])) + "\n"
+}
+
+/// What crawlers may read: everything. Answers of the explorer name the explorer as their canonical page.
+export fn robots(siteUrl: Str) -> Str { "User-agent: *\nAllow: /\n" + (if siteUrl.isEmpty() { "" } else { "Sitemap: " + siteUrl + "/sitemap.xml\n" }) }

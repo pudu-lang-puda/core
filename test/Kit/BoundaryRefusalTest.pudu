@@ -1,0 +1,88 @@
+/** @Test.Kit.BoundaryRefusalTest — public functions refuse extents and counts that do not fit together */
+module BoundaryRefusalTest
+
+import Std.Io as Io
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Blocks.Moe as Moe
+import Kit.Arch.Modalities.ImagePreprocess as ImagePreprocess
+import Kit.Arch.Modalities.MobileNet as MobileNet
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Ops.Qualification as Qualification
+import PuduLangValidator.Validator as Validator
+
+type BoundaryFacts = { balanceMoves: Bool, normAccepted: Bool, cropAccepted: Bool, metricsOverFinite: Bool, refusals: Array[Str] }
+
+/// Empty when `outcome` is refused as `expected`, else a line naming what happened.
+fn refusal[T](label: Str, outcome: Fallible[T], expected: Error.ErrorKind) -> Array[Str] {
+  match outcome {
+    case Ok(_) => [label + " was accepted"]
+    case Err(problem) => if problem.kind == expected { [] } else { [label + " answered " + show(problem.kind)] }
+  }
+}
+
+/// Evaluation normalization of ones shaped `shape`, with `channels` parameters per kind.
+fn normalized(shape: &Array[Int], channels: Int) -> Fallible[Tensor] {
+  let one = Create.ones(&[channels], Dtypes.Float64)?
+  let zero = Create.zeros(&[channels], Dtypes.Float64)?
+
+  MobileNet.batchNorm2dEval(&Create.ones(shape, Dtypes.Float64)?, &one, &zero, &zero, &one, 0.0)
+}
+
+/// A crop to 2 by 2 of a black `height` by `width` image.
+fn cropped(height: Int, width: Int, edge: Int) -> Fallible[Tensor] {
+  var pixels: Array[Float64] = []
+
+  for _ in 0..height * width * 3 { pixels = pixels.push(0.0) }
+
+  ImagePreprocess.preprocessShortestEdgeCrop(&pixels, height, width, edge, 2, 2, 1.0, &[0.0, 0.0, 0.0], &[1.0, 1.0, 1.0])
+}
+
+fn runBoundaries() -> Fallible[BoundaryFacts] {
+  let nan = 0.0 / 0.0
+  let metrics = Qualification.compareArrays(&[1.0, nan], &[0.0, 0.0])?
+  var refusals = refusal("short loads", Moe.updateBalanceBias(&[0.0, 0.0, 0.0], &[1, 2], 0.1), Error.ShapeMismatch)
+
+  refusals = refusals.concat(refusal("rank two image", normalized(&[1, 3], 3), Error.ShapeMismatch))
+  refusals = refusals.concat(refusal("batch of two", normalized(&[2, 3, 2, 2], 3), Error.ShapeMismatch))
+  refusals = refusals.concat(refusal("missing channel", normalized(&[1, 3, 2, 2], 2), Error.ShapeMismatch))
+  refusals = refusals.concat(refusal("zero height", cropped(0, 3, 2), Error.InvalidArgument))
+  refusals = refusals.concat(refusal("zero width", cropped(3, 0, 2), Error.InvalidArgument))
+  refusals = refusals.concat(refusal("zero edge", cropped(3, 3, 0), Error.InvalidArgument))
+  refusals = refusals.concat(refusal("no finite pair", Qualification.compareArrays(&[nan], &[nan]), Error.InvalidArgument))
+
+  Ok(BoundaryFacts {
+      balanceMoves: Moe.updateBalanceBias(&[0.0, 0.0], &[3, 1], 0.5)? == [-0.5, 0.5],
+      normAccepted: normalized(&[1, 3, 2, 2], 3)?.shape == [1, 3, 2, 2],
+      cropAccepted: cropped(3, 4, 2)?.shape == [1, 3, 2, 2],
+      metricsOverFinite: metrics.meanAbsError == 1.0 && metrics.rmse == 1.0 && metrics.nanCount == 1 && metrics.elementCount == 2,
+      refusals: refusals
+    })
+}
+
+fn boundarySchema() -> Validator.Validator[BoundaryFacts] {
+  Rules.schema([
+      Rules.check("balance", |f: BoundaryFacts| f.balanceMoves, Rules.isTrue, "Balance", "Matching loads move each bias toward balance."),
+      Rules.check("norm", |f: BoundaryFacts| f.normAccepted, Rules.isTrue, "Norm", "A single image with matching channels is normalized."),
+      Rules.check("crop", |f: BoundaryFacts| f.cropAccepted, Rules.isTrue, "Crop", "A valid image is resized and cropped."),
+      Rules.check("metrics", |f: BoundaryFacts| f.metricsOverFinite, Rules.isTrue, "Metrics", "Averages cover the finite pairs only."),
+      Rules.check("refusals", |f: BoundaryFacts| f.refusals, |r: Array[Str]| r.isEmpty(), "Refusals", "Inputs that do not fit are refused with their kind.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runBoundaries(), BoundaryFacts{balanceMoves: false, normAccepted: false, cropAccepted: false, metricsOverFinite: false, refusals: ["scenario failed"]})
+  let ran = Test.run(&Test.suite("BoundaryRefusal", &[Test.that("inputs that do not fit together are refused", Rules.holds(&boundarySchema(), facts))]))
+
+  for line in facts.refusals { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

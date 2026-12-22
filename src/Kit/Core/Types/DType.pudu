@@ -122,15 +122,46 @@ export fn fromName(text: Str) -> Option[DType] {
   None
 }
 
-/// The dtype two operands promote to: the wider float, else the wider integer, else bool.
+/// The floating dtype suitable for real-valued operations on `dtype`: preserves floating and complex, promotes integers and bool to `Float64`.
+@since("0.1.0")
+export fn toFloating(dtype: DType) -> DType {
+  let family = info(dtype).family
+
+  if family == Floating || family == Complex { dtype } else { Float64 }
+}
+
+/// The dtype two operands promote to: the wider float, else a signed type holding both mixed signed/unsigned operands, else the wider integer, else bool.
 @since("0.1.0")
 export fn promote(left: DType, right: DType) -> DType {
   if left == right { return left }
+
+  let lf = info(left).family
+  let rf = info(right).family
+
+  if (lf == Unsigned && rf == Signed) || (lf == Signed && rf == Unsigned) {
+    let unsignedType = if lf == Unsigned { left } else { right }
+    let signedType = if lf == Signed { left } else { right }
+
+    return promoteMixedInt(unsignedType, signedType)
+  }
 
   let leftRank = rank(left)
   let rightRank = rank(right)
 
   if leftRank >= rightRank { left } else { right }
+}
+
+/// Smallest signed dtype that holds every value of `unsignedType` and `signedType`, or `Float64` when `UInt64` is mixed with a signed type.
+fn promoteMixedInt(unsignedType: DType, signedType: DType) -> DType {
+  let uBytes = info(unsignedType).bytes
+  let sBytes = info(signedType).bytes
+
+  if sBytes > uBytes { return signedType }
+  if uBytes == 1 { return Int16 }
+  if uBytes == 2 { return Int32 }
+  if uBytes == 4 { return Int64 }
+
+  Float64
 }
 
 /// Promotion order: logical below integers below floats below complex, wider above narrower.

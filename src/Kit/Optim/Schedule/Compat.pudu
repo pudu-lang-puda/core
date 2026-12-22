@@ -6,15 +6,14 @@ import Std.Json {Decode, Encode}
 import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
+import Kit.Core.Errors.Error {AttemptWith, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryBiMapper}
 import Kit.Optim.Schedule.Advanced as Advanced
 import Kit.Optim.Schedule.Rates as Rates
 
 /** @Kit.Optim.Schedule.Compat.StepSchedule — fallible schedule mapping `(baseLr, step)` to a learning rate */
 @since("0.1.0")
-export type StepSchedule = TryBiMapper[Float64, Int, Float64, KitError]
+export type StepSchedule = AttemptWith[Float64, Int, Float64]
 
 /** @Kit.Optim.Schedule.Compat.ChainedScheduler — composes multiple schedules sequentially at the same step */
 @since("0.1.0")
@@ -81,7 +80,7 @@ export type SWALR = { base: Float64, swaLr: Float64, annealEpochs: Int, cosine: 
  */
 
 @since("0.1.0")
-export fn chainedLr(cfg: &ChainedScheduler, step: Int) -> Result[Float64, KitError] {
+export fn chainedLr(cfg: &ChainedScheduler, step: Int) -> Fallible[Float64] {
   if cfg.base <= 0.0 || !F.isFinite(cfg.base) || step < 0 || cfg.schedulers.length() == 0 {
     return Error.fail(Error.InvalidArgument, "invalid ChainedScheduler arguments")
   }
@@ -102,12 +101,16 @@ export fn chainedLr(cfg: &ChainedScheduler, step: Int) -> Result[Float64, KitErr
  */
 
 @since("0.1.0")
-export fn sequentialLr(cfg: &SequentialLR, step: Int) -> Result[Float64, KitError] {
+export fn sequentialLr(cfg: &SequentialLR, step: Int) -> Fallible[Float64] {
   if cfg.base <= 0.0 || !F.isFinite(cfg.base) || step < 0 || cfg.schedulers.length() == 0 {
     return Error.fail(Error.InvalidArgument, "invalid SequentialLR arguments")
   }
   if cfg.milestones.length() + 1 != cfg.schedulers.length() {
     return Error.fail(Error.InvalidArgument, "SequentialLR requires milestones.length + 1 == schedulers.length")
+  }
+
+  for at in 1..cfg.milestones.length() {
+    if cfg.milestones[at] <= cfg.milestones[at - 1] { return Error.fail(Error.InvalidArgument, "SequentialLR needs milestones that rise") }
   }
 
   var idx = 0
@@ -129,7 +132,7 @@ export fn sequentialLr(cfg: &SequentialLR, step: Int) -> Result[Float64, KitErro
  */
 
 @since("0.1.0")
-export fn constantLr(cfg: &ConstantLR, step: Int) -> Result[Float64, KitError] {
+export fn constantLr(cfg: &ConstantLR, step: Int) -> Fallible[Float64] {
   if cfg.factor <= 0.0 || !F.isFinite(cfg.factor) || cfg.totalIters < 0 || step < 0 {
     return Error.fail(Error.InvalidArgument, "invalid ConstantLR arguments")
   }
@@ -149,7 +152,7 @@ export fn constantLr(cfg: &ConstantLR, step: Int) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn linearLr(cfg: &LinearLR, step: Int) -> Result[Float64, KitError] {
+export fn linearLr(cfg: &LinearLR, step: Int) -> Fallible[Float64] {
   Advanced.linearDecay(cfg.base, cfg.startFactor, cfg.endFactor, cfg.totalIters, step)
 }
 
@@ -162,7 +165,7 @@ export fn linearLr(cfg: &LinearLR, step: Int) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn stepLr(cfg: &StepLR, step: Int) -> Result[Float64, KitError] {
+export fn stepLr(cfg: &StepLR, step: Int) -> Fallible[Float64] {
   if step < 0 { return Error.fail(Error.InvalidArgument, "step must be non-negative") }
 
   let plan = Rates.step(cfg.base, cfg.stepSize, cfg.gamma, 0.0)
@@ -179,7 +182,7 @@ export fn stepLr(cfg: &StepLR, step: Int) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn multiStepLr(cfg: &MultiStepLR, step: Int) -> Result[Float64, KitError] {
+export fn multiStepLr(cfg: &MultiStepLR, step: Int) -> Fallible[Float64] {
   Advanced.multiStep(cfg.base, &cfg.milestones, cfg.gamma, step)
 }
 
@@ -192,7 +195,7 @@ export fn multiStepLr(cfg: &MultiStepLR, step: Int) -> Result[Float64, KitError]
  */
 
 @since("0.1.0")
-export fn exponentialLr(cfg: &ExponentialLR, step: Int) -> Result[Float64, KitError] {
+export fn exponentialLr(cfg: &ExponentialLR, step: Int) -> Fallible[Float64] {
   if step < 0 { return Error.fail(Error.InvalidArgument, "step must be non-negative") }
 
   let plan = Rates.exponential(cfg.base, cfg.gamma, 0.0)
@@ -209,7 +212,7 @@ export fn exponentialLr(cfg: &ExponentialLR, step: Int) -> Result[Float64, KitEr
  */
 
 @since("0.1.0")
-export fn cosineAnnealingLr(cfg: &CosineAnnealingLR, step: Int) -> Result[Float64, KitError] {
+export fn cosineAnnealingLr(cfg: &CosineAnnealingLR, step: Int) -> Fallible[Float64] {
   if step < 0 { return Error.fail(Error.InvalidArgument, "step must be non-negative") }
 
   let plan = Rates.cosine(cfg.base, cfg.tMax, cfg.etaMin)
@@ -226,7 +229,7 @@ export fn cosineAnnealingLr(cfg: &CosineAnnealingLR, step: Int) -> Result[Float6
  */
 
 @since("0.1.0")
-export fn cosineAnnealingWarmRestarts(cfg: &CosineAnnealingWarmRestarts, step: Int) -> Result[Float64, KitError] {
+export fn cosineAnnealingWarmRestarts(cfg: &CosineAnnealingWarmRestarts, step: Int) -> Fallible[Float64] {
   Advanced.cosineWarmRestarts(cfg.base, cfg.etaMin, cfg.t0, cfg.tMult, step)
 }
 
@@ -239,7 +242,7 @@ export fn cosineAnnealingWarmRestarts(cfg: &CosineAnnealingWarmRestarts, step: I
  */
 
 @since("0.1.0")
-export fn cyclicLr(cfg: &CyclicLR, step: Int) -> Result[Float64, KitError] {
+export fn cyclicLr(cfg: &CyclicLR, step: Int) -> Fallible[Float64] {
   Advanced.cyclic(cfg.baseLr, cfg.maxLr, cfg.stepSizeUp, step)
 }
 
@@ -252,7 +255,7 @@ export fn cyclicLr(cfg: &CyclicLR, step: Int) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn oneCycleLr(cfg: &OneCycleLR, step: Int) -> Result[Float64, KitError] {
+export fn oneCycleLr(cfg: &OneCycleLR, step: Int) -> Fallible[Float64] {
   Advanced.oneCycle(cfg.maxLr, cfg.totalSteps, cfg.pctStart, cfg.divFactor, cfg.finalDivFactor, step)
 }
 
@@ -265,7 +268,7 @@ export fn oneCycleLr(cfg: &OneCycleLR, step: Int) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn polynomialLr(cfg: &PolynomialLR, step: Int) -> Result[Float64, KitError] {
+export fn polynomialLr(cfg: &PolynomialLR, step: Int) -> Fallible[Float64] {
   Advanced.polynomial(cfg.base, cfg.endLr, cfg.totalIters, cfg.power, step)
 }
 
@@ -287,7 +290,7 @@ export fn reduceLrOnPlateauInit(
   patience: Int,
   minLr: Float64,
   threshold: Float64
-) -> Result[ReduceLROnPlateau, KitError] {
+) -> Fallible[ReduceLROnPlateau] {
   Advanced.plateauCreate(lr, factor, patience, minLr, threshold)
 }
 
@@ -313,7 +316,7 @@ export fn reduceLrOnPlateau(state: &ReduceLROnPlateau, metric: Float64) -> Reduc
  */
 
 @since("0.1.0")
-export fn swaLr(cfg: &SWALR, step: Int) -> Result[Float64, KitError] {
+export fn swaLr(cfg: &SWALR, step: Int) -> Fallible[Float64] {
   if cfg.base <= 0.0 || !F.isFinite(cfg.base) || cfg.swaLr <= 0.0 || !F.isFinite(cfg.swaLr) || cfg.annealEpochs < 1 || step < 0 {
     return Error.fail(Error.InvalidArgument, "invalid SWALR arguments")
   }

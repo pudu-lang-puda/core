@@ -1,0 +1,231 @@
+/** @Test.Kit.StorageCodecTest — byte-exact element codecs, archives on disk, and checkpoints that resume */
+module StorageCodecTest
+
+import Std.Bytes as Bytes
+import Std.Env as Env
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Host as Host
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Models.Checkpoint.State as Checkpoints
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Nn.State.Store {Store, Stored}
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters {Hyper}
+import Kit.Safetensors.Codec.Archive as Archives
+import Kit.Safetensors.Codec.Archive {NamedTensor}
+import Kit.Safetensors.Codec.Binary as Binary
+import Kit.Safetensors.Format.Header as Headers
+import Kit.Safetensors.Format.Header {MetaPair, TensorEntry}
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Storage.Codec as Codec
+import Kit.Tensor.Storage.Physical as Physical
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// One dtype's reference: element values and the little-endian bytes an independent encoder produced.
+type Reference = { dtype: DType, elements: Array[Float64], hex: Str }
+
+type CodecFacts = { mismatches: Array[Str], nanKept: Bool, inexactRefused: Bool, partialRefused: Bool, complexRefused: Bool, countRefused: Bool }
+type ArchiveFacts = { fileExact: Bool, headerIsInterchange: Bool, reorderedExact: Bool, metadataKept: Bool, unicodeKept: Bool, viewWritten: Bool, spanRefused: Bool, trailingRefused: Bool, duplicateRefused: Bool, missingFileRefused: Bool }
+type ResumeFacts = { continuesExactly: Bool, momentsMatter: Bool, survivesJson: Bool }
+
+const REFERENCES: Array[Reference] = [
+  Reference{dtype: Dtypes.Float16, elements: [1.0, -2.5, 5.960464477539063e-08, 6.103515625e-05, 65504.0, -0.0, 1.0 / 0.0], hex: "003c00c101000004ff7b0080007c"},
+  Reference{dtype: Dtypes.BFloat16, elements: [1.0, -3.140625, 9.183549615799121e-41, 3.3895313892515355e38], hex: "803f49c001007f7f"},
+  Reference{dtype: Dtypes.Float32, elements: [0.10000000149011612, 1.401298464324817e-45, 1.1754943508222875e-38, 3.4028234663852886e38, -0.0, -1.0 / 0.0], hex: "cdcccc3d0100000000008000ffff7f7f00000080000080ff"},
+  Reference{dtype: Dtypes.Float64, elements: [0.1], hex: "9a9999999999b93f"},
+  Reference{dtype: Dtypes.Bool, elements: [0.0, 1.0], hex: "0001"},
+  Reference{dtype: Dtypes.Int8, elements: [-128.0, 127.0], hex: "807f"},
+  Reference{dtype: Dtypes.Int16, elements: [5.0, -5.0, -32768.0], hex: "0500fbff0080"},
+  Reference{dtype: Dtypes.Int32, elements: [16777217.0, -2147483648.0], hex: "0100000100000080"},
+  Reference{dtype: Dtypes.Int64, elements: [-9007199254740991.0, -9223372036854775808.0], hex: "010000000000e0ff0000000000000080"},
+  Reference{dtype: Dtypes.UInt8, elements: [0.0, 255.0], hex: "00ff"},
+  Reference{dtype: Dtypes.UInt16, elements: [258.0, 65535.0], hex: "0201ffff"},
+  Reference{dtype: Dtypes.UInt32, elements: [4294967295.0], hex: "ffffffff"},
+  Reference{dtype: Dtypes.UInt64, elements: [18446744073709549568.0], hex: "00f8ffffffffffff"}
+]
+
+/// Bits decide equality, so signed zero and NaN are compared as stored.
+fn sameBits(left: &Array[Float64], right: &Array[Float64]) -> Bool {
+  if left.length() != right.length() { return false }
+
+  for i in 0..left.length() {
+    if F.toBits(left[i]) != F.toBits(right[i]) { return false }
+  }
+
+  true
+}
+
+fn refusedAs[T](outcome: Fallible[T], kind: Error.ErrorKind) -> Bool {
+  match outcome {
+    case Ok(_) => false
+    case Err(failure) => failure.kind == kind
+  }
+}
+
+fn hexBytes(text: Str) -> Bytes { Result.unwrapOr(Bytes.decodeHex(text), Bytes.empty()) }
+
+fn runCodec() -> Fallible[CodecFacts] {
+  var mismatches: Array[Str] = []
+
+  for reference in REFERENCES {
+    let tensor = Tensors.fromValues(&reference.elements, &[reference.elements.length()], reference.dtype)?
+    let packed = Physical.pack(&tensor)?
+    let back = Physical.unpack(&packed)?
+
+    if Bytes.encodeHex(&packed.bytes) != reference.hex { mismatches = mismatches.push(Dtypes.name(reference.dtype) + " wrote " + Bytes.encodeHex(&packed.bytes)) }
+    if !sameBits(&Tensors.values(&back), &reference.elements) { mismatches = mismatches.push(Dtypes.name(reference.dtype) + " read back differently") }
+  }
+
+  let nan = Tensors.fromValues(&[0.0 / 0.0], &[1], Dtypes.Float16)?
+  let nanBack = Physical.unpack(&Physical.pack(&nan)?)?
+  let whole = Tensors.fromValues(&[1.0, 2.0], &[2], Dtypes.Int16)?
+
+  Ok(CodecFacts {
+      mismatches: mismatches,
+      nanKept: F.isNan(Tensors.values(&nanBack)[0]),
+      inexactRefused: refusedAs(Codec.decode(&hexBytes("0100000000002000"), Dtypes.Int64), Error.CorruptArtifact),
+      partialRefused: refusedAs(Codec.decode(&hexBytes("000000"), Dtypes.Float32), Error.CorruptArtifact),
+      complexRefused: refusedAs(Codec.encode(&Lanes.fromArray(&[1.0]), Dtypes.Complex64), Error.UnsupportedDType),
+      countRefused: refusedAs(Physical.unpack(&Physical.PhysicalBuffer{..Physical.pack(&whole)?, shape: [3]}), Error.CorruptArtifact)
+    })
+}
+
+/// A complete file holding `header` followed by `data`, both given as an outside writer would lay them out.
+fn foreignFile(header: Str, data: Str) -> Bytes {
+  let text = Bytes.fromText(header)
+  let size = match convertInteger[UInt64](Bytes.length(&text)) {
+    case Some(found) => found
+    case None => 0u64
+  }
+
+  Bytes.join(&[Bytes.putU64Le(size), text, hexBytes(data)])
+}
+
+fn runArchive() -> Fallible[ArchiveFacts] {
+  let path = Host.joinPath(Env.temporaryDirectory(), "kit_storage_codec_test.safetensors")
+  let weight = Tensors.fromValues(&[1.5, -2.0, 0.25, 8.0], &[2, 2], Dtypes.Float32)?
+  let steps = Tensors.fromValues(&[7.0], &[1], Dtypes.Int64)?
+  let turned = View.transpose(&weight, 0, 1)?
+  let archive = Archives.writeArchive(&[NamedTensor{name: "poids.é", tensor: weight}, NamedTensor{name: "steps", tensor: steps}, NamedTensor{name: "turned", tensor: turned}], &[MetaPair{key: "format", value: "kit"}])?
+  let written = Archives.saveFile(path, &archive)?
+  let loaded = Archives.loadFile(path)?
+  let tensors = Archives.readArchive(&loaded)?
+  let direct = Binary.loadSafetensorsFile(path, &[])?
+  let _ = Io.remove(path)
+  let reordered = Archives.readArchive(&Archives.fromBytes(&foreignFile("\{\"b\":\{\"dtype\":\"I16\",\"shape\":[1],\"data_offsets\":[2,4]\},\"a\":\{\"dtype\":\"I16\",\"shape\":[1],\"data_offsets\":[0,2]\}\}", "01000200"))?)?
+
+  Ok(ArchiveFacts {
+      fileExact: written == 8 + archive.headerBytes + 40 && tensors.length() == 3 && sameBits(&Tensors.values(&tensors[0].tensor), &Tensors.values(&weight)) && sameBits(&Tensors.values(&direct[1][1]), &[7.0]),
+      headerIsInterchange: archive.headerBytes % 8 == 0 && archive.headerJson.startsWith("\{\"__metadata__\":\{\"format\":\"kit\"\},\"poids.é\":\{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]\}"),
+      reorderedExact: reordered[0].name == "b" && Tensors.values(&reordered[0].tensor) == [2.0] && Tensors.values(&reordered[1].tensor) == [1.0],
+      metadataKept: loaded.metadata == [MetaPair{key: "format", value: "kit"}],
+      unicodeKept: tensors[0].name == "poids.é",
+      viewWritten: Tensors.values(&tensors[2].tensor) == [1.5, 0.25, -2.0, 8.0],
+      spanRefused: refusedAs(Binary.decodeTensor(&hexBytes("00000000"), &TensorEntry{name: "w", dtype: "F32", shape: [1000], beginOffset: 0, endOffset: 4}), Error.CorruptArtifact),
+      trailingRefused: refusedAs(Archives.fromBytes(&foreignFile("\{\"a\":\{\"dtype\":\"I16\",\"shape\":[1],\"data_offsets\":[0,2]\}\}", "01000200")), Error.CorruptArtifact),
+      duplicateRefused: refusedAs(Headers.parseHeader("\{\"a\":\{\"dtype\":\"I8\",\"shape\":[1],\"data_offsets\":[0,1]\},\"a\":\{\"dtype\":\"I8\",\"shape\":[1],\"data_offsets\":[1,2]\}\}"), Error.CorruptArtifact),
+      missingFileRefused: refusedAs(Archives.loadFile(Host.joinPath(Env.temporaryDirectory(), "kit_storage_codec_absent.safetensors")), Error.CorruptArtifact)
+    })
+}
+
+const ADAM: Optimizers.Config = Optimizers.Config{algorithm: Optimizers.Adam, hyper: Hyper{learningRate: 0.05, weightDecay: 0.0, momentum: 0.0, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}, groups: []}
+
+/// Runs `steps` updates on the gradient of the sum of squares.
+fn descend(params: &Store, state: &Optimizers.State, steps: Int) -> Stored[Optimizers.State] {
+  var held = *params
+  var optimizer = *state
+
+  for _ in 0..steps {
+    let weight = Stores.get(&held, "w")?
+    let slope = Tensors.fromValues(&Tensors.values(&weight).map(|v: Float64| 2.0 * v), &weight.shape, weight.dtype)?
+    let grads = Stores.insert(&Stores.empty(), "w", slope)?
+    let (nextParams, nextState) = Optimizers.apply(&ADAM, &held, &grads, &optimizer)?
+
+    held = nextParams
+    optimizer = nextState
+  }
+
+  Ok((held, optimizer))
+}
+
+fn runResume() -> Fallible[ResumeFacts] {
+  let config = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 1, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
+  let start = Stores.insert(&Stores.empty(), "w", Tensors.fromValues(&[1.0, -3.0, 0.3], &[3], Dtypes.Float64)?)?
+  let (whole, _) = descend(&start, &Optimizers.emptyState(), 20)?
+  let (half, halfState) = descend(&start, &Optimizers.emptyState(), 10)?
+  let saved = Checkpoints.save(10, 1, 0.5, config, &half, &halfState)?
+  let loaded = Checkpoints.fromJson(Checkpoints.toJson(&saved))?
+  let (resumed, _) = descend(&Checkpoints.restoreStore(&loaded)?, &Checkpoints.restoreOptimizer(&loaded)?, 10)?
+  let (cold, _) = descend(&Checkpoints.restoreStore(&loaded)?, &Optimizers.State{step: loaded.optimizerStep, slots: mapOf([])}, 10)?
+  let expected = Tensors.values(&Stores.get(&whole, "w")?)
+
+  Ok(ResumeFacts {
+      continuesExactly: sameBits(&Tensors.values(&Stores.get(&resumed, "w")?), &expected),
+      momentsMatter: !sameBits(&Tensors.values(&Stores.get(&cold, "w")?), &expected),
+      survivesJson: loaded == saved
+    })
+}
+
+fn codecSchema() -> Validator.Validator[CodecFacts] {
+  Rules.schema([
+      Rules.check("references", |f: CodecFacts| f.mismatches, |found: Array[Str]| found.isEmpty(), "Codec", "Every dtype writes the reference bytes and reads the same bits back."),
+      Rules.check("nan", |f: CodecFacts| f.nanKept, Rules.isTrue, "Nan", "NaN stays NaN."),
+      Rules.check("inexact", |f: CodecFacts| f.inexactRefused, Rules.isTrue, "Inexact", "A 64-bit integer without an exact lane value is refused."),
+      Rules.check("partial", |f: CodecFacts| f.partialRefused, Rules.isTrue, "Partial", "A partial element is refused."),
+      Rules.check("complex", |f: CodecFacts| f.complexRefused, Rules.isTrue, "Complex", "Complex dtypes are refused."),
+      Rules.check("count", |f: CodecFacts| f.countRefused, Rules.isTrue, "Count", "A buffer whose shape and count disagree is refused.")
+    ])
+}
+
+fn archiveSchema() -> Validator.Validator[ArchiveFacts] {
+  Rules.schema([
+      Rules.check("file", |f: ArchiveFacts| f.fileExact, Rules.isTrue, "File", "A saved file holds the length, the header, and the raw data, and loads exactly."),
+      Rules.check("header", |f: ArchiveFacts| f.headerIsInterchange, Rules.isTrue, "Header", "The header is the interchange object with aligned padding."),
+      Rules.check("reordered", |f: ArchiveFacts| f.reorderedExact, Rules.isTrue, "Reordered", "Tensors are located by offset, not by header order."),
+      Rules.check("metadata", |f: ArchiveFacts| f.metadataKept, Rules.isTrue, "Metadata", "Metadata survives the file."),
+      Rules.check("unicode", |f: ArchiveFacts| f.unicodeKept, Rules.isTrue, "Unicode", "Names outside ASCII survive the file."),
+      Rules.check("view", |f: ArchiveFacts| f.viewWritten, Rules.isTrue, "View", "A strided view is written in its own order."),
+      Rules.check("span", |f: ArchiveFacts| f.spanRefused, Rules.isTrue, "Span", "A shape larger than its bytes is refused."),
+      Rules.check("trailing", |f: ArchiveFacts| f.trailingRefused, Rules.isTrue, "Trailing", "Unclaimed data bytes are refused."),
+      Rules.check("duplicate", |f: ArchiveFacts| f.duplicateRefused, Rules.isTrue, "Duplicate", "Duplicate names are refused."),
+      Rules.check("missing", |f: ArchiveFacts| f.missingFileRefused, Rules.isTrue, "Missing", "An absent file is reported.")
+    ])
+}
+
+fn resumeSchema() -> Validator.Validator[ResumeFacts] {
+  Rules.schema([
+      Rules.check("exact", |f: ResumeFacts| f.continuesExactly, Rules.isTrue, "Exact", "A restored run ends on the bits of an uninterrupted one."),
+      Rules.check("moments", |f: ResumeFacts| f.momentsMatter, Rules.isTrue, "Moments", "The step count alone does not reproduce the run."),
+      Rules.check("json", |f: ResumeFacts| f.survivesJson, Rules.isTrue, "Json", "Moments survive the checkpoint text.")
+    ])
+}
+
+fn main() -> Int {
+  let codec = Result.unwrapOr(runCodec(), CodecFacts{mismatches: ["scenario failed"], nanKept: false, inexactRefused: false, partialRefused: false, complexRefused: false, countRefused: false})
+  let archive = Result.unwrapOr(runArchive(), ArchiveFacts{fileExact: false, headerIsInterchange: false, reorderedExact: false, metadataKept: false, unicodeKept: false, viewWritten: false, spanRefused: false, trailingRefused: false, duplicateRefused: false, missingFileRefused: false})
+  let resume = Result.unwrapOr(runResume(), ResumeFacts{continuesExactly: false, momentsMatter: false, survivesJson: false})
+  let checks = Test.suite("StorageCodec", &[
+      Test.that("every dtype matches its reference bytes", Rules.holds(&codecSchema(), codec)),
+      Test.that("archives use the interchange file layout", Rules.holds(&archiveSchema(), archive)),
+      Test.that("checkpoints resume bit for bit", Rules.holds(&resumeSchema(), resume))
+    ])
+  let ran = Test.run(&checks)
+
+  for mismatch in codec.mismatches { let _shown = Io.writeErrorLine(mismatch) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

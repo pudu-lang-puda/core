@@ -14,8 +14,7 @@ import Kit.Autograd.Engine.Backward as Engine
 import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Structure as Structure
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryMapper}
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -26,7 +25,7 @@ export type Inputs = { tape: Tape, vars: Array[Var] }
 
 /** @Kit.Autograd.Check.Gradcheck.Subject — the function under test: inputs to the next tape and its output */
 @since("0.1.0")
-export type Subject = TryMapper[Inputs, (Tape, Var), KitError]
+export type Subject = Attempt[Inputs, (Tape, Var)]
 
 /** @Kit.Autograd.Check.Gradcheck.Verdict — the largest disagreement found and whether it is within tolerance
  *
@@ -48,7 +47,7 @@ export const TOLERANCE: Float64 = 1e-6
 
 /// The analytic gradient of `subject` at `points` compared with central differences of width `step`.
 @since("0.1.0")
-export fn check(subject: Subject, points: &Array[Tensor], step: Float64, tolerance: Float64) -> Result[Verdict, KitError] {
+export fn check(subject: Subject, points: &Array[Tensor], step: Float64, tolerance: Float64) -> Fallible[Verdict] {
   let wide = points.map(|point: Tensor| Tensors.cast(&point, Dtypes.Float64))
   let analytic = analyticGradients(subject, &wide)?
   var worst = 0.0
@@ -73,7 +72,7 @@ export fn check(subject: Subject, points: &Array[Tensor], step: Float64, toleran
 }
 
 /// The gradient of the summed output with respect to every point, recorded once.
-fn analyticGradients(subject: Subject, points: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+fn analyticGradients(subject: Subject, points: &Array[Tensor]) -> Fallible[Array[Tensor]] {
   let (tape, vars) = leaves(Tapes.empty(), points, true)
   let (recorded, output) = subject(Inputs{tape: tape, vars: vars})?
   let (summed, total) = Structure.sum(&recorded, &output)?
@@ -83,7 +82,7 @@ fn analyticGradients(subject: Subject, points: &Array[Tensor]) -> Result[Array[T
 }
 
 /// The summed output of `subject` at `points`, with nothing recorded.
-fn evaluate(subject: Subject, points: &Array[Tensor]) -> Result[Float64, KitError] {
+fn evaluate(subject: Subject, points: &Array[Tensor]) -> Fallible[Float64] {
   let (tape, vars) = leaves(Tapes.pause(&Tapes.empty()), points, false)
   let (next, output) = subject(Inputs{tape: tape, vars: vars})?
   let (_done, total) = Structure.sum(&next, &output)?
@@ -107,7 +106,7 @@ fn leaves(tape: Tape, points: &Array[Tensor], tracked: Bool) -> (Tape, Array[Var
 }
 
 /// `points` with element `element` of point `input` moved by `delta`.
-fn nudged(points: &Array[Tensor], input: Int, element: Int, delta: Float64) -> Result[Array[Tensor], KitError] {
+fn nudged(points: &Array[Tensor], input: Int, element: Int, delta: Float64) -> Fallible[Array[Tensor]] {
   var copy = *points
   var values = Tensors.values(&points[input])
 

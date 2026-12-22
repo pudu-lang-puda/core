@@ -13,6 +13,10 @@ Volumetric 5D NCDHW layers (`adaptiveAvgPool3d`, `adaptiveMaxPool3d`, `convTrans
 
 - `adaptiveAvgPool3d`, `adaptiveMaxPool3d`, `convTranspose3d`, `maxUnpool2d`
 
+### Governance
+
+- Max pooling reads `Elementary.larger`, so an undefined input gives an undefined pooled value.
+
 ## Grill Log
 
 - **Q**: Why isolate 5D volumetric ops into `Volumetric3d`?

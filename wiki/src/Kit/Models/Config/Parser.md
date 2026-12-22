@@ -26,14 +26,14 @@ export type BertRawConfig = { modelType: Str, vocabSize: Int, hiddenSize: Int, n
 export type MobileNetRawConfig = { modelType: Str, imageSize: Int, numChannels: Int, depthMultiplier: Float64, expandRatio: Int, layerNormEps: Float64, tfPadding: Bool, hiddenAct: Str }
 export type ImagePreprocessConfig = { shortestEdge: Int, cropHeight: Int, cropWidth: Int, doResize: Bool, doCenterCrop: Bool, doRescale: Bool, doNormalize: Bool, rescaleFactor: Float64, imageMean: Array[Float64], imageStd: Array[Float64] }
 
-export fn parseLlamaConfigJson(jsonText: Str) -> Result[ModelConfig, KitError]
-export fn parseBertConfigJson(jsonText: Str) -> Result[BertRawConfig, KitError]
-export fn parseMobileNetConfigJson(jsonText: Str) -> Result[MobileNetRawConfig, KitError]
-export fn parseImagePreprocessJson(jsonText: Str) -> Result[ImagePreprocessConfig, KitError]
-export fn loadLlamaConfigFile(path: Str) -> Result[ModelConfig, KitError]
-export fn loadBertConfigFile(path: Str) -> Result[BertRawConfig, KitError]
-export fn loadMobileNetConfigFile(path: Str) -> Result[MobileNetRawConfig, KitError]
-export fn loadImagePreprocessFile(path: Str) -> Result[ImagePreprocessConfig, KitError]
+export fn parseLlamaConfigJson(jsonText: Str) -> Fallible[ModelConfig]
+export fn parseBertConfigJson(jsonText: Str) -> Fallible[BertRawConfig]
+export fn parseMobileNetConfigJson(jsonText: Str) -> Fallible[MobileNetRawConfig]
+export fn parseImagePreprocessJson(jsonText: Str) -> Fallible[ImagePreprocessConfig]
+export fn loadLlamaConfigFile(path: Str) -> Fallible[ModelConfig]
+export fn loadBertConfigFile(path: Str) -> Fallible[BertRawConfig]
+export fn loadMobileNetConfigFile(path: Str) -> Fallible[MobileNetRawConfig]
+export fn loadImagePreprocessFile(path: Str) -> Fallible[ImagePreprocessConfig]
 ```
 
 ### Governance

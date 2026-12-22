@@ -1,18 +1,23 @@
-/** @Kit.Safetensors.Format.Header — bounded Safetensors header types, shard index, and exact offset tiling validation */
+/** @Kit.Safetensors.Format.Header — bounded Safetensors header types, interchange JSON form, shard index, and exact offset tiling validation */
 @since("0.1.0")
 module Kit.Safetensors.Format.Header
 
-import Std.Json {Decode, Encode}
+import Std.Bytes as Bytes
+import Std.Json {Decode, Encode, Json}
+import Std.Json as JsonMod
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 
 /// Maximum permitted JSON header length in bytes (100 MB security cap).
 @since("0.1.0")
 export const MAX_HEADER_BYTES: Int = 100_000_000
+
+/// Header member reserved for user metadata.
+const METADATA_KEY: Str = "__metadata__"
 
 /** @Kit.Safetensors.Format.Header.MetaPair — one flat string key-value metadata entry */
 @since("0.1.0")
@@ -40,7 +45,7 @@ export type ShardIndex = { totalSize: Int, weightMap: Array[MetaPair] } derives 
  */
 
 @since("0.1.0")
-export fn validateTiling(entries: &Array[TensorEntry], dataBytes: Int) -> Result[(), KitError] {
+export fn validateTiling(entries: &Array[TensorEntry], dataBytes: Int) -> Fallible[()] {
   if dataBytes < 0 { return Error.fail(Error.CorruptArtifact, "safetensors payload size cannot be negative") }
 
   var seen: Set[Str] = #{}
@@ -83,6 +88,145 @@ export fn validateTiling(entries: &Array[TensorEntry], dataBytes: Int) -> Result
   }
 
   Ok(())
+}
+
+/**
+ * Writes `meta` as the interchange header object: one member per tensor holding `dtype`, `shape`,
+ * and `data_offsets`, after an optional `__metadata__` member of strings.
+ *
+ * @param meta validated header entries and metadata
+ * @returns JSON text padded with spaces to a multiple of 8 UTF-8 bytes
+ */
+
+@since("0.1.0")
+export fn renderHeader(meta: &HeaderMeta) -> Str {
+  var members: Array[(Str, Json)] = []
+
+  if !meta.metadata.isEmpty() {
+    let pairs = meta.metadata.map(|pair: MetaPair| (pair.key, JsonMod.Text(pair.value)))
+
+    members = members.push((METADATA_KEY, JsonMod.object(&pairs)))
+  }
+
+  for entry in meta.entries {
+    let fields = [
+      ("dtype", JsonMod.Text(entry.dtype)),
+      ("shape", JsonMod.list(&entry.shape.map(|extent: Int| JsonMod.Number(extent)))),
+      ("data_offsets", JsonMod.list(&[JsonMod.Number(entry.beginOffset), JsonMod.Number(entry.endOffset)]))
+    ]
+
+    members = members.push((entry.name, JsonMod.object(&fields)))
+  }
+
+  padToEight(JsonMod.encode(&JsonMod.object(&members)))
+}
+
+/**
+ * Reads an interchange header object, the inverse of `renderHeader`.
+ *
+ * @param text UTF-8 JSON header, with or without trailing padding
+ * @returns entries in header order, metadata, and the data size the largest offset implies
+ */
+
+@since("0.1.0")
+export fn parseHeader(text: Str) -> Fallible[HeaderMeta] {
+  let Ok(value) = JsonMod.decode(text) else {
+    return Error.fail(Error.CorruptArtifact, "failed to decode safetensors JSON header")
+  }
+  let Some(members) = JsonMod.asObject(&value) else {
+    return Error.fail(Error.CorruptArtifact, "safetensors header must be a JSON object")
+  }
+  var entries: Array[TensorEntry] = []
+  var metadata: Array[MetaPair] = []
+  var seen: Set[Str] = #{}
+  var dataBytes = 0
+
+  for member in members {
+    let (name, body) = member
+
+    if seen.contains(name) {
+      return Error.fail(Error.CorruptArtifact, "duplicate safetensors key `" + name + "`")
+    }
+
+    seen = seen.insert(name)
+
+    if name == METADATA_KEY {
+      metadata = readMetadata(&body)?
+      continue
+    }
+
+    let entry = readEntry(name, &body)?
+
+    if entry.endOffset > dataBytes { dataBytes = entry.endOffset }
+
+    entries = entries.push(entry)
+  }
+
+  Ok(HeaderMeta{entries: entries, metadata: metadata, dataBytes: dataBytes})
+}
+
+fn readMetadata(body: &Json) -> Fallible[Array[MetaPair]] {
+  let Some(pairs) = JsonMod.asObject(body) else {
+    return Error.fail(Error.CorruptArtifact, "safetensors metadata must be a JSON object")
+  }
+  var out: Array[MetaPair] = []
+
+  for pair in pairs {
+    let Some(text) = JsonMod.asText(&pair[1]) else {
+      return Error.fail(Error.CorruptArtifact, "safetensors metadata `" + pair[0] + "` must be a string")
+    }
+
+    out = out.push(MetaPair{key: pair[0], value: text})
+  }
+
+  Ok(out)
+}
+
+fn readEntry(name: Str, body: &Json) -> Fallible[TensorEntry] {
+  let dtypeField = readField(name, body, "dtype")?
+  let Some(dtype) = JsonMod.asText(&dtypeField) else {
+    return Error.fail(Error.CorruptArtifact, "`dtype` of tensor `" + name + "` must be a string")
+  }
+  let shape = readInts(name, body, "shape")?
+  let offsets = readInts(name, body, "data_offsets")?
+
+  if offsets.length() != 2 || offsets[0] < 0 || offsets[1] < offsets[0] {
+    return Error.fail(Error.CorruptArtifact, "invalid data_offsets for tensor `" + name + "`")
+  }
+
+  Ok(TensorEntry{name: name, dtype: dtype, shape: shape, beginOffset: offsets[0], endOffset: offsets[1]})
+}
+
+fn readField(name: Str, body: &Json, key: Str) -> Fallible[Json] {
+  match JsonMod.field(body, key) {
+    case Some(found) => Ok(found)
+    case None => Error.fail(Error.CorruptArtifact, "missing `" + key + "` for tensor `" + name + "`")
+  }
+}
+
+fn readInts(name: Str, body: &Json, key: Str) -> Fallible[Array[Int]] {
+  let held = readField(name, body, key)?
+  let Some(items) = JsonMod.asList(&held) else {
+    return Error.fail(Error.CorruptArtifact, "`" + key + "` of tensor `" + name + "` must be an array")
+  }
+  var out: Array[Int] = []
+
+  for item in items {
+    let Some(number) = JsonMod.asInt(&item) else {
+      return Error.fail(Error.CorruptArtifact, "non-integer in `" + key + "` for tensor `" + name + "`")
+    }
+
+    out = out.push(number)
+  }
+
+  Ok(out)
+}
+
+/// Pads `text` with trailing spaces until its UTF-8 length is a multiple of 8.
+fn padToEight(text: Str) -> Str {
+  let excess = Bytes.length(&Bytes.fromText(text)) % 8
+
+  if excess == 0 { text } else { text + " ".repeat(8 - excess) }
 }
 
 /// Insertion-sorts entries by `beginOffset` ascending.

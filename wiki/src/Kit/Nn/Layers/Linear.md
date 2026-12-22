@@ -22,7 +22,7 @@ Builds a dense layer with weight `[inputs, outputs]` and optional bias `[outputs
 ### Signatures
 
 ```pudu
-export fn create(stream: &Stream, name: Str, inputs: Int, outputs: Int, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError]
+export fn create(stream: &Stream, name: Str, inputs: Int, outputs: Int, useBias: Bool, dtype: DType) -> Drawn[Module]
 ```
 
 ### Governance

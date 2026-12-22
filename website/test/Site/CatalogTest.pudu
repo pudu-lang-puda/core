@@ -1,0 +1,221 @@
+/** @Site.CatalogTest — kinds have distinct keys, entries survive their line, searches rank and page, and the units file is read whole or refused */
+module CatalogTest
+
+import Std.Io as Io
+import Std.Test as Test
+import PuduLangValidator.Validator as Validator
+import Rules as Rules
+import Site.Catalog.Entry as Entries
+import Site.Catalog.Entry {Entry}
+import Site.Catalog.Filter as Filter
+import Site.Catalog.Filter {Request}
+import Site.Catalog.Kind {DeclKind}
+import Site.Catalog.Kind as Kind
+import Site.Catalog.Store {Store}
+import Site.Catalog.Store as Stores
+import Site.Catalog.Words as Words
+import Site.Facts.Units {Layer}
+import Site.Facts.Units as Units
+
+/** @Site.CatalogTest.KindFacts — the kinds a key leads back to, and what an unknown key gives */
+type KindFacts = { returned: Array[DeclKind], keys: Array[Str], unknown: Option[DeclKind] }
+
+/** @Site.CatalogTest.EntryFacts — an entry through its line, and lines that hold none */
+type EntryFacts = { returned: Option[Entry], untidy: Int, named: Str, short: Option[Entry], belongs: Array[Bool] }
+
+/** @Site.CatalogTest.SearchFacts — the names searches answer with, and where their pages stop */
+type SearchFacts = { order: Array[Str], byKind: Array[Str], byUnit: Array[Str], sharing: Array[Str], together: Str, apart: Array[Str], none: Int, address: Int, clamped: Int, written: Request, hostile: Request }
+
+/** @Site.CatalogTest.WordFacts — the words of names, the word a slip stands for, and what a search says of it */
+type WordFacts = { split: Array[Array[Str]], nearest: Array[Str], corrected: Filter.Found, exact: Filter.Found, dotted: Array[Str] }
+
+/** @Site.CatalogTest.StoreFacts — a catalogue through its text, and a text that is none */
+type StoreFacts = { units: Array[Str], common: Str, lines: Int, refused: Bool }
+
+/** @Site.CatalogTest.UnitFacts — what the units file gives, and what a bad one gives */
+type UnitFacts = { layers: Int, names: Array[Str], folder: Str, refused: Array[Bool] }
+
+/// An entry of the fixture catalogue.
+fn entry(kind: Str, unit: Str, name: Str) -> Entry { Entry{kind: kind, unit: unit, name: name, owner: "Kit.Owner", href: "api/" + unit + "/" + name, summary: "About it"} }
+
+/// A catalogue where one name is contained in others, and one is the name of a unit.
+fn entries() -> Array[Entry] {
+  [
+    entry("function", "autograd", "batchedMatmul"),
+    entry("function", "tensor", "matmul"),
+    entry("record", "tensor", "MatmulPlan"),
+    entry("module", "optim", "Kit.Optim"),
+    entry("function", "tensor", "optim")
+  ]
+}
+
+/// The fixture as the edge program reads it.
+fn store() -> Store {
+  match Stores.read(&Stores.write(&["tensor", "optim"], &entries())) {
+    case Some(found) => found
+    case None => Store{units: [], vocabulary: [], lines: []}
+  }
+}
+
+/// The names a search answers with.
+fn names(written: Str) -> Array[Str] { Filter.search(&store(), &Filter.request(written)).entries.map(|held: Entry| held.name) }
+
+fn kindFacts() -> KindFacts {
+  var returned: Array[DeclKind] = []
+
+  for kind in Kind.ALL_KINDS {
+    match Kind.parse(Kind.info(kind).key) {
+      case Some(found) => { returned = returned.push(found) }
+      case None => ()
+    }
+  }
+
+  KindFacts{returned: returned, keys: Kind.ALL_KINDS.map(|kind: DeclKind| Kind.info(kind).key), unknown: Kind.parse("macro")}
+}
+
+fn entryFacts() -> EntryFacts {
+  let plain = entry("function", "tensor", "matmul")
+  let untidy = Entry{..plain, summary: "One\ttwo\nthree"}
+
+  EntryFacts {
+    returned: Entries.decode(Entries.encode(&plain)),
+    untidy: Entries.encode(&untidy).split("\t").length() + Entries.encode(&untidy).split("\n").length(),
+    named: Entries.named(Entries.encode(&entry("record", "tensor", "MatmulPlan"))),
+    short: Entries.decode("function\ttensor"),
+    belongs: [("function", "tensor"), ("", ""), ("record", "tensor"), ("function", "matmul")].map(|asked: (Str, Str)| Entries.belongs(Entries.encode(&plain), asked[0], asked[1]))
+  }
+}
+
+fn searchFacts() -> SearchFacts {
+  let asked = Request{words: "a b&c", kind: "function", unit: "tensor", page: 3}
+
+  SearchFacts {
+    order: names("q=matmul"),
+    byKind: names("q=matmul&kind=record"),
+    byUnit: names("q=matmul&unit=autograd"),
+    sharing: names("unit=optim"),
+    together: names("q=tensor+matmul")[0],
+    apart: names("q=mat+mul+plan"),
+    none: names("q=nothing-is-called-this").length(),
+    address: names("q=api%2F").length(),
+    clamped: Filter.search(&store(), &Filter.request("q=matmul&page=99")).page,
+    written: Filter.request(Filter.query(&asked).replace("?", "")),
+    hostile: Filter.request("page=-4&kind=%00&q=%3Cscript%3E&&=")
+  }
+}
+
+fn wordFacts() -> WordFacts {
+  let known = ["tokenizers", "tokenizer", "matmul", "adam"]
+
+  WordFacts {
+    split: ["batchedMatmul", "Kit.KVCache", "MAX_ELEMENTS", "Conv2d", ""].map(Words.of),
+    nearest: ["tokeniezr", "mamtul", "matmull", "adma", "abc", "zzzzzz"].map(|word: Str| Words.nearest(word, &known)),
+    corrected: Filter.search(&store(), &Filter.request("q=mamtul")),
+    exact: Filter.search(&store(), &Filter.request("q=matmul")),
+    dotted: names("q=Tensor.matmul")
+  }
+}
+
+fn storeFacts() -> StoreFacts {
+  let held = store()
+
+  StoreFacts{units: held.units, common: held.vocabulary[0], lines: held.lines.length(), refused: Stores.read(&"tensor") == None}
+}
+
+const UNITS: Str = "[[layer]]\nrank = 0\nname = \"Base\"\n\n[[layer]]\nrank = 1\nname = \"Top\"\n\n[[unit]]\nname = \"base\"\nmodule = \"Kit.Base\"\nlayer = 0\nstatus = \"active\"\nsummary = \"x\"\nrequires = []\n\n[[unit]]\nname = \"later\"\nmodule = \"Kit.Later\"\nlayer = 1\nstatus = \"planned\"\nsummary = \"y\"\nrequires = [\"base\"]\n"
+
+/// Whether a manifest is refused.
+fn unparsed(source: Str) -> Bool {
+  match Units.parse(source) {
+    case Ok(_) => false
+    case Err(_) => true
+  }
+}
+
+fn unitFacts() -> UnitFacts {
+  let layers = match Units.parse(UNITS) {
+    case Ok(found) => found
+    case Err(_) => []
+  }
+  let units = Units.all(&layers)
+
+  UnitFacts {
+    layers: layers.length(),
+    names: units.map(|unit: Units.Unit| unit.name),
+    folder: if units.isEmpty() { "" } else { Units.folder(&units[0]) },
+    refused: ["[[unit", UNITS.replace("layer = 0", "layer = 7")].map(unparsed)
+  }
+}
+
+fn kindSchema() -> Validator.Validator[KindFacts] {
+  Rules.schema([
+      Rules.check("returned", |f: KindFacts| f.returned, |v: Array[DeclKind]| v == Kind.ALL_KINDS, "KindRoundTrip", "Every kind is found again by its key."),
+      Rules.check("keys", |f: KindFacts| f.keys, |v: Array[Str]| v.filter(|key: Str| key.isEmpty()).isEmpty(), "KindFactsPresent", "Every kind has an entry in the table."),
+      Rules.check("unknown", |f: KindFacts| f.unknown, |v: Option[DeclKind]| v == None, "KindUnknown", "A key of no kind gives none.")
+    ])
+}
+
+fn entrySchema() -> Validator.Validator[EntryFacts] {
+  Rules.schema([
+      Rules.check("returned", |f: EntryFacts| f.returned, |v: Option[Entry]| v == Some(entry("function", "tensor", "matmul")), "EntryRoundTrip", "An entry survives its line."),
+      Rules.check("untidy", |f: EntryFacts| f.untidy, |v: Int| v == 8, "EntryFields", "Breaks in a summary add neither fields nor lines."),
+      Rules.check("named", |f: EntryFacts| f.named, |v: Str| v == " matmulplan matmul plan ", "EntryNamed", "The lowered name is held with its words."),
+      Rules.check("short", |f: EntryFacts| f.short, |v: Option[Entry]| v == None, "EntryShort", "A line with too few fields holds no entry."),
+      Rules.check("belongs", |f: EntryFacts| f.belongs, |v: Array[Bool]| v == [true, true, false, false], "EntryBelongs", "A line is of its kind and unit, and a name is not a unit.")
+    ])
+}
+
+fn searchSchema() -> Validator.Validator[SearchFacts] {
+  Rules.schema([
+      Rules.check("order", |f: SearchFacts| f.order, |v: Array[Str]| v == ["matmul", "MatmulPlan", "batchedMatmul"], "SearchOrder", "The exact name comes first, then the start of one, then a word in one."),
+      Rules.check("byKind", |f: SearchFacts| f.byKind, |v: Array[Str]| v == ["MatmulPlan"], "SearchKind", "A kind leaves only its entries."),
+      Rules.check("byUnit", |f: SearchFacts| f.byUnit, |v: Array[Str]| v == ["batchedMatmul"], "SearchUnit", "A unit leaves only its entries."),
+      Rules.check("sharing", |f: SearchFacts| f.sharing, |v: Array[Str]| v == ["Kit.Optim"], "SearchUnitApart", "A declaration that shares a unit's name is not of that unit."),
+      Rules.check("together", |f: SearchFacts| f.together, |v: Str| v == "matmul", "SearchTogether", "A unit's name narrows the words beside it."),
+      Rules.check("apart", |f: SearchFacts| f.apart, |v: Array[Str]| v == ["MatmulPlan"], "SearchApart", "Words typed apart find the name that joins them."),
+      Rules.check("address", |f: SearchFacts| f.address, |v: Int| v == 0, "SearchAddress", "The address of an entry is not searched."),
+      Rules.check("none", |f: SearchFacts| f.none, |v: Int| v == 0, "SearchNone", "Words that match nothing find nothing."),
+      Rules.check("clamped", |f: SearchFacts| f.clamped, |v: Int| v == 1, "SearchClamped", "A page past the end is the last page."),
+      Rules.check("written", |f: SearchFacts| f.written, |v: Request| v == Request{words: "a b&c", kind: "function", unit: "tensor", page: 3}, "QueryRoundTrip", "A request survives its query string."),
+      Rules.check("hostile", |f: SearchFacts| f.hostile, |v: Request| v.words == "<script>" && v.page == 1, "QueryHostile", "A bad page number is the first page and words are kept as text.")
+    ])
+}
+
+fn wordSchema() -> Validator.Validator[WordFacts] {
+  Rules.schema([
+      Rules.check("split", |f: WordFacts| f.split, |v: Array[Array[Str]]| v == [["batched", "matmul"], ["kit", "kv", "cache"], ["max", "elements"], ["conv2d"], []], "WordSplit", "Names part at case changes and punctuation."),
+      Rules.check("nearest", |f: WordFacts| f.nearest, |v: Array[Str]| v == ["tokenizer", "matmul", "matmul", "adam", "abc", "zzzzzz"], "WordNearest", "Slips are corrected; short and unknown words are left alone."),
+      Rules.check("corrected", |f: WordFacts| f.corrected, |v: Filter.Found| v.corrected && v.words == ["matmul"] && v.total == 3, "WordCorrected", "A misspelled search answers and says so."),
+      Rules.check("exact", |f: WordFacts| f.exact, |v: Filter.Found| !v.corrected, "WordExact", "A search that finds something is never corrected."),
+      Rules.check("dotted", |f: WordFacts| f.dotted, |v: Array[Str]| v[0] == "matmul", "WordDotted", "A qualified name finds its declaration.")
+    ])
+}
+
+fn storeSchema() -> Validator.Validator[StoreFacts] {
+  Rules.schema([
+      Rules.check("units", |f: StoreFacts| f.units, |v: Array[Str]| v == ["tensor", "optim"], "StoreUnits", "Unit names keep their order."),
+      Rules.check("common", |f: StoreFacts| f.common, |v: Str| v == "matmul", "StoreCommon", "The most frequent word is first."),
+      Rules.check("lines", |f: StoreFacts| f.lines, |v: Int| v == 5, "StoreLines", "There is one line for each entry and none after them."),
+      Rules.check("refused", |f: StoreFacts| f.refused, |v: Bool| v, "StoreRefused", "A text without both lines of names is no catalogue.")
+    ])
+}
+
+fn unitSchema() -> Validator.Validator[UnitFacts] {
+  Rules.schema([
+      Rules.check("layers", |f: UnitFacts| f.layers, |v: Int| v == 2, "UnitLayers", "Every layer is read."),
+      Rules.check("names", |f: UnitFacts| f.names, |v: Array[Str]| v == ["base"], "UnitActive", "Only units with source are listed."),
+      Rules.check("folder", |f: UnitFacts| f.folder, |v: Str| v == "api/base", "UnitFolder", "A unit's pages have one folder."),
+      Rules.check("refused", |f: UnitFacts| f.refused, |v: Array[Bool]| v == [true, true], "UnitRefused", "A file that does not parse, or a unit on an undeclared layer, is refused.")
+    ])
+}
+
+fn main() -> Int {
+  Rules.report(&Test.suite("Catalog", &[
+        Test.that("every kind has a key that leads back to it", Rules.holds(&kindSchema(), kindFacts())),
+        Test.that("entries survive their line", Rules.holds(&entrySchema(), entryFacts())),
+        Test.that("searches rank, filter, and stop at the last page", Rules.holds(&searchSchema(), searchFacts())),
+        Test.that("slips are corrected only when nothing matches", Rules.holds(&wordSchema(), wordFacts())),
+        Test.that("a catalogue survives its text", Rules.holds(&storeSchema(), storeFacts())),
+        Test.that("the units file is read whole or refused", Rules.holds(&unitSchema(), unitFacts()))
+      ]))
+}

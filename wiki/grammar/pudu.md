@@ -50,6 +50,11 @@ The laws below are observed in this repository. A change that breaks one fails `
 - Lookup tables are `const` tables. Module-level `const` is the mechanism; a table that is rebuilt per call is a defect.
 - Diagnostic codes and magic values live in a `Constants` tier as documented `export const` items, for example `Kit.Core.Constants.Limits.MAX_RANK`.
 
+## Templates
+
+- A `template` is a type-level function. It takes type parameters, each with an optional default (`E = KitError`), may use `extends`, `infer`, and `keyof`, and has no runtime cost.
+- Use a template to name a repeated type shape instead of restating it. [[src/Kit/Core/Errors/Error|Error]] defines `Threaded`, `Attempt`, `AttemptOn`, and `AttemptWith`, with the package error as the default; [[src/Kit/Core/Functions/Callback|Callback]] holds the function shapes that the `Attempt` templates fill.
+
 ## Size and layout
 
 - Source files stay below 500 lines. Split a file by responsibility before it becomes shallow.

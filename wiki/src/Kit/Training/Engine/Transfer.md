@@ -23,12 +23,16 @@ Provides fast, SIMD-accelerated cross-entropy training and top-1 accuracy evalua
 export type ClassifierHead = { weight: Tensor, bias: Tensor }
 export type TransferStepReport = { loss: Float64, accuracy: Float64, gradNorm: Float64 }
 
-export fn initHead(inFeatures: Int, numClasses: Int, seed: Int) -> Result[ClassifierHead, KitError]
-export fn predictLogits(features: &Tensor, head: &ClassifierHead) -> Result[Tensor, KitError]
-export fn evaluateAccuracy(features: &Tensor, targets: &Array[Int], head: &ClassifierHead) -> Result[(Float64, Float64), KitError]
-export fn trainStep(features: &Tensor, targets: &Array[Int], head: &ClassifierHead, lr: Float64, weightDecay: Float64, maxGradNorm: Float64) -> Result[(ClassifierHead, TransferStepReport), KitError]
-export fn fitHead(features: &Tensor, targets: &Array[Int], initial: &ClassifierHead, epochs: Int, lr: Float64, weightDecay: Float64, maxGradNorm: Float64) -> Result[(ClassifierHead, Array[TransferStepReport]), KitError]
+export fn initHead(inFeatures: Int, numClasses: Int, seed: Int) -> Fallible[ClassifierHead]
+export fn predictLogits(features: &Tensor, head: &ClassifierHead) -> Fallible[Tensor]
+export fn evaluateAccuracy(features: &Tensor, targets: &Array[Int], head: &ClassifierHead) -> Fallible[(Float64, Float64)]
+export fn trainStep(features: &Tensor, targets: &Array[Int], head: &ClassifierHead, lr: Float64, weightDecay: Float64, maxGradNorm: Float64) -> Fallible[(ClassifierHead, TransferStepReport)]
+export fn fitHead(features: &Tensor, targets: &Array[Int], initial: &ClassifierHead, epochs: Int, lr: Float64, weightDecay: Float64, maxGradNorm: Float64) -> Fallible[(ClassifierHead, Array[TransferStepReport])]
 ```
+
+### Governance
+
+- The gradient norm reads `Elementary.sqrt`, and the log-sum in the softmax cross-entropy reads `Elementary.log`, so an undefined gradient gives an undefined norm and an undefined loss.
 
 ## Grill Log
 

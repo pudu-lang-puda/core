@@ -7,6 +7,7 @@ import Std.Result as Result
 import Std.Test as Test
 import Kit.Autograd.Engine.DualApi as DualApi
 import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.Layers.Activation as Act
@@ -40,7 +41,7 @@ fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
 
 fn near(a: Float64, b: Float64, tol: Float64) -> Bool { F.abs(a - b) <= tol }
 
-fn valsOf(res: Result[Tensor, Error.KitError]) -> Array[Float64] {
+fn valsOf(res: Fallible[Tensor]) -> Array[Float64] {
   match res {
     case Ok(x) => Tensors.values(&x)
     case Err(_) => []

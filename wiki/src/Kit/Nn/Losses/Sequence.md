@@ -22,7 +22,7 @@ Computes CTC negative log-likelihood for a logits sequence `[T, C]` and an integ
 ### Signatures
 
 ```pudu
-export fn ctc(tape: &Tape, logits: &Var, labels: &Array[Int], blank: Int) -> Result[(Tape, Var), KitError]
+export fn ctc(tape: &Tape, logits: &Var, labels: &Array[Int], blank: Int) -> Taped[Var]
 ```
 
 ### Governance

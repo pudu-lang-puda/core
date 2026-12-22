@@ -8,11 +8,10 @@
 module Kit.Nn.Losses.Metric
 
 import Std.Math.Float as F
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -21,7 +20,7 @@ const SMOOTHING: Float64 = 1e-12
 
 /// Triplet margin loss: the mean of `relu(d(anchor, positive) - d(anchor, negative) + margin)`.
 @since("0.1.0")
-export fn triplet(tape: &Tape, anchor: &Var, positive: &Var, negative: &Var, margin: Float64) -> Result[(Tape, Var), KitError] {
+export fn triplet(tape: &Tape, anchor: &Var, positive: &Var, negative: &Var, margin: Float64) -> Taped[Var] {
   let shape = anchor.value.shape
 
   if shape != positive.value.shape || shape != negative.value.shape {
@@ -45,7 +44,7 @@ export fn triplet(tape: &Tape, anchor: &Var, positive: &Var, negative: &Var, mar
 
 /// Contrastive loss over pair embeddings with labels shaped like the embeddings without their feature axis.
 @since("0.1.0")
-export fn contrastive(tape: &Tape, first: &Var, second: &Var, labels: &Var, margin: Float64) -> Result[(Tape, Var), KitError] {
+export fn contrastive(tape: &Tape, first: &Var, second: &Var, labels: &Var, margin: Float64) -> Taped[Var] {
   let shape = first.value.shape
 
   if shape != second.value.shape {
@@ -78,7 +77,7 @@ export fn contrastive(tape: &Tape, first: &Var, second: &Var, labels: &Var, marg
 }
 
 /// `sqrt(sum((left - right)^2, last axis) + smoothing)`.
-fn distance(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError] {
+fn distance(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] {
   let (first, difference) = Arith.subtract(tape, left, right)?
   let (second, squared) = Arith.multiply(&first, &difference, &difference)?
   let (third, reduced) = Structure.sumAlong(&second, &squared, -1, false)?

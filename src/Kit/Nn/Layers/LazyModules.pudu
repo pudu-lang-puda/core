@@ -4,9 +4,9 @@
 module Kit.Nn.Layers.LazyModules
 
 import Std.Math.Float as F
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.Init.Schemes as Schemes
@@ -18,7 +18,7 @@ import Kit.Nn.Layers.Norm as Norm
 import Kit.Nn.Losses.Classification as Classification
 import Kit.Nn.Modules.Module {Module}
 import Kit.Nn.State.Pruning as Pruning
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -29,7 +29,7 @@ export type FactoryKwargs = { device: Str, dtype: DType }
 
 /** Validates and builds a `FactoryKwargs` descriptor for parameter allocation. */
 @since("0.1.0")
-export fn factoryKwargs(device: Str, dtype: DType) -> Result[FactoryKwargs, KitError] {
+export fn factoryKwargs(device: Str, dtype: DType) -> Fallible[FactoryKwargs] {
   if device.isEmpty() { return Error.fail(Error.InvalidArgument, "factoryKwargs device name must be non-empty") }
   if !Dtypes.isFloating(dtype) {
     return Error.fail(Error.UnsupportedDType, "factoryKwargs dtype must be floating, got " + Dtypes.name(dtype))
@@ -130,16 +130,8 @@ export type KLDivLoss = { logTarget: Bool }
 @since("0.1.0")
 export type BasePruningMethod = { name: Str, amount: Float64, structured: Bool, normP: Float64 }
 
-/** Single-node data-parallel wrapper pairing a module with device placement metadata. */
-@since("0.1.0")
-export type DataParallel = { inner: Module, deviceIds: Array[Int], outputDevice: Int }
-
-/** Multi-process distributed data-parallel wrapper pairing a module with bucket synchronization settings. */
-@since("0.1.0")
-export type DistributedDataParallel = { inner: Module, deviceIds: Array[Int], bucketCapMb: Int, findUnusedParameters: Bool }
-
 /// Extracts channel count from an `[N, C, *spatial]` tensor requiring rank in `[minRank, maxRank]`.
-fn inferChannels(input: &Tensor, minRank: Int, maxRank: Int, op: Str) -> Result[Int, KitError] {
+fn inferChannels(input: &Tensor, minRank: Int, maxRank: Int, op: Str) -> Fallible[Int] {
   let rank = Tensors.rank(input)
 
   if rank < minRank || rank > maxRank {
@@ -160,7 +152,7 @@ fn drawTransposeParams(
   kernel: &Array[Int],
   useBias: Bool,
   dtype: DType
-) -> Result[(Stream, Tensor, Option[Tensor]), KitError] {
+) -> Fallible[(Stream, Tensor, Option[Tensor])] {
   if outChannels < 1 || !Dtypes.isFloating(dtype) {
     return Error.fail(Error.InvalidArgument, "lazy transposed convolution requires positive outChannels and floating dtype")
   }
@@ -190,7 +182,7 @@ fn drawTransposeParams(
 
 /** Materializes `spec` into a concrete `Linear` module by inferring `inFeatures` from the last axis of `input`. */
 @since("0.1.0")
-export fn materializeLazyLinear(stream: &Stream, spec: &LazyLinear, input: &Tensor) -> Result[(Stream, LazyLinear, Module), KitError] {
+export fn materializeLazyLinear(stream: &Stream, spec: &LazyLinear, input: &Tensor) -> Fallible[(Stream, LazyLinear, Module)] {
   let rank = Tensors.rank(input)
 
   if rank < 1 { return Error.fail(Error.ShapeMismatch, "LazyLinear expects input rank >= 1") }
@@ -204,7 +196,7 @@ export fn materializeLazyLinear(stream: &Stream, spec: &LazyLinear, input: &Tens
 
 /** Materializes `spec` into a concrete 1D convolution module from `[N, C, L]` input. */
 @since("0.1.0")
-export fn materializeLazyConv1d(stream: &Stream, spec: &LazyConv1d, input: &Tensor) -> Result[(Stream, LazyConv1d, Module), KitError] {
+export fn materializeLazyConv1d(stream: &Stream, spec: &LazyConv1d, input: &Tensor) -> Fallible[(Stream, LazyConv1d, Module)] {
   let inChannels = inferChannels(input, 3, 3, "LazyConv1d")?
   let (nextStream, built) = Conv.create1d(stream, spec.mixin.name, inChannels, spec.outChannels, spec.kernel, spec.stride, spec.padding, spec.dilation, spec.useBias, spec.mixin.dtype)?
   let updatedMixin = LazyModuleMixin{..spec.mixin, initialized: true, materialized: Some(built)}
@@ -214,7 +206,7 @@ export fn materializeLazyConv1d(stream: &Stream, spec: &LazyConv1d, input: &Tens
 
 /** Materializes `spec` into a concrete 2D convolution module from `[N, C, H, W]` input. */
 @since("0.1.0")
-export fn materializeLazyConv2d(stream: &Stream, spec: &LazyConv2d, input: &Tensor) -> Result[(Stream, LazyConv2d, Module), KitError] {
+export fn materializeLazyConv2d(stream: &Stream, spec: &LazyConv2d, input: &Tensor) -> Fallible[(Stream, LazyConv2d, Module)] {
   let inChannels = inferChannels(input, 4, 4, "LazyConv2d")?
   let (nextStream, built) = Conv.create2d(stream, spec.mixin.name, inChannels, spec.outChannels, &spec.kernel, &spec.stride, &spec.padding, &spec.dilation, spec.useBias, spec.mixin.dtype)?
   let updatedMixin = LazyModuleMixin{..spec.mixin, initialized: true, materialized: Some(built)}
@@ -224,7 +216,7 @@ export fn materializeLazyConv2d(stream: &Stream, spec: &LazyConv2d, input: &Tens
 
 /** Materializes `spec` into a concrete 3D convolution module from `[N, C, D, H, W]` input. */
 @since("0.1.0")
-export fn materializeLazyConv3d(stream: &Stream, spec: &LazyConv3d, input: &Tensor) -> Result[(Stream, LazyConv3d, Module), KitError] {
+export fn materializeLazyConv3d(stream: &Stream, spec: &LazyConv3d, input: &Tensor) -> Fallible[(Stream, LazyConv3d, Module)] {
   let inChannels = inferChannels(input, 5, 5, "LazyConv3d")?
   let (nextStream, built) = Conv.create3d(stream, spec.mixin.name, inChannels, spec.outChannels, &spec.kernel, &spec.stride, &spec.padding, &spec.dilation, spec.useBias, spec.mixin.dtype)?
   let updatedMixin = LazyModuleMixin{..spec.mixin, initialized: true, materialized: Some(built)}
@@ -234,7 +226,7 @@ export fn materializeLazyConv3d(stream: &Stream, spec: &LazyConv3d, input: &Tens
 
 /** Materializes `spec` weight and bias tensors for 1D transposed convolution from `[N, C, L]` input. */
 @since("0.1.0")
-export fn materializeLazyConvTranspose1d(stream: &Stream, spec: &LazyConvTranspose1d, input: &Tensor) -> Result[(Stream, LazyConvTranspose1d), KitError] {
+export fn materializeLazyConvTranspose1d(stream: &Stream, spec: &LazyConvTranspose1d, input: &Tensor) -> Drawn[LazyConvTranspose1d] {
   let inChannels = inferChannels(input, 3, 3, "LazyConvTranspose1d")?
   let (nextStream, weight, bias) = drawTransposeParams(stream, inChannels, spec.outChannels, &[spec.kernel], spec.useBias, spec.mixin.dtype)?
   let updatedMixin = LazyModuleMixin{..spec.mixin, initialized: true}
@@ -244,7 +236,7 @@ export fn materializeLazyConvTranspose1d(stream: &Stream, spec: &LazyConvTranspo
 
 /** Materializes `spec` weight and bias tensors for 2D transposed convolution from `[N, C, H, W]` input. */
 @since("0.1.0")
-export fn materializeLazyConvTranspose2d(stream: &Stream, spec: &LazyConvTranspose2d, input: &Tensor) -> Result[(Stream, LazyConvTranspose2d), KitError] {
+export fn materializeLazyConvTranspose2d(stream: &Stream, spec: &LazyConvTranspose2d, input: &Tensor) -> Drawn[LazyConvTranspose2d] {
   let inChannels = inferChannels(input, 4, 4, "LazyConvTranspose2d")?
 
   if spec.kernel.length() != 2 { return Error.fail(Error.InvalidArgument, "LazyConvTranspose2d requires 2D kernel") }
@@ -257,7 +249,7 @@ export fn materializeLazyConvTranspose2d(stream: &Stream, spec: &LazyConvTranspo
 
 /** Materializes `spec` weight and bias tensors for 3D transposed convolution from `[N, C, D, H, W]` input. */
 @since("0.1.0")
-export fn materializeLazyConvTranspose3d(stream: &Stream, spec: &LazyConvTranspose3d, input: &Tensor) -> Result[(Stream, LazyConvTranspose3d), KitError] {
+export fn materializeLazyConvTranspose3d(stream: &Stream, spec: &LazyConvTranspose3d, input: &Tensor) -> Drawn[LazyConvTranspose3d] {
   let inChannels = inferChannels(input, 5, 5, "LazyConvTranspose3d")?
 
   if spec.kernel.length() != 3 { return Error.fail(Error.InvalidArgument, "LazyConvTranspose3d requires 3D kernel") }
@@ -270,7 +262,7 @@ export fn materializeLazyConvTranspose3d(stream: &Stream, spec: &LazyConvTranspo
 
 /** Materializes `spec` into a `BatchNorm1d` module by inferring channels from `[N, C]` or `[N, C, L]` input. */
 @since("0.1.0")
-export fn materializeLazyBatchNorm1d(spec: &LazyBatchNorm1d, input: &Tensor) -> Result[(LazyBatchNorm1d, BatchNorm1d), KitError] {
+export fn materializeLazyBatchNorm1d(spec: &LazyBatchNorm1d, input: &Tensor) -> Fallible[(LazyBatchNorm1d, BatchNorm1d)] {
   let channels = inferChannels(input, 2, 3, "LazyBatchNorm1d")?
   let built = createBatchNorm1d(spec.mixin.name, channels, spec.momentum, spec.eps, spec.mixin.dtype)?
   let updatedMixin = LazyModuleMixin{..spec.mixin, initialized: true, materialized: Some(built.inner)}
@@ -280,7 +272,7 @@ export fn materializeLazyBatchNorm1d(spec: &LazyBatchNorm1d, input: &Tensor) -> 
 
 /** Materializes `spec` into a `BatchNorm2d` module by inferring channels from `[N, C, H, W]` input. */
 @since("0.1.0")
-export fn materializeLazyBatchNorm2d(spec: &LazyBatchNorm2d, input: &Tensor) -> Result[(LazyBatchNorm2d, BatchNorm2d), KitError] {
+export fn materializeLazyBatchNorm2d(spec: &LazyBatchNorm2d, input: &Tensor) -> Fallible[(LazyBatchNorm2d, BatchNorm2d)] {
   let channels = inferChannels(input, 4, 4, "LazyBatchNorm2d")?
   let built = createBatchNorm2d(spec.mixin.name, channels, spec.momentum, spec.eps, spec.mixin.dtype)?
   let updatedMixin = LazyModuleMixin{..spec.mixin, initialized: true, materialized: Some(built.inner)}
@@ -290,7 +282,7 @@ export fn materializeLazyBatchNorm2d(spec: &LazyBatchNorm2d, input: &Tensor) -> 
 
 /** Materializes `spec` into a `BatchNorm3d` module by inferring channels from `[N, C, D, H, W]` input. */
 @since("0.1.0")
-export fn materializeLazyBatchNorm3d(spec: &LazyBatchNorm3d, input: &Tensor) -> Result[(LazyBatchNorm3d, BatchNorm3d), KitError] {
+export fn materializeLazyBatchNorm3d(spec: &LazyBatchNorm3d, input: &Tensor) -> Fallible[(LazyBatchNorm3d, BatchNorm3d)] {
   let channels = inferChannels(input, 5, 5, "LazyBatchNorm3d")?
   let built = createBatchNorm3d(spec.mixin.name, channels, spec.momentum, spec.eps, spec.mixin.dtype)?
   let updatedMixin = LazyModuleMixin{..spec.mixin, initialized: true, materialized: Some(built.inner)}
@@ -300,7 +292,7 @@ export fn materializeLazyBatchNorm3d(spec: &LazyBatchNorm3d, input: &Tensor) -> 
 
 /** Infers channels from `input` of expected `spatialDims` (1, 2, or 3) and applies instance normalization. */
 @since("0.1.0")
-export fn applyLazyInstanceNorm(input: &Tensor, spatialDims: Int, eps: Float64) -> Result[(Int, Tensor), KitError] {
+export fn applyLazyInstanceNorm(input: &Tensor, spatialDims: Int, eps: Float64) -> Fallible[(Int, Tensor)] {
   if spatialDims < 1 || spatialDims > 3 {
     return Error.fail(Error.InvalidArgument, "applyLazyInstanceNorm spatialDims must be 1, 2, or 3")
   }
@@ -314,7 +306,7 @@ export fn applyLazyInstanceNorm(input: &Tensor, spatialDims: Int, eps: Float64) 
 
 /** Constructs a `BatchNorm1d` facade backed by `Norm.batchNorm`. */
 @since("0.1.0")
-export fn createBatchNorm1d(name: Str, channels: Int, momentum: Float64, eps: Float64, dtype: DType) -> Result[BatchNorm1d, KitError] {
+export fn createBatchNorm1d(name: Str, channels: Int, momentum: Float64, eps: Float64, dtype: DType) -> Fallible[BatchNorm1d] {
   let mod = Norm.batchNorm(name, channels, momentum, eps, dtype)?
 
   Ok(BatchNorm1d{channels: channels, momentum: momentum, eps: eps, inner: mod})
@@ -322,7 +314,7 @@ export fn createBatchNorm1d(name: Str, channels: Int, momentum: Float64, eps: Fl
 
 /** Constructs a `BatchNorm2d` facade backed by `Norm.batchNorm`. */
 @since("0.1.0")
-export fn createBatchNorm2d(name: Str, channels: Int, momentum: Float64, eps: Float64, dtype: DType) -> Result[BatchNorm2d, KitError] {
+export fn createBatchNorm2d(name: Str, channels: Int, momentum: Float64, eps: Float64, dtype: DType) -> Fallible[BatchNorm2d] {
   let mod = Norm.batchNorm(name, channels, momentum, eps, dtype)?
 
   Ok(BatchNorm2d{channels: channels, momentum: momentum, eps: eps, inner: mod})
@@ -330,7 +322,7 @@ export fn createBatchNorm2d(name: Str, channels: Int, momentum: Float64, eps: Fl
 
 /** Constructs a `BatchNorm3d` facade backed by `Norm.batchNorm`. */
 @since("0.1.0")
-export fn createBatchNorm3d(name: Str, channels: Int, momentum: Float64, eps: Float64, dtype: DType) -> Result[BatchNorm3d, KitError] {
+export fn createBatchNorm3d(name: Str, channels: Int, momentum: Float64, eps: Float64, dtype: DType) -> Fallible[BatchNorm3d] {
   let mod = Norm.batchNorm(name, channels, momentum, eps, dtype)?
 
   Ok(BatchNorm3d{channels: channels, momentum: momentum, eps: eps, inner: mod})
@@ -345,7 +337,7 @@ export fn createSyncBatchNorm(
   eps: Float64,
   processGroupSize: Int,
   dtype: DType
-) -> Result[SyncBatchNorm, KitError] {
+) -> Fallible[SyncBatchNorm] {
   if processGroupSize < 1 {
     return Error.fail(Error.InvalidArgument, "SyncBatchNorm processGroupSize must be >= 1")
   }
@@ -367,10 +359,11 @@ export fn syncBatchNormForward(
   meanAll: &Option[Tensor],
   invstdAll: &Option[Tensor],
   workerCount: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let stats = match (*meanAll, *invstdAll) {
     case (Some(mAll), Some(iAll)) => BatchNormOps.batchNormGatherStats(input, &mAll, &iAll, runningMean, runningVar, layer.momentum, layer.eps, workerCount)?
-    case _ => BatchNormOps.batchNormStats(input, layer.eps)?
+    case (None, None) => BatchNormOps.batchNormStats(input, layer.eps)?
+    case _ => { return Error.fail(Error.InvalidArgument, "SyncBatchNorm needs gathered means and gathered deviations together") }
   }
 
   BatchNormOps.batchNormElemt(input, weight, bias, &stats.mean, &stats.invstd, layer.eps)
@@ -378,7 +371,7 @@ export fn syncBatchNormForward(
 
 /** Evaluates `BCELoss` over `(logits, targets)` on the autograd `tape`. */
 @since("0.1.0")
-export fn bceLossForward(loss: &BCELoss, tape: &Tape, input: &Var, targets: &Var) -> Result[(Tape, Var), KitError] {
+export fn bceLossForward(loss: &BCELoss, tape: &Tape, input: &Var, targets: &Var) -> Taped[Var] {
   if !loss.fromLogits {
     return Error.fail(Error.InvalidArgument, "BCELoss requires fromLogits == true for numerically stable recorded loss")
   }
@@ -388,7 +381,7 @@ export fn bceLossForward(loss: &BCELoss, tape: &Tape, input: &Var, targets: &Var
 
 /** Evaluates `CrossEntropyLoss` against soft targets or integer class indices on the autograd `tape`. */
 @since("0.1.0")
-export fn crossEntropyLossForward(loss: &CrossEntropyLoss, tape: &Tape, logits: &Var, targets: &Var) -> Result[(Tape, Var), KitError] {
+export fn crossEntropyLossForward(loss: &CrossEntropyLoss, tape: &Tape, logits: &Var, targets: &Var) -> Taped[Var] {
   if loss.indexTargets {
     Classification.crossEntropyIndices(tape, logits, targets)
   } else {
@@ -398,7 +391,7 @@ export fn crossEntropyLossForward(loss: &CrossEntropyLoss, tape: &Tape, logits: 
 
 /** Evaluates `KLDivLoss` between `logProbabilities` and `targets` on the autograd `tape`. */
 @since("0.1.0")
-export fn klDivLossForward(loss: &KLDivLoss, tape: &Tape, logProbabilities: &Var, targets: &Var) -> Result[(Tape, Var), KitError] {
+export fn klDivLossForward(loss: &KLDivLoss, tape: &Tape, logProbabilities: &Var, targets: &Var) -> Taped[Var] {
   if loss.logTarget {
     return Error.fail(Error.InvalidArgument, "KLDivLoss recorded forward expects probability targets (logTarget == false)")
   }
@@ -408,7 +401,7 @@ export fn klDivLossForward(loss: &KLDivLoss, tape: &Tape, logProbabilities: &Var
 
 /** Applies a `BasePruningMethod` configuration to `param`, dispatching to unstructured L1 or structured Ln pruning. */
 @since("0.1.0")
-export fn applyPruningMethod(stream: &Stream, method: &BasePruningMethod, param: &Tensor) -> Result[(Stream, Pruning.PrunedResult), KitError] {
+export fn applyPruningMethod(stream: &Stream, method: &BasePruningMethod, param: &Tensor) -> Drawn[Pruning.PrunedResult] {
   if !F.isFinite(method.amount) || method.amount < 0.0 || method.amount > 1.0 {
     return Error.fail(Error.InvalidArgument, "BasePruningMethod amount must lie in [0, 1]")
   }
@@ -420,32 +413,4 @@ export fn applyPruningMethod(stream: &Stream, method: &BasePruningMethod, param:
   }
 
   Ok((*stream, result))
-}
-
-/** Wraps `inner` in a `DataParallel` configuration after validating non-empty device ids. */
-@since("0.1.0")
-export fn createDataParallel(inner: Module, deviceIds: &Array[Int], outputDevice: Int) -> Result[DataParallel, KitError] {
-  if deviceIds.isEmpty() { return Error.fail(Error.InvalidArgument, "DataParallel requires at least one deviceId") }
-
-  Ok(DataParallel{inner: inner, deviceIds: *deviceIds, outputDevice: outputDevice})
-}
-
-/** Wraps `inner` in a `DistributedDataParallel` configuration after validating bucket capacity. */
-@since("0.1.0")
-export fn createDistributedDataParallel(
-  inner: Module,
-  deviceIds: &Array[Int],
-  bucketCapMb: Int,
-  findUnusedParameters: Bool
-) -> Result[DistributedDataParallel, KitError] {
-  if bucketCapMb < 1 {
-    return Error.fail(Error.InvalidArgument, "DistributedDataParallel bucketCapMb must be >= 1")
-  }
-
-  Ok(DistributedDataParallel {
-      inner: inner,
-      deviceIds: *deviceIds,
-      bucketCapMb: bucketCapMb,
-      findUnusedParameters: findUnusedParameters
-    })
 }

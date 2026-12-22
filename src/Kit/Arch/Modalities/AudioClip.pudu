@@ -5,7 +5,7 @@ module Kit.Arch.Modalities.AudioClip
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Elementwise as Elementwise
@@ -22,7 +22,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn sinusoidalPositions(seqLen: Int, dim: Int) -> Result[Tensor, KitError] {
+export fn sinusoidalPositions(seqLen: Int, dim: Int) -> Fallible[Tensor] {
   if seqLen <= 0 || dim <= 0 || dim % 2 != 0 {
     return Error.fail(Error.InvalidArgument, "sinusoidalPositions requires positive seqLen and even dim")
   }
@@ -55,7 +55,7 @@ export fn sinusoidalPositions(seqLen: Int, dim: Int) -> Result[Tensor, KitError]
  */
 
 @since("0.1.0")
-export fn audioEncoderStem(logMel: &Tensor, stemWeight: &Tensor) -> Result[Tensor, KitError] {
+export fn audioEncoderStem(logMel: &Tensor, stemWeight: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(logMel) != 2 { return Error.fail(Error.ShapeMismatch, "audioEncoderStem requires rank-2 [nMels, frames]") }
 
   let melT = View.t(logMel)?
@@ -98,7 +98,7 @@ export fn clipLogits(
   imageProj: &Tensor,
   textProj: &Tensor,
   logitScale: Float64
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let imgEmb = l2NormalizeRows(&Linalg.matmul(imageFeatures, imageProj)?)?
   let txtEmb = l2NormalizeRows(&Linalg.matmul(textFeatures, textProj)?)?
   let txtT = View.t(&txtEmb)?
@@ -107,7 +107,7 @@ export fn clipLogits(
   Elementwise.withScalar(Elementwise.Multiply, &cosine, F.exp(logitScale))
 }
 
-fn l2NormalizeRows(x: &Tensor) -> Result[Tensor, KitError] {
+fn l2NormalizeRows(x: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(x) != 2 { return Error.fail(Error.ShapeMismatch, "l2NormalizeRows requires rank-2 tensor") }
 
   let rows = x.shape[0]

@@ -8,19 +8,18 @@
 module Kit.Nn.Losses.Regression
 
 import Std.Math.Float as F
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Storage.Tensor {Tensor}
 
 /// Mean squared error over every element.
 @since("0.1.0")
-export fn mse(tape: &Tape, prediction: &Var, target: &Var) -> Result[(Tape, Var), KitError] {
+export fn mse(tape: &Tape, prediction: &Var, target: &Var) -> Taped[Var] {
   let (first, difference) = Arith.subtract(tape, prediction, target)?
   let (second, squared) = Arith.multiply(&first, &difference, &difference)?
 
@@ -29,7 +28,7 @@ export fn mse(tape: &Tape, prediction: &Var, target: &Var) -> Result[(Tape, Var)
 
 /// Mean absolute error over every element, with a constant sign at each element.
 @since("0.1.0")
-export fn mae(tape: &Tape, prediction: &Var, target: &Var) -> Result[(Tape, Var), KitError] {
+export fn mae(tape: &Tape, prediction: &Var, target: &Var) -> Taped[Var] {
   let (first, difference) = Arith.subtract(tape, prediction, target)?
   let (second, sign) = signOf(&first, &difference)?
   let (third, product) = Arith.multiply(&second, &difference, &sign)?
@@ -39,7 +38,7 @@ export fn mae(tape: &Tape, prediction: &Var, target: &Var) -> Result[(Tape, Var)
 
 /// Huber loss over every element with quadratic branch within `delta` and linear branch beyond it.
 @since("0.1.0")
-export fn huber(tape: &Tape, prediction: &Var, target: &Var, delta: Float64) -> Result[(Tape, Var), KitError] {
+export fn huber(tape: &Tape, prediction: &Var, target: &Var, delta: Float64) -> Taped[Var] {
   if F.isNan(delta) || F.isInfinite(delta) || delta <= 0.0 {
     return Error.fail(Error.InvalidArgument, "huber delta must be positive and finite")
   }
@@ -79,7 +78,7 @@ export fn huber(tape: &Tape, prediction: &Var, target: &Var, delta: Float64) -> 
  */
 
 @since("0.1.0")
-export fn varianceRegularization(tape: &Tape, embeddings: &Var, targetStd: Float64, eps: Float64) -> Result[(Tape, Var), KitError] {
+export fn varianceRegularization(tape: &Tape, embeddings: &Var, targetStd: Float64, eps: Float64) -> Taped[Var] {
   if embeddings.value.shape.length() != 2 || embeddings.value.shape[0] < 2 {
     return Error.fail(Error.ShapeMismatch, "varianceRegularization requires rank-2 [batch >= 2, dim] embeddings")
   }
@@ -101,7 +100,7 @@ export fn varianceRegularization(tape: &Tape, embeddings: &Var, targetStd: Float
 }
 
 /// A constant variable holding the elementwise sign of `input`: one, minus one, or zero.
-fn signOf(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+fn signOf(tape: &Tape, input: &Var) -> Taped[Var] {
   let dtype = input.value.dtype
   let zero = Create.scalar(0.0, dtype)
   let positive = Elementwise.compare(Elementwise.Greater, &input.value, &zero)?

@@ -1,0 +1,42 @@
+/** @Site.Test.Rules — coded rules over a record of facts, and a suite that names every rule a record breaks */
+module Rules
+
+import Std.Io as Io
+import Std.Test as Test
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Rule as Rule
+import PuduLangValidator.Validator as Validator
+
+/// A validator running every rule, in order.
+export fn schema[T](rules: Array[Rule.Rule[T]]) -> Validator.Validator[T] {
+  var built = Validator.create()
+
+  for rule in rules { built = Validator.add(built, rule) }
+
+  built
+}
+
+/// One coded rule: `select` reads the fact and `predicate` accepts it.
+export fn check[T, V](name: Str, select: fn(T) -> V, predicate: fn(V) -> Bool, code: Str, message: Str) -> Rule.Rule[T] { Rule.build(Rule.withMessage(Rule.withCode(Rule.must(Rule.ruleFor(name, select), predicate), code), message)) }
+
+/// Whether the facts satisfy every rule. The broken ones are written to the error stream.
+export fn holds[T](validator: &Validator.Validator[T], facts: T) -> Bool {
+  let result = Validator.validate(validator, facts)
+
+  for failure in result.errors {
+    let _reported = Io.writeErrorLine(failure.errorCode + ": " + failure.errorMessage)
+  }
+
+  result.isValid
+}
+
+/// Runs a suite and gives its exit code.
+export fn report(checks: &Test.Suite) -> Int {
+  let ran = Test.run(checks)
+
+  for failure in Test.failuresOf(&ran) {
+    let _reported = Io.writeErrorLine(failure)
+  }
+
+  Test.report(&ran)
+}

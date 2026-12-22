@@ -11,7 +11,7 @@ import Kit.Compute.Dispatch.Runtime as Runtimes
 import Kit.Compute.Graph.Plan as Plan
 import Kit.Compute.Memory.Pool as Pool
 import Kit.Compute.Schemas.Pool as PoolSchemas
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
@@ -45,7 +45,7 @@ fn graphFacts() -> GraphFacts {
   GraphFacts{groupCount: plan.groups.length(), fusedCount: plan.fusedCount, peakBytes: plan.peakBytes}
 }
 
-fn runPoolScenario() -> Result[PoolFacts, KitError] {
+fn runPoolScenario() -> Fallible[PoolFacts] {
   let cfg = PoolSchemas.enforcePoolConfig(Pool.PoolConfig{pageBytes: 1024, limitBytes: 4096})?
   let p0 = Pool.empty(cfg)?
   let (p1, b1) = Pool.allocate(&p0, 500)?
@@ -60,7 +60,7 @@ fn runPoolScenario() -> Result[PoolFacts, KitError] {
   Ok(PoolFacts{reusedHit: p4.cacheHits, peakBytes: p4.peakBytes, trimmedCached: p5.cachedBytes, oomRefused: oomRefused, eventSignaled: Pool.isSignaled(&p6, 7), badConfigRefused: badConfigRefused})
 }
 
-fn runMetalScenario() -> Result[MetalFacts, KitError] {
+fn runMetalScenario() -> Fallible[MetalFacts] {
   let cpuRt = Runtimes.register(&Runtimes.empty(Runtimes.Refuse), Cpu.host())
   let metalDev = Metal.defaultDevice()
   let metalRt = Runtimes.register(&Runtimes.empty(Runtimes.Refuse), metalDev)
@@ -92,7 +92,7 @@ fn graphSchema() -> Validator.Validator[GraphFacts] {
   Rules.schema([
       Rules.check("groups", |f: GraphFacts| f.groupCount, |v: Int| v == 3, "Groups", "Matmul, fused 3-op elementwise chain, and softmax form 3 groups."),
       Rules.check("fused", |f: GraphFacts| f.fusedCount, |v: Int| v == 2, "Fused", "Two intermediate elementwise ops are eliminated."),
-      Rules.check("peak", |f: GraphFacts| f.peakBytes, |v: Int| v == 12288, "Peak", "Materialized peak is 3 buffers of 4096 bytes.")
+      Rules.check("peak", |f: GraphFacts| f.peakBytes, |v: Int| v == 8192, "Peak", "One group reads one stored value and writes one, 4096 bytes each.")
     ])
 }
 

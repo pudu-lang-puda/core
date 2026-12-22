@@ -1,0 +1,241 @@
+/** @Kit.Tokenizers.Pipeline.Published — a tokenizer that reproduces a published file
+ *
+ * Text is cut at added tokens, each part between them is normalized and split into words, and the lexicon
+ * encodes the words. Text can come in `Part`s, and added tokens are recognised only in parts marked as control,
+ * so words written by a user never turn into the tokens that structure a conversation.
+ */
+
+@since("0.1.0")
+module Kit.Tokenizers.Pipeline.Published
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Std.Text as Text
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Functions.Callback {Mapper, Transform}
+import Kit.Tokenizers.Models.Subword {Lexicon}
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Text.Unicode as Unicode
+
+/** @Kit.Tokenizers.Pipeline.Published.AddedToken — a token that is found in text before any splitting
+ *
+ * @field special     left out when decoding for readers
+ * @field normalized  searched for after normalization instead of before
+ * @field takesLeft   swallows white space before it
+ * @field takesRight  swallows white space after it
+ */
+
+@since("0.1.0")
+export type AddedToken = { id: Int, content: Str, special: Bool, normalized: Bool, takesLeft: Bool, takesRight: Bool } derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Pipeline.Published.Splitter — cuts normalized text into words; the flag marks the start of the input */
+@since("0.1.0")
+export type Splitter = fn(Array[Str], Bool) -> Array[Str]
+
+/** @Kit.Tokenizers.Pipeline.Published.Published — everything that a tokenizer file sets
+ *
+ * @field normalize  change made to text before splitting
+ * @field split      cuts text into words
+ * @field join       turns token texts back into text
+ * @field spell      the bytes that a token adds inside a text
+ * @field before     IDs in front of an encoded text
+ * @field after      IDs behind it
+ */
+
+@since("0.1.0")
+export type Published = {
+  lexicon: Lexicon,
+  added: Array[AddedToken],
+  normalize: Transform[Str],
+  split: Splitter,
+  join: Mapper[Array[Str], Str],
+  spell: Mapper[Str, Array[Int]],
+  before: Array[Int],
+  after: Array[Int]
+}
+
+/** @Kit.Tokenizers.Pipeline.Published.Part — a stretch of text, and whether added tokens may be read from it */
+@since("0.1.0")
+export type Part = { text: Str, control: Bool } derives Show, Ord, Encode, Decode
+
+/// Either text still to encode or a token already found.
+type Piece = Words(Str) | Found(Int)
+
+/// The IDs of `text`, reading added tokens wherever they occur. `framed` adds the IDs that the file puts around a text.
+@since("0.1.0")
+export fn encode(tokenizer: &Published, text: Str, framed: Bool) -> Array[Int] {
+  let ids = encodeParts(tokenizer, &[Part{text: text, control: true}])
+
+  if framed { tokenizer.before.concat(ids).concat(tokenizer.after) } else { ids }
+}
+
+/// The IDs of `parts` as one text. Only control parts can hold added tokens.
+@since("0.1.0")
+export fn encodeParts(tokenizer: &Published, parts: &Array[Part]) -> Array[Int] {
+  var letters: Array[Char] = []
+  var open: Array[Bool] = []
+
+  for part in *parts {
+    let own = part.text.chars()
+
+    letters = letters.concat(own)
+    open = open.concat(own.map(|_letter: Char| part.control))
+  }
+
+  let early = tokenizer.added.filter(|token: AddedToken| !token.normalized)
+  let late = tokenizer.added.filter(|token: AddedToken| token.normalized)
+  var ids: Array[Int] = []
+  var first = true
+
+  for piece in piecesOf(&early, &letters, &open) {
+    match piece {
+      case Found(id) => ids = ids.push(id)
+      case Words(text) => {
+        // Normalization can move characters, so later tokens are read only from text that is control throughout.
+        let clean = tokenizer.normalize(text)
+        let marks = clean.chars()
+        let allowed = open.filter(|control: Bool| !control).isEmpty()
+
+        for inner in piecesOf(&late, &marks, &marks.map(|_letter: Char| allowed)) {
+          match inner {
+            case Found(id) => ids = ids.push(id)
+            case Words(words) => {
+              for word in tokenizer.split([words], first) { ids = ids.concat(Subword.encodeWith(&tokenizer.lexicon, word)) }
+            }
+          }
+
+          first = false
+        }
+      }
+    }
+
+    first = false
+  }
+
+  ids
+}
+
+/// The text of `ids`. With `plain`, special tokens are left out.
+@since("0.1.0")
+export fn decode(tokenizer: &Published, ids: &Array[Int], plain: Bool) -> Fallible[Str] {
+  let hidden = tokenizer.added.filter(|token: AddedToken| token.special && plain).map(|token: AddedToken| token.id)
+  var texts: Array[Str] = []
+
+  for id in *ids {
+    if !hidden.contains(id) {
+      match tokenText(tokenizer, id) {
+        case Some(text) => texts = texts.push(text)
+        case None => { return Error.fail(Error.OutOfBounds, "the vocabulary has no token " + id.toText()) }
+      }
+    }
+  }
+
+  Ok(tokenizer.join(texts))
+}
+
+/// The ID of a token, added ones first.
+@since("0.1.0")
+export fn idOf(tokenizer: &Published, token: Str) -> Option[Int] {
+  for added in tokenizer.added {
+    if added.content == token { return Some(added.id) }
+  }
+
+  tokenizer.lexicon.ids.get(token)
+}
+
+/// The text of one token, as the vocabulary writes it.
+@since("0.1.0")
+export fn tokenText(tokenizer: &Published, id: Int) -> Option[Str] {
+  for added in tokenizer.added {
+    if added.id == id { return Some(added.content) }
+  }
+
+  let text = Subword.idToToken(&tokenizer.lexicon.spec, id)?
+
+  if text.isEmpty() { None } else { Some(text) }
+}
+
+/// The bytes that every token adds inside a text, by ID. Added tokens and unused IDs add none.
+@since("0.1.0")
+export fn spelling(tokenizer: &Published) -> Array[Array[Int]] {
+  let added: Map[Int, Bool] = mapOf(tokenizer.added.map(|token: AddedToken| (token.id, true)))
+  let texts = tokenizer.lexicon.spec.tokens
+
+  (0..size(tokenizer)).toArray().map(|id: Int| if added.containsKey(id) || id >= texts.length() { [] } else { tokenizer.spell(texts[id]) })
+}
+
+/// One more than the highest ID.
+@since("0.1.0")
+export fn size(tokenizer: &Published) -> Int {
+  var count = tokenizer.lexicon.spec.tokens.length()
+
+  for added in tokenizer.added {
+    if added.id >= count { count = added.id + 1 }
+  }
+
+  count
+}
+
+/// `letters` cut around the added tokens, none of them empty, whose characters are all open. At each place the longest token wins.
+fn piecesOf(tokens: &Array[AddedToken], letters: &Array[Char], open: &Array[Bool]) -> Array[Piece] {
+  if letters.isEmpty() { return [] }
+  if tokens.isEmpty() { return [Words(Text.fromChars(letters))] }
+
+  var starts: Map[Char, Array[AddedToken]] = mapOf([])
+
+  for token in *tokens {
+    let first = token.content.chars()[0]
+
+    starts = starts.insert(first, Option.unwrapOr(starts.get(first), []).push(token))
+  }
+
+  var out: Array[Piece] = []
+  var held = 0
+  var at = 0
+
+  while at < letters.length() {
+    var best: Option[AddedToken] = None
+    var length = 0
+
+    for token in Option.unwrapOr(starts.get(letters[at]), []) {
+      let content = token.content.chars()
+
+      if content.length() > length && stands(&content, letters, open, at) {
+        best = Some(token)
+        length = content.length()
+      }
+    }
+
+    match best {
+      case None => at = at + 1
+      case Some(token) => {
+        var (from, to) = (at, at + length)
+
+        while token.takesLeft && from > held && Unicode.isIn(Unicode.Space, letters[from - 1]) { from = from - 1 }
+        while token.takesRight && to < letters.length() && Unicode.isIn(Unicode.Space, letters[to]) { to = to + 1 }
+
+        if from > held { out = out.push(Words(Text.fromChars(&letters.slice(held, from)))) }
+        out = out.push(Found(token.id))
+        held = to
+        at = to
+      }
+    }
+  }
+
+  if held < letters.length() { out = out.push(Words(Text.fromChars(&letters.slice(held, letters.length())))) }
+
+  out
+}
+
+fn stands(content: &Array[Char], letters: &Array[Char], open: &Array[Bool], at: Int) -> Bool {
+  if at + content.length() > letters.length() { return false }
+
+  for step in 0..content.length() {
+    if letters[at + step] != content[step] || !open[at + step] { return false }
+  }
+
+  true
+}

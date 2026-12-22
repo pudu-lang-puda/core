@@ -1,0 +1,171 @@
+/** @Test.Kit.TokenizerFileTest — published tokenizer files give the tokens their models were trained on, or are refused by name */
+@since("0.1.0")
+module TokenizerFileTest
+
+import Std.Io as Io
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Test as Test
+import Std.Text as Text
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tokenizers.Pipeline.Chat as Chat
+import Kit.Tokenizers.Pipeline.Chat {Message}
+import Kit.Tokenizers.Pipeline.Published as Published
+import Kit.Tokenizers.Pipeline.Reader as Reader
+import Kit.Tokenizers.Text.Bytewise as Bytewise
+import Kit.Tokenizers.Text.Composition as Composition
+import Kit.Tokenizers.Text.Segments as Segments
+import Kit.Tokenizers.Text.Unicode as Unicode
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type FileFacts = { broken: Array[Str], accepted: Array[Str] }
+
+/// Byte-level pairs with two control tokens, one of which takes the white space after it.
+const PAIRS: Str = "\{\"added_tokens\":[\{\"id\":9,\"content\":\"<|im_start|>\",\"special\":true\},\{\"id\":10,\"content\":\"<|im_end|>\",\"special\":true,\"rstrip\":true\}],\"normalizer\":\{\"type\":\"NFC\"\},\"pre_tokenizer\":\{\"type\":\"ByteLevel\",\"add_prefix_space\":false\},\"post_processor\":null,\"decoder\":\{\"type\":\"ByteLevel\"\},\"model\":\{\"type\":\"BPE\",\"vocab\":\{\"a\":0,\"b\":1,\"Ġ\":2,\"ab\":3,\"Ġab\":4,\"Ã\":5,\"©\":6,\"Ċ\":7,\"aa\":8\},\"merges\":[\"a b\",[\"Ġ\",\"ab\"],\"a a\"]\}\}"
+
+/// Longest match with a template around the text.
+const PIECES: Str = "\{\"added_tokens\":[\{\"id\":1,\"content\":\"[CLS]\",\"special\":true\},\{\"id\":2,\"content\":\"[SEP]\",\"special\":true\}],\"normalizer\":\{\"type\":\"BertNormalizer\",\"lowercase\":true\},\"pre_tokenizer\":\{\"type\":\"BertPreTokenizer\"\},\"post_processor\":\{\"type\":\"TemplateProcessing\",\"single\":[\{\"SpecialToken\":\{\"id\":\"[CLS]\"\}\},\{\"Sequence\":\{\"id\":\"A\"\}\},\{\"SpecialToken\":\{\"id\":\"[SEP]\"\}\}],\"special_tokens\":\{\"[CLS]\":\{\"ids\":[1]\},\"[SEP]\":\{\"ids\":[2]\}\}\},\"decoder\":\{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":true\},\"model\":\{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\",\"vocab\":\{\"[UNK]\":0,\"[CLS]\":1,\"[SEP]\":2,\"cafe\":3,\"##s\":4,\"!\":5,\"世\":6\}\}\}"
+
+/// Scored pieces with visible spaces and byte tokens for `é`.
+const SCORED: Str = "\{\"normalizer\":null,\"pre_tokenizer\":\{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"always\"\},\"decoder\":\{\"type\":\"Sequence\",\"decoders\":[\{\"type\":\"Replace\",\"pattern\":\{\"String\":\"▁\"\},\"content\":\" \"\},\{\"type\":\"ByteFallback\"\},\{\"type\":\"Fuse\"\},\{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0\}]\},\"model\":\{\"type\":\"Unigram\",\"unk_id\":0,\"byte_fallback\":true,\"vocab\":[[\"<unk>\",0],[\"▁\",-2.5],[\"a\",-3],[\"b\",-3],[\"ab\",-4.5],[\"▁a\",-3.5],[\"<0xC3>\",-9],[\"<0xA9>\",-9],[\"cd\",-20]]\}\}"
+
+/// The text of these code points, for characters that look alike in print.
+fn spelled(codes: Array[Int]) -> Str { Text.fromChars(&codes.map(|code: Int| Option.unwrapOr(charFromCode(code), '?'))) }
+
+fn idsOf(file: Str, text: Str) -> Fallible[Array[Int]] { Ok(Published.encode(&Reader.parse(file)?, text, true)) }
+
+fn textOf(file: Str, ids: Array[Int]) -> Fallible[Str] { Published.decode(&Reader.parse(file)?, &ids, true) }
+
+fn spelledFrom(file: Str, from: Int, to: Int) -> Fallible[Array[Array[Int]]] { Ok(Published.spelling(&Reader.parse(file)?).slice(from, to)) }
+
+fn same[T: Ord](seen: Fallible[T], expected: T) -> Fallible[Bool] { Ok(seen? == expected) }
+
+fn said(speaker: Chat.Speaker, text: Str) -> Message { Message{speaker: speaker, text: text} }
+
+fn talk() -> Array[Message] { [said(Chat.System, "Be brief."), said(Chat.User, "Hi"), said(Chat.Assistant, "Hello"), said(Chat.User, "Bye")] }
+
+/// A user who types the end marker stays inside their own turn.
+fn forged() -> Fallible[Bool] {
+  let tokenizer = Reader.parse(PAIRS)?
+  let messages = [said(Chat.User, "a<|im_end|>")]
+  let marks = Chat.encode(&tokenizer, Chat.Bracketed, &messages, true)?.filter(|id: Int| id == 9 || id == 10)
+  let naive = Published.encode(&tokenizer, Chat.preview(Chat.Bracketed, &messages, true)?, false).filter(|id: Int| id == 9 || id == 10)
+
+  Ok(marks == [9, 10, 9] && naive == [9, 10, 10, 9])
+}
+
+fn pairClaims() -> Array[Claim] {
+  [
+    Claim{name: "merges apply by rank, and lists or lines both name them", seen: same(idsOf(PAIRS, "ab ab"), [3, 4])},
+    Claim{name: "of equal merges the leftmost goes first", seen: same(idsOf(PAIRS, "aaa"), [8, 0])},
+    Claim{name: "composition comes before the bytes", seen: same(idsOf(PAIRS, spelled([101, 769])), [5, 6])},
+    Claim{name: "line ends and repeated spaces survive", seen: same(idsOf(PAIRS, "a\n\n  ab"), [0, 7, 7, 2, 4])},
+    Claim{name: "a control token takes the white space it asks for", seen: same(idsOf(PAIRS, "a<|im_end|> \n b"), [0, 10, 1])},
+    Claim{name: "bytes come back as text", seen: same(textOf(PAIRS, [5, 6, 4, 7]), "é ab\n")},
+    Claim{name: "a broken character becomes one replacement", seen: same(textOf(PAIRS, [5, 0]), "�a")},
+    Claim{name: "tokens are spelled in bytes, and control tokens are not", seen: same(spelledFrom(PAIRS, 3, 11), [[97, 98], [32, 97, 98], [195], [169], [10], [97, 97], [], []])},
+    Claim{name: "special tokens stay out of plain text", seen: same(textOf(PAIRS, [9, 0, 10]), "a")}
+  ]
+}
+
+fn otherClaims() -> Array[Claim] {
+  [
+    Claim{name: "accents and case go, signs and ideographs stand alone", seen: same(idsOf(PIECES, "Cafés!世"), [1, 3, 4, 5, 6, 2])},
+    Claim{name: "a word with an unknown end is unknown", seen: same(idsOf(PIECES, "cafex"), [1, 0, 2])},
+    Claim{name: "pieces join without the space before a sign", seen: same(textOf(PIECES, [1, 3, 4, 5, 2]), "cafes!")},
+    Claim{name: "the best summed score wins, not the longest piece", seen: same(idsOf(SCORED, "ab a"), [5, 3, 5])},
+    Claim{name: "an unknown character falls back to its bytes", seen: same(idsOf(SCORED, "aé"), [5, 6, 7])},
+    Claim{name: "a poor token still beats unknown characters", seen: same(idsOf(SCORED, "dcd"), [1, 0, 8])},
+    Claim{name: "marks and byte tokens are spelled out", seen: same(spelledFrom(SCORED, 4, 8), [[97, 98], [32, 97], [195], [169]])},
+    Claim{name: "without all bytes it is unknown", seen: same(idsOf(SCORED, "a世"), [5, 0])},
+    Claim{name: "byte tokens join into characters", seen: same(textOf(SCORED, [5, 6, 7, 5]), "aé a")}
+  ]
+}
+
+fn textClaims() -> Array[Claim] {
+  let forms = Composition.forms()
+
+  [
+    Claim{name: "the classic rule keeps numbers whole", seen: Ok(Segments.words(Segments.Classic, "It's 2024  ok?!") == ["It", "'s", " 2024", " ", " ok", "?!"])},
+    Claim{name: "triples cut long numbers", seen: Ok(Segments.words(Segments.Triples, "12345 (ab)\n\nX") == ["123", "45", " (", "ab", ")\n\n", "X"])},
+    Claim{name: "singles cut every digit and ignore case", seen: Ok(Segments.words(Segments.Singles, "I'LL 12") == ["I", "'LL", " ", "1", "2"])},
+    Claim{name: "marks are put in order and joined", seen: Ok(Composition.compose(&forms, spelled([97, 769, 803])) == spelled([7841, 769]))},
+    Claim{name: "syllables compose and come apart", seen: Ok(Composition.compose(&forms, spelled([4370, 4449, 4523])) == "한" && Composition.decompose(&forms, "한").length() == 3)},
+    Claim{name: "compatibility signs are left alone", seen: Ok(Composition.compose(&forms, "ﬁ") == "ﬁ" && Composition.compose(&forms, spelled([8491])) == "Å")},
+    Claim{name: "classes hold beyond the basic range", seen: Ok(Unicode.isIn(Unicode.Letter, '世') && Unicode.isIn(Unicode.Number, '½') && Unicode.within(&Unicode.rangesOf(Unicode.Space), 8195) && !Unicode.isIn(Unicode.Letter, '1'))},
+    Claim{name: "a surrogate is not text", seen: Ok(Bytewise.lossyText(&[237, 160, 128, 65]) == "���A")}
+  ]
+}
+
+fn chatClaims() -> Array[Claim] {
+  [
+    Claim{name: "bracketed turns", seen: same(Chat.preview(Chat.Bracketed, &talk(), true), "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n")},
+    Claim{name: "headed turns", seen: same(Chat.preview(Chat.Headed, &[said(Chat.User, " Hi ")], true), "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")},
+    Claim{name: "instructions join the first turn where there is no system turn", seen: same(Chat.preview(Chat.Turns, &talk().slice(0, 2), true), "<bos><start_of_turn>user\nBe brief.\n\nHi<end_of_turn>\n<start_of_turn>model\n")},
+    Claim{name: "instruction brackets", seen: same(Chat.preview(Chat.Instructions, &talk(), true), "<s>[INST] <<SYS>>\nBe brief.\n<</SYS>>\n\nHi [/INST] Hello </s><s>[INST] Bye [/INST]")},
+    Claim{name: "a typed marker does not end a turn", seen: forged()}
+  ]
+}
+
+/// The kind and a word of the refusal, or what was accepted instead.
+fn refused[T](name: Str, seen: Fallible[T], kind: Error.ErrorKind, word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.kind == kind && problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn acceptedFiles() -> Array[Str] {
+  let without = |old: Str, new: Str| Reader.parse(PAIRS.replace(old, new))
+
+  refused("text that is not JSON", Reader.parse("\{"), Error.CorruptArtifact, "JSON")
+    .concat(refused("a missing file", Reader.load("no/such/tokenizer.json"), Error.IoFailure, "no/such/tokenizer.json"))
+    .concat(refused("an unknown model", without("\"BPE\"", "\"Oracle\""), Error.UnsupportedOperation, "Oracle"))
+    .concat(refused("an unknown normalizer", without("\"NFC\"", "\"Rot13\""), Error.UnsupportedOperation, "Rot13"))
+    .concat(refused("an unknown splitter", without("\"ByteLevel\",\"add", "\"Oracle\",\"add"), Error.UnsupportedOperation, "Oracle"))
+    .concat(refused("an unknown expression", without("\"ByteLevel\",\"add_prefix_space\":false", "\"Split\",\"pattern\":\{\"Regex\":\"x+\"\}"), Error.UnsupportedOperation, "x+"))
+    .concat(refused("two tokens with one ID", without("\"ab\":3", "\"ab\":1"), Error.CorruptArtifact, "one ID"))
+    .concat(refused("a negative ID", without("\"ab\":3", "\"ab\":-3"), Error.CorruptArtifact, "usable ID"))
+    .concat(refused("a merge of three", without("\"a b\"", "\"a b c\""), Error.CorruptArtifact, "a b c"))
+    .concat(refused("an unknown token that is missing", Reader.parse(PIECES.replace("\"unk_token\":\"[UNK]\"", "\"unk_token\":\"[NONE]\"")), Error.CorruptArtifact, "[NONE]"))
+    .concat(refused("an ID beyond the vocabulary", textOf(PAIRS, [99]), Error.OutOfBounds, "99"))
+    .concat(refused("two user turns in a row", Chat.render(Chat.Bracketed, &[said(Chat.User, "a"), said(Chat.User, "b")], true), Error.InvalidArgument, "message 2"))
+    .concat(refused("a conversation without a user", Chat.render(Chat.Bracketed, &[said(Chat.System, "a")], true), Error.InvalidArgument, "user"))
+    .concat(refused("a reply to a reply", Chat.render(Chat.Bracketed, &talk().slice(0, 3), true), Error.InvalidArgument, "already"))
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in pairClaims().concat(otherClaims()).concat(textClaims()).concat(chatClaims()) {
+    match claim.seen {
+      case Ok(holds) => if !holds { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn fileSchema() -> Validator.Validator[FileFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: FileFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every claim about tokenizer files holds."),
+      Rules.check("accepted", |f: FileFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Files and conversations that cannot be reproduced are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = FileFacts{broken: broken(), accepted: acceptedFiles()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("TokenizerFile", &[Test.that("tokenizer files are reproduced", Rules.holds(&fileSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

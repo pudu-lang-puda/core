@@ -5,10 +5,11 @@ module Kit.Nn.Layers.FunctionalFinal
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.Layers.Spatial as Spatial
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -81,7 +82,7 @@ fn sdpaHead(qv: &Array[Float64], kv: &Array[Float64], vv: &Array[Float64], qOff:
  */
 
 @since("0.1.0")
-export fn scaledDotProductAttention(q: &Tensor, k: &Tensor, v: &Tensor, isCausal: Bool) -> Result[Tensor, KitError] {
+export fn scaledDotProductAttention(q: &Tensor, k: &Tensor, v: &Tensor, isCausal: Bool) -> Fallible[Tensor] {
   let r = Tensors.rank(q)
 
   if (r != 2 && r != 3) || Tensors.rank(k) != r || Tensors.rank(v) != r {
@@ -123,7 +124,7 @@ export fn scaledDotProductAttention(q: &Tensor, k: &Tensor, v: &Tensor, isCausal
 
 /**
  * Fused linear projection and mean cross-entropy loss: computes `crossEntropy(hidden @ weight^T, targets)`
- * using online log-sum-exp without materializing the `[n, c]` logits matrix.
+ * one row of logits at a time, without materializing the `[n, c]` logits matrix.
  *
  * @param hidden rank-2 input features `[n, d]`
  * @param weight rank-2 class weight matrix `[c, d]`
@@ -132,7 +133,7 @@ export fn scaledDotProductAttention(q: &Tensor, k: &Tensor, v: &Tensor, isCausal
  */
 
 @since("0.1.0")
-export fn linearCrossEntropy(hidden: &Tensor, weight: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+export fn linearCrossEntropy(hidden: &Tensor, weight: &Tensor, targets: &Tensor) -> Fallible[Float64] {
   if Tensors.rank(hidden) != 2 || Tensors.rank(weight) != 2 || Tensors.rank(targets) != 1 {
     return Error.fail(Error.ShapeMismatch, "linearCrossEntropy requires hidden [n, d], weight [c, d], targets [n]")
   }
@@ -159,30 +160,18 @@ export fn linearCrossEntropy(hidden: &Tensor, weight: &Tensor, targets: &Tensor)
     }
 
     let hOff = r * d
-    var mx = 0.0
-    var sumExp = 0.0
-    var targetLogit = 0.0
+    var logits: Array[Float64] = []
 
     for j in 0..c {
       let wOff = j * d
       var z = 0.0
 
       for k in 0..d { z = z + hv[hOff + k] * wv[wOff + k] }
-      if j == cls { targetLogit = z }
-      if j == 0 {
-        mx = z
-        sumExp = 1.0
-      } else if z > mx {
-        sumExp = sumExp * F.exp(mx - z) + 1.0
-        mx = z
-      } else {
-        sumExp = sumExp + F.exp(z - mx)
-      }
+
+      logits = logits.push(z)
     }
 
-    let lse = mx + Option.unwrapOr(F.ln(sumExp), 0.0)
-
-    total = total + (lse - targetLogit)
+    total = total + (Elementary.logSumExp(&logits, 0, c) - logits[cls])
   }
 
   Ok(total / F.fromInt(n))
@@ -199,7 +188,7 @@ export fn linearCrossEntropy(hidden: &Tensor, weight: &Tensor, targets: &Tensor)
  */
 
 @since("0.1.0")
-export fn fractionalMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn fractionalMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 5 {
     return Error.fail(Error.ShapeMismatch, "fractionalMaxPool3d requires a 5D NCDHW tensor")
   }
@@ -239,7 +228,7 @@ export fn fractionalMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Re
                 for iw in w0..w1 {
                   let v = vals[off + (id * inH + ih) * inW + iw]
 
-                  if v > best { best = v }
+                  best = Elementary.larger(best, v)
                 }
               }
             }
@@ -265,7 +254,7 @@ export fn fractionalMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Re
  */
 
 @since("0.1.0")
-export fn featureAlphaDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+export fn featureAlphaDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Drawn[Tensor] {
   if Tensors.rank(x) < 2 {
     return Error.fail(Error.ShapeMismatch, "featureAlphaDropout requires a tensor of rank >= 2")
   }
@@ -309,7 +298,7 @@ export fn featureAlphaDropout(stream: &Stream, x: &Tensor, p: Float64, training:
  */
 
 @since("0.1.0")
-export fn featureDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+export fn featureDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Drawn[Tensor] {
   if Tensors.rank(x) < 2 {
     return Error.fail(Error.ShapeMismatch, "featureDropout requires a tensor of rank >= 2")
   }
@@ -349,7 +338,7 @@ export fn featureDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool
  */
 
 @since("0.1.0")
-export fn upsample(x: &Tensor, outH: Int, outW: Int, bilinear: Bool) -> Result[Tensor, KitError] {
+export fn upsample(x: &Tensor, outH: Int, outW: Int, bilinear: Bool) -> Fallible[Tensor] {
   if bilinear { Spatial.interpolateBilinear2d(x, outH, outW) } else { Spatial.interpolateNearest2d(x, outH, outW) }
 }
 
@@ -364,7 +353,7 @@ export fn upsample(x: &Tensor, outH: Int, outW: Int, bilinear: Bool) -> Result[T
  */
 
 @since("0.1.0")
-export fn scaledMm(a: &Tensor, b: &Tensor, scaleA: Float64, scaleB: Float64) -> Result[Tensor, KitError] {
+export fn scaledMm(a: &Tensor, b: &Tensor, scaleA: Float64, scaleB: Float64) -> Fallible[Tensor] {
   if Tensors.rank(a) != 2 || Tensors.rank(b) != 2 {
     return Error.fail(Error.ShapeMismatch, "scaledMm requires rank-2 operands")
   }
@@ -395,7 +384,7 @@ export fn scaledMm(a: &Tensor, b: &Tensor, scaleA: Float64, scaleB: Float64) -> 
  */
 
 @since("0.1.0")
-export fn scaledAddmm(input: &Tensor, a: &Tensor, b: &Tensor, scaleA: Float64, scaleB: Float64, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+export fn scaledAddmm(input: &Tensor, a: &Tensor, b: &Tensor, scaleA: Float64, scaleB: Float64, beta: Float64, alpha: Float64) -> Fallible[Tensor] {
   if !F.isFinite(beta) || !F.isFinite(alpha) {
     return Error.fail(Error.InvalidArgument, "scaledAddmm beta and alpha must be finite")
   }
@@ -424,7 +413,7 @@ export fn scaledAddmm(input: &Tensor, a: &Tensor, b: &Tensor, scaleA: Float64, s
  */
 
 @since("0.1.0")
-export fn groupedMm(lhs: &Array[Tensor], rhs: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+export fn groupedMm(lhs: &Array[Tensor], rhs: &Array[Tensor]) -> Fallible[Array[Tensor]] {
   if lhs.length() != rhs.length() {
     return Error.fail(Error.ShapeMismatch, "groupedMm requires arrays of equal length")
   }

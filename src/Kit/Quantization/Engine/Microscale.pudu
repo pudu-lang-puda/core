@@ -8,7 +8,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -68,7 +68,7 @@ export fn formatSpec(format: MicroFormat) -> FormatSpec { Option.unwrapOr(FORMAT
  */
 
 @since("0.1.0")
-export fn quantize(tensor: &Tensor, format: MicroFormat, blockSize: Int) -> Result[MicroTensor, KitError] {
+export fn quantize(tensor: &Tensor, format: MicroFormat, blockSize: Int) -> Fallible[MicroTensor] {
   if blockSize < 1 { return Error.fail(Error.InvalidArgument, "microscale blockSize must be positive") }
 
   let spec = formatSpec(format)
@@ -116,7 +116,7 @@ export fn quantize(tensor: &Tensor, format: MicroFormat, blockSize: Int) -> Resu
  */
 
 @since("0.1.0")
-export fn dequantize(mt: &MicroTensor) -> Result[Tensor, KitError] {
+export fn dequantize(mt: &MicroTensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
   let total = mt.codes.length()
 
@@ -142,7 +142,7 @@ export fn dequantize(mt: &MicroTensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn hadamardRotate(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn hadamardRotate(tensor: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "hadamardRotate requires a rank-2 [rows, cols] tensor") }
 
   let rows = tensor.shape[0]

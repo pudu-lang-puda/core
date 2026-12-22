@@ -3,9 +3,9 @@
 module Kit.Nn.Layers.PadOps
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -37,7 +37,7 @@ fn mapIdx(idx: Int, len: Int, mode: PadMode) -> Int {
   -1
 }
 
-fn pad1dCore(x: &Tensor, left: Int, right: Int, mode: PadMode, value: Float64) -> Result[Tensor, KitError] {
+fn pad1dCore(x: &Tensor, left: Int, right: Int, mode: PadMode, value: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 3 || left < 0 || right < 0 { return Error.fail(Error.InvalidArgument, "pad1d requires 3D NCL tensor and non-negative pads") }
 
   let n = x.shape[0]
@@ -65,7 +65,7 @@ fn pad1dCore(x: &Tensor, left: Int, right: Int, mode: PadMode, value: Float64) -
   Tensors.fromValues(&out, &[n, c, outL], x.dtype)
 }
 
-fn pad2dCore(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, mode: PadMode, value: Float64) -> Result[Tensor, KitError] {
+fn pad2dCore(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, mode: PadMode, value: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 || left < 0 || right < 0 || top < 0 || bottom < 0 {
     return Error.fail(Error.InvalidArgument, "pad2d requires 4D NCHW tensor and non-negative pads")
   }
@@ -105,53 +105,53 @@ fn pad2dCore(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, mode: Pad
 
 /** Pads 3D `[N, C, L]` with a constant `value`. */
 @since("0.1.0")
-export fn constantPad1d(x: &Tensor, left: Int, right: Int, value: Float64) -> Result[Tensor, KitError] {
+export fn constantPad1d(x: &Tensor, left: Int, right: Int, value: Float64) -> Fallible[Tensor] {
   pad1dCore(x, left, right, ConstantMode, value)
 }
 
 /** Pads 3D `[N, C, L]` with zeros. */
 @since("0.1.0")
-export fn zeroPad1d(x: &Tensor, left: Int, right: Int) -> Result[Tensor, KitError] { pad1dCore(x, left, right, ConstantMode, 0.0) }
+export fn zeroPad1d(x: &Tensor, left: Int, right: Int) -> Fallible[Tensor] { pad1dCore(x, left, right, ConstantMode, 0.0) }
 
 /** Pads 3D `[N, C, L]` by reflecting interior boundary elements. */
 @since("0.1.0")
-export fn reflectionPad1d(x: &Tensor, left: Int, right: Int) -> Result[Tensor, KitError] { pad1dCore(x, left, right, ReflectMode, 0.0) }
+export fn reflectionPad1d(x: &Tensor, left: Int, right: Int) -> Fallible[Tensor] { pad1dCore(x, left, right, ReflectMode, 0.0) }
 
 /** Pads 3D `[N, C, L]` by replicating edge elements. */
 @since("0.1.0")
-export fn replicationPad1d(x: &Tensor, left: Int, right: Int) -> Result[Tensor, KitError] { pad1dCore(x, left, right, ReplicateMode, 0.0) }
+export fn replicationPad1d(x: &Tensor, left: Int, right: Int) -> Fallible[Tensor] { pad1dCore(x, left, right, ReplicateMode, 0.0) }
 
 /** Pads 3D `[N, C, L]` by wrapping circularly. */
 @since("0.1.0")
-export fn circularPad1d(x: &Tensor, left: Int, right: Int) -> Result[Tensor, KitError] { pad1dCore(x, left, right, CircularMode, 0.0) }
+export fn circularPad1d(x: &Tensor, left: Int, right: Int) -> Fallible[Tensor] { pad1dCore(x, left, right, CircularMode, 0.0) }
 
 /** Pads 4D `[N, C, H, W]` with a constant `value`. */
 @since("0.1.0")
-export fn constantPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, value: Float64) -> Result[Tensor, KitError] {
+export fn constantPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, value: Float64) -> Fallible[Tensor] {
   pad2dCore(x, left, right, top, bottom, ConstantMode, value)
 }
 
 /** Pads 4D `[N, C, H, W]` with zeros. */
 @since("0.1.0")
-export fn zeroPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Result[Tensor, KitError] {
+export fn zeroPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Fallible[Tensor] {
   pad2dCore(x, left, right, top, bottom, ConstantMode, 0.0)
 }
 
 /** Pads 4D `[N, C, H, W]` by reflection. */
 @since("0.1.0")
-export fn reflectionPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Result[Tensor, KitError] {
+export fn reflectionPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Fallible[Tensor] {
   pad2dCore(x, left, right, top, bottom, ReflectMode, 0.0)
 }
 
 /** Pads 4D `[N, C, H, W]` by edge replication. */
 @since("0.1.0")
-export fn replicationPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Result[Tensor, KitError] {
+export fn replicationPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Fallible[Tensor] {
   pad2dCore(x, left, right, top, bottom, ReplicateMode, 0.0)
 }
 
 /** Pads 4D `[N, C, H, W]` circularly. */
 @since("0.1.0")
-export fn circularPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Result[Tensor, KitError] {
+export fn circularPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int) -> Fallible[Tensor] {
   pad2dCore(x, left, right, top, bottom, CircularMode, 0.0)
 }
 
@@ -163,7 +163,7 @@ export fn circularPad2d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int
  */
 
 @since("0.1.0")
-export fn softmax2d(x: &Tensor) -> Result[Tensor, KitError] {
+export fn softmax2d(x: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "softmax2d requires a 4D NCHW tensor") }
 
   let n = x.shape[0]
@@ -209,8 +209,8 @@ export fn softmax2d(x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn instanceNorm1d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
-  if Tensors.rank(x) != 3 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "instanceNorm1d requires 3D tensor and eps > 0") }
+export fn instanceNorm1d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
+  if Tensors.rank(x) != 3 || !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "instanceNorm1d requires 3D tensor and eps > 0") }
 
   let n = x.shape[0]
   let c = x.shape[1]
@@ -234,7 +234,7 @@ export fn instanceNorm1d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
         vSum = vSum + d * d
       }
 
-      let invStd = 1.0 / Option.unwrapOr(F.sqrt(vSum / F.fromInt(len) + eps), 1.0)
+      let invStd = 1.0 / Elementary.sqrt(vSum / F.fromInt(len) + eps)
 
       for i in 0..len { out = out.push((vals[off + i] - mean) * invStd) }
     }
@@ -252,8 +252,8 @@ export fn instanceNorm1d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn instanceNorm3d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
-  if Tensors.rank(x) != 5 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "instanceNorm3d requires 5D tensor and eps > 0") }
+export fn instanceNorm3d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
+  if Tensors.rank(x) != 5 || !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "instanceNorm3d requires 5D tensor and eps > 0") }
 
   let n = x.shape[0]
   let c = x.shape[1]
@@ -277,7 +277,7 @@ export fn instanceNorm3d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
         vSum = vSum + d * d
       }
 
-      let invStd = 1.0 / Option.unwrapOr(F.sqrt(vSum / F.fromInt(vol) + eps), 1.0)
+      let invStd = 1.0 / Elementary.sqrt(vSum / F.fromInt(vol) + eps)
 
       for i in 0..vol { out = out.push((vals[off + i] - mean) * invStd) }
     }

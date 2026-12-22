@@ -1,0 +1,192 @@
+/** @Kit.Data.Loader.Sampler — which rows a pass visits, in which order, and in which batches
+ *
+ * A sampler answers row numbers and never touches the rows, so any of them combine: draw an order,
+ * take the share of one replica, then cut it into batches.
+ */
+
+@since("0.1.0")
+module Kit.Data.Loader.Sampler
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Std.Sort as Sort
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Random.Sources.Stream {Drawn, Stream}
+import Kit.Random.Sources.Stream as Streams
+
+/** @Kit.Data.Loader.Sampler.Uneven — what replicas do with rows that cannot be shared evenly */
+@since("0.1.0")
+export type Uneven =
+  | Repeat
+  | Drop
+derives Show, Ord, Encode, Decode
+
+/// Rows for each replica, from the row and replica counts.
+type ShareSize = fn(Int, Int) -> Int
+
+const SHARE_SIZES: Map[Uneven, ShareSize] = mapOf([(Repeat, roundedUp), (Drop, roundedDown)])
+
+/// A row and the number that decides its place.
+type Placed = { row: Int, key: Float64 }
+
+fn roundedUp(rows: Int, replicas: Int) -> Int { (rows + replicas - 1) / replicas }
+
+fn roundedDown(rows: Int, replicas: Int) -> Int { rows / replicas }
+
+/// Every row of `count` once, in random order.
+@since("0.1.0")
+export fn shuffled(count: Int, stream: &Stream) -> (Stream, Array[Int]) { mixed((0..count).toArray(), stream) }
+
+/// `count` rows, each drawn with a chance proportional to its weight, with or without repeats.
+@since("0.1.0")
+export fn weighted(weights: &Array[Float64], count: Int, repeats: Bool, stream: &Stream) -> Drawn[Array[Int]] {
+  if !weights.filter(|weight: Float64| !(weight >= 0.0) || !F.isFinite(weight)).isEmpty() { return Error.fail(Error.InvalidArgument, "row weights must be finite and not negative") }
+
+  let usable = weights.filter(|weight: Float64| weight > 0.0).length()
+
+  if count < 0 || count > 0 && usable == 0 || !repeats && count > usable {
+    return Error.fail(Error.InvalidArgument, count.toText() + " rows cannot be drawn from " + usable.toText() + " rows with weight")
+  }
+
+  Ok(if repeats { drawnAgain(weights, count, stream) } else { drawnOnce(weights, count, stream) })
+}
+
+/// `count` rows drawn with repeats so that every class of `labels` is equally likely.
+@since("0.1.0")
+export fn balanced(labels: &Array[Int], count: Int, stream: &Stream) -> Drawn[Array[Int]] {
+  let sizes = classSizes(labels)
+
+  weighted(&labels.map(|label: Int| 1.0 / F.fromInt(Option.unwrapOr(sizes.get(label), 1))), count, true, stream)
+}
+
+/// Every row once, with each class spread evenly over the pass, so that batches keep the proportions of the whole.
+@since("0.1.0")
+export fn stratified(labels: &Array[Int], stream: &Stream) -> (Stream, Array[Int]) {
+  let sizes = classSizes(labels)
+  let (next, order) = shuffled(labels.length(), stream)
+  var met: Map[Int, Int] = mapOf([])
+  var placed: Array[Placed] = []
+
+  for row in order {
+    let before = Option.unwrapOr(met.get(labels[row]), 0)
+
+    met = met.insert(labels[row], before + 1)
+    placed = placed.push(Placed{row: row, key: (F.fromInt(before) + 0.5) / F.fromInt(Option.unwrapOr(sizes.get(labels[row]), 1))})
+  }
+
+  (next, inPlace(&placed))
+}
+
+/// The rows of `order` for one of `replicas`. All shares have one size: `Repeat` fills up from the start, `Drop` leaves the remainder out.
+@since("0.1.0")
+export fn share(order: &Array[Int], replica: Int, replicas: Int, uneven: Uneven) -> Fallible[Array[Int]] {
+  if replicas < 1 || replica < 0 || replica >= replicas { return Error.fail(Error.InvalidArgument, "replica " + replica.toText() + " is not one of " + replicas.toText()) }
+  if order.isEmpty() { return Ok([]) }
+
+  let size = Option.unwrapOr(SHARE_SIZES.get(uneven), roundedUp)(order.length(), replicas)
+
+  Ok((0..size).toArray().map(|at: Int| order[(replica + at * replicas) % order.length()]))
+}
+
+/// `order` cut into runs of `size`. A shorter last run is kept unless `dropLast`.
+@since("0.1.0")
+export fn batched(order: &Array[Int], size: Int, dropLast: Bool) -> Fallible[Array[Array[Int]]] {
+  if size < 1 { return Error.fail(Error.InvalidArgument, "a batch needs a row, got " + size.toText()) }
+
+  let runs = if dropLast { order.length() / size } else { roundedUp(order.length(), size) }
+
+  Ok((0..runs).toArray().map(|run: Int| order.slice(run * size, if (run + 1) * size < order.length() { (run + 1) * size } else { order.length() })))
+}
+
+/// Batches of rows with similar lengths, longest rows together, visited in random order.
+@since("0.1.0")
+export fn byLength(lengths: &Array[Int], size: Int, stream: &Stream) -> Drawn[Array[Array[Int]]] {
+  let (next, order) = shuffled(lengths.length(), stream)
+  let runs = batched(&order.sortBy(|a: Int, b: Int| lengths[b] < lengths[a]), size, false)?
+  let (after, visits) = shuffled(runs.length(), &next)
+
+  Ok((after, visits.map(|run: Int| runs[run])))
+}
+
+/// `items` in random order, by exchanging each place with one before it.
+fn mixed(items: Array[Int], stream: &Stream) -> (Stream, Array[Int]) {
+  var order = items
+  var current = *stream
+  var last = order.length() - 1
+
+  while last > 0 {
+    let (next, other) = Streams.below(&current, last + 1)
+    let held = order[last]
+
+    order[last] = order[other]
+    order[other] = held
+    current = next
+    last = last - 1
+  }
+
+  (current, order)
+}
+
+/// Finds each draw among the running totals of the weights.
+fn drawnAgain(weights: &Array[Float64], count: Int, stream: &Stream) -> (Stream, Array[Int]) {
+  var totals: Array[Float64] = []
+  var sum = 0.0
+
+  for weight in *weights {
+    sum = sum + weight
+    totals = totals.push(sum)
+  }
+
+  var current = *stream
+  var rows: Array[Int] = []
+
+  for _ in 0..count {
+    let (next, unit) = Streams.uniform(&current)
+    let row = Sort.upperBound(&totals, unit * sum)
+
+    current = next
+    rows = rows.push(if row < weights.length() { row } else { heaviestLast(weights) })
+  }
+
+  (current, rows)
+}
+
+/// The last row with weight, for a draw that rounds up to the whole sum.
+fn heaviestLast(weights: &Array[Float64]) -> Int {
+  var row = weights.length() - 1
+
+  while row > 0 && weights[row] == 0.0 { row = row - 1 }
+
+  row
+}
+
+/// Gives each row an arrival time at a rate equal to its weight and takes the first arrivals.
+fn drawnOnce(weights: &Array[Float64], count: Int, stream: &Stream) -> (Stream, Array[Int]) {
+  var current = *stream
+  var placed: Array[Placed] = []
+
+  for row in 0..weights.length() {
+    if weights[row] > 0.0 {
+      let (next, unit) = Streams.uniform(&current)
+
+      current = next
+      placed = placed.push(Placed{row: row, key: 0.0 - Option.unwrapOr(F.ln(1.0 - unit), 0.0) / weights[row]})
+    }
+  }
+
+  (current, inPlace(&placed).slice(0, count))
+}
+
+fn inPlace(placed: &Array[Placed]) -> Array[Int] { placed.sortBy(|a: Placed, b: Placed| a.key < b.key).map(|at: Placed| at.row) }
+
+fn classSizes(labels: &Array[Int]) -> Map[Int, Int] {
+  var sizes: Map[Int, Int] = mapOf([])
+
+  for label in *labels { sizes = sizes.insert(label, Option.unwrapOr(sizes.get(label), 0) + 1) }
+
+  sizes
+}

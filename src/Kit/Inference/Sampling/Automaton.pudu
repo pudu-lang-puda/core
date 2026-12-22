@@ -1,0 +1,325 @@
+/** @Kit.Inference.Sampling.Automaton — a pattern as a table of states over bytes
+ *
+ * Tokens can end inside a character, so matching goes byte by byte. States that no text can finish from
+ * are removed, which leaves one question per byte: whether the table has a next state.
+ */
+
+@since("0.1.0")
+module Kit.Inference.Sampling.Automaton
+
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Inference.Sampling.Pattern {Pattern}
+import Kit.Inference.Sampling.Pattern as Patterns
+
+/** @Kit.Inference.Sampling.Automaton.Automaton — the table. The start is state zero, and minus one is no state
+ *
+ * @field classes    the column of each byte
+ * @field width      number of columns
+ * @field moves      next state for each state and column
+ * @field accepting  whether the text may end in each state
+ */
+
+@since("0.1.0")
+export type Automaton = { classes: Array[Int], width: Int, moves: Array[Int], accepting: Array[Bool] }
+
+/// A node either reads one byte of a range and goes to `next[0]`, or, with an empty range, goes to all of `next` at once.
+type Node = { low: Int, high: Int, next: Array[Int] }
+
+/// Nodes made so far, and the one to enter by.
+type Net = { nodes: Map[Int, Node], entry: Int }
+
+type Linked = Fallible[Net]
+
+/// The node at which a text is complete.
+const DONE: Int = 0
+
+const MOST_NODES: Int = 400000
+
+const MOST_STATES: Int = 50000
+
+/// First and last code points of each byte length, without the surrogates.
+const LENGTHS: Array[(Int, Int, Int)] = [(0, 127, 1), (128, 2047, 2), (2048, 55295, 3), (57344, 65535, 3), (65536, 1114111, 4)]
+
+/// Lead byte offsets by length.
+const LEADS: Array[Int] = [0, 0, 192, 224, 240]
+
+/// Builds the table for `pattern`, or refuses one that matches no text or needs too many states.
+@since("0.1.0")
+export fn compile(pattern: &Pattern) -> Fallible[Automaton] {
+  let net = link(&Net{nodes: mapOf([(DONE, Node{low: 1, high: 0, next: []})]), entry: DONE}, pattern, DONE)?
+  let (classes, starts) = columns(&net)
+  let width = starts.length()
+  let first = reach(&net, &[net.entry])
+  var states = [first]
+  var known: Map[Array[Int], Int] = mapOf([(first, 0)])
+  var behind: Map[Array[Int], Int] = mapOf([])
+  var moves: Array[Int] = []
+  var at = 0
+
+  while at < states.length() {
+    let nodes = states[at].filter(|id: Int| id != DONE).map(|id: Int| nodeOf(&net, id))
+
+    for column in 0..width {
+      let targets = nodes.filter(|node: Node| node.low <= starts[column] && starts[column] <= node.high).map(|node: Node| node.next[0])
+
+      // Many columns lead to the same nodes, so the state behind a list of them is looked up first.
+      if targets.isEmpty() {
+        moves = moves.push(-1)
+      } else if let Some(state) = behind.get(targets) {
+        moves = moves.push(state)
+      } else {
+        let set = reach(&net, &targets)
+        let state = Option.unwrapOr(known.get(set), states.length())
+
+        if state == states.length() {
+          known = known.insert(set, state)
+          states = states.push(set)
+        }
+
+        behind = behind.insert(targets, state)
+        moves = moves.push(state)
+      }
+    }
+
+    if states.length() > MOST_STATES { return Error.fail(Error.ResourceExhausted, "the pattern needs more than " + MOST_STATES.toText() + " states") }
+
+    at = at + 1
+  }
+
+  let accepting = states.map(|set: Array[Int]| set.contains(DONE))
+  let living = finishing(&moves, width, &accepting)
+
+  if !living[0] { return Error.fail(Error.InvalidArgument, "the pattern matches no text") }
+
+  Ok(Automaton{classes: classes, width: width, moves: moves.map(|to: Int| if to >= 0 && living[to] { to } else { -1 }), accepting: accepting})
+}
+
+/// The state after `octet`, or minus one where no text goes on that way.
+@since("0.1.0")
+export fn step(table: &Automaton, state: Int, octet: Int) -> Int { if state < 0 { -1 } else { table.moves[state * table.width + table.classes[octet]] } }
+
+/// The state after all of `octets`, or minus one.
+@since("0.1.0")
+export fn follow(table: &Automaton, state: Int, octets: &Array[Int]) -> Int { octets.reduce(|now: Int, octet: Int| step(table, now, octet), state) }
+
+/// Whether `octets` are a complete text of the pattern.
+@since("0.1.0")
+export fn matches(table: &Automaton, octets: &Array[Int]) -> Bool {
+  let last = follow(table, 0, octets)
+
+  last >= 0 && table.accepting[last]
+}
+
+fn nodeOf(net: &Net, id: Int) -> Node { Option.unwrapOr(net.nodes.get(id), Node{low: 1, high: 0, next: []}) }
+
+fn added(net: &Net, node: Node) -> Linked {
+  let id = net.nodes.size()
+
+  if id >= MOST_NODES { return Error.fail(Error.ResourceExhausted, "the pattern needs more than " + MOST_NODES.toText() + " steps") }
+
+  Ok(Net{nodes: net.nodes.insert(id, node), entry: id})
+}
+
+/// Adds `pattern` in front of the node `next`.
+fn link(net: &Net, pattern: &Pattern, next: Int) -> Linked {
+  match *pattern {
+    case Patterns.Empty => Ok(Net{..*net, entry: next})
+    case Patterns.Letters(ranges) => linkLetters(net, &ranges, next)
+    case Patterns.Follow(parts) => {
+      var now = Net{..*net, entry: next}
+
+      for at in 0..parts.length() { now = link(&now, &parts[parts.length() - 1 - at], now.entry)? }
+
+      Ok(now)
+    }
+    case Patterns.Either(choices) => {
+      var now = *net
+      var entries: Array[Int] = []
+
+      for choice in choices {
+        now = link(&now, &choice, next)?
+        entries = entries.push(now.entry)
+      }
+
+      added(&now, Node{low: 1, high: 0, next: entries})
+    }
+    case Patterns.Repeat(inner, least, most) => linkRepeat(net, &inner, least, most, next)
+  }
+}
+
+fn linkRepeat(net: &Net, inner: &Pattern, least: Int, most: Int, next: Int) -> Linked {
+  var now = Net{..*net, entry: next}
+
+  if most < 0 {
+    // The loop node is entered before its body exists, so it is written twice.
+    let ring = added(net, Node{low: 1, high: 0, next: [next]})?
+    let body = link(&ring, inner, ring.entry)?
+
+    now = Net{nodes: body.nodes.insert(ring.entry, Node{low: 1, high: 0, next: [body.entry, next]}), entry: ring.entry}
+  } else {
+    for _ in least..most {
+      let body = link(&now, inner, now.entry)?
+
+      now = added(&body, Node{low: 1, high: 0, next: [body.entry, next]})?
+    }
+  }
+
+  for _ in 0..least { now = link(&now, inner, now.entry)? }
+
+  Ok(now)
+}
+
+fn linkLetters(net: &Net, ranges: &Array[(Int, Int)], next: Int) -> Linked {
+  var now = *net
+  var entries: Array[Int] = []
+
+  for range in *ranges {
+    for octets in spelled(range[0], range[1]) {
+      var entry = next
+
+      for at in 0..octets.length() {
+        let (low, high) = octets[octets.length() - 1 - at]
+
+        now = added(&now, Node{low: low, high: high, next: [entry]})?
+        entry = now.entry
+      }
+
+      entries = entries.push(entry)
+    }
+  }
+
+  if entries.length() == 1 { Ok(Net{..now, entry: entries[0]}) } else { added(&now, Node{low: 1, high: 0, next: entries}) }
+}
+
+/// The byte ranges that spell the characters from `low` to `high`, as sequences in which each byte is free of the others.
+@since("0.1.0")
+export fn spelled(low: Int, high: Int) -> Array[Array[(Int, Int)]] {
+  var out: Array[Array[(Int, Int)]] = []
+
+  for (first, last, size) in LENGTHS {
+    let (from, to) = (if low > first { low } else { first }, if high < last { high } else { last })
+
+    if from <= to { out = out.concat(evenly(from, to, size)) }
+  }
+
+  out
+}
+
+/// Cuts at the places where a following byte would not run through its full range.
+fn evenly(low: Int, high: Int, size: Int) -> Array[Array[(Int, Int)]] {
+  var block = 64
+
+  for _ in 1..size {
+    if low / block != high / block {
+      if low % block != 0 {
+        let cut = (low / block + 1) * block
+
+        return evenly(low, cut - 1, size).concat(evenly(cut, high, size))
+      }
+      if high % block != block - 1 {
+        let cut = high / block * block
+
+        return evenly(low, cut - 1, size).concat(evenly(cut, high, size))
+      }
+    }
+
+    block = block * 64
+  }
+
+  let (from, to) = (octetsOf(low, size), octetsOf(high, size))
+
+  [(0..size).toArray().map(|at: Int| (from[at], to[at]))]
+}
+
+fn octetsOf(code: Int, size: Int) -> Array[Int] {
+  var out: Array[Int] = []
+  var rest = code
+
+  for _ in 1..size {
+    out = [128 + rest % 64].concat(out)
+    rest = rest / 64
+  }
+
+  [LEADS[size] + rest].concat(out)
+}
+
+/// Gives bytes that no range tells apart one column, and answers the columns with a byte of each.
+fn columns(net: &Net) -> (Array[Int], Array[Int]) {
+  var borders: Map[Int, Bool] = mapOf([(0, true)])
+
+  for node in net.nodes.values() {
+    if node.low <= node.high { borders = borders.insert(node.low, true).insert(node.high + 1, true) }
+  }
+
+  var classes: Array[Int] = []
+  var starts: Array[Int] = []
+
+  for octet in 0..256 {
+    if borders.containsKey(octet) { starts = starts.push(octet) }
+    classes = classes.push(starts.length() - 1)
+  }
+
+  (classes, starts)
+}
+
+/// The nodes that wait for a byte once `from` is entered, and `DONE` where the text may end. In rising order.
+fn reach(net: &Net, from: &Array[Int]) -> Array[Int] {
+  var seen: Map[Int, Bool] = mapOf([])
+  var open = *from
+  var out: Array[Int] = []
+
+  while !open.isEmpty() {
+    var next: Array[Int] = []
+
+    for id in open {
+      if !seen.containsKey(id) {
+        seen = seen.insert(id, true)
+
+        let node = nodeOf(net, id)
+
+        if id == DONE || node.low <= node.high { out = out.push(id) } else { next = next.concat(node.next) }
+      }
+    }
+
+    open = next
+  }
+
+  out.sortBy(|a: Int, b: Int| a < b)
+}
+
+/// Whether some text can still end from each state.
+fn finishing(moves: &Array[Int], width: Int, accepting: &Array[Bool]) -> Array[Bool] {
+  var before: Map[Int, Array[Int]] = mapOf([])
+
+  for state in 0..accepting.length() {
+    var last = -1
+
+    for column in 0..width {
+      let to = moves[state * width + column]
+
+      if to >= 0 && to != last { before = before.insert(to, Option.unwrapOr(before.get(to), []).push(state)) }
+
+      last = to
+    }
+  }
+
+  var living: Map[Int, Bool] = mapOf([])
+  var open = (0..accepting.length()).toArray().filter(|state: Int| accepting[state])
+
+  while !open.isEmpty() {
+    var next: Array[Int] = []
+
+    for state in open {
+      if !living.containsKey(state) {
+        living = living.insert(state, true)
+        next = next.concat(Option.unwrapOr(before.get(state), []))
+      }
+    }
+
+    open = next
+  }
+
+  (0..accepting.length()).toArray().map(|state: Int| living.containsKey(state))
+}

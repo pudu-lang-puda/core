@@ -1,0 +1,242 @@
+/** @Kit.Tokenizers.Text.Segments — splitting text into words without losing a character
+ *
+ * The rules of byte-level models are published as one expression that tries alternatives in order.
+ * `Classic`, `Triples`, and `Singles` scan for exactly those alternatives, so their pieces joined give the text back.
+ */
+
+@since("0.1.0")
+module Kit.Tokenizers.Text.Segments
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Std.Text as Text
+import Kit.Core.Functions.Callback {Gate}
+import Kit.Tokenizers.Text.Unicode as Unicode
+
+/** @Kit.Tokenizers.Text.Segments.SplitRule — how byte-level models find words
+ *
+ * `Classic` keeps numbers whole. `Triples` cuts them after three digits and `Singles` after one, and both let
+ * a word take one leading sign and keep line ends together.
+ */
+
+@since("0.1.0")
+export type SplitRule =
+  | Classic
+  | Triples
+  | Singles
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Text.Segments.Behavior — what becomes of the text that a delimiter matched */
+@since("0.1.0")
+export type Behavior =
+  | Removed
+  | Isolated
+  | Contiguous
+  | MergedWithPrevious
+  | MergedWithNext
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Text.Segments.Cut — a run of text, and whether a delimiter matched it */
+@since("0.1.0")
+export type Cut = { text: Str, matched: Bool } derives Show, Ord, Encode, Decode
+
+/// The settings behind a split rule.
+type Scan = { anyCase: Bool, signs: Bool, digits: Int }
+
+type Joiner = fn(&Array[Cut]) -> Array[Str]
+
+/// Letters with the classes that the rules ask for, found once per character.
+type Marked = { letters: Array[Char], kinds: Array[Int] }
+
+const LETTER: Int = 1
+const NUMBER: Int = 2
+const SPACE: Int = 3
+const LINE: Int = 4
+
+const SCANS: Map[SplitRule, Scan] = mapOf([
+    (Classic, Scan{anyCase: false, signs: false, digits: 0}),
+    (Triples, Scan{anyCase: true, signs: true, digits: 3}),
+    (Singles, Scan{anyCase: true, signs: true, digits: 1})
+  ])
+
+const JOINERS: Map[Behavior, Joiner] = mapOf([
+    (Removed, removed),
+    (Isolated, isolated),
+    (Contiguous, contiguous),
+    (MergedWithPrevious, withPrevious),
+    (MergedWithNext, withNext)
+  ])
+
+/// The published expressions that the scanners reproduce.
+const EXPRESSIONS: Map[Str, SplitRule] = mapOf([
+    ("'s|'t|'re|'ve|'m|'ll|'d| ?\\p\{L\}+| ?\\p\{N\}+| ?[^\\s\\p\{L\}\\p\{N\}]+|\\s+(?!\\S)|\\s+", Classic),
+    ("(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p\{L\}\\p\{N\}]?\\p\{L\}+|\\p\{N\}\{1,3\}| ?[^\\s\\p\{L\}\\p\{N\}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+", Triples),
+    ("(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p\{L\}\\p\{N\}]?\\p\{L\}+|\\p\{N\}| ?[^\\s\\p\{L\}\\p\{N\}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+", Singles)
+  ])
+
+/// The rule that a published expression stands for.
+@since("0.1.0")
+export fn ruleFor(expression: Str) -> Option[SplitRule] { EXPRESSIONS.get(expression) }
+
+/// The words of `text`, spaces and line ends included.
+@since("0.1.0")
+export fn words(rule: SplitRule, text: Str) -> Array[Str] {
+  let scan = Option.unwrapOr(SCANS.get(rule), Scan{anyCase: false, signs: false, digits: 0})
+  let marked = Marked{letters: text.chars(), kinds: kindsOf(text)}
+  var out: Array[Str] = []
+  var at = 0
+
+  while at < marked.letters.length() {
+    let end = wordEnd(&scan, &marked, at)
+
+    out = out.push(Text.fromChars(&marked.letters.slice(at, end)))
+    at = end
+  }
+
+  out
+}
+
+/// `text` cut where `matches` changes. With `single`, every matched character stands alone.
+@since("0.1.0")
+export fn cutsBy(text: Str, matches: Gate[Char], single: Bool) -> Array[Cut] {
+  let letters = text.chars()
+  var out: Array[Cut] = []
+  var start = 0
+
+  while start < letters.length() {
+    let matched = matches(letters[start])
+    var end = start + 1
+
+    while !(matched && single) && end < letters.length() && matches(letters[end]) == matched { end = end + 1 }
+
+    out = out.push(Cut{text: Text.fromChars(&letters.slice(start, end)), matched: matched})
+    start = end
+  }
+
+  out
+}
+
+/// `text` cut around every occurrence of `delimiter`.
+@since("0.1.0")
+export fn cutsAt(text: Str, delimiter: Str) -> Array[Cut] {
+  if delimiter.isEmpty() { return [Cut{text: text, matched: false}] }
+
+  let parts = text.split(delimiter)
+  var out: Array[Cut] = []
+
+  for at in 0..parts.length() {
+    if at > 0 { out = out.push(Cut{text: delimiter, matched: true}) }
+    if !parts[at].isEmpty() { out = out.push(Cut{text: parts[at], matched: false}) }
+  }
+
+  out
+}
+
+/// The pieces that `behavior` makes of `cuts`.
+@since("0.1.0")
+export fn joined(behavior: Behavior, cuts: &Array[Cut]) -> Array[Str] { Option.unwrapOr(JOINERS.get(behavior), isolated)(cuts) }
+
+fn removed(cuts: &Array[Cut]) -> Array[Str] { cuts.filter(|cut: Cut| !cut.matched).map(|cut: Cut| cut.text) }
+
+fn isolated(cuts: &Array[Cut]) -> Array[Str] { cuts.map(|cut: Cut| cut.text) }
+
+fn contiguous(cuts: &Array[Cut]) -> Array[Str] { glued(cuts, |before: Cut, now: Cut| before.matched == now.matched) }
+
+fn withPrevious(cuts: &Array[Cut]) -> Array[Str] { glued(cuts, |before: Cut, now: Cut| now.matched && !before.matched) }
+
+fn withNext(cuts: &Array[Cut]) -> Array[Str] { glued(cuts, |before: Cut, now: Cut| before.matched && !now.matched) }
+
+/// Joins each cut to the one before it where `belongs` says so.
+fn glued(cuts: &Array[Cut], belongs: fn(Cut, Cut) -> Bool) -> Array[Str] {
+  var out: Array[Str] = []
+
+  for at in 0..cuts.length() {
+    if at > 0 && belongs(cuts[at - 1], cuts[at]) { out[out.length() - 1] = out[out.length() - 1] + cuts[at].text } else { out = out.push(cuts[at].text) }
+  }
+
+  out
+}
+
+fn kindsOf(text: Str) -> Array[Int] {
+  let (letters, numbers, spaces) = (Unicode.rangesOf(Unicode.Letter), Unicode.rangesOf(Unicode.Number), Unicode.rangesOf(Unicode.Space))
+
+  text.chars().map(|letter: Char| {
+      let code = letter.code()
+
+      if code == 10 || code == 13 { LINE } else if Unicode.within(&letters, code) { LETTER } else if Unicode.within(&numbers, code) { NUMBER } else if Unicode.within(&spaces, code) { SPACE } else { 0 }
+    })
+}
+
+/// The end of the word that starts at `at`. The alternatives are tried in their published order.
+fn wordEnd(scan: &Scan, text: &Marked, at: Int) -> Int {
+  let short = contractionEnd(scan, text, at)
+
+  if short > at { return short }
+
+  let kind = text.kinds[at]
+  let spaced = text.letters[at] == ' '
+  let next = if at + 1 < text.kinds.length() { text.kinds[at + 1] } else { -1 }
+
+  // A word, after one space or, where the rule allows it, one sign.
+  if kind == LETTER { return runEnd(text, at, LETTER) }
+  if next == LETTER && (if scan.signs { kind == 0 || kind == SPACE } else { spaced }) { return runEnd(text, at + 1, LETTER) }
+
+  if scan.digits > 0 {
+    if kind == NUMBER {
+      let end = runEnd(text, at, NUMBER)
+
+      return if end > at + scan.digits { at + scan.digits } else { end }
+    }
+  } else if kind == NUMBER || spaced && next == NUMBER { return runEnd(text, at + (if kind == NUMBER { 0 } else { 1 }), NUMBER) }
+
+  // Signs, after one space, with the line ends that follow where the rule keeps them.
+  if kind == 0 || spaced && next == 0 {
+    let end = runEnd(text, at + (if kind == 0 { 0 } else { 1 }), 0)
+
+    return if scan.signs { runEnd(text, end, LINE) } else { end }
+  }
+
+  spaceEnd(scan, text, at)
+}
+
+/// The end of white space. It gives its last space to the word that follows, unless it ends in a line.
+fn spaceEnd(scan: &Scan, text: &Marked, at: Int) -> Int {
+  var end = at
+  var line = at
+
+  while end < text.kinds.length() && (text.kinds[end] == SPACE || text.kinds[end] == LINE) {
+    end = end + 1
+    if text.kinds[end - 1] == LINE { line = end }
+  }
+
+  if scan.signs && line > at { return line }
+
+  if end < text.kinds.length() && end > at + 1 { end - 1 } else { end }
+}
+
+fn runEnd(text: &Marked, at: Int, kind: Int) -> Int {
+  var end = at
+
+  while end < text.kinds.length() && text.kinds[end] == kind { end = end + 1 }
+
+  end
+}
+
+/// The end of a shortened word such as `'re`, or `at` where there is none.
+fn contractionEnd(scan: &Scan, text: &Marked, at: Int) -> Int {
+  if text.letters[at] != '\'' { return at }
+
+  for ending in ["s", "t", "re", "ve", "m", "ll", "d"] {
+    let end = at + 1 + ending.length()
+
+    if end <= text.letters.length() {
+      let found = Text.fromChars(&text.letters.slice(at + 1, end))
+
+      if (if scan.anyCase { found.toLower() } else { found }) == ending { return end }
+    }
+  }
+
+  at
+}

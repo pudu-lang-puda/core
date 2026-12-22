@@ -6,7 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Distributed.Collectives.Comm as Comm
@@ -18,6 +18,7 @@ import Kit.Nn.State.Store as Stores
 import Kit.Peft.Adapters.Lora as Lora
 import Kit.Peft.Adapters.Lora {LoraAdapter}
 import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Peft.Config.Lora as LoraConfigs
 import Kit.Quantization.Engine.Codec as QuantCodec
 import Kit.Quantization.Schemes.Types as QTypes
 import Kit.Quantization.Schemes.Types {QuantConfig}
@@ -47,10 +48,10 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
   worst
 }
 
-fn runPeftScenario() -> Result[PeftFacts, KitError] {
+fn runPeftScenario() -> Fallible[PeftFacts] {
   let w = tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0], [4, 4])
   let store0 = Stores.insert(&Stores.empty(), "attn.wq", w)?
-  let cfg = LoraConfig{rank: 2, alpha: 4.0, targetSuffixes: ["wq"], freezeBase: true, seed: 5}
+  let cfg = LoraConfig{rank: 2, alpha: 4.0, rule: LoraConfigs.PerRank, targetSuffixes: ["wq"], freezeBase: true, seed: 5}
   let (frozenStore, bundle) = Lora.attach(&store0, cfg)?
   let trainedB = tensor([0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5], [2, 4])
   let adapter = LoraAdapter{..bundle.adapters[0], b: trainedB}
@@ -74,7 +75,7 @@ fn runPeftScenario() -> Result[PeftFacts, KitError] {
     })
 }
 
-fn runDistScenario() -> Result[DistFacts, KitError] {
+fn runDistScenario() -> Fallible[DistFacts] {
   let grid = TopoSchemas.enforceGrid(ProcessGrid{dataParallel: 2, tensorParallel: 2, pipelineParallel: 2})?
   let x = tensor([1.0, 2.0, 3.0, 4.0], [2, 2])
   let w1 = tensor([1.0, 0.5, -0.5, 2.0, 0.25, -1.0, 1.5, 0.75], [2, 4])
@@ -96,7 +97,7 @@ fn runDistScenario() -> Result[DistFacts, KitError] {
   let refMean = Comm.allReduce(Topo.Mean, &ringInputs)?
   let ringMean = Comm.ringAllReduce(Topo.Mean, &ringInputs)?
   let ringParityErr = maxDiff(&Tensors.values(&refMean[0]), &Tensors.values(&ringMean[3]))
-  let sched = Sharding.schedule1F1B(2, 4)
+  let sched = Sharding.schedule1F1B(2, 4)?
 
   Ok(DistFacts {
       tpParityErr: maxDiff(&Tensors.values(&denseOut), &Tensors.values(&tpOut)),

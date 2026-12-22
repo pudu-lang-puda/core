@@ -1,0 +1,152 @@
+/** @Site.View.Explorer — the API explorer and the not-found page, whole without a browser script */
+module Site.View.Explorer
+
+import Std.Html as H
+import Std.Html {Html}
+import Site.Catalog.Entry {Entry}
+import Site.Catalog.Filter as Filter
+import Site.Catalog.Filter {Found, Request}
+import Site.Catalog.Kind as Kind
+import Site.View.Parts as Parts
+
+/// The address the explorer answers at.
+export const PATH: Str = "/explore"
+
+/// Suggestions the not-found page shows.
+const SUGGESTIONS: Int = 8
+
+/// The explorer's address for a request.
+export fn address(asked: &Request) -> Str {
+  let written = Filter.query(asked)
+
+  if written.isEmpty() { PATH } else { PATH + "?" + written }
+}
+
+/// A facet choice: a link that is marked when it is the one in force.
+fn choice(asked: &Request, label: Str, chosen: Bool) -> Html {
+  let base = [("href", address(asked))]
+
+  H.element("a", &(if chosen { base.push(("aria-current", "true")) } else { base }), &[H.text(label)])
+}
+
+/// The choice of kind.
+fn kinds(asked: &Request) -> Html {
+  var choices = [choice(&Request{..*asked, kind: "", page: 1}, "All kinds", asked.kind.isEmpty())]
+
+  for kind in Kind.ALL_KINDS {
+    let facts = Kind.info(kind)
+
+    choices = choices.push(choice(&Request{..*asked, kind: facts.key, page: 1}, facts.plural, asked.kind == facts.key))
+  }
+
+  H.element("nav", &[("class", "scopes"), ("aria-label", "Kind")], &choices)
+}
+
+/// The choice of unit.
+fn units(asked: &Request, names: &Array[Str]) -> Html {
+  var choices = [choice(&Request{..*asked, unit: "", page: 1}, "All units", asked.unit.isEmpty())]
+
+  for name in *names { choices = choices.push(choice(&Request{..*asked, unit: name, page: 1}, name, asked.unit == name)) }
+
+  H.element("nav", &[("class", "facet"), ("aria-label", "Unit")], &[Parts.words("h2", "", "Unit"), Parts.box("div", "choices", choices)])
+}
+
+/// A hidden field that carries a restriction through the search form.
+fn carried(name: Str, value: Str) -> Html { H.when(!value.isEmpty(), H.input(&[("type", "hidden"), ("name", name), ("value", value)])) }
+
+/// The search form: a heading that labels one field, with its button inside the same frame.
+export fn form(asked: &Request) -> Html {
+  H.element("form", &[("class", "query"), ("action", PATH), ("method", "get"), ("role", "search")], &[
+      H.element("label", &[("for", "explore-q")], &[H.text("Search the API, the guides, and the blog")]),
+      Parts.box("div", "query-row", [
+          H.element("span", &[("class", "find-icon")], &[H.trusted(Parts.SEARCH_ICON)]),
+          H.input(&[("id", "explore-q"), ("type", "search"), ("name", "q"), ("value", asked.words), ("placeholder", "matmul, AdamW, Tokenizer"), ("autocomplete", "off"), ("maxlength", "80")]),
+          H.element("button", &[("class", "button is-solid"), ("type", "submit")], &[H.text("Search")])
+        ]),
+      carried("kind", asked.kind),
+      carried("unit", asked.unit)
+    ])
+}
+
+/// One entry of a result list, with the words it was found by marked in its name.
+fn row(entry: &Entry, words: &Array[Str]) -> Html {
+  H.element("li", &[("class", "result")], &[
+      Parts.tile(entry.kind),
+      H.element("a", &[("href", "/" + entry.href)], &[Parts.marked(entry.name, words)]),
+      Parts.words("span", "place", Parts.placed(entry.kind, entry.owner)),
+      H.when(!entry.summary.isEmpty(), H.tag("p", &[Parts.prose(entry.summary)]))
+    ])
+}
+
+/// How many entries were found, in words.
+export fn count(found: &Found) -> Str {
+  let noun = if found.total == 1 { "entry" } else { "entries" }
+  let place = if found.pages > 1 { ", page " + found.page.toText() + " of " + found.pages.toText() } else { "" }
+
+  found.total.toText() + " " + noun + place
+}
+
+/// What was searched for when nothing held the words as typed.
+fn correction(asked: &Request, found: &Found) -> Html {
+  if !found.corrected { return H.nothing() }
+
+  H.element("p", &[("class", "correction")], &[H.text("Nothing is called "), Parts.words("strong", "", asked.words), H.text(". These match "), Parts.words("strong", "", found.words.join(" ")), H.text(".")])
+}
+
+/// Links to the neighbouring pages of an answer.
+fn pager(asked: &Request, found: &Found) -> Html {
+  if found.pages < 2 { return H.nothing() }
+
+  var links: Array[Html] = []
+
+  if found.page > 1 { links = links.push(H.element("a", &[("class", "button is-quiet"), ("rel", "prev"), ("href", address(&Request{..*asked, page: found.page - 1}))], &[H.text("Previous page")])) }
+  if found.page < found.pages { links = links.push(H.element("a", &[("class", "button is-quiet"), ("rel", "next"), ("href", address(&Request{..*asked, page: found.page + 1}))], &[H.text("Next page")])) }
+
+  H.element("nav", &[("class", "pages"), ("aria-label", "Result pages")], &links)
+}
+
+/// What to do when nothing matches.
+fn empty(asked: &Request) -> Html {
+  Parts.box("div", "empty", [
+      Parts.words("h2", "", "Nothing matches"),
+      Parts.words("p", "", "Every word has to appear in the name, the module, or the description. Try fewer words, or search every kind and unit."),
+      H.element("a", &[("class", "button is-quiet"), ("href", address(&Request{words: asked.words, kind: "", unit: "", page: 1}))], &[H.text("Search every kind and unit")])
+    ])
+}
+
+/// The explorer for one request.
+export fn page(asked: &Request, found: &Found, names: &Array[Str]) -> Html {
+  let results = if found.entries.isEmpty() { empty(asked) } else { Parts.box("ol", "results", found.entries.map(|entry: Entry| row(&entry, &found.words))) }
+
+  Parts.box("div", "explorer wrap", [
+      Parts.words("h1", "skip", "API explorer"),
+      Parts.box("div", "explorer-head", [form(asked), kinds(asked)]),
+      Parts.box("div", "explorer-body", [
+          units(asked, names),
+          H.element("section", &[("aria-label", "Results")], &[H.element("p", &[("class", "count"), ("role", "status")], &[H.text(count(found))]), correction(asked, found), results, pager(asked, found)])
+        ])
+    ])
+}
+
+/// The words worth searching for in an address nothing answers: its last name, without the extension.
+export fn wordsOf(path: Str) -> Str {
+  let segments = path.split("/").filter(|segment: Str| !segment.isEmpty())
+
+  if segments.isEmpty() { return "" }
+
+  let names = segments[segments.length() - 1].replace(".html", "").split(".").filter(|name: Str| !name.isEmpty())
+
+  if names.isEmpty() { "" } else { names[names.length() - 1].replace("-", " ").replace("_", " ") }
+}
+
+/// The page for an address nothing answers, with the closest entries of the catalogue.
+export fn missing(path: Str, found: &Found) -> Html {
+  let near = found.entries.slice(0, if found.entries.length() < SUGGESTIONS { found.entries.length() } else { SUGGESTIONS })
+
+  Parts.box("div", "missing wrap", [
+      Parts.words("h1", "", "Page not found"),
+      H.element("p", &[], &[H.text("Nothing is published at "), Parts.words("code", "", path), H.text(".")]),
+      H.whenBuilt(!near.isEmpty(), || H.fragment(&[Parts.words("h2", "", "Close matches"), Parts.box("ol", "results", near.map(|entry: Entry| row(&entry, &found.words)))])),
+      form(&Request{words: "", kind: "", unit: "", page: 1})
+    ])
+}

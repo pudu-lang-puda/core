@@ -2,13 +2,14 @@
 @since("0.1.0")
 module Kit.Tokenizers.Text.Preprocess
 
+import Std.Bytes as Bytes
 import Std.Json {Decode, Encode}
 import Std.Map as Map
 import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper, Transform}
 
 /** @Kit.Tokenizers.Text.Preprocess.NormalizerKind — closed set of text normalization stages */
@@ -116,15 +117,31 @@ fn splitWhitespace(text: Str) -> Array[Str] {
   out
 }
 
-/// Splits on whitespace and prefixes every non-initial piece with `BYTE_SPACE` (`Ġ`).
+/// Splits on whitespace, prefixes non-initial pieces with a leading space, and maps every UTF-8 byte
+/// through the reversible 256-entry `BYTE_UNICODE` table so non-ASCII text produces byte symbols.
 fn splitByteLevel(text: Str) -> Array[Str] {
   let words = splitWhitespace(text)
   var out: Array[Str] = []
 
   for i in 0..words.length() {
-    let piece = if i == 0 { words[i] } else { BYTE_SPACE + words[i] }
+    let raw = if i == 0 { words[i] } else { " " + words[i] }
 
-    out = out.push(piece)
+    out = out.push(byteSymbols(raw))
+  }
+
+  out
+}
+
+/// Every UTF-8 byte of `text` as its printable symbol.
+@since("0.1.0")
+export fn byteSymbols(text: Str) -> Str {
+  let raw = Bytes.fromText(text)
+  var out = ""
+
+  for octet in Bytes.toArray(&raw) {
+    let b = Option.unwrapOr(convertInteger[Int](octet), 0)
+
+    out = out + BYTE_UNICODE[b]
   }
 
   out
@@ -171,7 +188,7 @@ const BYTE_UNICODE: Array[Str] = [
  */
 
 @since("0.1.0")
-export fn bytesToUnicode(bytes: &Array[Int]) -> Result[Str, KitError] {
+export fn bytesToUnicode(bytes: &Array[Int]) -> Fallible[Str] {
   var out = ""
 
   for b in *bytes {
@@ -193,10 +210,8 @@ export fn bytesToUnicode(bytes: &Array[Int]) -> Result[Str, KitError] {
  */
 
 @since("0.1.0")
-export fn unicodeToBytes(text: Str) -> Result[Array[Int], KitError] {
-  var rev: Map[Str, Int] = Map.empty()
-
-  for i in 0..BYTE_UNICODE.length() { rev = Map.insert(&rev, BYTE_UNICODE[i], i) }
+export fn unicodeToBytes(text: Str) -> Fallible[Array[Int]] {
+  let rev = symbolBytes()
 
   var out: Array[Int] = []
 
@@ -210,6 +225,16 @@ export fn unicodeToBytes(text: Str) -> Result[Array[Int], KitError] {
   }
 
   Ok(out)
+}
+
+/// The byte that each printable symbol stands for.
+@since("0.1.0")
+export fn symbolBytes() -> Map[Str, Int] {
+  var bytes: Map[Str, Int] = Map.empty()
+
+  for value in 0..BYTE_UNICODE.length() { bytes = Map.insert(&bytes, BYTE_UNICODE[value], value) }
+
+  bytes
 }
 
 /// Splits on whitespace while isolating common ASCII punctuation tokens.

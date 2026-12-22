@@ -23,13 +23,17 @@ Trains LoRA `(A, B)` adapters over frozen base activations and logits with exact
 export type LoraGrad = { loss: Float64, gradA: Tensor, gradB: Tensor, gradNorm: Float64 }
 export type LoraAdamState = { mA: Tensor, vA: Tensor, mB: Tensor, vB: Tensor, step: Int }
 
-export fn loraLinearGrad(input: &Tensor, dOut: &Tensor, adapter: &LoraAdapter) -> Result[(LoraGrad, Tensor), KitError]
-export fn loraCrossEntropyGrad(hidden: &Tensor, baseLogits: &Tensor, targets: &Array[Int], adapter: &LoraAdapter) -> Result[LoraGrad, KitError]
-export fn accumulateLoraGrads(accum: &LoraGrad, incoming: &LoraGrad) -> Result[LoraGrad, KitError]
-export fn scaleLoraGrad(grad: &LoraGrad, factor: Float64) -> Result[LoraGrad, KitError]
-export fn initialAdamState(adapter: &LoraAdapter) -> Result[LoraAdamState, KitError]
-export fn loraAdamWStep(adapter: &LoraAdapter, grad: &LoraGrad, state: &LoraAdamState, lr: Float64, beta1: Float64, beta2: Float64, eps: Float64, weightDecay: Float64, maxGradNorm: Float64) -> Result[(LoraAdapter, LoraAdamState), KitError]
+export fn loraLinearGrad(input: &Tensor, dOut: &Tensor, adapter: &LoraAdapter) -> Fallible[(LoraGrad, Tensor)]
+export fn loraCrossEntropyGrad(hidden: &Tensor, baseLogits: &Tensor, targets: &Array[Int], adapter: &LoraAdapter) -> Fallible[LoraGrad]
+export fn accumulateLoraGrads(accum: &LoraGrad, incoming: &LoraGrad) -> Fallible[LoraGrad]
+export fn scaleLoraGrad(grad: &LoraGrad, factor: Float64) -> Fallible[LoraGrad]
+export fn initialAdamState(adapter: &LoraAdapter) -> Fallible[LoraAdamState]
+export fn loraAdamWStep(adapter: &LoraAdapter, grad: &LoraGrad, state: &LoraAdamState, lr: Float64, beta1: Float64, beta2: Float64, eps: Float64, weightDecay: Float64, maxGradNorm: Float64) -> Fallible[(LoraAdapter, LoraAdamState)]
 ```
+
+### Governance
+
+- Gradient norms read `Elementary.sqrt`, and the log-sum reads `Elementary.log`, so an undefined gradient gives an undefined norm and an undefined log-probability.
 
 ## Grill Log
 

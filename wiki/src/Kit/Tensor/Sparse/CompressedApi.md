@@ -39,23 +39,23 @@ export fn sparseCompressedTensor(
   blockR: Int,
   blockC: Int,
   dtype: DType
-) -> Result[Tensor, KitError]
+) -> Fallible[Tensor]
 
 export fn asSparseGradcheck(
-  f: TryProjection[Tensor, Tensor, KitError],
+  f: AttemptOn[Tensor],
   sparseInput: &CsrMatrix,
   analyticGrad: &Tensor,
   eps: Float64,
   atol: Float64,
   rtol: Float64
-) -> Result[Bool, KitError]
+) -> Fallible[Bool]
 ```
 
 ### Governance
 
 - Lives in `tensor` tier `Sparse`; imports only `Std.*`, `Kit.Core.*`, `Kit.Tensor.Storage.*`, and `Kit.Tensor.Sparse.*`.
 - `CompressedLayout` dispatches exclusively through a module-level `const LAYOUT_SPECS: Map[CompressedLayout, LayoutSpec]` table with zero per-call match chains.
-- `asSparseGradcheck` accepts a named callback alias (`TryProjection[Tensor, Tensor, KitError]`) from `Kit.Core.Functions.Callback`.
+- `asSparseGradcheck` accepts a named callback alias (`AttemptOn[Tensor]`) from `Kit.Core.Functions.Callback`.
 
 ### Linkage
 

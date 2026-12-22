@@ -5,9 +5,9 @@ module Kit.Research.Probabilistic.Bayes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -30,7 +30,7 @@ export type ElboBreakdown = { total: Float64, recon: Float64, kl: Float64 }
  */
 
 @since("0.1.0")
-export fn normalLogProb(x: &Tensor, mean: &Tensor, logVar: &Tensor) -> Result[Float64, KitError] {
+export fn normalLogProb(x: &Tensor, mean: &Tensor, logVar: &Tensor) -> Fallible[Float64] {
   if x.shape != mean.shape || x.shape != logVar.shape {
     return Error.fail(Error.ShapeMismatch, "normalLogProb requires identical shapes for x, mean, and logVar")
   }
@@ -59,7 +59,7 @@ export fn normalLogProb(x: &Tensor, mean: &Tensor, logVar: &Tensor) -> Result[Fl
  */
 
 @since("0.1.0")
-export fn gaussianKlStandard(mean: &Tensor, logVar: &Tensor) -> Result[Float64, KitError] {
+export fn gaussianKlStandard(mean: &Tensor, logVar: &Tensor) -> Fallible[Float64] {
   if mean.shape != logVar.shape {
     return Error.fail(Error.ShapeMismatch, "gaussianKlStandard requires identical shapes for mean and logVar")
   }
@@ -86,7 +86,7 @@ export fn gaussianKlStandard(mean: &Tensor, logVar: &Tensor) -> Result[Float64, 
  */
 
 @since("0.1.0")
-export fn reparameterize(stream: &Stream, mean: &Tensor, logVar: &Tensor) -> Result[(Stream, Tensor), KitError] {
+export fn reparameterize(stream: &Stream, mean: &Tensor, logVar: &Tensor) -> Drawn[Tensor] {
   if mean.shape != logVar.shape {
     return Error.fail(Error.ShapeMismatch, "reparameterize requires identical shapes for mean and logVar")
   }
@@ -126,7 +126,7 @@ export fn elboLoss(
   mean: &Tensor,
   logVar: &Tensor,
   beta: Float64
-) -> Result[ElboBreakdown, KitError] {
+) -> Fallible[ElboBreakdown] {
   if target.shape != reconstruction.shape || beta < 0.0 || !F.isFinite(beta) {
     return Error.fail(Error.InvalidArgument, "elboLoss requires matching target/reconstruction shapes and non-negative beta")
   }
@@ -166,7 +166,7 @@ export fn bayesianLinearForward(
   x: &Tensor,
   weightMean: &Tensor,
   weightLogVar: &Tensor
-) -> Result[(Stream, Tensor), KitError] {
+) -> Drawn[Tensor] {
   let (nextStream, wSample) = reparameterize(stream, weightMean, weightLogVar)?
   let out = Linalg.matmul(x, &wSample)?
   let _finite = Option.unwrapOr(F.sqrt(1.0), 1.0)

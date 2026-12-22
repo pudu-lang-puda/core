@@ -1,0 +1,153 @@
+/** @Kit.Classical.Linear.Logistic — the probability of one class of two as a function of weighted columns */
+@since("0.1.0")
+module Kit.Classical.Linear.Logistic
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table {Table}
+import Kit.Classical.Data.Table as Tables
+import Kit.Classical.Linear.LeastSquares as LeastSquares
+import Kit.Classical.Linear.LeastSquares {LinearModel}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Classical.Linear.Logistic.LogisticSettings — how a fit is penalised and when it ends
+ *
+ * @field penalty   half of it times the squared weights is added to the summed loss
+ * @field steps     most Newton steps
+ * @field tolerance a fit ends once no weight moves by more than this
+ */
+
+@since("0.1.0")
+export type LogisticSettings = { penalty: Float64, steps: Int, tolerance: Float64 } derives Show, Ord, Encode, Decode
+
+/// Halvings of one step before it counts as having arrived.
+const HALVINGS: Int = 40
+
+/// The model of the probability that a target is one; targets are zero or one.
+@since("0.1.0")
+export fn fitLogistic(table: &Table, settings: &LogisticSettings) -> Fallible[LinearModel] {
+  Tables.notNegative("penalty", settings.penalty)?
+  Tables.notNegative("tolerance", settings.tolerance)?
+  Tables.atLeast("steps", settings.steps, 1)?
+
+  if Tables.classesOf(&table.targets) != [0.0, 1.0] { return Error.fail(Error.InvalidArgument, "logistic regression needs targets of both classes, zero and one") }
+
+  // The last column is the intercept's.
+  let rows = Tables.matrixOf(&table.features)?.map(|row: Array[Float64]| row.push(1.0))
+  let size = rows[0].length()
+  var weights = (0..size).toArray().map(|_at: Int| 0.0)
+  var cost = costOf(&rows, &table.targets, &weights, settings.penalty)
+
+  for _ in 0..settings.steps {
+    let step = newtonStep(&rows, &table.targets, &weights, settings.penalty)?
+    var share = 1.0
+    var next = moved(&weights, &step, share)
+    var reached = costOf(&rows, &table.targets, &next, settings.penalty)
+    var halvings = 0
+
+    while !(reached <= cost) && halvings < HALVINGS {
+      share = share / 2.0
+      next = moved(&weights, &step, share)
+      reached = costOf(&rows, &table.targets, &next, settings.penalty)
+      halvings = halvings + 1
+    }
+
+    // No shorter step lowers the cost, so rounding is all that is left.
+    if !(reached <= cost) { return Ok(modelOf(&weights)) }
+
+    weights = next
+    cost = reached
+
+    if largest(&step) * share <= settings.tolerance { return Ok(modelOf(&weights)) }
+  }
+
+  Error.fail(Error.UndefinedResult, "the weights still move after " + settings.steps.toText() + " steps; classes that a plane separates need a penalty")
+}
+
+/// The probability of class one for every row.
+@since("0.1.0")
+export fn probabilities(model: &LinearModel, features: &Tensor) -> Fallible[Array[Float64]] { Ok(LeastSquares.predictLinear(model, features)?.map(sigmoid)) }
+
+/// Class one for every row whose probability is at least one half, and class zero otherwise.
+@since("0.1.0")
+export fn predictLogistic(model: &LinearModel, features: &Tensor) -> Fallible[Array[Float64]] {
+  Ok(LeastSquares.predictLinear(model, features)?.map(|score: Float64| if score >= 0.0 { 1.0 } else { 0.0 }))
+}
+
+/// `1 / (1 + e^-x)` without overflow on either side.
+@since("0.1.0")
+export fn sigmoid(x: Float64) -> Float64 {
+  if x >= 0.0 { return 1.0 / (1.0 + F.exp(-x)) }
+
+  let raised = F.exp(x)
+
+  raised / (1.0 + raised)
+}
+
+/// The step that minimises the local parabola of the cost.
+fn newtonStep(rows: &Array[Array[Float64]], targets: &Array[Float64], weights: &Array[Float64], penalty: Float64) -> Fallible[Array[Float64]] {
+  let size = weights.length()
+  var slope = (0..size).toArray().map(|at: Int| if at < size - 1 { -penalty * weights[at] } else { 0.0 })
+  var bend = (0..size * size).toArray().map(|at: Int| if at / size == at % size && at / size < size - 1 { penalty } else { 0.0 })
+
+  for at in 0..rows.length() {
+    let row = rows[at]
+    let chance = sigmoid(scoreOf(&row, weights))
+    let weight = chance * (1.0 - chance)
+
+    for first in 0..size {
+      slope[first] = slope[first] + (targets[at] - chance) * row[first]
+
+      for second in 0..size { bend[first * size + second] = bend[first * size + second] + weight * row[first] * row[second] }
+    }
+  }
+
+  match Decomp.solve(&Tensors.fromValues(&bend, &[size, size], Dtypes.Float64)?, &Tensors.fromValues(&slope, &[size, 1], Dtypes.Float64)?) {
+    case Ok(step) => Ok(Tensors.values(&step))
+    case Err(_) => Error.fail(Error.UndefinedResult, "the columns do not determine the weights; drop dependent columns or give a penalty")
+  }
+}
+
+fn costOf(rows: &Array[Array[Float64]], targets: &Array[Float64], weights: &Array[Float64], penalty: Float64) -> Float64 {
+  var cost = 0.0
+
+  for at in 0..rows.length() {
+    let score = scoreOf(&rows[at], weights)
+
+    cost = cost + Elementary.softplus(if targets[at] == 1.0 { -score } else { score })
+  }
+
+  for at in 0..weights.length() - 1 { cost = cost + 0.5 * penalty * weights[at] * weights[at] }
+
+  cost
+}
+
+fn scoreOf(row: &Array[Float64], weights: &Array[Float64]) -> Float64 {
+  var sum = 0.0
+
+  for at in 0..row.length() { sum = sum + row[at] * weights[at] }
+
+  sum
+}
+
+fn moved(weights: &Array[Float64], step: &Array[Float64], share: Float64) -> Array[Float64] {
+  (0..weights.length()).toArray().map(|at: Int| weights[at] + share * step[at])
+}
+
+fn largest(step: &Array[Float64]) -> Float64 {
+  var most = 0.0
+
+  for part in step { if F.abs(part) > most { most = F.abs(part) } }
+
+  most
+}
+
+fn modelOf(weights: &Array[Float64]) -> LinearModel { LinearModel{weights: weights.slice(0, weights.length() - 1), intercept: weights[weights.length() - 1]} }

@@ -9,10 +9,12 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Projection}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Ops.Scale as Scale
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -62,7 +64,7 @@ const PIVOT_EPS: Float64 = 1e-12
  */
 
 @since("0.1.0")
-export fn trace(matrix: &Tensor) -> Result[Float64, KitError] {
+export fn trace(matrix: &Tensor) -> Fallible[Float64] {
   let n = requireSquare(matrix, "trace")?
   let vals = Tensors.values(matrix)
   var sum = 0.0
@@ -81,7 +83,7 @@ export fn trace(matrix: &Tensor) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn norm(tensor: &Tensor, kind: NormKind) -> Result[Float64, KitError] {
+export fn norm(tensor: &Tensor, kind: NormKind) -> Fallible[Float64] {
   let Some(evaluator) = NORM_RULES.get(kind) else {
     return Error.fail(Error.UnsupportedOperation, "norm kind has no evaluator")
   }
@@ -99,7 +101,7 @@ export fn norm(tensor: &Tensor, kind: NormKind) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn outer(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn outer(left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(left) != 1 || Tensors.rank(right) != 1 {
     return Error.fail(Error.ShapeMismatch, "outer requires two rank-1 tensors, got " + Shape.render(&left.shape) + " and " + Shape.render(&right.shape))
   }
@@ -127,7 +129,7 @@ export fn outer(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn cholesky(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn cholesky(matrix: &Tensor) -> Fallible[Tensor] {
   let n = requireSquare(matrix, "cholesky")?
   let a = Tensors.values(matrix)
   var l = filledArray(n * n, 0.0)
@@ -163,7 +165,7 @@ export fn cholesky(matrix: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn lu(matrix: &Tensor) -> Result[LuFactor, KitError] {
+export fn lu(matrix: &Tensor) -> Fallible[LuFactor] {
   let n = requireSquare(matrix, "lu")?
   var u = Tensors.values(matrix)
   var l = filledArray(n * n, 0.0)
@@ -232,14 +234,16 @@ export fn lu(matrix: &Tensor) -> Result[LuFactor, KitError] {
 }
 
 /**
- * Computes the modified Gram-Schmidt QR factorization `A = Q * R`.
+ * Computes the thin QR factorization `A = Q * R` by Householder reflections.
+ *
+ * `q` is orthonormal for a rank-deficient matrix as well, and the diagonal of `r` is never negative.
  *
  * @param matrix rank-2 tensor `[m, n]` with `m >= n`
  * @returns `QrFactor` with orthonormal `q` `[m, n]` and upper-triangular `r` `[n, n]`
  */
 
 @since("0.1.0")
-export fn qr(matrix: &Tensor) -> Result[QrFactor, KitError] {
+export fn qr(matrix: &Tensor) -> Fallible[QrFactor] {
   if Tensors.rank(matrix) != 2 {
     return Error.fail(Error.ShapeMismatch, "qr requires a rank-2 matrix, got " + Shape.render(&matrix.shape))
   }
@@ -251,37 +255,36 @@ export fn qr(matrix: &Tensor) -> Result[QrFactor, KitError] {
     return Error.fail(Error.ShapeMismatch, "qr requires m >= n > 0, got " + Shape.render(&matrix.shape))
   }
 
-  let a = Tensors.values(matrix)
-  var v = a
-  var q = filledArray(m * n, 0.0)
-  var r = filledArray(n * n, 0.0)
+  let scale = Scale.binaryScale(matrix, "qr")?
+  var work = Tensors.values(matrix).map(|x: Float64| x / scale)
+  var reflectors: Array[Array[Float64]] = []
 
   for k in 0..n {
-    var colNormSq = 0.0
+    let reflector = reflectorOf(&work, m, n, k)
 
-    for i in 0..m {
-      let val = v[i * n + k]
+    work = reflected(&work, n, &reflector, k)
+    reflectors = reflectors.push(reflector)
+  }
 
-      colNormSq = colNormSq + val * val
-    }
+  // The reflections applied in reverse to the leading identity columns give the thin orthonormal factor.
+  var q = filledArray(m * n, 0.0)
 
-    let colNorm = Option.unwrapOr(F.sqrt(colNormSq), 0.0)
+  for k in 0..n { q[k * n + k] = 1.0 }
 
-    r[k * n + k] = colNorm
+  for back in 0..n {
+    let k = n - 1 - back
 
-    if colNorm > PIVOT_EPS {
-      for i in 0..m { q[i * n + k] = v[i * n + k] / colNorm }
-    }
+    q = reflected(&q, n, &reflectors[k], k)
+  }
 
-    for j in k + 1..n {
-      var dot = 0.0
+  var r = filledArray(n * n, 0.0)
 
-      for i in 0..m { dot = dot + q[i * n + k] * v[i * n + j] }
+  for i in 0..n {
+    let sign = if work[i * n + i] < 0.0 { -1.0 } else { 1.0 }
 
-      r[k * n + j] = dot
+    for j in i..n { r[i * n + j] = sign * work[i * n + j] * scale }
 
-      for i in 0..m { v[i * n + j] = v[i * n + j] - dot * q[i * n + k] }
-    }
+    for row in 0..m { q[row * n + i] = sign * q[row * n + i] }
   }
 
   let qTensor = Tensors.fromValues(&q, &[m, n], matrix.dtype)?
@@ -299,7 +302,7 @@ export fn qr(matrix: &Tensor) -> Result[QrFactor, KitError] {
  */
 
 @since("0.1.0")
-export fn solve(matrix: &Tensor, rhs: &Tensor) -> Result[Tensor, KitError] {
+export fn solve(matrix: &Tensor, rhs: &Tensor) -> Fallible[Tensor] {
   let n = requireSquare(matrix, "solve")?
   let rhsRank = Tensors.rank(rhs)
 
@@ -357,7 +360,7 @@ export fn solve(matrix: &Tensor, rhs: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn det(matrix: &Tensor) -> Result[Float64, KitError] {
+export fn det(matrix: &Tensor) -> Fallible[Float64] {
   let n = requireSquare(matrix, "det")?
   let factor = lu(matrix)?
   let u = Tensors.values(&factor.u)
@@ -376,7 +379,7 @@ export fn det(matrix: &Tensor) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn inv(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn inv(matrix: &Tensor) -> Fallible[Tensor] {
   let n = requireSquare(matrix, "inv")?
   var eye = filledArray(n * n, 0.0)
 
@@ -388,12 +391,59 @@ export fn inv(matrix: &Tensor) -> Result[Tensor, KitError] {
 }
 
 /// Validates that `matrix` is rank-2 square with positive extent and returns `n`.
-fn requireSquare(matrix: &Tensor, opName: Str) -> Result[Int, KitError] {
+fn requireSquare(matrix: &Tensor, opName: Str) -> Fallible[Int] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] == 0 {
     return Error.fail(Error.ShapeMismatch, opName + " requires a non-empty square matrix, got " + Shape.render(&matrix.shape))
   }
 
   Ok(matrix.shape[0])
+}
+
+/// The unit vector whose reflection clears column `k` of `work` below its diagonal; all zero when nothing is left to clear.
+fn reflectorOf(work: &Array[Float64], m: Int, n: Int, k: Int) -> Array[Float64] {
+  var v = filledArray(m, 0.0)
+  var peak = 0.0
+
+  for i in k..m {
+    if F.abs(work[i * n + k]) > peak { peak = F.abs(work[i * n + k]) }
+  }
+
+  if peak == 0.0 { return v }
+
+  // Dividing by the peak keeps the squares of a tiny column from vanishing.
+  for i in k..m { v[i] = work[i * n + k] / peak }
+
+  let reach = lengthOf(&v)
+
+  v[k] = if v[k] < 0.0 { v[k] - reach } else { v[k] + reach }
+
+  let size = lengthOf(&v)
+
+  v.map(|x: Float64| x / size)
+}
+
+/// `(I - 2 v v^T) a` for a row-major `a` with `n` columns, where `v` is zero before position `k`.
+fn reflected(a: &Array[Float64], n: Int, v: &Array[Float64], k: Int) -> Array[Float64] {
+  var out = *a
+
+  for j in 0..n {
+    var dot = 0.0
+
+    for i in k..v.length() { dot = dot + v[i] * out[i * n + j] }
+
+    for i in k..v.length() { out[i * n + j] = out[i * n + j] - 2.0 * dot * v[i] }
+  }
+
+  out
+}
+
+/// Euclidean length.
+fn lengthOf(v: &Array[Float64]) -> Float64 {
+  var total = 0.0
+
+  for x in *v { total = total + x * x }
+
+  Elementary.sqrt(total)
 }
 
 /// Allocates a float array of `count` copies of `value`.
@@ -412,7 +462,7 @@ fn l1Norm(data: &Lanes.Lanes) -> Float64 { Lanes.sum(&Lanes.abs(data)) }
 fn l2Norm(data: &Lanes.Lanes) -> Float64 {
   let sumSq = Option.unwrapOr(Lanes.dot(data, data), 0.0)
 
-  Option.unwrapOr(F.sqrt(sumSq), 0.0)
+  Elementary.sqrt(sumSq)
 }
 
 /// Infinity (maximum magnitude) norm over packed lanes.
@@ -421,7 +471,7 @@ fn infNorm(data: &Lanes.Lanes) -> Float64 {
   var best = 0.0
 
   for value in magnitudes {
-    if value > best { best = value }
+    best = Elementary.larger(best, value)
   }
 
   best

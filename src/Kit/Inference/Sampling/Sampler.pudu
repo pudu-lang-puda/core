@@ -4,10 +4,10 @@ module Kit.Inference.Sampling.Sampler
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Inference.Config.Generation as GenCfg
 import Kit.Inference.Config.Generation {GenerationConfig}
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 
 type Candidate = { id: Int, score: Float64 }
@@ -31,20 +31,34 @@ export fn sampleNext(
   allowedTokens: &Array[Int],
   config: &GenerationConfig,
   stream: &Stream
-) -> Result[(Stream, Int), KitError] {
+) -> Drawn[Int] {
   let vocab = rawLogits.length()
 
   if vocab == 0 { return Error.fail(Error.InvalidArgument, "sampler requires non-empty logits") }
 
+  for v in *rawLogits {
+    if v != v { return Error.fail(Error.InvalidArgument, "sampler logits must not contain NaN") }
+  }
+
   var logits = applyRepetitionPenalty(rawLogits, history, config.repetitionPenalty)
 
-  if !allowedTokens.isEmpty() { logits = applyAllowedMask(&logits, allowedTokens) }
+  if !allowedTokens.isEmpty() {
+    if !hasInBoundsToken(allowedTokens, vocab) {
+      return Error.fail(Error.InvalidArgument, "allowedTokens contains no token IDs within vocabulary bounds")
+    }
+
+    logits = applyAllowedMask(&logits, allowedTokens)
+  }
+  if logits.filter(|logit: Float64| logit > -1.0 / 0.0).isEmpty() {
+    return Error.fail(Error.InvalidArgument, "sampler cannot choose, because no permitted token has any probability")
+  }
 
   if config.strategy == GenCfg.Greedy || config.temperature == 0.0 {
     return Ok((*stream, argmaxIndex(&logits)))
   }
 
-  let scaled = logits.map(|v: Float64| if v <= -1e29 { v } else { v / config.temperature })
+  let negInf = -1.0 / 0.0
+  let scaled = logits.map(|v: Float64| if v == negInf { v } else { v / config.temperature })
   var candidates = sortCandidatesDesc(&scaled)
 
   if config.topK > 0 && config.topK < candidates.length() {
@@ -77,20 +91,7 @@ export fn sampleNext(
 export fn logProbs(logits: &Array[Float64]) -> Array[Float64] {
   if logits.isEmpty() { return [] }
 
-  var peak = logits[0]
-
-  for v in *logits {
-    if v > peak { peak = v }
-  }
-
-  var sumExp = 0.0
-
-  for v in *logits { sumExp = sumExp + F.exp(v - peak) }
-
-  let logZ = match F.ln(sumExp) {
-    case Some(l) => peak + l
-    case None => peak
-  }
+  let logZ = Elementary.logSumExp(logits, 0, logits.length())
 
   logits.map(|v: Float64| v - logZ)
 }
@@ -111,54 +112,46 @@ fn applyRepetitionPenalty(raw: &Array[Float64], history: &Array[Int], penalty: F
   out
 }
 
+fn hasInBoundsToken(allowed: &Array[Int], vocab: Int) -> Bool {
+  for tok in *allowed {
+    if tok >= 0 && tok < vocab { return true }
+  }
+
+  false
+}
+
+/// Every token outside `allowed` gets no probability.
 fn applyAllowedMask(logits: &Array[Float64], allowed: &Array[Int]) -> Array[Float64] {
-  var out: Array[Float64] = []
+  var out = logits.map(|_logit: Float64| -1.0 / 0.0)
 
-  for i in 0..logits.length() {
-    let val = if allowed.contains(i) { logits[i] } else { -1e30 }
-
-    out = out.push(val)
+  for token in *allowed {
+    if token >= 0 && token < logits.length() { out[token] = logits[token] }
   }
 
   out
 }
 
 fn argmaxIndex(logits: &Array[Float64]) -> Int {
-  var bestIdx = 0
-  var bestVal = logits[0]
+  let negInf = -1.0 / 0.0
+  var bestIdx = -1
+  var bestVal = negInf
 
-  for i in 1..logits.length() {
-    if logits[i] > bestVal {
+  for i in 0..logits.length() {
+    if bestIdx == -1 || logits[i] > bestVal {
       bestVal = logits[i]
       bestIdx = i
     }
   }
 
-  bestIdx
+  if bestIdx < 0 { 0 } else { bestIdx }
 }
 
+/// The tokens with any probability, best first. Of equal scores the lower ID leads.
 fn sortCandidatesDesc(logits: &Array[Float64]) -> Array[Candidate] {
-  var arr: Array[Candidate] = []
+  let negInf = -1.0 / 0.0
+  let all = (0..logits.length()).toArray().map(|id: Int| Candidate{id: id, score: logits[id]})
 
-  for i in 0..logits.length() {
-    if logits[i] > -1e29 { arr = arr.push(Candidate{id: i, score: logits[i]}) }
-  }
-
-  if arr.isEmpty() { return [Candidate{id: 0, score: logits[0]}] }
-
-  for i in 1..arr.length() {
-    let key = arr[i]
-    var j = i - 1
-
-    while j >= 0 && arr[j].score < key.score {
-      arr[j + 1] = arr[j]
-      j = j - 1
-    }
-
-    arr[j + 1] = key
-  }
-
-  arr
+  all.filter(|one: Candidate| one.score > negInf).sortBy(|a: Candidate, b: Candidate| a.score > b.score || a.score == b.score && a.id < b.id)
 }
 
 fn normalizedProbs(candidates: &Array[Candidate]) -> Array[Float64] {

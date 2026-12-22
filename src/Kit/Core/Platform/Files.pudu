@@ -1,0 +1,56 @@
+/** @Kit.Core.Platform.Files — the whole content of a file at a peak near its size */
+@since("0.1.0")
+module Kit.Core.Platform.Files
+
+import Std.Bytes as Bytes
+import Std.Fs as Fs
+import Std.Io as Io
+import Std.Io {IoError, Reader}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+
+/// What is asked for once the known size has been read, to see whether the file has ended.
+const PIECE_BYTES: Int = 65536
+
+/**
+ * Reads a file whole.
+ *
+ * The known size is asked for in one request, so a file that keeps its size is held once. Joining
+ * pieces would hold a further copy of the file at every level of the join.
+ *
+ * @param path the file
+ * @returns its bytes, `InvalidArgument` for an empty path, or `IoFailure` for a file that cannot be read
+ */
+
+@since("0.1.0")
+export fn readWhole(path: Str) -> Fallible[Bytes] {
+  if path.isEmpty() { return Error.fail(Error.InvalidArgument, "reading a file needs its path") }
+
+  let Ok(real) = Fs.canonical(path) else { return Error.fail(Error.IoFailure, "cannot read `" + path + "`") }
+  let Ok(known) = Fs.metadata(real) else { return Error.fail(Error.IoFailure, "cannot read `" + path + "`") }
+
+  if known.isDirectory { return Error.fail(Error.IoFailure, "`" + path + "` is a folder, not a file") }
+
+  match Io.withReader(real, |reader: Reader| drained(reader, known.size)) {
+    case Ok(content) => Ok(content)
+    case Err(_) => Error.fail(Error.IoFailure, "cannot read `" + path + "`")
+  }
+}
+
+/// Everything up to the end of the file. `expected` is a hint: an answer may be short, and a file may grow or shrink.
+fn drained(reader: Reader, expected: Int) -> Result[Bytes, IoError] {
+  var parts: Array[Bytes] = []
+  var left = expected
+
+  while true {
+    match Io.readFrom(&reader, if left > 0 { left } else { PIECE_BYTES })? {
+      case None => { break }
+      case Some(part) => {
+        left = left - Bytes.length(&part)
+        parts = parts.push(part)
+      }
+    }
+  }
+
+  Ok(if parts.length() == 1 { parts[0] } else { Bytes.join(&parts) })
+}

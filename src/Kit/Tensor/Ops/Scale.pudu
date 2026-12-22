@@ -1,0 +1,39 @@
+/** @Kit.Tensor.Ops.Scale — exact scaling that brings a matrix near one before it is factored */
+@since("0.1.0")
+module Kit.Tensor.Ops.Scale
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/**
+ * The power of two that brings the largest magnitude of `tensor` into `[1, 2)`.
+ *
+ * Division and multiplication by a power of two add no rounding error.
+ *
+ * @param tensor values to be scaled
+ * @param name operation that the refusal names
+ * @returns the scale, or `1.0` when every element is zero
+ */
+
+@since("0.1.0")
+export fn binaryScale(tensor: &Tensor, name: Str) -> Fallible[Float64] {
+  var peak = 0.0
+
+  for value in Tensors.values(tensor) {
+    if !F.isFinite(value) { return Error.fail(Error.InvalidArgument, name + " requires finite elements, got " + show(value)) }
+    if F.abs(value) > peak { peak = F.abs(value) }
+  }
+
+  if peak == 0.0 { return Ok(1.0) }
+
+  var scale = 1.0
+
+  while peak / scale >= 2.0 { scale = scale * 2.0 }
+
+  while peak / scale < 1.0 { scale = scale / 2.0 }
+
+  Ok(scale)
+}

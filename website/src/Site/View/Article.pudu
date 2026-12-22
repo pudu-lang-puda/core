@@ -1,0 +1,126 @@
+/** @Site.View.Article — an article or a reference page: contents, trail, text, and its sections */
+module Site.View.Article
+
+import Std.Html.Build {Building}
+import Std.Html.Build as H
+import Std.Html as Html
+import Site.Types {Link}
+import Site.View.Parts as Parts
+
+/** @Site.View.Article.Entry — an entry of the contents; a group without an address only holds others */
+export type Entry = { title: Str, path: Str, entries: Array[Entry] }
+
+/** @Site.View.Article.Section — a heading of the page */
+export type Section = { id: Str, title: Str, level: Int }
+
+/** @Site.View.Article.Article — everything one page shows; the trail ends with the page itself */
+export type Article = {
+  path: Str,
+  heading: Link,
+  entries: Array[Entry],
+  trail: Array[Link],
+  body: Str,
+  sections: Array[Section],
+  editUrl: Str,
+  previous: Option[Link],
+  next: Option[Link]
+}
+
+/// Whether an entry is the page or leads to it.
+fn leads(entry: &Entry, path: Str) -> Bool { entry.path == path || !entry.entries.filter(|held: Entry| leads(&held, path)).isEmpty() }
+
+/// Entries without the outer groups that hold a single group and nothing to read.
+export fn unwrapped(entries: Array[Entry]) -> Array[Entry] {
+  if entries.length() == 1 && entries[0].path.isEmpty() { unwrapped(entries[0].entries) } else { entries }
+}
+
+/// One entry. What lies under a page is listed only where the reader is.
+fn row(entry: &Entry, path: Str) -> H.Node {
+  let here = leads(entry, path)
+
+  if entry.path.isEmpty() {
+    let group = H.details().holding([H.summary().says(entry.title), rows(&entry.entries, path)])
+
+    return H.li().holding([if here { group.flag("open") } else { group }])
+  }
+
+  let link = H.a().href(entry.path).says(entry.title)
+
+  H.li().holding([if entry.path == path { link.at("aria-current", "page") } else { link }]).when(here && !entry.entries.isEmpty(), rows(&entry.entries, path))
+}
+
+fn rows(entries: &Array[Entry], path: Str) -> H.Node { H.ul().holding(entries.map(|entry: Entry| row(&entry, path))) }
+
+/// The field that narrows the contents. It needs the script, so it is hidden until that runs.
+fn filter(book: Str) -> H.Node {
+  H.div().class("contents-filter").flag("hidden").holding([
+      H.span().class("find-icon").raw(Parts.SEARCH_ICON),
+      H.input().kind("search").label("Filter " + book).placeholder("Filter by name").at("autocomplete", "off").at("spellcheck", "false"),
+      H.button().kind("button").label("Clear the filter").flag("hidden").says("Clear"),
+      H.p().at("role", "status")
+    ])
+}
+
+/// The button that opens the contents where the window is too narrow to show them beside the page.
+fn opener(book: Str) -> H.Node { H.button().kind("button").class("contents-toggle").data("panel", "contents").at("aria-controls", "contents").at("aria-expanded", "false").says("Browse " + book) }
+
+/// The contents of the book the page belongs to.
+fn contents(article: &Article) -> H.Node {
+  H.nav().class("contents").id("contents").label("Contents").holding([
+      H.a().class("contents-title").href(article.heading.href).says(article.heading.label),
+      filter(article.heading.label),
+      rows(&article.entries, article.path)
+    ])
+}
+
+export fn trail(steps: &Array[Link]) -> H.Node {
+  let last = steps.length() - 1
+  var items: Array[H.Node] = []
+
+  for step in *steps {
+    items = items.push(H.li().holding([
+          if items.length() == last { H.span().at("aria-current", "page").says(step.label) }
+          else { H.a().href(step.href).says(step.label) }
+        ]))
+  }
+
+  H.nav().class("trail").label("Breadcrumb").holding([H.ol().holding(items)])
+}
+
+/// The headings of a page, and where it is edited if that is known.
+export fn aside(sections: &Array[Section], editUrl: Str) -> H.Node {
+  if sections.length() < 2 { return H.nothing() }
+
+  H.aside().class("sections").label("On this page").holding([
+      H.h2().says("On this page"),
+      H.ul().holding(sections.map(|held: Section| H.li().class("level-" + held.level.toText()).holding([H.a().href("#" + held.id).says(held.title)]))),
+      if editUrl.isEmpty() { H.nothing() } else { H.p().holding([H.a().href(editUrl).rel("external noopener").says("Edit this page")]) }
+    ])
+}
+
+/// A neighbour in reading order.
+fn neighbour(held: &Option[Link], relation: Str, label: Str) -> H.Node {
+  match held {
+    case Some(found) => H.a().rel(relation).href(found.href).holding([H.span().says(label), H.words(found.label)])
+    case None => H.nothing()
+  }
+}
+
+/// The page inside its frame.
+export fn page(article: &Article) -> Html.Html { layout(article).html() }
+
+/// The contents, the text, and the headings of a page, side by side.
+export fn layout(article: &Article) -> H.Node {
+  let plain = article.sections.length() < 2
+  let around = article.previous != None || article.next != None
+
+  H.div().class(if plain { "docs is-plain" } else { "docs" }).holding([
+      contents(article),
+      H.div().class("article").holding([
+          opener(article.heading.label),
+          trail(&article.trail),
+          H.article().class("content").raw(article.body)
+        ]).when(around, H.nav().class("neighbours").label("Next and previous").holding([neighbour(&article.previous, "prev", "Previous"), neighbour(&article.next, "next", "Next")])),
+      aside(&article.sections, article.editUrl)
+    ])
+}

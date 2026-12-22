@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define KIT_METAL_ABI_VERSION 2
+#define KIT_METAL_ABI_VERSION 3
 #define KIT_MAX_CONTEXTS 32
 #define KIT_MAX_RESIDENT_BUFFERS 512
 #define KIT_MAX_MPS_CACHE 64
@@ -67,6 +67,15 @@ static id<MTLLibrary> load_metal_library(id<MTLDevice> dev) {
     NSString *src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&err];
     if (src != nil) {
       MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+      /* The kernels rely on infinities and NaN, which the default mode assumes absent. */
+      if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+      } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+      }
       id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
       if (lib != nil) return lib;
     }
@@ -130,6 +139,7 @@ typedef struct {
   size_t capC;
   double *inAF64;
   size_t capInAF64;
+  size_t stagedA;
   double *inBF64;
   size_t capInBF64;
   double *outF64;
@@ -338,6 +348,10 @@ static MPSMatrixMultiplication *cached_mps_gemm(KitMetalContext *ctx, int32_t ba
   return gemm;
 }
 
+static int same_shape(const KitResidentBuffer *a, const KitResidentBuffer *b) {
+  return a->rows == b->rows && a->cols == b->cols;
+}
+
 static KitResidentBuffer *lookup_resident(KitMetalContext *ctx, int32_t handle) {
   if (handle <= 0) return NULL;
   uint32_t u = (uint32_t)handle;
@@ -392,23 +406,27 @@ static void read_buf_to_f64(const void *src, double *dst, int32_t rows, int32_t 
   }
 }
 
-static int32_t flush_batch_locked(KitMetalContext *ctx) {
-  if (!ctx->inBatch || ctx->batchCmd == nil) return KIT_OK;
+/* Submits the recorded work and waits for it. An open batch stays open: the next operation starts a new command buffer. */
+static int32_t submit_batch_locked(KitMetalContext *ctx) {
   id<MTLCommandBuffer> cmd = ctx->batchCmd;
-  ctx->batchCmd = nil;
-  ctx->inBatch = 0;
   int32_t ops = ctx->batchOps;
+  ctx->batchCmd = nil;
   ctx->batchOps = 0;
-  if (ops > 0) {
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    ctx->batchCount += 1;
-    if ([cmd status] != MTLCommandBufferStatusCompleted) {
-      ctx->lastError = KIT_ERR_EXEC;
-      return KIT_ERR_EXEC;
-    }
+  if (cmd == nil || ops == 0) return KIT_OK;
+  [cmd commit];
+  [cmd waitUntilCompleted];
+  ctx->batchCount += 1;
+  if ([cmd status] != MTLCommandBufferStatusCompleted) {
+    ctx->lastError = KIT_ERR_EXEC;
+    return KIT_ERR_EXEC;
   }
   return KIT_OK;
+}
+
+/* Submits the recorded work and ends the batch. */
+static int32_t close_batch_locked(KitMetalContext *ctx) {
+  ctx->inBatch = 0;
+  return submit_batch_locked(ctx);
 }
 
 static id<MTLCommandBuffer> active_cmd_locked(KitMetalContext *ctx, int *isBatchedOut) {
@@ -534,6 +552,7 @@ int32_t kit_metal_ctx_create(uint64_t budgetBytes) {
   return handle;
 }
 
+/* Frees everything the context owns, then answers how its last submission ended. */
 int32_t kit_metal_ctx_destroy(int32_t ctxHandle) {
   if (ctxHandle <= 0) return KIT_ERR_INVALID_HANDLE;
   pthread_mutex_lock(&g_registry_lock);
@@ -546,7 +565,7 @@ int32_t kit_metal_ctx_destroy(int32_t ctxHandle) {
   }
   KitMetalContext *ctx = &g_contexts[slot];
   pthread_mutex_lock(&ctx->lock);
-  flush_batch_locked(ctx);
+  int32_t closeRc = close_batch_locked(ctx);
   for (int32_t i = 0; i < KIT_MAX_RESIDENT_BUFFERS; ++i) {
     ctx->resident[i].inUse = 0;
     ctx->resident[i].buffer = nil;
@@ -568,13 +587,13 @@ int32_t kit_metal_ctx_destroy(int32_t ctxHandle) {
   ctx->outF64 = NULL;
   ctx->tmpF32 = NULL;
   ctx->capA = ctx->capB = ctx->capC = 0;
-  ctx->capInAF64 = ctx->capInBF64 = ctx->capOutF64 = ctx->capTmpF32 = 0;
+  ctx->stagedA = ctx->capInAF64 = ctx->capInBF64 = ctx->capOutF64 = ctx->capTmpF32 = 0;
   ctx->residentBytes = 0;
   ctx->inUse = 0;
   pthread_mutex_unlock(&ctx->lock);
   pthread_mutex_destroy(&ctx->lock);
   pthread_mutex_unlock(&g_registry_lock);
-  return KIT_OK;
+  return closeRc;
 }
 
 uint64_t kit_metal_ctx_resident_bytes(int32_t ctxHandle) {
@@ -636,6 +655,7 @@ uint64_t kit_metal_ctx_stage_a(int32_t ctxHandle, int32_t count) {
   if (!ctx || count < 1) return 0;
   pthread_mutex_lock(&ctx->lock);
   uint64_t ptr = ensure_f64_buf(&ctx->inAF64, &ctx->capInAF64, (size_t)count) ? (uint64_t)(uintptr_t)ctx->inAF64 : 0;
+  ctx->stagedA = ptr ? (size_t)count : 0;
   pthread_mutex_unlock(&ctx->lock);
   return ptr;
 }
@@ -672,6 +692,7 @@ static int32_t alloc_resident_locked(KitMetalContext *ctx, int32_t rows, int32_t
   size_t elemBytes = isFp16 ? sizeof(__fp16) : sizeof(float);
   size_t count = 0;
   if (!checked_mul_size((size_t)rows, (size_t)cols, &count)) return KIT_ERR_OVERFLOW;
+  if (uploadFromStageA && ctx->stagedA != count) return KIT_ERR_SHAPE;
   size_t rowBytes = mps_aligned_row_bytes((size_t)cols, elemBytes);
   size_t totalBytes = 0;
   if (!checked_mul_size((size_t)rows, rowBytes, &totalBytes)) return KIT_ERR_OVERFLOW;
@@ -736,10 +757,10 @@ int32_t kit_metal_buf_download(int32_t ctxHandle, int32_t bufHandle) {
   KitMetalContext *ctx = acquire_context(ctxHandle);
   if (!ctx) return KIT_ERR_INVALID_HANDLE;
   pthread_mutex_lock(&ctx->lock);
-  int32_t flushRc = flush_batch_locked(ctx);
-  if (flushRc != KIT_OK) {
+  int32_t submitRc = submit_batch_locked(ctx);
+  if (submitRc != KIT_OK) {
     pthread_mutex_unlock(&ctx->lock);
-    return flushRc;
+    return submitRc;
   }
   KitResidentBuffer *rb = lookup_resident(ctx, bufHandle);
   if (!rb) {
@@ -756,11 +777,11 @@ int32_t kit_metal_buf_download(int32_t ctxHandle, int32_t bufHandle) {
   return KIT_OK;
 }
 
+/* Command buffers retain the buffers they were recorded with, so a release leaves recorded work intact. */
 int32_t kit_metal_buf_release(int32_t ctxHandle, int32_t bufHandle) {
   KitMetalContext *ctx = acquire_context(ctxHandle);
   if (!ctx) return KIT_ERR_INVALID_HANDLE;
   pthread_mutex_lock(&ctx->lock);
-  flush_batch_locked(ctx);
   KitResidentBuffer *rb = lookup_resident(ctx, bufHandle);
   if (!rb) {
     pthread_mutex_unlock(&ctx->lock);
@@ -815,7 +836,7 @@ int32_t kit_metal_batch_commit_wait(int32_t ctxHandle) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_BATCH_STATE;
   }
-  int32_t rc = flush_batch_locked(ctx);
+  int32_t rc = close_batch_locked(ctx);
   pthread_mutex_unlock(&ctx->lock);
   return rc;
 }
@@ -889,7 +910,7 @@ int32_t kit_metal_dev_binary(int32_t ctxHandle, int32_t op, int32_t hA, int32_t 
     return KIT_ERR_INVALID_ARG;
   }
   size_t count = (size_t)a->rows * (size_t)a->cols;
-  if ((size_t)b->rows * (size_t)b->cols != count || (size_t)c->rows * (size_t)c->cols != count) {
+  if (!same_shape(a, b) || !same_shape(a, c)) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
   }
@@ -966,7 +987,7 @@ int32_t kit_metal_dev_unary(int32_t ctxHandle, int32_t op, int32_t hA, int32_t h
     return KIT_ERR_INVALID_ARG;
   }
   size_t count = (size_t)a->rows * (size_t)a->cols;
-  if ((size_t)c->rows * (size_t)c->cols != count) {
+  if (!same_shape(a, c)) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
   }
@@ -1013,7 +1034,7 @@ int32_t kit_metal_dev_swiglu(int32_t ctxHandle, int32_t hGate, int32_t hUp, int3
     return KIT_ERR_INVALID_ARG;
   }
   size_t count = (size_t)g->rows * (size_t)g->cols;
-  if ((size_t)u->rows * (size_t)u->cols != count || (size_t)o->rows * (size_t)o->cols != count) {
+  if (!same_shape(g, u) || !same_shape(g, o)) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
   }
@@ -1088,7 +1109,7 @@ int32_t kit_metal_dev_rmsnorm(int32_t ctxHandle, int32_t hX, int32_t hW, int32_t
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_INVALID_ARG;
   }
-  if ((size_t)w->rows * (size_t)w->cols != (size_t)x->cols || o->rows != x->rows || o->cols != x->cols) {
+  if (w->rows != 1 || w->cols != x->cols || !same_shape(x, o)) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
   }
@@ -1170,7 +1191,7 @@ int32_t kit_metal_dev_softmax(int32_t ctxHandle, int32_t hX, int32_t hOut) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_INVALID_ARG;
   }
-  if (o->rows != x->rows || o->cols != x->cols) {
+  if (!same_shape(x, o)) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
   }
@@ -2042,10 +2063,15 @@ int32_t kit_metal_buf_gather_row(int32_t ctxHandle, int32_t bufHandle, int32_t r
   KitMetalContext *ctx = acquire_context(ctxHandle);
   if (!ctx) return KIT_ERR_INVALID_HANDLE;
   pthread_mutex_lock(&ctx->lock);
+  int32_t submitRc = submit_batch_locked(ctx);
+  if (submitRc != KIT_OK) {
+    pthread_mutex_unlock(&ctx->lock);
+    return submitRc;
+  }
   KitResidentBuffer *rb = lookup_resident(ctx, bufHandle);
   if (!rb || rowIdx < 0 || rowIdx >= rb->rows) {
     pthread_mutex_unlock(&ctx->lock);
-    return KIT_ERR_INVALID_ARG;
+    return rb ? KIT_ERR_INVALID_ARG : KIT_ERR_INVALID_HANDLE;
   }
   if (!ensure_f64_buf(&ctx->outF64, &ctx->capOutF64, (size_t)rb->cols)) {
     pthread_mutex_unlock(&ctx->lock);
@@ -2071,8 +2097,13 @@ int32_t kit_metal_ctx_matmul_t_argmax(int32_t ctxHandle, int32_t handleB, int32_
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_INVALID_ARG;
   }
+  int32_t submitRc = submit_batch_locked(ctx);
+  if (submitRc != KIT_OK) {
+    pthread_mutex_unlock(&ctx->lock);
+    return submitRc;
+  }
   KitResidentBuffer *rb = lookup_resident(ctx, handleB);
-  if (!rb || rb->rows != n || rb->cols != k) {
+  if (!rb || rb->rows != n || rb->cols != k || ctx->stagedA != (size_t)m * (size_t)k) {
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
   }

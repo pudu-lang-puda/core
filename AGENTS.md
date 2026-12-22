@@ -49,6 +49,7 @@ No implementation file may be created or changed before its mirrored page exists
 - Source files stay below 500 lines. Split by responsibility before a file becomes shallow.
 - Comments state the design, the invariant, or the phase boundary. They never narrate history and never carry issue numbers.
 - Never hide a failing gate, update an expectation without inspecting the semantic change, or claim a numeric or safety guarantee without its evidence.
+- Never spell out `Result[T, KitError]` or a state and value pair in a signature. Use `Fallible`, `Threaded`, and the state's own alias.
 
 ## Gates
 

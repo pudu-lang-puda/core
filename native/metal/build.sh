@@ -7,7 +7,7 @@ METALLIB="${SCRIPT_DIR}/kit_kernels.metallib"
 AIR="${SCRIPT_DIR}/kit_kernels.air"
 
 if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-  xcrun -sdk macosx metal -O2 -c "${SCRIPT_DIR}/kernels.metal" -o "${AIR}"
+  xcrun -sdk macosx metal -O2 -fno-fast-math -c "${SCRIPT_DIR}/kernels.metal" -o "${AIR}"
   xcrun -sdk macosx metallib "${AIR}" -o "${METALLIB}"
   rm -f "${AIR}"
   echo "Built ${METALLIB}"

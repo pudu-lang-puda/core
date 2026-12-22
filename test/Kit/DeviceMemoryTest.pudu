@@ -1,0 +1,216 @@
+/** @Test.Kit.DeviceMemoryTest — device buffers are counted, matched by shape, and read only after the work that fills them */
+module DeviceMemoryTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Metal.Backend.Bridge as Bridge
+import Kit.Metal.Backend.Context as Contexts
+import Kit.Metal.Backend.Context {MetalContext}
+import Kit.Metal.Backend.Session as Sessions
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type MemoryFacts = { sessions: Array[Str], batches: Array[Str], shapes: Array[Str], uploads: Array[Str], absent: Array[Str] }
+
+type Scenario = fn() -> Fallible[Array[Str]]
+
+const BUDGET: Int = 1048576
+
+fn matrix(values: Array[Float64], rows: Int, cols: Int) -> Fallible[Tensor] { Tensors.fromValues(&values, &[rows, cols], Dtypes.Float32) }
+
+fn filled(rows: Int, cols: Int, value: Float64) -> Fallible[Tensor] {
+  var values: Array[Float64] = []
+
+  for _ in 0..rows * cols { values = values.push(value) }
+
+  matrix(values, rows, cols)
+}
+
+/// Empty when both renderings agree, else a line naming the difference.
+fn unlike(label: Str, found: Str, expected: Str) -> Array[Str] {
+  if found == expected { [] } else { [label + " is " + found + ", expected " + expected] }
+}
+
+/// Empty when `attempt` was refused with `code`, else a line naming what happened.
+fn unrefused[T](label: Str, attempt: Fallible[T], code: Str) -> Array[Str] {
+  match attempt {
+    case Ok(_) => [label + " was accepted"]
+    case Err(found) => if Error.code(&found) == code { [] } else { [label + " failed with " + Error.code(&found) + ": " + found.message] }
+  }
+}
+
+/// Empty when `attempt` succeeded, else a line naming the refusal.
+fn refused[T](label: Str, attempt: Fallible[T]) -> Array[Str] {
+  match attempt {
+    case Ok(_) => []
+    case Err(found) => [label + " failed: " + found.message]
+  }
+}
+
+/// A product that fails leaves the session holding only its weights, and a name is uploaded once until it is released.
+fn sessionFailures() -> Fallible[Array[Str]] {
+  let weight = filled(2, 64, 1.0)?
+  let session = Sessions.uploadWeight(&Sessions.create("memory", 1024, false)?, "w", &weight)?
+  let held = Sessions.residentBytes(&session)
+  let mismatch = Sessions.matmulWeight(&session, "w", &filled(2, 3, 1.0)?, false)
+  let afterMismatch = Sessions.residentBytes(&session)
+  let tooLarge = Sessions.matmulWeight(&session, "w", &filled(8, 2, 1.0)?, false)
+  let afterTooLarge = Sessions.residentBytes(&session)
+  let twice = Sessions.uploadWeight(&session, "w", &filled(1, 2, 1.0)?)
+  let afterTwice = Sessions.residentBytes(&session)
+  let emptied = Sessions.releaseWeight(&session, "w")?
+  let released = Sessions.residentBytes(&emptied)
+  let replaced = Sessions.uploadWeight(&emptied, "w", &matrix([1.0, 2.0, 3.0, 4.0], 2, 2)?)?
+  let product = Sessions.matmulWeight(&replaced, "w", &matrix([1.0, 1.0], 1, 2)?, false)?
+  let missing = Sessions.releaseWeight(&replaced, "absent")
+
+  Sessions.unload(&replaced)?
+
+  Ok(unrefused("a product of unmatched widths", mismatch, "AI0101")
+      .concat(unlike("memory after unmatched widths", show(afterMismatch), show(held)))
+      .concat(unrefused("a product over the budget", tooLarge, "AI0302"))
+      .concat(unlike("memory after a product over the budget", show(afterTooLarge), show(held)))
+      .concat(unrefused("a second upload under one name", twice, "AI0102"))
+      .concat(unlike("memory after a second upload", show(afterTwice), show(held)))
+      .concat(unlike("memory after releasing the weight", show(released), "0"))
+      .concat(unlike("the replaced weight's product", show(Tensors.values(&product)), show([4.0, 6.0])))
+      .concat(unrefused("releasing an absent weight", missing, "AI0102")))
+}
+
+/// Reading or releasing inside an open batch first submits what was recorded, and the batch stays open.
+fn batchFailures() -> Fallible[Array[Str]] {
+  let ctx = Contexts.create(BUDGET)?
+  let a = Contexts.uploadTensor(&ctx, &matrix([1.0, 2.0, 3.0, 4.0], 2, 2)?, false)?
+  let b = Contexts.uploadTensor(&ctx, &matrix([10.0, 20.0, 30.0, 40.0], 2, 2)?, false)?
+  let sum = Contexts.allocBuffer(&ctx, 2, 2, false)?
+  let product = Contexts.allocBuffer(&ctx, 2, 2, false)?
+
+  Contexts.batchBegin(&ctx)?
+  Contexts.devBinary(&ctx, 0, &a, &b, &sum)?
+
+  let gathered = Contexts.gatherRow(&ctx, &sum, 1)?
+
+  Contexts.devBinary(&ctx, 2, &sum, &a, &product)?
+
+  let best = Contexts.matmulResidentTArgmax(&ctx, &matrix([0.0, 1.0], 1, 2)?, &product)?
+  let read = Contexts.downloadTensor(&ctx, &product)?
+
+  Contexts.devBinary(&ctx, 1, &product, &a, &sum)?
+  Contexts.releaseBuffer(&ctx, &a)?
+  Contexts.devBinary(&ctx, 0, &sum, &b, &product)?
+
+  let committed = Contexts.batchCommitWait(&ctx)
+  let last = Contexts.downloadTensor(&ctx, &product)?
+  let closed = Contexts.batchCommitWait(&ctx)
+  let stale = Contexts.devBinary(&ctx, 0, &a, &b, &sum)
+
+  Contexts.destroy(&ctx)?
+
+  Ok(unlike("a row read inside a batch", show(Tensors.values(&gathered)), show([33.0, 44.0]))
+      .concat(unlike("the best column inside a batch", show(best), "1"))
+      .concat(unlike("a buffer read inside a batch", show(Tensors.values(&read)), show([11.0, 44.0, 99.0, 176.0])))
+      .concat(refused("committing after reads and a release", committed))
+      .concat(unlike("work recorded after a release", show(Tensors.values(&last)), show([20.0, 62.0, 126.0, 212.0])))
+      .concat(unrefused("committing twice", closed, "AI0102"))
+      .concat(unrefused("a released buffer", stale, "AI0102")))
+}
+
+/// Buffers of equal count and unequal shape are refused, in full and in half precision.
+fn shapeFailuresAt(ctx: &MetalContext, fp16: Bool) -> Fallible[Array[Str]] {
+  let label = if fp16 { "half " } else { "full " }
+  let wide = Contexts.uploadTensor(ctx, &filled(1, 3, 2.0)?, fp16)?
+  let tall = Contexts.uploadTensor(ctx, &filled(3, 1, 2.0)?, fp16)?
+  let out = Contexts.allocBuffer(ctx, 1, 3, fp16)?
+
+  Ok(unrefused(label + "binary", Contexts.devBinary(ctx, 0, &wide, &tall, &out), "AI0101")
+      .concat(unrefused(label + "swiglu", Contexts.devSwiglu(ctx, &wide, &tall, &out), "AI0101"))
+      .concat(unrefused(label + "root mean square weight", Contexts.devRmsNorm(ctx, &wide, &tall, &out, 1e-6), "AI0101"))
+      .concat(refused(label + "root mean square", Contexts.devRmsNorm(ctx, &wide, &wide, &out, 1e-6)))
+      .concat(refused(label + "matched swiglu", Contexts.devSwiglu(ctx, &wide, &wide, &out))))
+}
+
+fn shapeFailures() -> Fallible[Array[Str]] {
+  let ctx = Contexts.create(BUDGET)?
+  let full = shapeFailuresAt(&ctx, false)?
+  let half = shapeFailuresAt(&ctx, true)?
+  let wide = Contexts.uploadTensor(&ctx, &filled(1, 3, 2.0)?, false)?
+  let tall = Contexts.allocBuffer(&ctx, 3, 1, false)?
+  let unary = Contexts.devUnary(&ctx, 0, &wide, &tall)
+
+  Contexts.destroy(&ctx)?
+
+  Ok(full.concat(half).concat(unrefused("unary", unary, "AI0101")))
+}
+
+/// An upload carries every element its shape names, and a file is read from where it was asked.
+fn uploadFailures() -> Fallible[Array[Str]] {
+  let ctx = Contexts.create(BUDGET)?
+  let pair = Lanes.fromArray(&[1.0, 2.0])
+  let short = Tensors.wrap(pair, [4, 4], Dtypes.Float32)
+  let uploaded = Contexts.uploadTensor(&ctx, &short, false)
+  let negative = Contexts.loadBf16File(&ctx, "pudu.toml", -1, 1, 2, false)
+  let start = Contexts.loadBf16File(&ctx, "pudu.toml", 0, 1, 2, false)
+  let weight = Contexts.uploadTensor(&ctx, &filled(2, 2, 1.0)?, false)?
+  let flat = Contexts.matmulResidentTArgmax(&ctx, &Tensors.wrap(pair, [2], Dtypes.Float32), &weight)
+  let product = Bridge.matmulTGpu(&pair, &pair, 1, 4, 4, 4, false)
+  let exact = Bridge.amxMatmulTF64(&pair, &pair, 1, 4, 4, 4, false)
+  let normalized = Bridge.softmaxRowsGpu(&pair, 4, 4)
+  let summed = Bridge.binaryGpu(0, &pair, &Lanes.fromArray(&[1.0]))
+
+  Contexts.destroy(&ctx)?
+
+  Ok(unrefused("a tensor with fewer elements than its shape", uploaded, "AI0101")
+      .concat(unrefused("a negative file offset", negative, "AI0102"))
+      .concat(refused("a file offset of zero", start))
+      .concat(unrefused("a flat left operand", flat, "AI0101"))
+      .concat(unrefused("a device product of short operands", product, "AI0101"))
+      .concat(unrefused("a host product of short operands", exact, "AI0101"))
+      .concat(unrefused("a softmax of a short operand", normalized, "AI0101"))
+      .concat(unrefused("a sum of unequal counts", summed, "AI0101")))
+}
+
+/// Without a device, asking for its memory is refused by name.
+fn absentFailures() -> Fallible[Array[Str]] { Ok(unrefused("a context without a device", Contexts.create(BUDGET), "AI0301")) }
+
+fn linesOf(scenario: Scenario, runs: Bool) -> Array[Str] {
+  if !runs { return [] }
+
+  match scenario() {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn memorySchema() -> Validator.Validator[MemoryFacts] {
+  Rules.schema([
+      Rules.check("sessions", |f: MemoryFacts| f.sessions, |v: Array[Str]| v.isEmpty(), "Sessions", "A session holds exactly the weights it was given."),
+      Rules.check("batches", |f: MemoryFacts| f.batches, |v: Array[Str]| v.isEmpty(), "Batches", "A read inside a batch sees the recorded work and leaves the batch open."),
+      Rules.check("shapes", |f: MemoryFacts| f.shapes, |v: Array[Str]| v.isEmpty(), "Shapes", "Device operations match shapes, not counts."),
+      Rules.check("uploads", |f: MemoryFacts| f.uploads, |v: Array[Str]| v.isEmpty(), "Uploads", "An upload carries every element its shape names."),
+      Rules.check("absent", |f: MemoryFacts| f.absent, |v: Array[Str]| v.isEmpty(), "Absent", "A missing device is refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let present = Bridge.isGpuAvailable()
+  let facts = MemoryFacts {
+    sessions: linesOf(sessionFailures, present),
+    batches: linesOf(batchFailures, present),
+    shapes: linesOf(shapeFailures, present),
+    uploads: linesOf(uploadFailures, present),
+    absent: linesOf(absentFailures, !present)
+  }
+  let ran = Test.run(&Test.suite("DeviceMemory", &[Test.that("device memory is counted, matched, and read in order", Rules.holds(&memorySchema(), facts))]))
+
+  for line in facts.sessions.concat(facts.batches).concat(facts.shapes).concat(facts.uploads).concat(facts.absent) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

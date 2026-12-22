@@ -1,0 +1,83 @@
+/** @Kit.Serving.Protocol.Refusal — why a request got no answer, as a status and a body that names the field */
+@since("0.1.0")
+module Kit.Serving.Protocol.Refusal
+
+import Std.Json {Decode, Encode}
+import Std.Json as JsonMod
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+
+/** @Kit.Serving.Protocol.Refusal.RefusalKind — the closed set of reasons */
+@since("0.1.0")
+export type RefusalKind =
+  | Malformed
+  | UnknownModel
+  | UnknownPath
+  | WrongMethod
+  | WrongMedia
+  | TooLarge
+  | Busy
+  | Failed
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Serving.Protocol.Refusal.Refusal — a reason, the field it concerns if any, and a sentence */
+@since("0.1.0")
+export type Refusal = { kind: RefusalKind, field: Option[Str], message: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Serving.Protocol.Refusal.Answerable — a value, or the refusal sent in its place */
+@since("0.1.0")
+export type Answerable[T] = Result[T, Refusal]
+
+type KindFacts = { status: Int, name: Str }
+
+const FAILURE: KindFacts = KindFacts{status: 500, name: "server_error"}
+
+const KINDS: Map[RefusalKind, KindFacts] = mapOf([
+    (Malformed, KindFacts{status: 400, name: "invalid_request"}),
+    (UnknownModel, KindFacts{status: 404, name: "unknown_model"}),
+    (UnknownPath, KindFacts{status: 404, name: "unknown_path"}),
+    (WrongMethod, KindFacts{status: 405, name: "wrong_method"}),
+    (WrongMedia, KindFacts{status: 415, name: "wrong_media_type"}),
+    (TooLarge, KindFacts{status: 413, name: "body_too_large"}),
+    (Busy, KindFacts{status: 503, name: "busy"}),
+    (Failed, FAILURE)
+  ])
+
+const FAULTS: Map[Error.ErrorKind, RefusalKind] = mapOf([(Error.InvalidArgument, Malformed), (Error.OutOfBounds, Malformed), (Error.UnsupportedOperation, Malformed)])
+
+/// The refusal of `field`.
+@since("0.1.0")
+export fn refuse[T](kind: RefusalKind, field: Str, message: Str) -> Answerable[T] { Err(Refusal{kind: kind, field: Some(field), message: message}) }
+
+/// A refusal that concerns no single field.
+@since("0.1.0")
+export fn refuseAll[T](kind: RefusalKind, message: Str) -> Answerable[T] { Err(Refusal{kind: kind, field: None, message: message}) }
+
+/// What `fault` means to the sender when `field` caused it. A fault that no request can cause is the server's own.
+@since("0.1.0")
+export fn fromError(field: Str, fault: &KitError) -> Refusal {
+  match FAULTS.get(fault.kind) {
+    case Some(kind) => Refusal{kind: kind, field: Some(field), message: fault.message}
+    case None => Refusal{kind: Failed, field: None, message: fault.message}
+  }
+}
+
+/// The status of the answer that carries `refusal`.
+@since("0.1.0")
+export fn statusOf(refusal: &Refusal) -> Int { factsOf(refusal.kind).status }
+
+/// The body of the answer that carries `refusal`.
+@since("0.1.0")
+export fn bodyOf(refusal: &Refusal) -> JsonMod.Json {
+  let field = match refusal.field {
+    case Some(name) => JsonMod.Text(name)
+    case None => JsonMod.Null
+  }
+
+  JsonMod.Object([("error", JsonMod.Object([("message", JsonMod.Text(refusal.message)), ("type", JsonMod.Text(factsOf(refusal.kind).name)), ("field", field)]))])
+}
+
+fn factsOf(kind: RefusalKind) -> KindFacts { Option.unwrapOr(KINDS.get(kind), FAILURE) }

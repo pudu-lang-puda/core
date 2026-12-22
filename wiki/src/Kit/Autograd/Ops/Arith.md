@@ -22,20 +22,20 @@ Wraps the elementwise tensor kernels as taped operations. Binary operations broa
 ### Signatures
 
 ```pudu
-export fn add(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError]
-export fn subtract(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError]
-export fn multiply(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError]
-export fn divide(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError]
-export fn negate(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn scale(tape: &Tape, input: &Var, factor: Float64) -> Result[(Tape, Var), KitError]
-export fn shift(tape: &Tape, input: &Var, offset: Float64) -> Result[(Tape, Var), KitError]
-export fn power(tape: &Tape, input: &Var, exponent: Float64) -> Result[(Tape, Var), KitError]
-export fn exp(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn log(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn tanh(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn sigmoid(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn relu(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn positiveMask(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
+export fn add(tape: &Tape, left: &Var, right: &Var) -> Taped[Var]
+export fn subtract(tape: &Tape, left: &Var, right: &Var) -> Taped[Var]
+export fn multiply(tape: &Tape, left: &Var, right: &Var) -> Taped[Var]
+export fn divide(tape: &Tape, left: &Var, right: &Var) -> Taped[Var]
+export fn negate(tape: &Tape, input: &Var) -> Taped[Var]
+export fn scale(tape: &Tape, input: &Var, factor: Float64) -> Taped[Var]
+export fn shift(tape: &Tape, input: &Var, offset: Float64) -> Taped[Var]
+export fn power(tape: &Tape, input: &Var, exponent: Float64) -> Taped[Var]
+export fn exp(tape: &Tape, input: &Var) -> Taped[Var]
+export fn log(tape: &Tape, input: &Var) -> Taped[Var]
+export fn tanh(tape: &Tape, input: &Var) -> Taped[Var]
+export fn sigmoid(tape: &Tape, input: &Var) -> Taped[Var]
+export fn relu(tape: &Tape, input: &Var) -> Taped[Var]
+export fn positiveMask(tape: &Tape, input: &Var) -> Taped[Var]
 ```
 
 ### Governance
@@ -82,4 +82,4 @@ DEPTH MODERATE. Each function is one kernel call and one record; the value of th
 
 ## Referenced by
 
-[[Structure]] · [[Backward]] · [[Backward engine]] · [[Composite functions]]
+[[Structure]] · [[Backward]] · [[Backward engine]] · [[Region]] · [[Composite functions]]

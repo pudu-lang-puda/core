@@ -1,0 +1,11 @@
+/** @Site.View.Shell — the one place a published shell leaves for the edge host to fill */
+module Site.View.Shell
+
+/// The slot, written the same way in edge/worker.mjs.
+export const SLOT: Str = "<div data-edge=\"\"></div>"
+
+/// The body of a shell page.
+export fn slot() -> Str { SLOT }
+
+/// Whether a published page holds the slot exactly once.
+export fn holds(html: &Str) -> Bool { html.split(SLOT).length() == 2 }

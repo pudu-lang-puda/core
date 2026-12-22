@@ -1,0 +1,66 @@
+/** @Kit.Autograd.Ops.Select — differentiable selection, absolute value, maximum, minimum, and clamping
+ *
+ * A comparison is piecewise constant, so masks are constants and no gradient reaches them. Where a
+ * function has no derivative the convention is fixed: `abs` has slope zero at zero, a `maximum` or
+ * `minimum` tie gives each side half, and `clamp` passes the gradient at both bounds.
+ */
+
+@since("0.1.0")
+module Kit.Autograd.Ops.Select
+
+import Kit.Autograd.Graph.Op as Ops
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+
+/// Elements of `whenTrue` where the bool `mask` holds and of `whenFalse` elsewhere, broadcast together.
+@since("0.1.0")
+export fn choose(tape: &Tape, mask: &Var, whenTrue: &Var, whenFalse: &Var) -> Taped[Var] {
+  if mask.value.dtype != Dtypes.Bool {
+    return Error.fail(Error.InvalidArgument, "choose requires a bool mask, got " + Dtypes.name(mask.value.dtype))
+  }
+
+  let value = Elementwise.choose(&mask.value, &whenTrue.value, &whenFalse.value)?
+
+  Ok(Tapes.record(tape, Ops.Choose, [*mask, *whenTrue, *whenFalse], value, Tapes.NO_PARAMS))
+}
+
+/// The magnitude of every element.
+@since("0.1.0")
+export fn abs(tape: &Tape, input: &Var) -> Taped[Var] {
+  let value = Elementwise.unary(Elementwise.Absolute, &input.value)?
+
+  Ok(Tapes.record(tape, Ops.Absolute, [*input], value, Tapes.NO_PARAMS))
+}
+
+/// The larger element of each broadcast pair.
+@since("0.1.0")
+export fn maximum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] { Arith.pairwise(tape, Ops.Maximum, Elementwise.Maximum, left, right) }
+
+/// The smaller element of each broadcast pair.
+@since("0.1.0")
+export fn minimum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] { Arith.pairwise(tape, Ops.Minimum, Elementwise.Minimum, left, right) }
+
+/// Every element limited to `low..=high`; refused when `low` exceeds `high` or a bound is NaN.
+@since("0.1.0")
+export fn clamp(tape: &Tape, input: &Var, low: Float64, high: Float64) -> Taped[Var] {
+  if !(low <= high) { return Error.fail(Error.InvalidArgument, "clamp requires low <= high") }
+
+  let (first, floor) = Tapes.constant(tape, Create.scalar(low, input.value.dtype))
+  let (second, ceiling) = Tapes.constant(&first, Create.scalar(high, input.value.dtype))
+  let (third, above) = holds(&second, Elementwise.Greater, input, high)?
+  let (fourth, capped) = choose(&third, &above, &ceiling, input)?
+  let (fifth, below) = holds(&fourth, Elementwise.Less, input, low)?
+
+  choose(&fifth, &below, &floor, &capped)
+}
+
+/// Where `op` holds between `input` and `bound`, as a constant bool mask.
+@since("0.1.0")
+export fn holds(tape: &Tape, op: Elementwise.Compare, input: &Var, bound: Float64) -> Taped[Var] {
+  Ok(Tapes.constant(tape, Elementwise.compare(op, &input.value, &Create.scalar(bound, input.value.dtype))?))
+}

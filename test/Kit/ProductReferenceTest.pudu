@@ -1,0 +1,149 @@
+/** @Test.Kit.ProductReferenceTest — every matrix product equals the ordered sum of its products */
+module ProductReferenceTest
+
+import Std.Darwin as Darwin
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Products {Extents}
+import Kit.Core.Platform.Products as Products
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type ProductFacts = { products: Array[Str], refusals: Array[Bool], present: Bool }
+
+/// Rows, inner extent, and columns: single cells, vectors, both lane forms, and widths off every power of two.
+const SHAPES: Array[(Int, Int, Int)] = [(1, 1, 1), (1, 7, 1), (3, 1, 5), (1, 40, 9), (5, 33, 3), (4, 3, 6), (7, 2, 40), (33, 35, 34)]
+
+fn sample(count: Int, step: Float64) -> Array[Float64] { (0..count).toArray().map(|at: Int| F.sin(step * F.fromInt(at) + 0.3)) }
+
+/// Values among which an endless and an undefined one stand, each reaching one row or column of the result.
+fn marked(count: Int, step: Float64) -> Array[Float64] {
+  (0..count).toArray().map(|at: Int| if at == 1 { 1.0 / 0.0 } else { if at == count - 1 { 0.0 / 0.0 } else { F.sin(step * F.fromInt(at) + 0.3) } })
+}
+
+fn turned(values: &Array[Float64], rows: Int, columns: Int) -> Array[Float64] {
+  (0..rows * columns).toArray().map(|at: Int| values[(at % rows) * columns + at / rows])
+}
+
+/// The product summed one term after another, for `batches` left matrices and as many right ones.
+fn ordered(left: &Array[Float64], right: &Array[Float64], batches: Int, by: (Int, Int, Int)) -> Array[Float64] {
+  let (rows, inner, columns) = by
+  var cells: Array[Float64] = []
+
+  for batch in 0..batches {
+    for row in 0..rows {
+      for column in 0..columns {
+        var sum = 0.0
+
+        for at in 0..inner { sum = sum + left[(batch * rows + row) * inner + at] * right[(batch * inner + at) * columns + column] }
+
+        cells = cells.push(sum)
+      }
+    }
+  }
+
+  cells
+}
+
+fn alike(seen: Float64, wanted: Float64) -> Bool {
+  if F.isNan(wanted) { return F.isNan(seen) }
+
+  seen == wanted || F.abs(seen - wanted) <= 1e-12
+}
+
+fn differing(name: Str, seen: &Tensor, wanted: &Array[Float64]) -> Array[Str] {
+  let cells = Tensors.values(seen)
+
+  if cells.length() != wanted.length() { return [name + " holds " + show(cells.length()) + " cells"] }
+
+  (0..cells.length()).toArray().filter(|at: Int| !alike(cells[at], wanted[at])).map(|at: Int| name + " cell " + show(at) + " is " + show(cells[at]) + ", not " + show(wanted[at]))
+}
+
+fn tensor(values: &Array[Float64], shape: Array[Int]) -> Fallible[Tensor] { Tensors.fromValues(values, &shape, Dtypes.Float64) }
+
+fn productsOf(by: (Int, Int, Int), left: &Array[Float64], right: &Array[Float64]) -> Fallible[Array[Str]] {
+  let (rows, inner, columns) = by
+  let name = show(by)
+  let a = tensor(left, [rows, inner])?
+  let wanted = ordered(left, right, 1, by)
+  let plain = Linalg.matmul(&a, &tensor(right, [inner, columns])?)?
+  let across = Linalg.matmulT(&a, &tensor(&turned(right, inner, columns), [columns, inner])?)?
+
+  Ok(differing(name + " plain", &plain, &wanted).concat(differing(name + " turned", &across, &wanted)))
+}
+
+/// Three batches on both sides, and one right matrix shared by all three.
+fn batched(by: (Int, Int, Int)) -> Fallible[Array[Str]] {
+  let (rows, inner, columns) = by
+  let left = sample(3 * rows * inner, 0.7)
+  let right = sample(3 * inner * columns, 1.1)
+  let shared = right.slice(0, inner * columns)
+  let a = tensor(&left, [3, rows, inner])?
+  let each = Linalg.matmul(&a, &tensor(&right, [3, inner, columns])?)?
+  let one = Linalg.matmul(&a, &tensor(&shared, [inner, columns])?)?
+
+  Ok(differing(show(by) + " batched", &each, &ordered(&left, &right, 3, by)).concat(differing(show(by) + " shared", &one, &ordered(&left, &shared.concat(shared).concat(shared), 3, by))))
+}
+
+fn listed(result: Fallible[Array[Str]]) -> Array[Str] {
+  match result {
+    case Ok(problems) => problems
+    case Err(problem) => [problem.message]
+  }
+}
+
+fn productProblems() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for by in SHAPES {
+    let (rows, inner, columns) = by
+
+    found = found.concat(listed(productsOf(by, &sample(rows * inner, 0.7), &sample(inner * columns, 1.1))))
+    found = found.concat(listed(productsOf(by, &marked(rows * inner, 0.7), &sample(inner * columns, 1.1))))
+    found = found.concat(listed(batched(by)))
+  }
+
+  found
+}
+
+fn absent(left: Int, right: Int, by: Extents) -> Bool {
+  Option.isNone(&Products.multiply(&Lanes.fromArray(&sample(left, 0.7)), &Lanes.fromArray(&sample(right, 1.1)), &by))
+}
+
+/// Lanes too short on either side, and an extent of zero.
+fn refusals() -> Array[Bool] {
+  [
+    absent(5, 6, Extents{rows: 2, inner: 3, columns: 2, turned: false}),
+    absent(6, 5, Extents{rows: 2, inner: 3, columns: 2, turned: true}),
+    absent(0, 0, Extents{rows: 2, inner: 0, columns: 2, turned: false})
+  ]
+}
+
+fn productSchema() -> Validator.Validator[ProductFacts] {
+  Rules.schema([
+      Rules.check("products", |f: ProductFacts| f.products.isEmpty(), Rules.isTrue, "Products", "Every cell equals the ordered sum."),
+      Rules.check("refusals", |f: ProductFacts| f.refusals == [true, true, true], Rules.isTrue, "Refusals", "Lanes that do not hold the matrices never reach the routine."),
+      Rules.check("present", |f: ProductFacts| f.present, Rules.isTrue, "Present", "The routine answers exactly on the hosts that have it.")
+    ])
+}
+
+fn main() -> Int {
+  let answered = !absent(6, 6, Extents{rows: 2, inner: 3, columns: 2, turned: false})
+  let facts = ProductFacts{products: productProblems(), refusals: refusals(), present: answered == Darwin.isAvailable()}
+
+  for problem in facts.products { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("ProductReference", &[Test.that("products equal their ordered sums", Rules.holds(&productSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

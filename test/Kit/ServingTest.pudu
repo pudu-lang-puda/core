@@ -1,0 +1,481 @@
+/** @Test.Kit.ServingTest — answers over sockets against direct generation, adapters, streams, refusals, and limits */
+module ServingTest
+
+import Std.Bytes as Bytes
+import Std.Concurrent as Concurrent
+import Std.Http.Message as Wire
+import Std.Http.Sse as Sse
+import Std.Io as Io
+import Std.Json {Json}
+import Std.Json as JsonMod
+import Std.Net as Net
+import Std.Option as Option
+import Std.Result as Result
+import Std.Sync as Sync
+import Std.Test as Test
+import Std.Text as Text
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Config.Generation as GenCfg
+import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Engine.Generator as Generator
+import Kit.Models.Config.Spec {ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Peft.Adapters.Lora {LoraAdapter, LoraBundle}
+import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Peft.Config.Lora as LoraConfigs
+import Kit.Serving.Answers.Flow as Flows
+import Kit.Serving.Config.Server as Configs
+import Kit.Serving.Config.Server {ServerOptions}
+import Kit.Serving.Http.Server {Server}
+import Kit.Serving.Http.Server as Servers
+import Kit.Serving.Models.Catalog as Catalogs
+import Kit.Serving.Models.Catalog {Codec, ServedModel}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Tokenizers.Pipeline.Chat {Message}
+import Kit.Tokenizers.Text.Bytewise as Bytewise
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type ServingFacts = { broken: Array[Str], accepted: Array[Str] }
+
+type Reply = { status: Int, body: Str }
+
+/// Bytes of each token. The three bytes of `€` are three tokens, and token 11 ends an answer.
+const PIECES: Array[Array[Int]] = [[97], [98], [99], [32, 97], [98, 99], [32], [100, 101], [226], [130], [172], [102], []]
+
+const END: Int = 11
+
+const SHAPE: ModelConfig = ModelConfig{family: Spec.Llama, vocabSize: 12, hiddenSize: 8, numLayers: 1, numHeads: 2, numKvHeads: 1, intermediateSize: 16, maxSeqLen: 40, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
+
+const PATIENCE: Int = 20000
+
+fn textOf(tokens: Array[Int]) -> Str { Bytewise.lossyText(&tokens.reduce(|octets: Array[Int], token: Int| octets.concat(PIECES[token]), [])) }
+
+/// `a`, `b`, and `c` are tokens 0 to 2, and anything else is refused.
+fn encoded(text: Str) -> Fallible[Array[Int]] {
+  let ids = text.split("").filter(|letter: Str| !letter.isEmpty()).map(|letter: Str| Option.unwrapOr(Text.find("abc", letter), -1))
+
+  if ids.contains(-1) { Error.fail(Error.InvalidArgument, "only a, b, and c have tokens") } else { Ok(ids) }
+}
+
+fn codec() -> Codec {
+  Codec{encode: encoded, talk: |messages: Array[Message]| encoded(messages.map(|message: Message| message.text).join("")), words: |ids: Array[Int]| Ok(textOf(ids))}
+}
+
+fn served(name: Str, weights: Store, held: Codec, adapters: Array[(Str, LoraBundle)]) -> ServedModel { ServedModel{name: name, config: SHAPE, weights: weights, codec: held, ends: [END], adapters: adapters} }
+
+/// Values that differ from element to element and are large enough to change what the model says.
+fn pattern(rows: Int, columns: Int, from: Int) -> Array[Float64] { (0..rows * columns).toArray().map(|at: Int| Option.unwrapOr(((at * 7 + from) % 11 - 5).toText().toFloat(), 0.0) / 4.0) }
+
+fn adapterFor(weights: &Store, name: Str, from: Int) -> Fallible[LoraAdapter] {
+  let shape = Stores.get(weights, name)?.shape
+
+  Ok(LoraAdapter{name: name, rank: 2, alpha: 3.0, a: Tensors.fromValues(&pattern(shape[0], 2, from), &[shape[0], 2], Dtypes.Float64)?, b: Tensors.fromValues(&pattern(2, shape[1], from + 3), &[2, shape[1]], Dtypes.Float64)?})
+}
+
+fn bundle(weights: &Store, from: Int) -> Fallible[LoraBundle] {
+  let names = ["layers.0.attn.wq", "layers.0.mlp.down"]
+  let config = LoraConfig{rank: 2, alpha: 3.0, rule: LoraConfigs.PerRank, targetSuffixes: names, freezeBase: true, seed: 1}
+
+  Ok(LoraBundle{config: config, adapters: [adapterFor(weights, names[0], from)?, adapterFor(weights, names[1], from + 1)?]})
+}
+
+/// The base plus one and a half times the product of the two factors, by loops of its own.
+fn adaptedByHand(weights: &Store, held: &LoraBundle) -> Fallible[Store] {
+  var result = *weights
+
+  for adapter in held.adapters {
+    let base = Stores.get(weights, adapter.name)?
+    let left = Tensors.values(&adapter.a)
+    let right = Tensors.values(&adapter.b)
+    let columns = base.shape[1]
+    let values = Tensors.values(&base)
+    let sums = (0..values.length()).toArray().map(|at: Int| {
+        let row = at / columns
+        let column = at % columns
+
+        values[at] + 1.5 * (left[row * 2] * right[column] + left[row * 2 + 1] * right[columns + column])
+      })
+
+    result = Stores.replace(&result, adapter.name, Tensors.fromValues(&sums, &base.shape, base.dtype)?)?
+  }
+
+  Ok(result)
+}
+
+/// The tokens the model makes without a server, up to the end token.
+fn direct(weights: &Store, prompt: Array[Int], tokens: Int, seed: Int) -> Fallible[Array[Int]] {
+  let config = GenerationConfig{..GenCfg.GREEDY_DEFAULT, strategy: GenCfg.Sample, maxNewTokens: tokens, seed: seed, eosTokenId: END}
+
+  Ok(Generator.generate(&SHAPE, weights, &prompt, config, &[], |_token: Int| true)?.tokens)
+}
+
+fn options(workers: Int, admitted: Int) -> ServerOptions { ServerOptions{..Configs.LOCAL, workers: workers, admitted: admitted, bodyLimit: 2000, tokens: 5} }
+
+/// Runs `action` against a server of its own, and tells whether the server also ended well.
+fn during(models: Array[ServedModel], limits: ServerOptions, action: fn(Server) -> Fallible[Bool]) -> Fallible[Bool] {
+  let server = Servers.open(limits, Catalogs.catalog(&models)?)?
+  let ended = Sync.cell(false)
+  let Ok(host) = Concurrent.start(|| { let _kept = Sync.set(&ended, Result.isOk(&Servers.serve(&server))) }) else { return Error.fail(Error.IoFailure, "no thread for the server") }
+  let seen = action(server)
+
+  Servers.stop(&server)
+
+  let _joined = Concurrent.join(&host)
+
+  Ok(seen? && Sync.get(&ended) == Ok(true) && Result.isErr(&Net.connectWithin("127.0.0.1", server.port, 500)))
+}
+
+fn request(method: Str, path: Str, media: Str, body: Str) -> Str {
+  method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: " + media + "\r\nContent-Length: " + Bytes.fromText(body).length().toText() + "\r\n\r\n" + body
+}
+
+fn exchanged(port: Int, message: Str) -> Fallible[Reply] {
+  let Ok(connection) = Net.connectWithin("127.0.0.1", port, PATIENCE) else { return Error.fail(Error.IoFailure, "no connection") }
+  let _sent = Net.sendText(&connection, message)
+  let received = Net.receiveAll(&connection)
+  let _closed = Net.close(&connection)
+  let Ok(octets) = received else { return Error.fail(Error.IoFailure, "the answer broke off") }
+  let Ok(text) = Bytes.toText(&octets) else { return Error.fail(Error.IoFailure, "the answer is not text") }
+  let (head, rest) = Text.breakOn(text, "\r\n\r\n")
+  let body = Text.stripPrefix(rest, "\r\n\r\n")
+  let status = Option.unwrapOr(Text.take(Text.drop(head, 9), 3).toInt(), 0)
+
+  Ok(Reply{status: status, body: if head.toLower().contains("transfer-encoding: chunked") { Result.unwrapOr(Bytes.toText(&Result.unwrapOr(Wire.decodeChunkedBytes(&Bytes.fromText(body), 1000000), Bytes.empty())), "") } else { body }})
+}
+
+fn post(server: &Server, path: Str, body: Str) -> Fallible[Reply] { exchanged(server.port, request("POST", path, "application/json", body)) }
+
+fn read(reply: &Reply) -> Json { Result.unwrapOr(JsonMod.decode(reply.body), JsonMod.Null) }
+
+/// The value under `steps`, where a number names a place in a list.
+fn under(value: Json, steps: Array[Str]) -> Json {
+  var now = value
+
+  for step in steps {
+    let next = match step.toInt() {
+      case Some(place) => JsonMod.at(&now, place)
+      case None => JsonMod.field(&now, step)
+    }
+
+    now = Option.unwrapOr(next, JsonMod.Null)
+  }
+
+  now
+}
+
+fn plain(model: Str, more: Str) -> Str { "\{\"model\":\"" + model + "\",\"prompt\":\"abca\",\"max_tokens\":24,\"seed\":9" + more + "\}" }
+
+/// The parts of a streamed answer, and whether `[DONE]` closed it.
+fn parts(reply: &Reply) -> (Array[Json], Bool) {
+  let events = Result.unwrapOr(Sse.parseStream(reply.body, &Sse.defaultLimits()), []).map(|event: Sse.Event| event.data)
+  let done = !events.isEmpty() && events[events.length() - 1] == "[DONE]"
+
+  (events.filter(|data: Str| data != "[DONE]").map(|data: Str| Result.unwrapOr(JsonMod.decode(data), JsonMod.Null)), done)
+}
+
+fn spoken(streamed: &Array[Json], steps: Array[Str]) -> Str { streamed.map(|part: Json| Option.unwrapOr(JsonMod.asText(&under(part, steps)), "")).join("") }
+
+/// The answer of a name equals the text of the tokens that the weights make without a server.
+fn answersAs(server: &Server, name: Str, tokens: &Array[Int]) -> Fallible[Bool] {
+  let ended = tokens[tokens.length() - 1] == END
+  let reason = if ended { "stop" } else { "length" }
+  let reply = post(server, "/v1/completions", plain(name, ""))?
+  let body = read(&reply)
+  let (streamed, done) = parts(&post(server, "/v1/completions", plain(name, ",\"stream\":true"))?)
+
+  Ok(reply.status == 200 && under(body, ["choices", "0", "text"]) == JsonMod.Text(textOf(*tokens)) && under(body, ["choices", "0", "finish_reason"]) == JsonMod.Text(reason)
+      && under(body, ["model"]) == JsonMod.Text(name) && under(body, ["object"]) == JsonMod.Text("text_completion")
+      && under(body, ["usage", "prompt_tokens"]) == JsonMod.Number(4) && under(body, ["usage", "completion_tokens"]) == JsonMod.Number(tokens.length())
+      && under(body, ["usage", "total_tokens"]) == JsonMod.Number(tokens.length() + 4)
+      && done && streamed.length() > 2 && spoken(&streamed, ["choices", "0", "text"]) == textOf(*tokens)
+      && under(streamed[streamed.length() - 1], ["choices", "0", "finish_reason"]) == JsonMod.Text(reason))
+}
+
+/// The base, two adapters in turn, and the base again, which no adapter may have changed.
+fn adaptersHold() -> Fallible[Bool] {
+  let base = Transformer.initWeights(SHAPE, 99)?
+  let first = bundle(&base, 0)?
+  let second = bundle(&base, 4)?
+  let prompt = [0, 1, 2, 0]
+  let own = direct(&base, prompt, 24, 9)?
+  let one = direct(&adaptedByHand(&base, &first)?, prompt, 24, 9)?
+  let two = direct(&adaptedByHand(&base, &second)?, prompt, 24, 9)?
+
+  if own == one || own == two || one == two { return Error.fail(Error.InvalidArgument, "the adapters change nothing, so nothing is shown") }
+
+  during([served("base", base, codec(), [("first", first), ("second", second)])], options(3, 2), |server: Server| {
+      let turns = answersAs(&server, "base", &own)? && answersAs(&server, "first", &one)? && answersAs(&server, "second", &two)? && answersAs(&server, "first", &one)? && answersAs(&server, "base", &own)?
+      let list = read(&exchanged(server.port, request("GET", "/v1/models", "", ""))?)
+
+      Ok(turns && under(list, ["data", "0", "id"]) == JsonMod.Text("base") && under(list, ["data", "0", "parent"]) == JsonMod.Null
+          && under(list, ["data", "1", "id"]) == JsonMod.Text("first") && under(list, ["data", "1", "parent"]) == JsonMod.Text("base") && under(list, ["data", "3"]) == JsonMod.Null)
+    })
+}
+
+/// A conversation is answered like its tokens, and a stop text ends the answer before it.
+fn conversationHolds() -> Fallible[Bool] {
+  let base = Transformer.initWeights(SHAPE, 99)?
+  let whole = textOf(direct(&base, [0, 1, 2, 0], 24, 9)?)
+  let stop = Text.take(Text.drop(whole, 6), 3)
+  let (before, _) = Text.breakOn(whole, stop)
+  let ask = "\{\"model\":\"base\",\"messages\":[\{\"role\":\"system\",\"content\":\"ab\"\},\{\"role\":\"user\",\"content\":\"ca\"\}],\"max_tokens\":24,\"seed\":9"
+
+  during([served("base", base, codec(), [])], options(3, 2), |server: Server| {
+      let full = read(&post(&server, "/v1/chat/completions", ask + "\}")?)
+      let cut = read(&post(&server, "/v1/chat/completions", ask + ",\"stop\":[\"zz\"," + JsonMod.encode(&JsonMod.Text(stop)) + "]\}")?)
+      let (streamed, done) = parts(&post(&server, "/v1/chat/completions", ask + ",\"stream\":true,\"stop\":" + JsonMod.encode(&JsonMod.Text(stop)) + "\}")?)
+      let short = read(&post(&server, "/v1/completions", "\{\"model\":\"base\",\"prompt\":\"a\",\"temperature\":0,\"max_tokens\":null\}")?)
+      let made = Option.unwrapOr(JsonMod.asInt(&under(short, ["usage", "completion_tokens"])), 0)
+
+      Ok(under(full, ["choices", "0", "message", "content"]) == JsonMod.Text(whole) && under(full, ["choices", "0", "message", "role"]) == JsonMod.Text("assistant") && under(full, ["object"]) == JsonMod.Text("chat.completion")
+          && under(cut, ["choices", "0", "message", "content"]) == JsonMod.Text(before) && under(cut, ["choices", "0", "finish_reason"]) == JsonMod.Text("stop")
+          && done && spoken(&streamed, ["choices", "0", "delta", "content"]) == before && under(streamed[0], ["choices", "0", "delta", "role"]) == JsonMod.Text("assistant") && under(streamed[0], ["object"]) == JsonMod.Text("chat.completion.chunk")
+          && made >= 1 && made <= 5)
+    })
+}
+
+/// While one request holds the only place, health answers and a second request is refused at once.
+fn limitsHold() -> Fallible[Bool] {
+  let released = Sync.atomicBool(false)
+  let waiting = Codec{..codec(), encode: |text: Str| {
+      var tries = 0
+
+      while tries < 2000 && Sync.atomicBoolLoad(&released) != Ok(true) {
+        tries = tries + 1
+
+        let _slept = Concurrent.sleep(5)
+      }
+
+      encoded(text)
+    } }
+
+  during([served("base", Transformer.initWeights(SHAPE, 99)?, waiting, [])], options(2, 1), |server: Server| {
+      let first = Sync.cell(0)
+      let Ok(sender) = Concurrent.start(|| { let _kept = Sync.set(&first, Result.unwrapOr(Result.map(post(&server, "/v1/completions", plain("base", "")), |reply: Reply| reply.status), -1)) }) else { return Ok(false) }
+      let health = || exchanged(server.port, request("GET", "/health", "", ""))
+      var tries = 0
+
+      while tries < 400 && under(read(&health()?), ["active"]) != JsonMod.Number(1) {
+        tries = tries + 1
+
+        let _slept = Concurrent.sleep(5)
+      }
+
+      let status = under(read(&health()?), ["status"])
+      let second = post(&server, "/v1/completions", plain("base", ""))?
+      let _released = Sync.atomicBoolStore(&released, true)
+      let _joined = Concurrent.join(&sender)
+      let third = post(&server, "/v1/completions", plain("base", ""))?
+
+      Ok(tries < 400 && status == JsonMod.Text("ok") && second.status == 503 && under(read(&second), ["error", "type"]) == JsonMod.Text("busy") && Sync.get(&first) == Ok(200) && third.status == 200)
+    })
+}
+
+/// A receiver that leaves after the first part ends the generation, whose tokens are counted by the decoder.
+fn leavingHolds() -> Fallible[Bool] {
+  let calls = Sync.atomicInt(0)
+  let slow = Codec{..codec(), words: |ids: Array[Int]| {
+      let _counted = Sync.atomicIntFetchAdd(&calls, 1)
+      let _slept = Concurrent.sleep(10)
+
+      Ok(if ids.isEmpty() { "" } else { textOf(ids.map(|_id: Int| 0)) })
+    } }
+  let model = ServedModel{..served("base", Transformer.initWeights(SHAPE, 99)?, slow, []), ends: []}
+
+  during([model], options(2, 1), |server: Server| {
+      let whole = post(&server, "/v1/completions", plain("base", ""))?
+      let full = Result.unwrapOr(Sync.atomicIntSwap(&calls, 0), 0)
+      let Ok(connection) = Net.connectWithin("127.0.0.1", server.port, PATIENCE) else { return Ok(false) }
+      let _sent = Net.sendText(&connection, request("POST", "/v1/completions", "application/json", plain("base", ",\"stream\":true")))
+      let begun = Net.receive(&connection, 1000)
+      let _closed = Net.close(&connection)
+      // The only place is free again as soon as the abandoned generation ends.
+      var after = post(&server, "/v1/models", "")?
+      var status = 503
+
+      while status == 503 {
+        after = post(&server, "/v1/completions", "\{\"model\":\"base\",\"prompt\":\"xyz\"\}")?
+        status = after.status
+
+        let _slept = Concurrent.sleep(5)
+      }
+
+      Ok(whole.status == 200 && Result.isOk(&begun) && full >= 48 && Result.unwrapOr(Sync.atomicIntLoad(&calls), full) < full / 2 && status == 400)
+    })
+}
+
+/// Pieces joined give the whole text, however characters and stop texts are cut into tokens.
+fn flowHolds() -> Fallible[Bool] {
+  let words = |ids: Array[Int]| Ok(textOf(ids))
+  let told = |tokens: Array[Int], stops: Array[Str]| {
+    var flow = Flows.start(&stops)
+    var pieces: Array[Str] = []
+
+    for token in tokens {
+      let step = Flows.add(&flow, token, words)?
+
+      flow = step.flow
+      pieces = pieces.push(step.text)
+    }
+
+    Ok(pieces.push(Flows.finish(&flow, words)?.text))
+  }
+  let euro: Fallible[Array[Str]] = told([0, 7, 8, 9, 1], [])
+  let severed: Fallible[Array[Str]] = told([0, 7, 8], [])
+  let halted: Fallible[Array[Str]] = told([0, 1, 0, 1, 2, 6], ["abc"])
+  let hoped: Fallible[Array[Str]] = told([0, 1], ["abc"])
+
+  Ok(euro? == ["a", "", "", "€", "b", ""] && severed? == ["a", "", "", textOf([7, 8])] && halted?.join("") == "ab" && hoped? == ["", "", "ab"])
+}
+
+type Fault = { name: Str, message: Str, status: Int, field: Json }
+
+fn sent(name: Str, body: Str, status: Int, field: Str) -> Fault { Fault{name: name, message: request("POST", "/v1/completions", "application/json", body), status: status, field: JsonMod.Text(field)} }
+
+fn asked(more: Str) -> Str { "\{\"model\":\"base\",\"prompt\":\"ab\"" + more + "\}" }
+
+fn talked(messages: Str, field: Str) -> Fault {
+  Fault{name: "messages " + messages, message: request("POST", "/v1/chat/completions", "application/json", "\{\"model\":\"base\",\"messages\":" + messages + "\}"), status: 400, field: JsonMod.Text(field)}
+}
+
+fn unnamed(name: Str, message: Str, status: Int) -> Fault { Fault{name: name, message: message, status: status, field: JsonMod.Null} }
+
+fn faults() -> Array[Fault] {
+  [
+    sent("no model", "\{\"prompt\":\"a\"\}", 400, "model"),
+    sent("another model", "\{\"model\":\"other\",\"prompt\":\"a\"\}", 404, "model"),
+    sent("no prompt", "\{\"model\":\"base\"\}", 400, "prompt"),
+    sent("a prompt without tokens", "\{\"model\":\"base\",\"prompt\":\"xyz\"\}", 400, "prompt"),
+    sent("a list as prompt", "\{\"model\":\"base\",\"prompt\":[1]\}", 400, "prompt"),
+    sent("a prompt beyond the context", "\{\"model\":\"base\",\"prompt\":\"abcabcabcabcabcabcabcabcabcabcabcabcabca\"\}", 400, "prompt"),
+    sent("an unknown field", asked(",\"best_of\":2"), 400, "best_of"),
+    sent("a doubled field", asked(",\"seed\":1,\"seed\":2"), 400, "seed"),
+    sent("no tokens", asked(",\"max_tokens\":0"), 400, "max_tokens"),
+    sent("more tokens than fit", asked(",\"max_tokens\":39"), 400, "max_tokens"),
+    sent("a part of a token", asked(",\"max_tokens\":1.5"), 400, "max_tokens"),
+    sent("a negative temperature", asked(",\"temperature\":-0.1"), 400, "temperature"),
+    sent("an endless temperature", asked(",\"temperature\":1e999"), 400, "temperature"),
+    sent("no probability", asked(",\"top_p\":0"), 400, "top_p"),
+    sent("too much probability", asked(",\"top_p\":1.01"), 400, "top_p"),
+    sent("a negative choice", asked(",\"top_k\":-1"), 400, "top_k"),
+    sent("a reward for repeating", asked(",\"repetition_penalty\":0.9"), 400, "repetition_penalty"),
+    sent("a text as flag", asked(",\"stream\":\"yes\""), 400, "stream"),
+    sent("an empty stop", asked(",\"stop\":[\"a\",\"\"]"), 400, "stop"),
+    sent("a number as stop", asked(",\"stop\":[\"a\",1]"), 400, "stop"),
+    talked("[]", "messages"),
+    talked("\"hi\"", "messages"),
+    talked("[\{\"role\":\"user\",\"content\":\"a\"\},\{\"role\":\"robot\",\"content\":\"a\"\}]", "messages[1].role"),
+    talked("[\{\"role\":\"user\"\}]", "messages[0].content"),
+    talked("[\{\"role\":\"user\",\"content\":\"a\",\"name\":\"x\"\}]", "messages[0].name"),
+    unnamed("broken JSON", request("POST", "/v1/completions", "application/json", "\{\"model\""), 400),
+    unnamed("a list as body", request("POST", "/v1/completions", "application/json", "[]"), 400),
+    unnamed("another path", request("GET", "/v2/models", "", ""), 404),
+    unnamed("another method", request("GET", "/v1/completions", "", ""), 405),
+    unnamed("another media type", request("POST", "/v1/completions", "text/plain", asked("")), 415),
+    unnamed("a large body", request("POST", "/v1/completions", "application/json", Text.padRight(asked(""), 2001, " ")), 413),
+    unnamed("no request at all", "hello\r\n\r\n", 400)
+  ]
+}
+
+fn refusedByName(server: &Server) -> Fallible[Array[Str]] {
+  var found: Array[Str] = []
+
+  for fault in faults() {
+    let reply = exchanged(server.port, fault.message)?
+    let field = under(read(&reply), ["error", "field"])
+
+    if reply.status != fault.status || field != fault.field || JsonMod.asText(&under(read(&reply), ["error", "message"])) == None { found = found.push(fault.name + " was answered with " + reply.status.toText() + ": " + reply.body) }
+  }
+
+  Ok(found)
+}
+
+fn unopened(name: Str, seen: Fallible[Server], word: Str) -> Array[Str] {
+  match seen {
+    case Ok(server) => {
+      Servers.stop(&server)
+      ["accepted: " + name]
+    }
+    case Err(problem) => if problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn opened(models: Array[ServedModel], limits: ServerOptions) -> Fallible[Server] { Servers.open(limits, Catalogs.catalog(&models)?) }
+
+fn accepted() -> Fallible[Array[Str]] {
+  let base = Transformer.initWeights(SHAPE, 99)?
+  let held = bundle(&base, 0)?
+  let elsewhere = LoraBundle{..held, adapters: [LoraAdapter{..held.adapters[0], name: "layers.7.attn.wq"}]}
+  let narrow = LoraBundle{..held, adapters: [LoraAdapter{..held.adapters[0], name: "layers.0.mlp.gate"}]}
+  let single = served("base", base, codec(), [])
+  let lines = Sync.cell(["the server gave no answers"])
+  let ran = during([single], options(2, 1), |server: Server| {
+      let _kept = Sync.set(&lines, refusedByName(&server)?)
+
+      Ok(true)
+    })?
+
+  Ok(Result.unwrapOr(Sync.get(&lines), ["no refusals were kept"])
+      .concat(if ran { [] } else { ["the server did not end after the refusals"] })
+      .concat(unopened("no models", opened([], Configs.LOCAL), "at least one model"))
+      .concat(unopened("a name twice", opened([served("base", base, codec(), [("base", held)])], Configs.LOCAL), "`base`"))
+      .concat(unopened("an adapter for another model", opened([served("base", base, codec(), [("tuned", elsewhere)])], Configs.LOCAL), "layers.7.attn.wq"))
+      .concat(unopened("an adapter of another shape", opened([served("base", base, codec(), [("tuned", narrow)])], Configs.LOCAL), "does not fit"))
+      .concat(unopened("no worker beyond the admitted", opened([single], options(2, 2)), "admitted"))
+      .concat(unopened("a port out of range", opened([single], ServerOptions{..Configs.LOCAL, port: 65536}), "port")))
+}
+
+fn broken() -> Array[Str] {
+  let claims = [
+    Claim{name: "pieces of text", seen: flowHolds()},
+    Claim{name: "models and adapters", seen: adaptersHold()},
+    Claim{name: "conversations and stop texts", seen: conversationHolds()},
+    Claim{name: "admitted requests", seen: limitsHold()},
+    Claim{name: "a receiver that leaves", seen: leavingHolds()}
+  ]
+  var found: Array[Str] = []
+
+  for claim in claims {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn triedRefusals() -> Array[Str] {
+  match accepted() {
+    case Ok(lines) => lines
+    case Err(problem) => ["no refusals were tried: " + problem.message]
+  }
+}
+
+fn servingSchema() -> Validator.Validator[ServingFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: ServingFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every answer equals direct generation."),
+      Rules.check("accepted", |f: ServingFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Faulty requests, models, and options are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = ServingFacts{broken: broken(), accepted: triedRefusals()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("Serving", &[Test.that("a server answers as its models do", Rules.holds(&servingSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

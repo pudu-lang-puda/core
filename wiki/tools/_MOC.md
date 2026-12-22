@@ -25,6 +25,7 @@ Dependency categories are never merged. Dev and test edges are listed but do not
 | [[tools/Dag/Checks/Tiers]] | Enforces folder order inside a unit (DAG012, DAG013); the unit root module is the facade above every tier. |
 | [[tools/Dag/Output/Report]] | Renders the judged report as diagnostic lines with remedies, and as the machine-readable graph document. |
 | [[tools/DagTest]] | Gate suite: fixture graphs that assert the codes, cycle path, algorithm facts, and tier rules. |
+| [[tools/Measure]] | Median time of nine float32 kernels, run by the interpreter and built with `--native`, for the measurements page. |
 
 ## Reading order
 

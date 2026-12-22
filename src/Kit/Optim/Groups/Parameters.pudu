@@ -12,7 +12,7 @@ import Std.Json {Decode, Encode}
 import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Provider {HasValidator, enforce, isValid, run, validate}
 import Kit.Core.Validation.Rules as Rules
 import PuduLangValidator.Result as Validation
@@ -37,7 +37,7 @@ export const DEFAULT: Hyper = Hyper{learningRate: 0.001, weightDecay: 0.0, momen
 /// Every hyperparameter rule.
 fn hyperValidator() -> Validator.Validator[Hyper] {
   Rules.schema([
-      Rules.check("learningRate", |hyper: Hyper| hyper.learningRate, |value: Float64| F.isFinite(value) && value > 0.0, "OPT0301", "Learning rate must be finite and positive."),
+      Rules.check("learningRate", |hyper: Hyper| hyper.learningRate, |value: Float64| F.isFinite(value) && value >= 0.0, "OPT0301", "Learning rate must be finite and non-negative."),
       Rules.check("weightDecay", |hyper: Hyper| hyper.weightDecay, |value: Float64| F.isFinite(value) && value >= 0.0, "OPT0302", "Weight decay must be finite and non-negative."),
       Rules.check("momentum", |hyper: Hyper| hyper.momentum, |value: Float64| fractional(value), "OPT0303", "Momentum must lie in [0, 1)."),
       Rules.check("beta1", |hyper: Hyper| hyper.beta1, |value: Float64| fractional(value), "OPT0304", "Beta1 must lie in [0, 1)."),
@@ -72,7 +72,7 @@ export fn validateGroups(groups: &Array[Group]) -> Validation.ValidationResult {
 
 /// Assigns hyperparameters to every name: first matching group wins, else `base`.
 @since("0.1.0")
-export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Result[Array[Assignment], KitError] {
+export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Fallible[Array[Assignment]] {
   let _ = enforce(&base)?
   let _ = Rules.enforce(&groupsValidator(), *groups)?
   let groupList = *groups

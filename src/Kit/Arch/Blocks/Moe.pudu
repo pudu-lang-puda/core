@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Ops.Linalg as Linalg
@@ -51,7 +51,7 @@ export fn forward(
   routedExperts: &Array[ExpertWeights],
   sharedExpert: &ExpertWeights,
   expertBias: &Array[Float64]
-) -> Result[MoeOutput, KitError] {
+) -> Fallible[MoeOutput] {
   if Tensors.rank(x) != 2 { return Error.fail(Error.ShapeMismatch, "MoE forward requires rank-2 [tokens, hidden] input") }
   if cfg.numExperts < 1 || cfg.topK < 1 || cfg.topK > cfg.numExperts {
     return Error.fail(Error.InvalidArgument, "MoE requires 1 <= topK <= numExperts")
@@ -94,7 +94,7 @@ export fn forward(
     }
   }
 
-  let nextBias = updateBalanceBias(expertBias, &loads, cfg.biasUpdateRate)
+  let nextBias = updateBalanceBias(expertBias, &loads, cfg.biasUpdateRate)?
   let outTensor = Tensors.fromValues(&outVals, &[numTokens, hidden], Dtypes.Float64)?
 
   Ok(MoeOutput{output: outTensor, expertLoads: loads, updatedBias: nextBias})
@@ -107,12 +107,15 @@ export fn forward(
  * @param currentBias current bias vector `[numExperts]`
  * @param loads per-expert token counts `[numExperts]`
  * @param gamma bias update step size (e.g. `0.001`)
- * @returns updated bias vector `[numExperts]`
+ * @returns updated bias vector `[numExperts]`, or `ShapeMismatch` when the lengths differ
  */
 
 @since("0.1.0")
-export fn updateBalanceBias(currentBias: &Array[Float64], loads: &Array[Int], gamma: Float64) -> Array[Float64] {
-  if loads.isEmpty() { return *currentBias }
+export fn updateBalanceBias(currentBias: &Array[Float64], loads: &Array[Int], gamma: Float64) -> Fallible[Array[Float64]] {
+  if loads.length() != currentBias.length() {
+    return Error.fail(Error.ShapeMismatch, "updateBalanceBias got " + loads.length().toText() + " loads for " + currentBias.length().toText() + " biases")
+  }
+  if loads.isEmpty() { return Ok([]) }
 
   var total = 0
 
@@ -128,10 +131,10 @@ export fn updateBalanceBias(currentBias: &Array[Float64], loads: &Array[Int], ga
     next = next.push(currentBias[i] + delta)
   }
 
-  next
+  Ok(next)
 }
 
-fn runExpert(x: &Tensor, w: &ExpertWeights) -> Result[Tensor, KitError] {
+fn runExpert(x: &Tensor, w: &ExpertWeights) -> Fallible[Tensor] {
   let g = Linalg.matmul(x, &w.wGate)?
   let act = Elementwise.unary(Elementwise.Silu, &g)?
   let u = Linalg.matmul(x, &w.wUp)?

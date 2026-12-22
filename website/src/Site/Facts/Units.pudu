@@ -1,0 +1,92 @@
+/** @Site.Facts.Units — the package's layers and units, read from the manifest the dependency gate checks */
+module Site.Facts.Units
+
+import Std.Option as Option
+import Std.Toml.Read as TomlRead
+import Std.Toml as Toml
+
+/** @Site.Facts.Units.Unit — one unit of the package: its name, module prefix, layer, purpose, and what it may import */
+export type Unit = { name: Str, prefix: Str, layer: Int, summary: Str, platform: Str, requires: Array[Str], tiers: Array[Str] }
+
+/** @Site.Facts.Units.Layer — a rank of the dependency order with the units that sit on it */
+export type Layer = { rank: Int, name: Str, units: Array[Unit] }
+
+/// The text at `key`, empty when absent.
+fn text(entry: &Toml.Toml, key: Str) -> Str {
+  let Some(found) = Toml.field(entry, key) else { return "" }
+
+  Option.unwrapOr(Toml.asText(&found), "")
+}
+
+/// The whole number at `key`, or -1.
+fn whole(entry: &Toml.Toml, key: Str) -> Int {
+  let Some(found) = Toml.field(entry, key) else { return -1 }
+
+  Option.unwrapOr(Toml.asWhole(&found), -1)
+}
+
+/// The entries of a list at `key`.
+fn listAt(document: &Toml.Toml, key: Str) -> Array[Toml.Toml] {
+  let Some(found) = Toml.field(document, key) else { return [] }
+
+  Option.unwrapOr(Toml.asList(&found), [])
+}
+
+/// The texts of a list at `key`.
+fn texts(entry: &Toml.Toml, key: Str) -> Array[Str] { listAt(entry, key).map(|held: Toml.Toml| Option.unwrapOr(Toml.asText(&held), "")) }
+
+/// The layers of a manifest, lowest first, each holding its active units. An active unit on a
+/// layer that is not declared is refused, because no page would show it.
+export fn parse(source: Str) -> Result[Array[Layer], Str] {
+  let document = match TomlRead.read(source) {
+    case Ok(found) => found
+    case Err(problem) => { return Err("units.toml does not parse: " + problem.toText()) }
+  }
+
+  var units: Array[Unit] = []
+
+  for entry in listAt(&document, "unit") {
+    if text(&entry, "status") == "active" {
+      units = units.push(
+        Unit {
+          name: text(&entry, "name"),
+          prefix: text(&entry, "module"),
+          layer: whole(&entry, "layer"),
+          summary: text(&entry, "summary"),
+          platform: texts(&entry, "platform").join(", "),
+          requires: texts(&entry, "requires"),
+          tiers: texts(&entry, "tiers")
+        }
+      )
+    }
+  }
+
+  var layers: Array[Layer] = []
+
+  for entry in listAt(&document, "layer") {
+    let rank = whole(&entry, "rank")
+
+    layers = layers.push(Layer{rank: rank, name: text(&entry, "name"), units: units.filter(|unit: Unit| unit.layer == rank)})
+  }
+
+  if layers.isEmpty() { return Err("units.toml declares no layers") }
+
+  for unit in units { if layers.filter(|layer: Layer| layer.rank == unit.layer).isEmpty() { return Err("the unit " + unit.name + " is on a layer units.toml does not declare") } }
+
+  Ok(layers)
+}
+
+/// Every unit, in layer order.
+export fn all(layers: &Array[Layer]) -> Array[Unit] {
+  var units: Array[Unit] = []
+
+  for layer in *layers { units = units.concat(layer.units) }
+
+  units
+}
+
+/// The page a unit's module opens at, relative to the site root.
+export fn href(unit: &Unit) -> Str { folder(unit) + "/index.html" }
+
+/// The folder a unit's reference pages are published in.
+export fn folder(unit: &Unit) -> Str { "api/" + unit.name }

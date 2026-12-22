@@ -1,0 +1,373 @@
+/** @Test.Kit.DataFeedTest — samplers, collation, batches prepared on threads, and random image changes */
+module DataFeedTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Loader.Collate as Collate
+import Kit.Data.Loader.Dataset {Batch, Dataset, Sample}
+import Kit.Data.Loader.Dataset as Datasets
+import Kit.Data.Loader.Feed {Feed}
+import Kit.Data.Loader.Feed as Feeds
+import Kit.Data.Loader.Sampler as Samplers
+import Kit.Data.Pipeline.Augment as Augment
+import Kit.Random.Sources.Sampling as Sampling
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// One claim and whether it was seen to hold.
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type FeedFacts = { broken: Array[Str], accepted: Array[Str] }
+
+const FLOAT: Dtypes.DType = Dtypes.Float64
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Fallible[Tensor] { Tensors.fromValues(&values, &shape, FLOAT) }
+
+fn near(left: Float64, right: Float64, gap: Float64) -> Bool { F.abs(left - right) < gap }
+
+fn counted(order: &Array[Int], classes: Int) -> Array[Int] {
+  var counts = (0..classes).toArray().map(|_at: Int| 0)
+
+  for at in *order { counts[at] = counts[at] + 1 }
+
+  counts
+}
+
+fn sorted(order: &Array[Int]) -> Array[Int] { order.sortBy(|a: Int, b: Int| a < b) }
+
+/// Rows whose feature is `[row, row]` and whose label is `row`.
+fn rows(count: Int) -> Fallible[Dataset] {
+  var samples: Array[Sample] = []
+
+  for row in 0..count { samples = samples.push(Sample{features: t([F.fromInt(row), F.fromInt(row)], [2])?, label: t([F.fromInt(row)], [1])?}) }
+
+  Ok(Datasets.fromSamples(samples))
+}
+
+/// A shuffle large enough that a quadratic one would not finish keeps every row once.
+fn shufflesMany() -> Fallible[Bool] {
+  let sample = Sample{features: t([0.0], [1])?, label: t([0.0], [1])?}
+  let count = 200000
+  let mixed = Datasets.shuffle(&Datasets.fromSamples((0..count).toArray().map(|_at: Int| sample)), 3)
+
+  Ok(sorted(&mixed.indices) == (0..count).toArray() && mixed.indices != (0..count).toArray())
+}
+
+fn weighs() -> Fallible[Bool] {
+  let (next, often) = Samplers.weighted(&[1.0, 0.0, 3.0], 20000, true, &Streams.seeded(1))?
+  let (_, once) = Samplers.weighted(&[1.0, 0.0, 3.0, 2.0], 3, false, &next)?
+  let counts = counted(&often, 3)
+
+  Ok(counts[1] == 0 && near(F.fromInt(counts[2]) / 20000.0, 0.75, 0.02) && sorted(&once) == [0, 2, 3])
+}
+
+fn balances() -> Fallible[Bool] {
+  let labels = (0..100).toArray().map(|at: Int| if at < 90 { 0 } else { 1 })
+  let (_, order) = Samplers.balanced(&labels, 10000, &Streams.seeded(2))?
+  let counts = counted(&order.map(|at: Int| labels[at]), 2)
+
+  Ok(near(F.fromInt(counts[0]) / 10000.0, 0.5, 0.03))
+}
+
+/// Every run of ten holds nine rows of the common class and one of the rare class.
+fn spreads() -> Fallible[Bool] {
+  let labels = (0..100).toArray().map(|at: Int| if at % 10 == 3 { 1 } else { 0 })
+  let (_, order) = Samplers.stratified(&labels, &Streams.seeded(2))
+  let runs = Samplers.batched(&order, 10, true)?
+
+  Ok(sorted(&order) == (0..100).toArray() && runs.filter(|run: Array[Int]| run.filter(|at: Int| labels[at] == 1).length() != 1).isEmpty())
+}
+
+/// Shares have one size. Padding repeats rows from the start, and dropping leaves the remainder out.
+fn shares() -> Fallible[Bool] {
+  let order = (0..10).toArray()
+  let padded = [Samplers.share(&order, 0, 4, Samplers.Repeat)?, Samplers.share(&order, 1, 4, Samplers.Repeat)?, Samplers.share(&order, 2, 4, Samplers.Repeat)?, Samplers.share(&order, 3, 4, Samplers.Repeat)?]
+
+  Ok(padded == [[0, 4, 8], [1, 5, 9], [2, 6, 0], [3, 7, 1]] && Samplers.share(&order, 1, 4, Samplers.Drop)? == [1, 5])
+}
+
+/// Batches of similar lengths need no more padding than their own longest row.
+fn groups() -> Fallible[Bool] {
+  let lengths = [9, 1, 8, 2, 7, 3]
+  let (_, runs) = Samplers.byLength(&lengths, 2, &Streams.seeded(4))?
+  let found = runs.map(|run: Array[Int]| sorted(&run)).sortBy(|a: Array[Int], b: Array[Int]| a[0] < b[0])
+
+  Ok(found == [[0, 2], [1, 3], [4, 5]])
+}
+
+fn pads() -> Fallible[Bool] {
+  let samples = [
+    Sample{features: t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])?, label: t([1.0, 2.0, 3.0], [3])?},
+    Sample{features: t([7.0, 8.0], [1, 2])?, label: t([4.0], [1])?}
+  ]
+  let batch = Collate.padded(0.0, -100.0)(samples)?
+  let seen = Collate.seen(&samples)?
+
+  Ok(batch.features.shape == [2, 3, 2] && Tensors.values(&batch.features) == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.0, 0.0, 0.0, 0.0]
+      && Tensors.values(&batch.labels) == [1.0, 2.0, 3.0, 4.0, -100.0, -100.0]
+      && seen.shape == [2, 3] && Tensors.values(&seen) == [1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+}
+
+fn joins() -> Fallible[Bool] {
+  let few = Datasets.take(&rows(5)?, 2)
+  let both = Datasets.concat(&[few, Datasets.pick(&rows(9)?, &[8, 3])?])
+  var labels: Array[Float64] = []
+
+  for at in 0..Datasets.length(&both) { labels = labels.push(Tensors.values(&Datasets.get(&both, at)?.label)[0]) }
+
+  Ok(labels == [0.0, 1.0, 8.0, 3.0])
+}
+
+/// Adds a random amount, so the answer shows which stream a row was given.
+fn shaken(stream: &Stream, sample: Sample) -> Fallible[Sample] {
+  let (_, amount) = Streams.uniform(stream)
+
+  Ok(Sample{..sample, features: t(Tensors.values(&sample.features).map(|value: Float64| value + amount), sample.features.shape)?})
+}
+
+fn feed(workers: Int) -> Fallible[Feed] {
+  let order = Samplers.batched(&(0..23).toArray(), 4, false)?
+
+  Ok(Feed{dataset: rows(23)?, batches: order, prepare: shaken, collate: Collate.stacked, workers: workers, held: 1, seed: 9})
+}
+
+fn gathered(workers: Int) -> Fallible[Array[Float64]] {
+  Feeds.fold(&feed(workers)?, [], |seen: Array[Float64], batch: Batch| Ok(seen.concat(Tensors.values(&batch.features)).concat(Tensors.values(&batch.labels))))
+}
+
+/// One worker and five hand over the same batches in the same order, each row once.
+fn feedsInOrder() -> Fallible[Bool] {
+  let alone = gathered(1)?
+  let labels = Feeds.fold(&feed(3)?, [], |seen: Array[Float64], batch: Batch| Ok(seen.concat(Tensors.values(&batch.labels))))?
+
+  Ok(gathered(5)? == alone && labels == (0..23).toArray().map(|at: Int| F.fromInt(at)))
+}
+
+/// A consumer that fails, a row that cannot be prepared, and a preparation that crashes all end the feed with an error.
+fn feedsStop() -> Fallible[Bool] {
+  let stopped = Feeds.fold(&feed(3)?, 0, |_seen: Int, _batch: Batch| Error.fail(Error.InvalidArgument, "enough"))
+  let refused = Feeds.fold(&Feed{..feed(3)?, prepare: |_stream: &Stream, _sample: Sample| Error.fail(Error.CorruptArtifact, "bad row")}, 0, |seen: Int, _batch: Batch| Ok(seen + 1))
+  let crashed = Feeds.fold(&Feed{..feed(3)?, prepare: |_stream: &Stream, sample: Sample| Ok(Sample{..sample, label: [sample.label][sample.features.shape[0]]})}, 0, |seen: Int, _batch: Batch| Ok(seen + 1))
+
+  Ok(failedWith(&stopped, "enough") && failedWith(&refused, "bad row") && failedWith(&crashed, "stopped"))
+}
+
+fn failedWith[T](found: &Fallible[T], words: Str) -> Bool {
+  match *found {
+    case Ok(_) => false
+    case Err(problem) => problem.message.contains(words)
+  }
+}
+
+/// The image of two channels and four by five pixels, numbered from one.
+fn image() -> Fallible[Tensor] { t((1..41).toArray().map(|at: Int| F.fromInt(at)), [2, 4, 5]) }
+
+/// A crop without padding is a window of the image, the same one in both channels.
+fn crops() -> Fallible[Bool] {
+  let (next, window) = Augment.crop(2, 3, 0)(&Streams.seeded(5), image()?)?
+  let (_, wide) = Augment.crop(6, 7, 1)(&next, image()?)?
+  let v = Tensors.values(&window)
+
+  Ok(window.shape == [2, 2, 3] && v[1] == v[0] + 1.0 && v[3] == v[0] + 5.0 && v[6] == v[0] + 20.0
+      && wide.shape == [2, 6, 7] && Tensors.values(&wide)[0] == 0.0 && Tensors.values(&wide)[8] == 1.0)
+}
+
+fn flips() -> Fallible[Bool] {
+  let (next, down) = Augment.flip(1.0, 1)(&Streams.seeded(5), image()?)?
+  let (_, same) = Augment.flip(0.0, 1)(&next, image()?)?
+
+  Ok(Tensors.values(&down).slice(0, 5) == [16.0, 17.0, 18.0, 19.0, 20.0] && same == image()?)
+}
+
+/// Exactly the erased rectangle changes, in every channel.
+fn erases() -> Fallible[Bool] {
+  let (_, holed) = Augment.erase(1.0, 0.2, 0.2, 0.0)(&Streams.seeded(5), t((0..200).toArray().map(|_at: Int| 1.0), [2, 10, 10])?)?
+  let v = Tensors.values(&holed)
+  let (first, second) = (v.slice(0, 100), v.slice(100, 200))
+  let gone = first.filter(|value: Float64| value == 0.0).length()
+
+  Ok(first == second && gone >= 12 && gone <= 28)
+}
+
+/// Brightness scales the image, and contrast keeps its mean.
+fn jitters() -> Fallible[Bool] {
+  let source = image()?
+  let (next, bright) = Augment.brightness(0.5)(&Streams.seeded(6), source)?
+  let (_, sharp) = Augment.contrast(0.5)(&next, source)?
+  let (b, s) = (Tensors.values(&bright), Tensors.values(&sharp))
+  var total = 0.0
+
+  for value in s { total = total + value }
+
+  Ok(near(b[39] / b[0], 40.0, 1e-9) && b[0] >= 0.5 && b[0] <= 1.5 && near(total / 40.0, 20.5, 1e-9) && s != Tensors.values(&source))
+}
+
+/// Whole rows of frequency and whole columns of time are cleared, and nothing else.
+fn masks() -> Fallible[Bool] {
+  let ones = t((0..200).toArray().map(|_at: Int| 1.0), [10, 20])?
+  let (_, masked) = Augment.maskBands(4, 6)(&Streams.seeded(8), ones)?
+  let v = Tensors.values(&masked)
+  let bands = (0..10).toArray().filter(|row: Int| v.slice(row * 20, row * 20 + 20).filter(|x: Float64| x != 0.0).isEmpty()).length()
+  let times = (0..20).toArray().filter(|column: Int| (0..10).toArray().filter(|row: Int| v[row * 20 + column] != 0.0).isEmpty()).length()
+  let kept = v.filter(|x: Float64| x == 1.0).length()
+
+  Ok(bands <= 4 && times <= 6 && bands + times > 0 && kept == (10 - bands) * (20 - times))
+}
+
+/// Mixed features and labels use one share, and a pasted box changes labels by its area.
+fn mixes() -> Fallible[Bool] {
+  let zero = (0..32).toArray().map(|_at: Int| 0.0)
+  let one = (0..32).toArray().map(|_at: Int| 1.0)
+  let batch = Batch{features: t(zero.concat(one), [2, 2, 4, 4])?, labels: t([1.0, 0.0, 0.0, 1.0], [2, 2])?, size: 2}
+  var honest = true
+
+  for seed in 0..20 {
+    let (next, mixed) = Augment.mixup(0.4)(&Streams.seeded(seed), batch)?
+    let (_, cut) = Augment.cutmix(1.0)(&next, batch)?
+
+    for blended in [mixed, cut] {
+      let (features, labels) = (Tensors.values(&blended.features), Tensors.values(&blended.labels))
+      var total = 0.0
+
+      for value in features.slice(0, 32) { total = total + value }
+
+      if !near(total / 32.0, labels[1], 1e-9) || !near(labels[0] + labels[1], 1.0, 1e-9) { honest = false }
+    }
+  }
+
+  Ok(honest)
+}
+
+/// Mean and variance of gamma and beta draws, on both sides of a shape of one.
+fn drawsShapes() -> Fallible[Bool] {
+  var stream = Streams.seeded(12)
+  var right = true
+
+  for shape in [0.5, 3.0] {
+    var (sum, squares, share) = (0.0, 0.0, 0.0)
+
+    for _ in 0..20000 {
+      let (next, value) = Sampling.gamma(&stream, shape)?
+      let (after, part) = Sampling.beta(&next, shape, 1.0)?
+
+      stream = after
+      sum = sum + value
+      squares = squares + value * value
+      share = share + part
+    }
+
+    let mean = sum / 20000.0
+
+    if !near(mean, shape, 0.06) || !near(squares / 20000.0 - mean * mean, shape, 0.2) || !near(share / 20000.0, shape / (shape + 1.0), 0.02) { right = false }
+  }
+
+  Ok(right)
+}
+
+fn chains() -> Fallible[Bool] {
+  let both = Augment.chain(&[Augment.flip(1.0, 1), Augment.flip(1.0, 2)])
+  let (_, turned) = both(&Streams.seeded(1), image()?)?
+
+  Ok(Tensors.values(&turned)[0] == 20.0)
+}
+
+fn accepted[T](name: Str, found: Fallible[T]) -> Array[Str] {
+  match found {
+    case Ok(_) => [name + " is accepted"]
+    case Err(_) => []
+  }
+}
+
+fn acceptedCalls() -> Fallible[Array[Str]] {
+  let stream = Streams.seeded(1)
+  let sparse = Batch{features: t([1.0, 2.0], [2, 1])?, labels: t([0.0, 1.0], [2])?, size: 2}
+
+  Ok(accepted("a negative weight", Samplers.weighted(&[1.0, -1.0], 1, true, &stream))
+      .concat(accepted("no weight at all", Samplers.weighted(&[0.0, 0.0], 1, true, &stream)))
+      .concat(accepted("more rows than have weight", Samplers.weighted(&[1.0, 0.0], 2, false, &stream)))
+      .concat(accepted("a batch of none", Samplers.batched(&[1], 0, false)))
+      .concat(accepted("a replica outside the group", Samplers.share(&[1], 2, 2, Samplers.Repeat)))
+      .concat(accepted("a row outside the dataset", Datasets.pick(&rows(2)?, &[2])))
+      .concat(accepted("an empty batch", Collate.stacked([])))
+      .concat(accepted("no worker", Feeds.fold(&Feed{..feed(1)?, workers: 0}, 0, |seen: Int, _batch: Batch| Ok(seen))))
+      .concat(accepted("no room", Feeds.fold(&Feed{..feed(1)?, held: 0}, 0, |seen: Int, _batch: Batch| Ok(seen))))
+      .concat(accepted("a batch naming no row", Feeds.fold(&Feed{..feed(1)?, batches: [[99]]}, 0, |seen: Int, _batch: Batch| Ok(seen))))
+      .concat(accepted("a crop larger than the image", Augment.crop(9, 9, 1)(&stream, image()?)))
+      .concat(accepted("a chance above one", Augment.flip(1.5, 1)(&stream, image()?)))
+      .concat(accepted("an undefined strength", Augment.brightness(0.0 / 0.0)(&stream, image()?)))
+      .concat(accepted("mixing class numbers", Augment.mixup(0.4)(&stream, sparse)))
+      .concat(accepted("a gamma shape of zero", Sampling.gamma(&stream, 0.0))))
+}
+
+fn claims() -> Array[Claim] {
+  [
+    Claim{name: "a large shuffle finishes", seen: shufflesMany()},
+    Claim{name: "weights set how often rows are drawn", seen: weighs()},
+    Claim{name: "classes are drawn alike", seen: balances()},
+    Claim{name: "classes are spread over batches", seen: spreads()},
+    Claim{name: "replicas share the rows", seen: shares()},
+    Claim{name: "rows of like length meet", seen: groups()},
+    Claim{name: "short rows are padded", seen: pads()},
+    Claim{name: "datasets join and reorder", seen: joins()},
+    Claim{name: "threads keep the order", seen: feedsInOrder()},
+    Claim{name: "failures end the feed", seen: feedsStop()},
+    Claim{name: "crops are windows", seen: crops()},
+    Claim{name: "flips follow their chance", seen: flips()},
+    Claim{name: "a rectangle is erased", seen: erases()},
+    Claim{name: "brightness and contrast vary", seen: jitters()},
+    Claim{name: "bands are masked", seen: masks()},
+    Claim{name: "labels follow the mixture", seen: mixes()},
+    Claim{name: "changes chain", seen: chains()},
+    Claim{name: "gamma and beta draws have their moments", seen: drawsShapes()}
+  ]
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(holds) => if !holds { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn feedSchema() -> Validator.Validator[FeedFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: FeedFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every claim about feeding data holds."),
+      Rules.check("accepted", |f: FeedFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Settings that cannot work are refused.")
+    ])
+}
+
+fn main() -> Int {
+  match acceptedCalls() {
+    case Err(problem) => {
+      let _reported = Io.writeErrorLine("feed failed: " + problem.message)
+
+      1
+    }
+    case Ok(taken) => {
+      let facts = FeedFacts{broken: broken(), accepted: taken}
+
+      for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+      let ran = Test.run(&Test.suite("DataFeed", &[Test.that("data is fed as asked", Rules.holds(&feedSchema(), facts))]))
+
+      for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+      Test.report(&ran)
+    }
+  }
+}

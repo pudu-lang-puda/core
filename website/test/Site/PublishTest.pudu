@@ -1,0 +1,82 @@
+/** @Site.PublishTest — clean addresses, search metadata with and without an address, compact styles, and contents without empty outer groups */
+module PublishTest
+
+import Std.Html.Build as B
+import Std.Html.Build {Building}
+import Std.Html as H
+import Std.Test as Test
+import PuduLangValidator.Validator as Validator
+import Rules as Rules
+import Site.Assets as Assets
+import Site.Seo as Seo
+import Site.View.Article as Article
+import Site.View.Layout as Layout
+
+/** @Site.PublishTest.LinkFacts — addresses before and after cleaning */
+type LinkFacts = { local: Array[Str], away: Array[Str], markup: Str }
+
+/** @Site.PublishTest.SeoFacts — the metadata of a page, a private build, and a page no one should index */
+type SeoFacts = { known: Str, unknown: Str, hidden: Str, robots: Array[Str], map: Str }
+
+/** @Site.PublishTest.AssetFacts — a joined stylesheet and the allowance of a script */
+type AssetFacts = { style: Str, allowance: Str, name: Int }
+
+const ADDRESS: Str = "https://example.org"
+
+/// The metadata of a page as markup.
+fn head(address: Str, indexable: Bool) -> Str { H.render(&B.head().holding(Seo.head(address, &Seo.Facts{title: "Tensors", description: "About \"tensors\"", path: "/learn/tensors", indexable: indexable, structured: None})).html()) }
+
+fn linkFacts() -> LinkFacts {
+  let away = ["https://example.org/a.html", "mailto:a@example.org"]
+
+  LinkFacts {
+    local: ["index.html", "api/tensor/index.html", "../learn/tensors.html#views", "#views", "/reference"].map(Layout.clean),
+    away: away.map(Layout.clean),
+    markup: Layout.cleaned("<a href=\"a.html\">a.html</a><a href=\"b.html#c\">")
+  }
+}
+
+fn seoFacts() -> SeoFacts { SeoFacts{known: head(ADDRESS, true), unknown: head("", true), hidden: head(ADDRESS, false), robots: [Seo.robots(ADDRESS), Seo.robots("")], map: Seo.sitemap(ADDRESS, &[Seo.Listed{path: "/", changed: ""}, Seo.Listed{path: "/reference", changed: "2026-12-21"}])} }
+
+fn assetFacts() -> AssetFacts { AssetFacts{style: Assets.style(&["/* a */\na \{ b: url(x?v=\{\{version\}\}); \}\n\n", "  c \{ d: e; \} /* f\n g */"], "12"), allowance: Assets.allowance("abc"), name: Assets.nameOf("abc").length()} }
+
+/// An entry of a contents fixture.
+fn listed(title: Str, path: Str, entries: Array[Article.Entry]) -> Article.Entry { Article.Entry{title: title, path: path, entries: entries} }
+
+/// The titles left after the outer groups are taken off.
+fn unwrapped() -> Array[Str] { Article.unwrapped([listed("Kit", "", [listed("Tensor", "", [listed("Ops", "", []), listed("Shape", "/shape", [])])])]).map(|held: Article.Entry| held.title) }
+
+fn linkSchema() -> Validator.Validator[LinkFacts] {
+  Rules.schema([
+      Rules.check("local", |f: LinkFacts| f.local, |v: Array[Str]| v == ["./", "api/tensor/", "../learn/tensors#views", "#views", "/reference"], "LinkLocal", "Local addresses lose their file names and keep their fragments."),
+      Rules.check("away", |f: LinkFacts| f.away, |v: Array[Str]| v == ["https://example.org/a.html", "mailto:a@example.org"], "LinkAway", "Addresses elsewhere are left as they are."),
+      Rules.check("markup", |f: LinkFacts| f.markup, |v: Str| v == "<a href=\"a\">a.html</a><a href=\"b#c\">", "LinkMarkup", "Only addresses change, not text.")
+    ])
+}
+
+fn seoSchema() -> Validator.Validator[SeoFacts] {
+  Rules.schema([
+      Rules.check("known", |f: SeoFacts| f.known, |v: Str| v.contains("rel=\"canonical\" href=\"https://example.org/learn/tensors\"") && !v.contains("About \"tensors\""), "SeoCanonical", "A known address gives a canonical link, and descriptions are escaped."),
+      Rules.check("unknown", |f: SeoFacts| f.unknown, |v: Str| !v.contains("canonical") && v.contains("Tensors | "), "SeoUnknown", "Without an address no link is invented."),
+      Rules.check("hidden", |f: SeoFacts| f.hidden, |v: Str| v.contains("noindex"), "SeoHidden", "A page can be kept out of search."),
+      Rules.check("robots", |f: SeoFacts| f.robots, |v: Array[Str]| v[0].contains("Sitemap: https://example.org/sitemap.xml") && !v[1].contains("Sitemap"), "SeoRobots", "The sitemap is named only when it exists."),
+      Rules.check("map", |f: SeoFacts| f.map, |v: Str| v.contains("<loc>https://example.org/</loc>") && v.contains("<loc>https://example.org/</loc></url>") && v.contains("<loc>https://example.org/reference</loc><lastmod>2026-12-21</lastmod>"), "SeoMap", "Every page is in the sitemap, with a day only where one is known.")
+    ])
+}
+
+fn assetSchema() -> Validator.Validator[AssetFacts] {
+  Rules.schema([
+      Rules.check("style", |f: AssetFacts| f.style, |v: Str| v == "a \{ b: url(x?v=12); \}\nc \{ d: e; \}\n", "AssetStyle", "Comments go and the version is put in."),
+      Rules.check("allowance", |f: AssetFacts| f.allowance, |v: Str| v == "'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='", "AssetAllowance", "The allowance is the digest of exactly this script."),
+      Rules.check("name", |f: AssetFacts| f.name, |v: Int| v == 12, "AssetName", "Names have one length.")
+    ])
+}
+
+fn main() -> Int {
+  Rules.report(&Test.suite("Publishing", &[
+        Test.that("addresses are clean", Rules.holds(&linkSchema(), linkFacts())),
+        Test.that("search metadata tells only what is known", Rules.holds(&seoSchema(), seoFacts())),
+        Test.that("assets are compact and named by content", Rules.holds(&assetSchema(), assetFacts())),
+        Test.equals("contents start where there is a choice", &unwrapped(), &["Ops", "Shape"])
+      ]))
+}

@@ -10,15 +10,17 @@ module Kit.Autograd.Rules.Backward
 
 import Kit.Autograd.Graph.Op {Op}
 import Kit.Autograd.Graph.Op as Ops
-import Kit.Autograd.Graph.Tape {Node, Tape, Var}
+import Kit.Autograd.Graph.Tape {Node, Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Region as Region
 import Kit.Autograd.Ops.Structure as Structure
+import Kit.Autograd.Rules.Pointwise as Pointwise
+import Kit.Core.Errors.Error {Attempt}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryMapper}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Storage.Tensor as Tensors
 
 /** @Kit.Autograd.Rules.Backward.Request — the tape so far, the node being differentiated, and its output gradient */
 @since("0.1.0")
@@ -26,7 +28,7 @@ export type Request = { tape: Tape, node: Node, grad: Var }
 
 /** @Kit.Autograd.Rules.Backward.Rule — maps a request to the next tape and one gradient per node input */
 @since("0.1.0")
-export type Rule = TryMapper[Request, (Tape, Array[Var]), KitError]
+export type Rule = Attempt[Request, (Tape, Array[Var])]
 
 /// The rule of every operation.
 const RULES: Map[Op, Rule] = mapOf([
@@ -52,12 +54,23 @@ const RULES: Map[Op, Rule] = mapOf([
     (Ops.Gather, gatherRule),
     (Ops.ScatterAdd, scatterRule),
     (Ops.Concat, concatRule),
-    (Ops.SliceAxis, sliceAxisRule)
+    (Ops.SliceAxis, sliceAxisRule),
+    (Ops.SquareRoot, squareRootRule),
+    (Ops.Sine, sineRule),
+    (Ops.Cosine, cosineRule),
+    (Ops.ErrorFunction, errorFunctionRule),
+    (Ops.Softplus, softplusRule),
+    (Ops.Absolute, absoluteRule),
+    (Ops.Maximum, maximumRule),
+    (Ops.Minimum, minimumRule),
+    (Ops.Choose, chooseRule),
+    (Ops.Cast, castRule),
+    (Ops.Custom, customRule)
   ])
 
 /// One gradient per input of `request.node`.
 @since("0.1.0")
-export fn differentiate(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+export fn differentiate(request: Request) -> Taped[Array[Var]] {
   let Some(rule) = RULES.get(request.node.op) else {
     return Error.fail(Error.UnsupportedOperation, "no gradient rule for " + Ops.info(request.node.op).name)
   }
@@ -66,12 +79,12 @@ export fn differentiate(request: Request) -> Result[(Tape, Array[Var]), KitError
 }
 
 /// `grad` summed back to the shape of input `index`.
-fn reduced(tape: &Tape, node: &Node, index: Int, grad: &Var) -> Result[(Tape, Var), KitError] {
+fn reduced(tape: &Tape, node: &Node, index: Int, grad: &Var) -> Taped[Var] {
   Structure.sumTo(tape, grad, &node.inputs[index].value.shape)
 }
 
 /// Gradients of a sum: the output gradient to both sides.
-fn addRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn addRule(request: Request) -> Taped[Array[Var]] {
   let (first, left) = reduced(&request.tape, &request.node, 0, &request.grad)?
   let (second, right) = reduced(&first, &request.node, 1, &request.grad)?
 
@@ -79,7 +92,7 @@ fn addRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradients of a difference: the output gradient, and its negation.
-fn subtractRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn subtractRule(request: Request) -> Taped[Array[Var]] {
   let (first, left) = reduced(&request.tape, &request.node, 0, &request.grad)?
   let (second, negated) = Arith.negate(&first, &request.grad)?
   let (third, right) = reduced(&second, &request.node, 1, &negated)?
@@ -88,7 +101,7 @@ fn subtractRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradients of a product: each side's gradient scaled by the other side.
-fn multiplyRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn multiplyRule(request: Request) -> Taped[Array[Var]] {
   let node = request.node
   let (first, byRight) = Arith.multiply(&request.tape, &request.grad, &node.inputs[1])?
   let (second, left) = reduced(&first, &node, 0, &byRight)?
@@ -99,7 +112,7 @@ fn multiplyRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradients of a quotient: `g / b` and `-(g * out) / b`.
-fn divideRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn divideRule(request: Request) -> Taped[Array[Var]] {
   let node = request.node
   let (first, quotient) = Arith.divide(&request.tape, &request.grad, &node.inputs[1])?
   let (second, left) = reduced(&first, &node, 0, &quotient)?
@@ -112,19 +125,28 @@ fn divideRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradient of a negation.
-fn negateRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { single(Arith.negate(&request.tape, &request.grad)) }
+fn negateRule(request: Request) -> Taped[Array[Var]] { single(Arith.negate(&request.tape, &request.grad)) }
 
 /// Gradient of a scale: the same scale.
-fn scaleRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn scaleRule(request: Request) -> Taped[Array[Var]] {
   single(Arith.scale(&request.tape, &request.grad, request.node.params.scalar))
 }
 
 /// Gradient of a shift: unchanged.
-fn shiftRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Ok((request.tape, [request.grad])) }
+fn shiftRule(request: Request) -> Taped[Array[Var]] { Ok((request.tape, [request.grad])) }
 
-/// Gradient of a constant power: `g * p * x^(p - 1)`.
-fn powerRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+/// Gradient of a constant power: `g * p * x^(p - 1)`, with `0` for `p = 0` and `g` for `p = 1`.
+fn powerRule(request: Request) -> Taped[Array[Var]] {
   let exponent = request.node.params.scalar
+
+  if exponent == 0.0 {
+    let zeroVal = Create.zeros(&request.node.inputs[0].value.shape, request.node.inputs[0].value.dtype)?
+    let (next, zeroVar) = Tapes.constant(&request.tape, zeroVal)
+
+    return Ok((next, [zeroVar]))
+  }
+  if exponent == 1.0 { return Ok((request.tape, [request.grad])) }
+
   let (first, lowered) = Arith.power(&request.tape, &request.node.inputs[0], exponent - 1.0)?
   let (second, product) = Arith.multiply(&first, &request.grad, &lowered)?
 
@@ -132,17 +154,17 @@ fn powerRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradient of an exponential: `g * out`.
-fn expRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn expRule(request: Request) -> Taped[Array[Var]] {
   single(Arith.multiply(&request.tape, &request.grad, &request.node.output))
 }
 
 /// Gradient of a logarithm: `g / x`.
-fn logRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn logRule(request: Request) -> Taped[Array[Var]] {
   single(Arith.divide(&request.tape, &request.grad, &request.node.inputs[0]))
 }
 
 /// Gradient of a hyperbolic tangent: `g * (1 - out^2)`.
-fn tanhRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn tanhRule(request: Request) -> Taped[Array[Var]] {
   let out = request.node.output
   let (first, squared) = Arith.multiply(&request.tape, &out, &out)?
   let (second, negated) = Arith.scale(&first, &squared, -1.0)?
@@ -152,7 +174,7 @@ fn tanhRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradient of the logistic function: `g * out * (1 - out)`.
-fn sigmoidRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn sigmoidRule(request: Request) -> Taped[Array[Var]] {
   let out = request.node.output
   let (first, negated) = Arith.scale(&request.tape, &out, -1.0)?
   let (second, complement) = Arith.shift(&first, &negated, 1.0)?
@@ -162,14 +184,14 @@ fn sigmoidRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradient of a rectifier: `g` where the input was positive.
-fn reluRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn reluRule(request: Request) -> Taped[Array[Var]] {
   let (first, mask) = Arith.positiveMask(&request.tape, &request.node.inputs[0])?
 
   single(Arith.multiply(&first, &request.grad, &mask))
 }
 
 /// Gradients of a matrix product: `g @ bᵀ` and `aᵀ @ g`, summed over broadcast batch axes.
-fn matmulRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn matmulRule(request: Request) -> Taped[Array[Var]] {
   let node = request.node
   let (first, rightT) = Structure.transpose(&request.tape, &node.inputs[1])?
   let (second, byRight) = Structure.matmul(&first, &request.grad, &rightT)?
@@ -182,27 +204,27 @@ fn matmulRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradient of a reshape: the gradient read in the input's shape.
-fn reshapeRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn reshapeRule(request: Request) -> Taped[Array[Var]] {
   single(Structure.reshape(&request.tape, &request.grad, &request.node.params.shape))
 }
 
 /// Gradient of a permutation: the inverse permutation.
-fn permuteRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn permuteRule(request: Request) -> Taped[Array[Var]] {
   single(Structure.permute(&request.tape, &request.grad, &Structure.inverse(&request.node.params.order)))
 }
 
 /// Gradient of a broadcast: the sum back to the source shape.
-fn broadcastRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn broadcastRule(request: Request) -> Taped[Array[Var]] {
   single(Structure.sumTo(&request.tape, &request.grad, &request.node.params.shape))
 }
 
 /// Gradient of a sum down to a shape: the broadcast back up.
-fn sumToRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn sumToRule(request: Request) -> Taped[Array[Var]] {
   single(Structure.broadcastTo(&request.tape, &request.grad, &request.node.params.shape))
 }
 
 /// Gradient of an axis sum: the gradient spread back over the axis.
-fn sumAlongRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn sumAlongRule(request: Request) -> Taped[Array[Var]] {
   let params = request.node.params
 
   if params.keep { return single(Structure.broadcastTo(&request.tape, &request.grad, &params.shape)) }
@@ -214,19 +236,19 @@ fn sumAlongRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradient of a row gather: the rows added back where they came from.
-fn gatherRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn gatherRule(request: Request) -> Taped[Array[Var]] {
   let params = request.node.params
 
   single(Structure.scatterAdd(&request.tape, &request.grad, &params.order, params.shape[0]))
 }
 
 /// Gradient of a row scatter-add: the rows read back from where they landed.
-fn scatterRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn scatterRule(request: Request) -> Taped[Array[Var]] {
   single(Structure.gather(&request.tape, &request.grad, &request.node.params.order))
 }
 
 /// Gradient of a concatenation: slice the incoming gradient back into each input's extent along `axis`.
-fn concatRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn concatRule(request: Request) -> Taped[Array[Var]] {
   let params = request.node.params
   var tape = request.tape
   var grads: Array[Var] = []
@@ -244,7 +266,7 @@ fn concatRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Gradient of an axis slice: zero-pad the incoming gradient back to the original input extent along `axis`.
-fn sliceAxisRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
+fn sliceAxisRule(request: Request) -> Taped[Array[Var]] {
   let params = request.node.params
   let axis = params.axis
   let start = params.order[0]
@@ -284,9 +306,60 @@ fn sliceAxisRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
   single(Structure.concat(&tape, &parts, axis))
 }
 
+/// Gradient of a square root.
+fn squareRootRule(request: Request) -> Taped[Array[Var]] { Pointwise.squareRootRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a sine.
+fn sineRule(request: Request) -> Taped[Array[Var]] { Pointwise.sineRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a cosine.
+fn cosineRule(request: Request) -> Taped[Array[Var]] { Pointwise.cosineRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of the error function.
+fn errorFunctionRule(request: Request) -> Taped[Array[Var]] { Pointwise.errorFunctionRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a softplus.
+fn softplusRule(request: Request) -> Taped[Array[Var]] { Pointwise.softplusRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a magnitude.
+fn absoluteRule(request: Request) -> Taped[Array[Var]] { Pointwise.absoluteRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a maximum.
+fn maximumRule(request: Request) -> Taped[Array[Var]] { Pointwise.maximumRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a minimum.
+fn minimumRule(request: Request) -> Taped[Array[Var]] { Pointwise.minimumRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a selection.
+fn chooseRule(request: Request) -> Taped[Array[Var]] { Pointwise.chooseRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a cast: the cast back to the input's type.
+fn castRule(request: Request) -> Taped[Array[Var]] {
+  single(Region.cast(&request.tape, &request.grad, request.node.inputs[0].value.dtype))
+}
+
 /// A one-input rule's answer.
-fn single(outcome: Result[(Tape, Var), KitError]) -> Result[(Tape, Array[Var]), KitError] {
+fn single(outcome: Taped[Var]) -> Taped[Array[Var]] {
   let (tape, grad) = outcome?
 
   Ok((tape, [grad]))
+}
+
+/// Gradients from the rule that the node brought with it, one per input and shaped like it.
+fn customRule(request: Request) -> Taped[Array[Var]] {
+  let Some(rule) = request.node.custom else { return Error.fail(Error.UnsupportedOperation, "a custom node needs its own gradient rule") }
+  let (next, grads) = rule.pull((request.tape, request.node, request.grad))?
+  let inputs = request.node.inputs
+
+  if grads.length() != inputs.length() {
+    return Error.fail(Error.ShapeMismatch, "custom rule answered " + grads.length().toText() + " gradients for " + inputs.length().toText() + " inputs")
+  }
+
+  for index in 0..inputs.length() {
+    if grads[index].value.shape != inputs[index].value.shape {
+      return Error.fail(Error.ShapeMismatch, "custom gradient " + Tensors.describe(&grads[index].value) + " does not match input " + Tensors.describe(&inputs[index].value))
+    }
+  }
+
+  Ok((next, grads))
 }

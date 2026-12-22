@@ -1,0 +1,122 @@
+/** @Kit.Classical.Trees.Boosting — trees that each correct the sum of those before them */
+@since("0.1.0")
+module Kit.Classical.Trees.Boosting
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table {Table}
+import Kit.Classical.Data.Table as Tables
+import Kit.Classical.Linear.Logistic as Logistic
+import Kit.Classical.Trees.Tree {Node, Outcomes, Tree, TreeSettings}
+import Kit.Classical.Trees.Tree as Trees
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Classical.Trees.Boosting.Loss — what the sum of the trees minimises */
+@since("0.1.0")
+export type Loss =
+  | SquaredLoss
+  | LogisticLoss
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Trees.Boosting.BoostingSettings — the number of trees, the share of each correction that is taken, and how trees grow */
+@since("0.1.0")
+export type BoostingSettings = { rounds: Int, rate: Float64, tree: TreeSettings } derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Trees.Boosting.Boosting — where the sum starts and the trees whose leaves it adds */
+@since("0.1.0")
+export type Boosting = { loss: Loss, start: Float64, rate: Float64, trees: Array[Tree] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Trees.Boosting.LossRule — the facts of a loss
+ *
+ * @field start  the best constant score, given the mean target
+ * @field link   the answer that a score stands for; targets less it are the residuals
+ * @field bend   the curvature of the loss, given the answer
+ * @field binary whether targets must be zero or one
+ */
+
+type LossRule = { start: fn(Float64) -> Float64, link: fn(Float64) -> Float64, bend: fn(Float64) -> Float64, binary: Bool }
+
+const RULES: Map[Loss, LossRule] = mapOf([
+    (SquaredLoss, LossRule{start: |mean: Float64| mean, link: |score: Float64| score, bend: |_answer: Float64| 1.0, binary: false}),
+    (LogisticLoss, LossRule{start: Elementary.logit, link: Logistic.sigmoid, bend: |answer: Float64| answer * (1.0 - answer), binary: true})
+  ])
+
+/// Grows one tree after another on what the sum so far still misses.
+@since("0.1.0")
+export fn fitBoosting(stream: &Stream, table: &Table, loss: Loss, settings: &BoostingSettings) -> Fallible[Boosting] {
+  let rule = ruleOf(loss)?
+  let rows = Tables.matrixOf(&table.features)?
+  let count = rows.length()
+
+  Tables.atLeast("rounds", settings.rounds, 1)?
+  Trees.checkTree(&settings.tree, table.features.shape[1])?
+
+  if !(settings.rate > 0.0 && settings.rate <= 1.0) { return Error.fail(Error.InvalidArgument, "rate must lie above 0 and at most at 1, not " + show(settings.rate)) }
+  if rule.binary && Tables.classesOf(&table.targets) != [0.0, 1.0] {
+    return Error.fail(Error.InvalidArgument, "the logistic loss needs targets of both classes, zero and one")
+  }
+
+  var sum = 0.0
+
+  for target in table.targets { sum = sum + target }
+
+  let start = (rule.start)(sum / F.fromInt(count))
+  var scores = table.targets.map(|_target: Float64| start)
+  var random = *stream
+  var trees: Array[Tree] = []
+
+  for _ in 0..settings.rounds {
+    let answers = scores.map(rule.link)
+    let residuals = (0..count).toArray().map(|row: Int| table.targets[row] - answers[row])
+    let (next, tree) = Trees.grown(&random, &rows, &Outcomes{values: residuals, width: 1, classes: []}, (0..count).toArray(), &settings.tree)?
+    let places = rows.map(|row: Array[Float64]| Trees.leafOf(&tree, &row))
+    let fitted = corrected(&tree, &places, &residuals, &answers.map(rule.bend))
+
+    scores = (0..count).toArray().map(|row: Int| scores[row] + settings.rate * fitted.nodes[places[row]].answer[0])
+    trees = trees.push(fitted)
+    random = next
+  }
+
+  Ok(Boosting{loss: loss, start: start, rate: settings.rate, trees: trees})
+}
+
+/// The values that the trees sum to, or the probabilities of class one under the logistic loss.
+@since("0.1.0")
+export fn predictBoosting(model: &Boosting, features: &Tensor) -> Fallible[Array[Float64]] {
+  let rule = ruleOf(model.loss)?
+
+  Ok(Tables.rowsOf(features, model.trees[0].columns)?.map(|row: Array[Float64]| {
+        var score = model.start
+
+        for tree in model.trees { score = score + model.rate * tree.nodes[Trees.leafOf(&tree, &row)].answer[0] }
+
+        (rule.link)(score)
+      }))
+}
+
+/// `tree` with every leaf set to the Newton step of its rows: their residuals over their curvatures.
+fn corrected(tree: &Tree, places: &Array[Int], residuals: &Array[Float64], bends: &Array[Float64]) -> Tree {
+  var missing = tree.nodes.map(|_node: Node| 0.0)
+  var bending = missing
+
+  for row in 0..places.length() {
+    missing[places[row]] = missing[places[row]] + residuals[row]
+    bending[places[row]] = bending[places[row]] + bends[row]
+  }
+
+  // Certain answers have no curvature left, and nothing left to correct.
+  Tree{..*tree, nodes: (0..tree.nodes.length()).toArray().map(|at: Int| Node{..tree.nodes[at], answer: [if bending[at] > 0.0 { missing[at] / bending[at] } else { 0.0 }]})}
+}
+
+fn ruleOf(loss: Loss) -> Fallible[LossRule] {
+  match RULES.get(loss) {
+    case Some(rule) => Ok(rule)
+    case None => Error.fail(Error.UnsupportedOperation, loss.show() + " has no implementation")
+  }
+}

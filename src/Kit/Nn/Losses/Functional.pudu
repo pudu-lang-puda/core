@@ -5,11 +5,10 @@ module Kit.Nn.Losses.Functional
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
-
-fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
 
 /**
  * Smooth L1 loss (Huber-like transition at `beta > 0`): `0.5 * d^2 / beta` for `|d| < beta`, `|d| - 0.5 * beta` otherwise.
@@ -21,9 +20,9 @@ fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
  */
 
 @since("0.1.0")
-export fn smoothL1Loss(prediction: &Tensor, target: &Tensor, beta: Float64) -> Result[Float64, KitError] {
+export fn smoothL1Loss(prediction: &Tensor, target: &Tensor, beta: Float64) -> Fallible[Float64] {
   if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "smoothL1Loss shapes must match") }
-  if beta <= 0.0 { return Error.fail(Error.InvalidArgument, "smoothL1Loss beta must be > 0") }
+  if !(beta > 0.0) { return Error.fail(Error.InvalidArgument, "smoothL1Loss beta must be > 0") }
 
   let pv = Tensors.values(prediction)
   let tv = Tensors.values(target)
@@ -50,7 +49,7 @@ export fn smoothL1Loss(prediction: &Tensor, target: &Tensor, beta: Float64) -> R
  */
 
 @since("0.1.0")
-export fn nllLoss(logProbs: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+export fn nllLoss(logProbs: &Tensor, targets: &Tensor) -> Fallible[Float64] {
   if Tensors.rank(logProbs) != 2 || Tensors.rank(targets) != 1 || logProbs.shape[0] != targets.shape[0] {
     return Error.fail(Error.ShapeMismatch, "nllLoss requires logProbs [n, c] and targets [n]")
   }
@@ -65,7 +64,9 @@ export fn nllLoss(logProbs: &Tensor, targets: &Tensor) -> Result[Float64, KitErr
   var sum = 0.0
 
   for i in 0..n {
-    let cls = Option.unwrapOr(F.toInt(F.trunc(tv[i])), -1)
+    if !F.isFinite(tv[i]) || tv[i] != F.floor(tv[i]) { return Error.fail(Error.InvalidArgument, "nllLoss target class must be an integer, got " + show(tv[i])) }
+
+    let cls = Option.unwrapOr(F.toInt(tv[i]), -1)
 
     if cls < 0 || cls >= c { return Error.fail(Error.OutOfBounds, "nllLoss target class out of range") }
 
@@ -86,7 +87,7 @@ export fn nllLoss(logProbs: &Tensor, targets: &Tensor) -> Result[Float64, KitErr
  */
 
 @since("0.1.0")
-export fn poissonNllLoss(input: &Tensor, target: &Tensor, logInput: Bool, eps: Float64) -> Result[Float64, KitError] {
+export fn poissonNllLoss(input: &Tensor, target: &Tensor, logInput: Bool, eps: Float64) -> Fallible[Float64] {
   if input.shape != target.shape { return Error.fail(Error.ShapeMismatch, "poissonNllLoss shapes must match") }
 
   let iv = Tensors.values(input)
@@ -97,7 +98,7 @@ export fn poissonNllLoss(input: &Tensor, target: &Tensor, logInput: Bool, eps: F
   var sum = 0.0
 
   for i in 0..iv.length() {
-    let term = if logInput { F.exp(iv[i]) - tv[i] * iv[i] } else { iv[i] - tv[i] * lnSafe(iv[i] + eps) }
+    let term = if logInput { F.exp(iv[i]) - tv[i] * iv[i] } else { iv[i] - tv[i] * Elementary.log(iv[i] + eps) }
 
     sum = sum + term
   }
@@ -116,11 +117,11 @@ export fn poissonNllLoss(input: &Tensor, target: &Tensor, logInput: Bool, eps: F
  */
 
 @since("0.1.0")
-export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, eps: Float64) -> Result[Float64, KitError] {
+export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, eps: Float64) -> Fallible[Float64] {
   if input.shape != target.shape || input.shape != variance.shape {
     return Error.fail(Error.ShapeMismatch, "gaussianNllLoss requires matching shapes")
   }
-  if eps <= 0.0 { return Error.fail(Error.InvalidArgument, "gaussianNllLoss eps must be > 0") }
+  if !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "gaussianNllLoss eps must be > 0") }
 
   let iv = Tensors.values(input)
   let tv = Tensors.values(target)
@@ -131,10 +132,10 @@ export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, ep
   var sum = 0.0
 
   for i in 0..iv.length() {
-    let v = if vv[i] > eps { vv[i] } else { eps }
+    let v = Elementary.larger(eps, vv[i])
     let d = iv[i] - tv[i]
 
-    sum = sum + 0.5 * (lnSafe(v) + d * d / v)
+    sum = sum + 0.5 * (Elementary.log(v) + d * d / v)
   }
 
   Ok(sum / F.fromInt(iv.length()))
@@ -150,7 +151,7 @@ export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, ep
  */
 
 @since("0.1.0")
-export fn hingeEmbeddingLoss(input: &Tensor, target: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+export fn hingeEmbeddingLoss(input: &Tensor, target: &Tensor, margin: Float64) -> Fallible[Float64] {
   if input.shape != target.shape { return Error.fail(Error.ShapeMismatch, "hingeEmbeddingLoss shapes must match") }
 
   let iv = Tensors.values(input)
@@ -164,7 +165,7 @@ export fn hingeEmbeddingLoss(input: &Tensor, target: &Tensor, margin: Float64) -
     let term = if tv[i] >= 0.0 { iv[i] } else {
       let rem = margin - iv[i]
 
-      if rem > 0.0 { rem } else { 0.0 }
+      Elementary.larger(0.0, rem)
     }
 
     sum = sum + term
@@ -184,7 +185,7 @@ export fn hingeEmbeddingLoss(input: &Tensor, target: &Tensor, margin: Float64) -
  */
 
 @since("0.1.0")
-export fn marginRankingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+export fn marginRankingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float64) -> Fallible[Float64] {
   if x1.shape != x2.shape || x1.shape != y.shape { return Error.fail(Error.ShapeMismatch, "marginRankingLoss shapes must match") }
 
   let v1 = Tensors.values(x1)
@@ -198,7 +199,7 @@ export fn marginRankingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float6
   for i in 0..v1.length() {
     let v = -vy[i] * (v1[i] - v2[i]) + margin
 
-    if v > 0.0 { sum = sum + v }
+    sum = sum + Elementary.larger(0.0, v)
   }
 
   Ok(sum / F.fromInt(v1.length()))
@@ -213,7 +214,7 @@ export fn marginRankingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float6
  */
 
 @since("0.1.0")
-export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Result[Float64, KitError] {
+export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Fallible[Float64] {
   if input.shape != target.shape { return Error.fail(Error.ShapeMismatch, "softMarginLoss shapes must match") }
 
   let iv = Tensors.values(input)
@@ -225,7 +226,7 @@ export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Result[Float64, Kit
 
   for i in 0..iv.length() {
     let z = -tv[i] * iv[i]
-    let term = if z > 20.0 { z } else { lnSafe(1.0 + F.exp(z)) }
+    let term = Elementary.softplus(z)
 
     sum = sum + term
   }
@@ -244,9 +245,9 @@ export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Result[Float64, Kit
  */
 
 @since("0.1.0")
-export fn focalLoss(logits: &Tensor, targets: &Tensor, alpha: Float64, gamma: Float64) -> Result[Float64, KitError] {
+export fn focalLoss(logits: &Tensor, targets: &Tensor, alpha: Float64, gamma: Float64) -> Fallible[Float64] {
   if logits.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "focalLoss shapes must match") }
-  if gamma < 0.0 { return Error.fail(Error.InvalidArgument, "focalLoss gamma must be >= 0") }
+  if !(gamma >= 0.0) { return Error.fail(Error.InvalidArgument, "focalLoss gamma must be >= 0") }
 
   let lv = Tensors.values(logits)
   let tv = Tensors.values(targets)
@@ -265,10 +266,10 @@ export fn focalLoss(logits: &Tensor, targets: &Tensor, alpha: Float64, gamma: Fl
     }
     let pt = if y >= 0.5 { p } else { 1.0 - p }
     let a = if y >= 0.5 { alpha } else { 1.0 - alpha }
-    let ptSafe = if pt > 1e-12 { pt } else { 1e-12 }
-    let modFactor = Option.unwrapOr(F.powf(1.0 - ptSafe, gamma), 1.0)
+    let ptSafe = Elementary.larger(1e-12, pt)
+    let modFactor = Elementary.power(1.0 - ptSafe, gamma)
 
-    sum = sum - a * modFactor * lnSafe(ptSafe)
+    sum = sum - a * modFactor * Elementary.log(ptSafe)
   }
 
   Ok(sum / F.fromInt(lv.length()))

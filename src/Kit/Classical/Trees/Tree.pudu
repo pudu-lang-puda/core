@@ -1,0 +1,273 @@
+/** @Kit.Classical.Trees.Tree — decision trees for values and for classes
+ *
+ * Classes become one column each that holds zero or one. The Gini rule on classes is then the
+ * squared error on those columns, so one search serves both goals, and a leaf holds either a mean
+ * or the fraction of every class.
+ */
+
+@since("0.1.0")
+module Kit.Classical.Trees.Tree
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table {Table}
+import Kit.Classical.Data.Table as Tables
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible, Threaded}
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Classical.Trees.Tree.Goal — whether targets are values or classes */
+@since("0.1.0")
+export type Goal =
+  | Regression
+  | Classification
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Trees.Tree.TreeSettings — when a tree stops growing
+ *
+ * @field depth   most splits between the root and a leaf
+ * @field leaf    least rows in a leaf
+ * @field columns columns drawn at random for every split, or none to try all
+ */
+
+@since("0.1.0")
+export type TreeSettings = { depth: Int, leaf: Int, columns: Option[Int] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Trees.Tree.Node — a split when `column` is not negative, and a leaf otherwise
+ *
+ * Rows whose value is at most `threshold` go to `left`.
+ */
+
+@since("0.1.0")
+export type Node = { column: Int, threshold: Float64, left: Int, right: Int, answer: Array[Float64] } derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Trees.Tree.Tree — nodes with the root first, the classes in rising order or none, and the width of a row */
+@since("0.1.0")
+export type Tree = { nodes: Array[Node], classes: Array[Float64], columns: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Trees.Tree.Outcomes — targets as columns of numbers, row after row, and the classes they stand for */
+@since("0.1.0")
+export type Outcomes = { values: Array[Float64], width: Int, classes: Array[Float64] }
+
+/// How the targets of each goal become outcomes.
+const OUTCOMES: Map[Goal, fn(Array[Float64]) -> Outcomes] = mapOf([(Regression, plainly), (Classification, byClass)])
+
+/// Share of a node's squared error that a split has to win by, so that rounding never decides between equals.
+const MARGIN: Float64 = 1e-12
+
+/// Rows that wait to become the node at `place`.
+type Pending = { place: Int, depth: Int, rows: Array[Int] }
+
+type Split = { column: Int, threshold: Float64, gain: Float64 }
+
+/// The tree of `table`. The stream is used only when the settings draw columns.
+@since("0.1.0")
+export fn fitTree(stream: &Stream, table: &Table, goal: Goal, settings: &TreeSettings) -> Threaded[Stream, Tree] {
+  let rows = Tables.matrixOf(&table.features)?
+
+  checkTree(settings, table.features.shape[1])?
+  grown(stream, &rows, &outcomesOf(goal, &table.targets)?, (0..rows.length()).toArray(), settings)
+}
+
+/// The mean of the leaf that each row reaches, or its most frequent class.
+@since("0.1.0")
+export fn predictTree(tree: &Tree, features: &Tensor) -> Fallible[Array[Float64]] {
+  Ok(Tables.rowsOf(features, tree.columns)?.map(|row: Array[Float64]| decided(&tree.nodes[leafOf(tree, &row)].answer, &tree.classes)))
+}
+
+/// The targets as the columns that a tree is grown on.
+@since("0.1.0")
+export fn outcomesOf(goal: Goal, targets: &Array[Float64]) -> Fallible[Outcomes] {
+  let Some(shape) = OUTCOMES.get(goal) else { return Error.fail(Error.UnsupportedOperation, goal.show() + " has no implementation") }
+
+  Ok(shape(*targets))
+}
+
+/// The one mean of a regression, or the class of the largest fraction; equal fractions take the lowest class.
+@since("0.1.0")
+export fn decided(answer: &Array[Float64], classes: &Array[Float64]) -> Float64 {
+  if classes.isEmpty() { return answer[0] }
+
+  var best = 0
+
+  for at in 1..answer.length() { if answer[at] > answer[best] { best = at } }
+
+  classes[best]
+}
+
+/// The place of the leaf that `row` reaches.
+@since("0.1.0")
+export fn leafOf(tree: &Tree, row: &Array[Float64]) -> Int {
+  var place = 0
+
+  while tree.nodes[place].column >= 0 {
+    let node = tree.nodes[place]
+
+    place = if row[node.column] <= node.threshold { node.left } else { node.right }
+  }
+
+  place
+}
+
+/// Refuses settings that no tree over `columns` columns can follow.
+@since("0.1.0")
+export fn checkTree(settings: &TreeSettings, columns: Int) -> Fallible[()] {
+  Tables.atLeast("depth", settings.depth, 0)?
+  Tables.atLeast("leaf", settings.leaf, 1)?
+
+  match settings.columns {
+    case Some(count) => if count < 1 || count > columns {
+      Error.fail(Error.InvalidArgument, "columns must lie in 1 to " + columns.toText() + ", not " + count.toText())
+    } else {
+      Ok(())
+    }
+    case None => Ok(())
+  }
+}
+
+/// Grows a tree on `chosen` rows, which may name a row more than once.
+@since("0.1.0")
+export fn grown(stream: &Stream, rows: &Array[Array[Float64]], outcomes: &Outcomes, chosen: Array[Int], settings: &TreeSettings) -> Threaded[Stream, Tree] {
+  let columns = rows[0].length()
+  var random = *stream
+  var nodes = [leaf([])]
+  var held = 1
+  var pending = [Pending{place: 0, depth: 0, rows: chosen}]
+  var waiting = 1
+
+  while waiting > 0 {
+    let next = pending[waiting - 1]
+    let answer = meansOf(outcomes, &next.rows)
+
+    pending = pending.slice(0, waiting - 1)
+    waiting = waiting - 1
+    nodes[next.place] = leaf(answer)
+
+    if next.depth < settings.depth && next.rows.length() >= 2 * settings.leaf {
+      let (after, tried) = drawnColumns(&random, columns, settings.columns)
+
+      random = after
+
+      if let Some(split) = bestSplit(rows, outcomes, &next.rows, &answer, &tried, settings.leaf) {
+        let left = next.rows.filter(|row: Int| rows[row][split.column] <= split.threshold)
+        let right = next.rows.filter(|row: Int| rows[row][split.column] > split.threshold)
+
+        nodes[next.place] = Node{column: split.column, threshold: split.threshold, left: held, right: held + 1, answer: answer}
+        nodes = nodes.push(leaf([])).push(leaf([]))
+        // The left side is taken first, so columns are drawn from the top down and from left to right.
+        pending = pending.push(Pending{place: held + 1, depth: next.depth + 1, rows: right}).push(Pending{place: held, depth: next.depth + 1, rows: left})
+        waiting = waiting + 2
+        held = held + 2
+      }
+    }
+  }
+
+  Ok((random, Tree{nodes: nodes, classes: outcomes.classes, columns: columns}))
+}
+
+fn leaf(answer: Array[Float64]) -> Node { Node{column: -1, threshold: 0.0, left: -1, right: -1, answer: answer} }
+
+fn plainly(targets: Array[Float64]) -> Outcomes { Outcomes{values: targets, width: 1, classes: []} }
+
+fn byClass(targets: Array[Float64]) -> Outcomes {
+  let classes = Tables.classesOf(&targets)
+  var values: Array[Float64] = []
+
+  for target in targets { for class in classes { values = values.push(if target == class { 1.0 } else { 0.0 }) } }
+
+  Outcomes{values: values, width: classes.length(), classes: classes}
+}
+
+fn meansOf(outcomes: &Outcomes, rows: &Array[Int]) -> Array[Float64] {
+  let count = F.fromInt(rows.length())
+
+  (0..outcomes.width).toArray().map(|at: Int| {
+      let first = outcomes.values[rows[0] * outcomes.width + at]
+      var sum = 0.0
+
+      for row in rows { sum = sum + (outcomes.values[row * outcomes.width + at] - first) }
+
+      first + sum / count
+    })
+}
+
+/// The split that lowers the squared error most, or none when no split lowers it.
+fn bestSplit(rows: &Array[Array[Float64]], outcomes: &Outcomes, chosen: &Array[Int], means: &Array[Float64], tried: &Array[Int], least: Int) -> Option[Split] {
+  let width = outcomes.width
+  let count = chosen.length()
+  var error = 0.0
+
+  for row in chosen {
+    for at in 0..width {
+      let off = outcomes.values[row * width + at] - means[at]
+
+      error = error + off * off
+    }
+  }
+
+  if error == 0.0 { return None }
+
+  let margin = error * MARGIN
+  var best: Option[Split] = None
+  var bar = margin
+
+  for column in tried {
+    let order = chosen.sortBy(|a: Int, b: Int| rows[a][column] < rows[b][column])
+    var sums = means.map(|_mean: Float64| 0.0)
+
+    for taken in 1..count {
+      let row = order[taken - 1]
+
+      for at in 0..width { sums[at] = sums[at] + (outcomes.values[row * width + at] - means[at]) }
+
+      let low = rows[row][column]
+      let high = rows[order[taken]][column]
+
+      if low < high && taken >= least && count - taken >= least {
+        // Targets are centred, so the sums of both sides are opposite.
+        var squares = 0.0
+
+        for at in 0..width { squares = squares + sums[at] * sums[at] }
+
+        let gain = squares / F.fromInt(taken) + squares / F.fromInt(count - taken)
+
+        if gain > bar {
+          best = Some(Split{column: column, threshold: between(low, high), gain: gain})
+          bar = gain + margin
+        }
+      }
+    }
+  }
+
+  best
+}
+
+/// Halfway from `low` to `high`, and `low` when no number lies between them.
+fn between(low: Float64, high: Float64) -> Float64 {
+  let middle = low / 2.0 + high / 2.0
+
+  if middle >= low && middle < high { middle } else { low }
+}
+
+/// All columns, or `count` different ones in rising order.
+fn drawnColumns(stream: &Stream, columns: Int, count: Option[Int]) -> (Stream, Array[Int]) {
+  let every = (0..columns).toArray()
+  let Some(wanted) = count else { return (*stream, every) }
+  var random = *stream
+  var order = every
+
+  for at in 0..wanted {
+    let (next, step) = Streams.below(&random, columns - at)
+    let held = order[at]
+
+    random = next
+    order[at] = order[at + step]
+    order[at + step] = held
+  }
+
+  (random, order.slice(0, wanted).sortBy(|a: Int, b: Int| a < b))
+}
