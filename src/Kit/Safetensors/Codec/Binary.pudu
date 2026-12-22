@@ -3,12 +3,12 @@
 module Kit.Safetensors.Codec.Binary
 
 import Std.Bytes as Bytes
-import Std.Io as Io
 import Std.Lanes as Lanes
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Digest as Digest
+import Kit.Core.Platform.Files as Files
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Safetensors.Format.Header as Headers
@@ -32,7 +32,7 @@ export type BinarySafetensors = { headerBytes: Int, headerJson: Str, payload: By
 export fn loadBinaryFile(path: Str) -> Fallible[Bytes] {
   if path.isEmpty() { return Error.fail(Error.InvalidArgument, "loadBinaryFile requires a non-empty path") }
 
-  let Ok(buf) = Io.readAllBytes(path) else {
+  let Ok(buf) = Files.readWhole(path) else {
     return Error.fail(Error.CorruptArtifact, "failed to read binary file `" + path + "`")
   }
 

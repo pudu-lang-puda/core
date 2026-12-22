@@ -38,6 +38,7 @@ Folders inside this unit are dependency tiers, lowest first: Functions, Constant
 
 - [[Device]]: device families, their memory model, and the CPU device constant.
 - [[Digest]]: the lowercase SHA-256 of a file, computed in process up to 16 MiB and by the host's digest program above that, so large files are never held whole.
+- [[Files]]: the whole content of a file in one buffer, read with one sized request and joined without copies at a peak near the file size.
 
 ## Numeric
 

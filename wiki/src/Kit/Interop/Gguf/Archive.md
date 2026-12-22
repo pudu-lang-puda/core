@@ -41,6 +41,7 @@ export fn save(path: Str, metadata: &Array[(Str, Value)], tensors: &Array[Stored
 - The file names the fastest dimension first, so shapes are reversed when read and when written.
 - Offsets count from the start of the data, and each is a multiple of the alignment.
 - The alignment is the metadata value `general.alignment`. It is 32 when the key is absent, and it must be a multiple of 8.
+- Files are read through `Kit.Core.Platform.Files.readWhole`, whose peak stays near the size of the file.
 
 ## Linkage
 

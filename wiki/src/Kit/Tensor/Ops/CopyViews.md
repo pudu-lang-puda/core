@@ -61,6 +61,7 @@ export fn fromFile(path: Str, dtype: DType, size: Int) -> Fallible[Tensor]
 - Every `*Copy` function always allocates fresh dense row-major storage (`offset == 0`, row-major strides) so callers receive an independent buffer even when the input view is already dense.
 - `map` uses `BiMapper[Float64, Float64, Float64]` from `Kit.Core.Functions.Callback` rather than an inline function type.
 - `fromBuffer` and `fromFile` delegate decoding to `Kit.Tensor.Storage.Physical.unpack`, enforcing exact byte bounds and dtype alignment.
+- Files are read through `Kit.Core.Platform.Files.readWhole`, whose peak stays near the size of the file.
 
 - Row norms read `Elementary.power`, so an undefined element gives an undefined norm.
 

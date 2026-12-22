@@ -1,0 +1,106 @@
+/** @Test.Kit.FileReadTest — a file is read whole, byte for byte, whatever its size */
+module FileReadTest
+
+import Std.Bytes as Bytes
+import Std.Fs as Fs
+import Std.Io as Io
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Files as Files
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Safetensors.Codec.Binary as Binary
+import Kit.Tensor.Ops.CopyViews as Copies
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type ReadFacts = { broken: Array[Str], accepted: Array[Str] }
+
+/// A pattern whose length divides no power of two, so a lost or repeated piece shifts every byte after it.
+const PATTERN: Str = "0123456789a"
+
+fn placed(folder: &Str, content: &Bytes) -> Fallible[Str] {
+  let path = *folder + "/content.bin"
+  let Ok(_) = Io.writeAllBytes(path, content) else { return Error.fail(Error.IoFailure, "cannot write `" + path + "`") }
+
+  Ok(path)
+}
+
+fn survives(folder: &Str, name: Str, content: Bytes) -> Claim {
+  Claim{name: name, seen: returned(folder, &content)}
+}
+
+fn returned(folder: &Str, content: &Bytes) -> Fallible[Bool] {
+  let path = placed(folder, content)?
+
+  Ok(Files.readWhole(path)? == *content && Binary.loadBinaryFile(path)? == *content)
+}
+
+/// Two numbers in binary32, read back as a tensor.
+fn numbers(folder: &Str) -> Fallible[Bool] {
+  let path = placed(folder, &Bytes.fromArray(&[0, 0, 128, 63, 0, 0, 0, 192]))?
+
+  Ok(Tensors.values(&Copies.fromFile(path, Dtypes.Float32, -1)?) == [1.0, -2.0])
+}
+
+fn claims(folder: &Str) -> Array[Claim] {
+  let pattern = Bytes.fromText(PATTERN)
+
+  [
+    survives(folder, "longer than a piece", Bytes.repeat(&pattern, 20000)),
+    survives(folder, "exactly one piece", Bytes.repeat(&Bytes.fromText("ab"), 32768)),
+    survives(folder, "one byte", Bytes.fromText("x")),
+    survives(folder, "empty", Bytes.empty()),
+    Claim{name: "numbers", seen: numbers(folder)}
+  ]
+}
+
+fn refused[A](name: Str, seen: Fallible[A], word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn accepted(folder: &Str) -> Array[Str] {
+  refused("an empty path", Files.readWhole(""), "needs its path")
+    .concat(refused("a missing file", Files.readWhole(*folder + "/absent.bin"), "cannot read"))
+    .concat(refused("a folder", Files.readWhole(*folder), "folder"))
+}
+
+fn broken(folder: &Str) -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims(folder) {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn readSchema() -> Validator.Validator[ReadFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: ReadFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "A file comes back byte for byte."),
+      Rules.check("accepted", |f: ReadFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "What is not a readable file is refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let seen = Fs.withTemporaryDirectory("kit-read-", |folder: Str| Ok(ReadFacts{broken: broken(&folder), accepted: accepted(&folder)}))
+  let facts = Result.unwrapOr(seen, ReadFacts{broken: ["no temporary folder"], accepted: []})
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("FileRead", &[Test.that("files are read whole", Rules.holds(&readSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

@@ -4,11 +4,11 @@ module Kit.Interop.Gguf.Archive
 
 import Std.Bytes as Bytes
 import Std.Fs as Fs
-import Std.Io as Io
 import Std.Option as Option
 import Kit.Core.Constants.Limits as Limits
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Files as Files
 import Kit.Interop.Gguf.Blocks as Blocks
 import Kit.Interop.Gguf.Format as Format
 import Kit.Interop.Gguf.Format {GgufTensorType}
@@ -94,10 +94,7 @@ export fn parse(bytes: &Bytes) -> Fallible[Archive] {
 /// Reads the archive at `path`.
 @since("0.1.0")
 export fn load(path: Str) -> Fallible[Archive] {
-  match Io.readAllBytes(path) {
-    case Ok(bytes) => parse(&bytes)
-    case Err(_) => Error.fail(Error.IoFailure, "cannot read `" + path + "`")
-  }
+  parse(&Files.readWhole(path)?)
 }
 
 /// The metadata value under `key`.
