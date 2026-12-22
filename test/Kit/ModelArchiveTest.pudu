@@ -1,0 +1,250 @@
+/** @Test.Kit.ModelArchiveTest — archives of another writer are read, and written back byte for byte */
+module ModelArchiveTest
+
+import Std.Bytes as Bytes
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Interop.Gguf.Archive {Archive, Stored}
+import Kit.Interop.Gguf.Archive as Archives
+import Kit.Interop.Gguf.Blocks as Blocks
+import Kit.Interop.Gguf.Format as Format
+import Kit.Interop.Gguf.Format {GgufTensorType}
+import Kit.Interop.Gguf.Value {Value}
+import Kit.Interop.Gguf.Value as Values
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type ArchiveFacts = { broken: Array[Str], accepted: Array[Str] }
+
+/// Every metadata kind and five tensors, with an alignment of 64.
+const ARCHIVE: Str = "474755460300000005000000000000000e00000000000000110000000000000067656e6572616c2e616c69676e6d656e7404000000400000000400000000000000612e753800000000ff0400000000000000612e693801000000800500000000000000612e75313602000000ffff0500000000000000612e69313603000000feff0500000000000000612e69333205000000000000800500000000000000612e66333206000000cdcccc3d0600000000000000612e666c616707000000010600000000000000612e74657874080000000500000000000000c3a9206f6b0700000000000000612e776f7264730900000008000000020000000000000001000000000000007800000000000000000700000000000000612e6c6973747309000000090000000200000000000000030000000200000000000000ffff07000700000000000000000000000500000000000000612e7536340a000000ffffffffffffffff0500000000000000612e6936340b00000000000000000000800500000000000000612e6636340c0000009a9999999999b9bf0500000000000000656967687402000000200000000000000002000000000000000800000000000000000000000400000000000000666f75720200000020000000000000000200000000000000020000008000000000000000040000000000000068616c6601000000030000000000000001000000c00000000000000003000000000000006f6e6500000000000000000001000000000000050000000000000062797465730200000002000000000000000100000000000000180000004001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003f2585840b18699cff0c19498a3f789233f6e576e8747f2aec00c9ec2da7965bd0810828f7cb12758547ced3817f0818f8aa6d44f539d5361342f1b5f52c055fe46c3ea500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000034b5af1fa716015e9887b6935fe4f02fb5f9003877c559bf90cc753570bf89ea68f3cf2c00000000000000000000000000000000000000000000000000000000003e0080ff7b0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000807f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+/// Two blocks of values with ties, zeros, and extremes of both signs, and their bytes from single precision arithmetic.
+const WEIGHTS: Array[Float64] = [-2.5289576053619385, -2.5495495796203613, 0.22651222348213196, 0.5, 2.1608750820159912, -2.0437581539154053, -0.02187902107834816, 0.25482624769210815, 0.50579148530960083, 1.4942084550857544, -2.4259974956512451, 1.284427285194397, 2.4543113708496094, -2.2483911514282227, 1.0514800548553467, -0.209781214594841, -0.54697555303573608, 2.4221363067626953, -0.4954954981803894, 2.3861002922058105, 2.6023166179656982, 0.86229085922241211, -0.40669241547584534, -0.0012870013015344739, -1.122265100479126, -0.40540540218353271, 0.92406690120697021, -1.8172458410263062, -2.1685972213745117, 1.8584299087524414, -0.99356502294540405, -2.5997426509857178, -0.298828125, -1.66796875, 0.58203125, 3.697265625, -3.876953125, 2.236328125, -1.58203125, -1.431640625, -4.0, 4.0, 0.25, 0.75, -0.25, -2.7109375, 3.431640625, 2.138671875, -0.34375, 1.8046875, -1.34765625, 1.701171875, 0.607421875, 2.08984375, -0.458984375, -2.353515625, -0.345703125, 1.373046875, 0.16796875, 2.98046875, -0.8671875, 3.404296875, 1.9375, -2.857421875]
+
+const EIGHT: Str = "3f2585840b18699cff0c19498a3f789233f6e576e8747f2aec00c9ec2da7965bd0810828f7cb12758547ced3817f0818f8aa6d44f539d5361342f1b5f52c055fe46c3ea5"
+
+const FOUR: Str = "34b5af1fa716015e9887b6935fe4f02fb5f9003877c559bf90cc753570bf89ea68f3cf2c"
+
+fn hex(text: Str) -> Fallible[Bytes] {
+  match Bytes.decodeHex(text) {
+    case Ok(bytes) => Ok(bytes)
+    case Err(_) => Error.fail(Error.InvalidArgument, "the test holds broken digits")
+  }
+}
+
+fn archive() -> Fallible[Archive] { Archives.parse(&hex(ARCHIVE)?) }
+
+fn metadataHolds() -> Fallible[Bool] {
+  let held = archive()?
+  let expected: Array[(Str, Value)] = [
+    ("general.alignment", Values.Whole(Values.U32, 64)),
+    ("a.u8", Values.Whole(Values.U8, 255)),
+    ("a.i8", Values.Whole(Values.I8, -128)),
+    ("a.u16", Values.Whole(Values.U16, 65535)),
+    ("a.i16", Values.Whole(Values.I16, -2)),
+    ("a.i32", Values.Whole(Values.I32, -2147483648)),
+    ("a.f32", Values.Real(Values.F32, 0.10000000149011612)),
+    ("a.flag", Values.Truth(true)),
+    ("a.text", Values.Words("é ok")),
+    ("a.words", Values.Many(Values.Text, [Values.Words("x"), Values.Words("")])),
+    ("a.lists", Values.Many(Values.List, [Values.Many(Values.I16, [Values.Whole(Values.I16, -1), Values.Whole(Values.I16, 7)]), Values.Many(Values.Flag, [])])),
+    ("a.u64", Values.Long(18446744073709551615u64)),
+    ("a.i64", Values.Whole(Values.I64, -9223372036854775807 - 1)),
+    ("a.f64", Values.Real(Values.F64, -0.1))
+  ]
+
+  Ok(held.metadata == expected && held.alignment == 64 && Archives.metadataOf(&held, "a.flag") == Some(Values.Truth(true)) && Archives.metadataOf(&held, "b") == None)
+}
+
+fn isTensor(name: Str, shape: Array[Int], dtype: DType, values: Array[Float64]) -> Fallible[Bool] {
+  let tensor = Archives.tensorOf(&archive()?, name)?
+
+  Ok(tensor.shape == shape && tensor.dtype == dtype && Tensors.values(&tensor).map(|value: Float64| F.toBits(value)) == values.map(|value: Float64| F.toBits(value)))
+}
+
+/// Block tensors stay within half a step of the values they were made from; the four-bit range is short by one step.
+fn isNear(name: Str, steps: Array[Float64]) -> Fallible[Bool] {
+  let tensor = Archives.tensorOf(&archive()?, name)?
+  let values = Tensors.values(&tensor)
+
+  Ok(tensor.shape == [2, 32] && (0..64).toArray().filter(|at: Int| !(F.abs(values[at] - WEIGHTS[at]) <= steps[at / 32])).isEmpty())
+}
+
+fn packs(kind: GgufTensorType, expected: Str) -> Fallible[Bool] { Ok(Bytes.encodeHex(&Blocks.encode(kind, &Lanes.fromArray(&WEIGHTS))?) == expected) }
+
+/// What was read, ready to be written in the same encodings.
+fn storedOf(held: &Archive) -> Fallible[Array[Stored]] {
+  var tensors: Array[Stored] = []
+
+  for entry in held.entries { tensors = tensors.push(Stored{name: entry.name, tensor: Archives.tensorOf(held, entry.name)?, kind: Blocks.kindOf(entry.encoding)?}) }
+
+  Ok(tensors)
+}
+
+fn writesBack() -> Fallible[Bool] {
+  let held = archive()?
+
+  Ok(Bytes.encodeHex(&Archives.write(&held.metadata, &storedOf(&held)?)?) == ARCHIVE)
+}
+
+/// Every whole encoding keeps its extremes.
+fn wholeTypes() -> Fallible[Bool] {
+  var good = true
+
+  for (kind, values) in [(Format.F64, [0.1, -1e300]), (Format.F32, [0.5, -3.4028234663852886e38]), (Format.BF16, [1.5, -256.0]), (Format.I16, [-32768.0, 32767.0]), (Format.I32, [-2147483648.0, 7.0]), (Format.I64, [-9007199254740992.0, 3.0])] {
+    let tensor = Tensors.fromValues(&values, &[2], Blocks.encodingOf(kind)?.dtype)?
+    let again = Archives.parse(&Archives.write(&[], &[Stored{name: "t", tensor: tensor, kind: kind}])?)?
+
+    if Tensors.values(&Archives.tensorOf(&again, "t")?) != values || again.alignment != 32 { good = false }
+  }
+
+  Ok(good)
+}
+
+fn zeroBlock() -> Fallible[Bool] {
+  let zeros = Option.unwrapOr(Lanes.filled(32, 0.0), Lanes.fromArray(&[]))
+
+  Ok(Lanes.toArray(&Blocks.decode(Format.Q4_0, &Blocks.encode(Format.Q4_0, &zeros)?)?).filter(|value: Float64| value != 0.0).isEmpty()
+      && Lanes.toArray(&Blocks.decode(Format.Q8_0, &Blocks.encode(Format.Q8_0, &zeros)?)?).filter(|value: Float64| value != 0.0).isEmpty())
+}
+
+/// A list within lists, `levels` deep, that ends in one byte.
+fn nested(levels: Int) -> Fallible[Archive] { made(0, 1, KEY + "09000000" + "090000000100000000000000".repeat(levels - 1) + "00000000010000000000000007") }
+
+fn deepest() -> Fallible[Bool] { Ok(nested(16)?.metadata.length() == 1) }
+
+fn claims() -> Array[Claim] {
+  [
+    Claim{name: "lists sixteen deep are read", seen: deepest()},
+    Claim{name: "every metadata kind is read", seen: metadataHolds()},
+    Claim{name: "half precision", seen: isTensor("half", [3], Dtypes.Float16, [1.5, -0.0, 65504.0])},
+    Claim{name: "a scalar", seen: isTensor("one", [], Dtypes.Float32, [2.5])},
+    Claim{name: "shapes name the fastest dimension last", seen: isTensor("bytes", [1, 2], Dtypes.Int8, [-128.0, 127.0])},
+    Claim{name: "eight bit blocks", seen: isNear("eight", [0.0104, 0.0159])},
+    Claim{name: "four bit blocks", seen: isNear("four", [0.3255, 0.5])},
+    Claim{name: "eight bit codes equal the reference", seen: packs(Format.Q8_0, EIGHT)},
+    Claim{name: "four bit codes equal the reference", seen: packs(Format.Q4_0, FOUR)},
+    Claim{name: "blocks of zeros", seen: zeroBlock()},
+    Claim{name: "an archive is written back byte for byte", seen: writesBack()},
+    Claim{name: "whole types keep their extremes", seen: wholeTypes()}
+  ]
+}
+
+fn refused[T](name: Str, seen: Fallible[T], kind: Error.ErrorKind, word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.kind == kind && problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+/// An archive with these counts, followed by `rest` in hexadecimal digits.
+fn made(tensors: Int, pairs: Int, rest: Str) -> Fallible[Archive] {
+  Archives.parse(&Bytes.join(&[Bytes.fromText("GGUF"), Values.writeCount(3, 4), Values.writeCount(tensors, 8), Values.writeCount(pairs, 8), hex(rest)?]))
+}
+
+fn versioned(version: Str) -> Fallible[Archive] { Archives.parse(&Bytes.join(&[Bytes.fromText("GGUF"), hex(version + "00".repeat(56))?])) }
+
+fn tensorIn(held: Fallible[Archive], name: Str) -> Fallible[Tensor] { Archives.tensorOf(&held?, name) }
+
+fn withTensor(name: Str, shape: Array[Int], kind: GgufTensorType) -> Fallible[Bytes] {
+  var count = 1
+
+  for extent in shape { count = count * extent }
+
+  Archives.write(&[], &[Stored{name: name, tensor: Tensors.fromValues(&(0..count).toArray().map(|_at: Int| 1.0), &shape, Dtypes.Float32)?, kind: kind}])
+}
+
+/// One key `k` of one letter.
+const KEY: Str = "01000000000000006b"
+
+/// Tensor `t` with one dimension of 32.
+const TENSOR: Str = "010000000000000074010000002000000000000000"
+
+fn cutShort() -> Array[Str] {
+  let size = ARCHIVE.length() / 2
+  var found: Array[Str] = []
+
+  // Wherever the front ends, a value or an entry is incomplete.
+  for end in 0..size - 512 {
+    let part = Result.unwrapOr(hex(ARCHIVE.slice(0, end * 2)), Bytes.empty())
+
+    if Result.isOk(&Archives.parse(&part)) && end < 600 { found = found.push("accepted an archive of " + end.toText() + " bytes") }
+  }
+
+  found
+}
+
+fn accepted() -> Array[Str] {
+  let holed = Lanes.fromArray(&WEIGHTS.slice(0, 31).push(0.0 / 0.0))
+
+  cutShort()
+    .concat(refused("an unknown kind", made(0, 1, KEY + "0d000000"), Error.CorruptArtifact, "kind 13"))
+    .concat(refused("a truth value of two", made(0, 1, KEY + "0700000002"), Error.CorruptArtifact, "truth value"))
+    .concat(refused("text that is not UTF-8", made(0, 1, KEY + "080000000100000000000000ff"), Error.CorruptArtifact, "UTF-8"))
+    .concat(refused("a list longer than the archive", made(0, 1, KEY + "0900000000000000ffffffffffffff7f"), Error.CorruptArtifact, "more elements"))
+    .concat(refused("a count above every size", made(0, 1, KEY + "0900000000000000ffffffffffffffff"), Error.CorruptArtifact, "above every possible size"))
+    .concat(refused("lists seventeen deep", nested(17), Error.CorruptArtifact, "deep"))
+    .concat(refused("another magic", Archives.parse(&Bytes.fromText("GGUX").concat(Bytes.repeat(&Bytes.fromArray(&[0u8]), 60))), Error.CorruptArtifact, "magic"))
+    .concat(refused("version one", versioned("01000000"), Error.CorruptArtifact, "version"))
+    .concat(refused("the other byte order", versioned("00000003"), Error.CorruptArtifact, "version"))
+    .concat(refused("more tensors than bytes", made(1000000, 0, ""), Error.CorruptArtifact, "ends at"))
+    .concat(refused("a tensor twice", made(2, 0, (TENSOR + "000000000000000000000000").repeat(2) + "00".repeat(200)), Error.CorruptArtifact, "twice"))
+    .concat(refused("a key twice", made(0, 2, KEY + "0000000001" + KEY + "0000000001"), Error.CorruptArtifact, "twice"))
+    .concat(refused("a tensor off its alignment", made(1, 0, TENSOR + "000000000800000000000000" + "00".repeat(200)), Error.CorruptArtifact, "cannot lie"))
+    .concat(refused("a tensor that ends after the archive", tensorIn(made(1, 0, TENSOR + "000000000000000000000000" + "00".repeat(60)), "t"), Error.CorruptArtifact, "ends after"))
+    .concat(refused("an encoding without a decoder", tensorIn(made(1, 0, TENSOR + "0c0000000000000000000000" + "00".repeat(60)), "t"), Error.UnsupportedDType, "12"))
+    .concat(refused("an absent tensor", tensorIn(archive(), "none"), Error.InvalidArgument, "none"))
+    .concat(refused("an odd alignment", Archives.write(&[("general.alignment", Values.Whole(Values.U32, 12))], &[]), Error.InvalidArgument, "multiple of 8"))
+    .concat(refused("a number out of range", Archives.write(&[("k", Values.Whole(Values.U8, 256))], &[]), Error.InvalidArgument, "U8"))
+    .concat(refused("a list of mixed kinds", Archives.write(&[("k", Values.Many(Values.Text, [Values.Truth(true)]))], &[]), Error.InvalidArgument, "Text"))
+    .concat(refused("a long tensor name", withTensor("n".repeat(65), [1], Format.F32), Error.InvalidArgument, "64 bytes"))
+    .concat(refused("rows that do not fill blocks", withTensor("t", [32, 2], Format.Q8_0), Error.ShapeMismatch, "blocks of 32"))
+    .concat(refused("five dimensions", withTensor("t", [1, 1, 1, 1, 1], Format.F32), Error.ShapeMismatch, "4 dimensions"))
+    .concat(refused("a hole in a block", Blocks.encode(Format.Q4_0, &holed), Error.InvalidArgument, "finite"))
+    .concat(refused("an absent file", Archives.load("no/such/file"), Error.IoFailure, "no/such/file"))
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn archiveSchema() -> Validator.Validator[ArchiveFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: ArchiveFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every claim about archives holds."),
+      Rules.check("accepted", |f: ArchiveFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Damaged archives and values without a place are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = ArchiveFacts{broken: broken(), accepted: accepted()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("ModelArchive", &[Test.that("archives are read and written exactly", Rules.holds(&archiveSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

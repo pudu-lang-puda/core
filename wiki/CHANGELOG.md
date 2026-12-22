@@ -10,6 +10,7 @@ Dated ledger of logic deltas. Newest first. Each entry names the units it touche
 
 ## 2026-12-22
 
+- **Model archives (`Kit.Interop.Gguf.Archive`, `Kit.Interop.Gguf.Blocks`, `Kit.Interop.Gguf.Value`):** whole archives are read and written with their metadata, tensor directory, and zero padding kept in order; tensors decode only when asked for; the 8-bit and 4-bit block encodings round every step to single precision so their bytes equal the reference's; damaged archives are refused by name. `Kit.Interop.Gguf.Format` now names the further element types. Checked by [[test/Kit/ModelArchiveTest]].
 - **Artifact digests and resumable fetch (`Kit.Core.Platform.Digest`, `Kit.Models.Registry.Fetch`, `Kit.Safetensors.Codec.Binary`):** the SHA-256 of a file is computed by the host's digest program above 16 MiB, so the file is never held whole; `Kit.Safetensors.Codec.Binary.sha256FileHex` no longer holds the file in memory. Published files are downloaded in 8 MiB spans, resumed from the unfinished file, and used only after their digest matches. Checked by [[test/Kit/ArtifactFetchTest]].
 
 ## 2026-12-21

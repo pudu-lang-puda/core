@@ -282,8 +282,8 @@ name = "interop"
 module = "Kit.Interop"
 layer = 13
 status = "active"
-summary = "GGUF header/Q4_0 codec, portable computation graph IR validation, and safe artifact bundle verification"
-requires = ["core"]
+summary = "Quantised model archives, portable computation graph IR validation, and safe artifact bundle verification"
+requires = ["core", "tensor"]
 external = ["PuduLangValidator"]
 tiers = ["Gguf", "Onnx", "Schemas", "Bundle"]
 

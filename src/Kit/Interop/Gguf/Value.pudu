@@ -1,0 +1,269 @@
+/** @Kit.Interop.Gguf.Value — metadata values of an archive, read and written byte for byte */
+@since("0.1.0")
+module Kit.Interop.Gguf.Value
+
+import Std.Bytes as Bytes
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Storage.Codec as Codec
+
+/** @Kit.Interop.Gguf.Value.ValueKind — closed set of metadata value kinds */
+@since("0.1.0")
+export type ValueKind =
+  | U8
+  | I8
+  | U16
+  | I16
+  | U32
+  | I32
+  | F32
+  | Flag
+  | Text
+  | List
+  | U64
+  | I64
+  | F64
+derives Show, Ord
+
+/** @Kit.Interop.Gguf.Value.Value — one metadata value, with the kind that its bytes need */
+@since("0.1.0")
+export type Value =
+  | Whole(ValueKind, Int)
+  | Long(UInt64)
+  | Real(ValueKind, Float64)
+  | Truth(Bool)
+  | Words(Str)
+  | Many(ValueKind, Array[Value])
+derives Show, Ord
+
+/// Number, width in bytes, and value range of a kind. A width of zero is a length of its own.
+type KindSpec = { id: Int, width: Int, low: Int, high: Int }
+
+const LONGEST: Int = 9223372036854775807
+
+/// How deep lists may lie in lists.
+const DEEPEST: Int = 16
+
+/// Const factory table of every value kind.
+const KINDS: Map[ValueKind, KindSpec] = mapOf([
+    (U8, KindSpec{id: 0, width: 1, low: 0, high: 255}),
+    (I8, KindSpec{id: 1, width: 1, low: -128, high: 127}),
+    (U16, KindSpec{id: 2, width: 2, low: 0, high: 65535}),
+    (I16, KindSpec{id: 3, width: 2, low: -32768, high: 32767}),
+    (U32, KindSpec{id: 4, width: 4, low: 0, high: 4294967295}),
+    (I32, KindSpec{id: 5, width: 4, low: -2147483648, high: 2147483647}),
+    (F32, KindSpec{id: 6, width: 4, low: 0, high: 0}),
+    (Flag, KindSpec{id: 7, width: 1, low: 0, high: 1}),
+    (Text, KindSpec{id: 8, width: 0, low: 0, high: 0}),
+    (List, KindSpec{id: 9, width: 0, low: 0, high: 0}),
+    (U64, KindSpec{id: 10, width: 8, low: 0, high: LONGEST}),
+    (I64, KindSpec{id: 11, width: 8, low: -LONGEST - 1, high: LONGEST}),
+    (F64, KindSpec{id: 12, width: 8, low: 0, high: 0})
+  ])
+
+const BY_ID: Array[ValueKind] = [U8, I8, U16, I16, U32, I32, F32, Flag, Text, List, U64, I64, F64]
+
+/// Reads the kind and the value at `at`, and answers where the next bytes start.
+@since("0.1.0")
+export fn read(bytes: &Bytes, at: Int) -> Fallible[(Value, Int)] {
+  let (kind, start) = readKind(bytes, at)?
+
+  readAs(bytes, start, kind, 0)
+}
+
+/// The kind and the value in bytes, the exact inverse of `read`.
+@since("0.1.0")
+export fn write(value: &Value) -> Fallible[Bytes] {
+  let kind = kindOf(value)
+
+  Ok(Bytes.concat(&little(unsigned(specOf(kind).id), 4), &writeAs(value, kind, 0)?))
+}
+
+/// The unsigned number in the `width` bytes at `at`.
+@since("0.1.0")
+export fn readCount(bytes: &Bytes, at: Int, width: Int) -> Fallible[Int] {
+  match convertInteger[Int](word(bytes, at, width)?) {
+    case Some(count) => Ok(count)
+    case None => Error.fail(Error.CorruptArtifact, "the count at byte " + at.toText() + " is above every possible size")
+  }
+}
+
+/// A count of zero or more in `width` bytes.
+@since("0.1.0")
+export fn writeCount(count: Int, width: Int) -> Bytes { little(unsigned(count), width) }
+
+/// The text at `at`, which starts with its length, and where the next bytes start.
+@since("0.1.0")
+export fn readText(bytes: &Bytes, at: Int) -> Fallible[(Str, Int)] {
+  let size = readCount(bytes, at, 8)?
+  let start = at + 8
+
+  if size > bytes.length() - start { return Error.fail(Error.CorruptArtifact, "the text at byte " + at.toText() + " is longer than the archive") }
+
+  match Bytes.toText(&bytes.slice(start, start + size)) {
+    case Ok(text) => Ok((text, start + size))
+    case Err(_) => Error.fail(Error.CorruptArtifact, "the text at byte " + at.toText() + " is not UTF-8")
+  }
+}
+
+/// `text` behind its length in bytes.
+@since("0.1.0")
+export fn writeText(text: Str) -> Bytes {
+  let octets = Bytes.fromText(text)
+
+  Bytes.concat(&writeCount(octets.length(), 8), &octets)
+}
+
+fn readKind(bytes: &Bytes, at: Int) -> Fallible[(ValueKind, Int)] {
+  let id = readCount(bytes, at, 4)?
+
+  if id >= BY_ID.length() { return Error.fail(Error.CorruptArtifact, "there is no metadata kind " + id.toText() + ", which byte " + at.toText() + " names") }
+
+  Ok((BY_ID[id], at + 4))
+}
+
+fn readAs(bytes: &Bytes, at: Int, kind: ValueKind, depth: Int) -> Fallible[(Value, Int)] {
+  let spec = specOf(kind)
+  let next = at + spec.width
+
+  match kind {
+    case Text => {
+      let (text, after) = readText(bytes, at)?
+
+      Ok((Words(text), after))
+    }
+    case List => readList(bytes, at, depth)
+    case U64 => Ok((Long(word(bytes, at, 8)?), next))
+    case F32 => Ok((Real(kind, single(bytes, at)?), next))
+    case F64 => Ok((Real(kind, F.fromBits(word(bytes, at, 8)?)), next))
+    case Flag => {
+      let held = readCount(bytes, at, 1)?
+
+      if held > 1 { return Error.fail(Error.CorruptArtifact, "the truth value at byte " + at.toText() + " is " + held.toText()) }
+
+      Ok((Truth(held == 1), next))
+    }
+    case _ => Ok((Whole(kind, signed(word(bytes, at, spec.width)?, &spec)), next))
+  }
+}
+
+fn readList(bytes: &Bytes, at: Int, depth: Int) -> Fallible[(Value, Int)] {
+  if depth >= DEEPEST { return Error.fail(Error.CorruptArtifact, "lists lie more than " + DEEPEST.toText() + " deep at byte " + at.toText()) }
+
+  let (kind, start) = readKind(bytes, at)?
+  let count = readCount(bytes, start, 8)?
+  var next = start + 8
+  var items: Array[Value] = []
+
+  // Every element takes at least one byte.
+  if count > bytes.length() - next { return Error.fail(Error.CorruptArtifact, "the list at byte " + at.toText() + " has more elements than the archive has bytes") }
+
+  for _ in 0..count {
+    let (item, after) = readAs(bytes, next, kind, depth + 1)?
+
+    items = items.push(item)
+    next = after
+  }
+
+  Ok((Many(kind, items), next))
+}
+
+fn kindOf(value: &Value) -> ValueKind {
+  match *value {
+    case Whole(kind, _) => kind
+    case Real(kind, _) => kind
+    case Long(_) => U64
+    case Truth(_) => Flag
+    case Words(_) => Text
+    case Many(_, _) => List
+  }
+}
+
+fn writeAs(value: &Value, kind: ValueKind, depth: Int) -> Fallible[Bytes] {
+  if kindOf(value) != kind { return Error.fail(Error.InvalidArgument, "a list of " + show(kind) + " cannot hold " + show(kindOf(value))) }
+
+  let spec = specOf(kind)
+
+  match *value {
+    case Whole(_, number) => {
+      if spec.low == spec.high || kind == Flag || number < spec.low || number > spec.high { return Error.fail(Error.InvalidArgument, show(kind) + " cannot hold " + number.toText()) }
+
+      Ok(little(unsigned(number), spec.width))
+    }
+    case Long(number) => Ok(little(number, 8))
+    case Real(_, number) => {
+      if kind == F64 { return Ok(little(F.toBits(number), 8)) }
+      if kind != F32 { return Error.fail(Error.InvalidArgument, show(kind) + " cannot hold " + show(number)) }
+
+      Codec.encode(&Lanes.fromArray(&[number]), Dtypes.Float32)
+    }
+    case Truth(held) => Ok(writeCount(if held { 1 } else { 0 }, 1))
+    case Words(text) => Ok(writeText(text))
+    case Many(inner, items) => {
+      if depth >= DEEPEST { return Error.fail(Error.InvalidArgument, "lists may lie at most " + DEEPEST.toText() + " deep") }
+
+      var parts = [writeCount(specOf(inner).id, 4), writeCount(items.length(), 8)]
+
+      for item in items { parts = parts.push(writeAs(&item, inner, depth + 1)?) }
+
+      Ok(Bytes.join(&parts))
+    }
+  }
+}
+
+fn specOf(kind: ValueKind) -> KindSpec { Option.unwrapOr(KINDS.get(kind), KindSpec{id: 0, width: 0, low: 0, high: 0}) }
+
+fn single(bytes: &Bytes, at: Int) -> Fallible[Float64] {
+  if at + 4 > bytes.length() { return ended(bytes) }
+
+  Ok(Option.unwrapOr(Lanes.get(&Codec.decode(&bytes.slice(at, at + 4), Dtypes.Float32)?, 0), 0.0))
+}
+
+fn word(bytes: &Bytes, at: Int, width: Int) -> Fallible[UInt64] {
+  if at + width > bytes.length() { return ended(bytes) }
+
+  var gathered = 0u64
+
+  for place in 0..width {
+    let octet = Option.unwrapOr(bytes.at(at + width - 1 - place), 0u8)
+
+    gathered = (gathered << 8) | Option.unwrapOr(convertInteger[UInt64](octet), 0u64)
+  }
+
+  Ok(gathered)
+}
+
+fn ended[T](bytes: &Bytes) -> Fallible[T] { Error.fail(Error.CorruptArtifact, "the archive ends at byte " + bytes.length().toText() + ", inside a value") }
+
+/// The number that `held` stands for where the greatest value of the kind is `spec.high`.
+fn signed(held: UInt64, spec: &KindSpec) -> Int {
+  match convertInteger[Int](held) {
+    case Some(number) => if number > spec.high { number + 2 * spec.low } else { number }
+    case None => Option.unwrapOr(convertInteger[Int](held - 9223372036854775808u64), 0) + spec.low
+  }
+}
+
+/// The bits of `number`, with a negative one counted down from the top.
+fn unsigned(number: Int) -> UInt64 {
+  if number >= 0 { return Option.unwrapOr(convertInteger[UInt64](number), 0u64) }
+
+  18446744073709551615u64 - Option.unwrapOr(convertInteger[UInt64](-(number + 1)), 0u64)
+}
+
+fn little(number: UInt64, width: Int) -> Bytes {
+  var octets: Array[UInt8] = []
+  var rest = number
+
+  for _ in 0..width {
+    octets = octets.push(Option.unwrapOr(convertInteger[UInt8](rest & 0xFFu64), 0u8))
+    rest = rest >> 8
+  }
+
+  Bytes.fromArray(&octets)
+}

@@ -24,6 +24,12 @@ export type GgufTensorType =
   | F16
   | Q4_0
   | Q8_0
+  | F64
+  | BF16
+  | I8
+  | I16
+  | I32
+  | I64
 derives Show, Ord, Encode, Decode
 
 /** @Kit.Interop.Gguf.Format.GgufHeader — validated binary GGUF header metadata */
