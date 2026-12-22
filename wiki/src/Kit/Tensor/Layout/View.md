@@ -32,11 +32,13 @@ export fn unsqueeze(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
 export fn squeeze(tensor: &Tensor) -> Tensor
 export fn expand(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError]
 export fn t(tensor: &Tensor) -> Result[Tensor, KitError]
+export fn clampIndex(index: Int, size: Int) -> Int
 ```
 
 ### Governance
 
 - Results share lanes with the input except where a copy is stated (`reshape` on a non-contiguous source).
+- `clampIndex(index, size)` is the position that a slice bound stands for. A negative index counts from the end, and the result lies in `[0, size]`. `slice` and the recorded `sliceAxis` in Autograd both use it, so the forward value and the gradient read the same positions.
 - Axis arguments accept negative values, normalized by `Shape.normalizeAxis`.
 - Invalid requests return `InvalidArgument`, `ShapeMismatch`, or `OutOfBounds`; none mutate the input.
 
@@ -76,7 +78,7 @@ export fn t(tensor: &Tensor) -> Result[Tensor, KitError]
 
 ## Depth
 
-DEPTH status DEEP. Ten public operations reduce to two private helpers (`inferExtent`, `clampIndex`). Callers express layout intent without touching stride arithmetic. Deletion test: removing the module forces every kernel to repeat axis normalization and stride scaling.
+DEPTH status DEEP. Ten public operations reduce to one private helper (`inferExtent`) and one exported helper (`clampIndex`), which the recorded slice in Autograd also uses. Callers express layout intent without touching stride arithmetic. Deletion test: removing the module forces every kernel to repeat axis normalization and stride scaling.
 
 ## Grill Log
 
@@ -91,6 +93,9 @@ DEPTH status DEEP. Ten public operations reduce to two private helpers (`inferEx
 
 - **Q:** Should `squeeze` take an axis argument?
   **A:** No. The current signature removes every extent-one axis, which is the only use in the unit. Adding an axis form is deferred until a caller needs it. _Rationale:_ no caller exists; unused variants are dead surface. _Rejected:_ an optional axis parameter now (unused). **Status:** RESOLVED
+
+- **Q:** Why export `clampIndex` rather than keep it private?
+  **A:** The recorded slice in Autograd must resolve bounds exactly as the forward slice does. A second resolution rule would let a negative or overlong bound produce a gradient on different positions from the value. _Rationale:_ one definition of a bound's position. _Rejected:_ a copy of the rule in `Autograd`. **RESOLVED**
 
 ## Variants
 

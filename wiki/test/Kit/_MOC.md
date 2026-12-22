@@ -20,5 +20,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/FamilyRulesTest|FamilyRulesTest]] | A vision family is refused by `familySpec`, `initWeights`, and `forward`, a missing bias is refused, a context past `maxSeqLen` is refused in one call and through caches, the device path refuses Gemma and agrees with the host path for Llama and Mistral, and a Mistral context past its window is refused. |
 | [[test/Kit/PositionTest|PositionTest]] | A repeated token gets different Gpt logits at different positions, cached decoding matches the full pass within `1e-12`, a store without `pos_embed.weight` is refused, and T5 is refused. |
 | [[test/Kit/KernelReferenceTest|KernelReferenceTest]] | Every native unary and binary kernel agrees with its reference definition on every pair from NaN, both infinities, both zeros, a subnormal, and ordinary values. |
+| [[test/Kit/OrderingTest|OrderingTest]] | Order statistics place NaN after every number and keep ties in order, reductions, sparse conversions, integer ranges, and slice gradients never hide NaN, and slice bounds resolve to the input's shape. |
 
 Source map: [[src/_MOC|Src]]

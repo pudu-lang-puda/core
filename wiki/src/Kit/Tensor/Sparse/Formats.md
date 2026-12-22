@@ -45,6 +45,7 @@ export fn ccolIndices(matrix: &CscMatrix) -> Array[Int]
 - Lives in `tensor` tier `Sparse`; imports only `Std.*`, `Kit.Core.*`, `Kit.Tensor.Storage.*`, and `Kit.Tensor.Sparse.*`.
 - `CscMatrix` derives `Show, Ord, Encode, Decode` to match `CsrMatrix` and `CooMatrix`.
 - All direct sparse constructors validate pointer lengths, monotonicity, start/end offsets, and index bounds before returning a matrix.
+- `cscFromDense` and the zero-tolerance converters drop an entry only when its magnitude is at most the tolerance. NaN is never dropped, so NaN is stored and visible in the converted matrix.
 
 ### Linkage
 

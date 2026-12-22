@@ -8,6 +8,7 @@ import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Random.Sources.Stream {Stream}
 import Kit.Tensor.Construct.Create as Create
@@ -89,6 +90,13 @@ export fn linspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> R
   Tensors.fromValues(&vals, &[steps], dtype)
 }
 
+/// `value` moved onto the integer that it misses by rounding error alone, since an integer cast truncates.
+fn settled(value: Float64, dtype: DType) -> Float64 {
+  let whole = F.round(value)
+
+  if Dtypes.isInteger(dtype) && F.abs(value - whole) <= 1e-12 * F.abs(value) { whole } else { value }
+}
+
 /**
  * Returns `steps` points spaced evenly on a logarithmic scale `base ** start` to `base ** stop`.
  *
@@ -104,11 +112,11 @@ export fn linspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> R
 export fn logspace(start: Float64, stop: Float64, steps: Int, base: Float64, dtype: DType) -> Result[Tensor, KitError] {
   if base <= 0.0 { return Error.fail(Error.InvalidArgument, "logspace base must be positive") }
 
-  let exps = linspace(start, stop, steps, dtype)?
+  let exps = linspace(start, stop, steps, Dtypes.Float64)?
   let ev = Tensors.values(&exps)
   var vals: Array[Float64] = []
 
-  for e in ev { vals = vals.push(Option.unwrapOr(F.powf(base, e), 0.0 / 0.0)) }
+  for e in ev { vals = vals.push(settled(Option.unwrapOr(F.powf(base, e), 0.0 / 0.0), dtype)) }
 
   Tensors.fromValues(&vals, &[steps], dtype)
 }
@@ -133,7 +141,7 @@ export fn geomspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> 
   let sign = if start < 0.0 { -1.0 } else { 1.0 }
   let logStart = Option.unwrapOr(F.ln(F.abs(start)), 0.0)
   let logStop = Option.unwrapOr(F.ln(F.abs(stop)), 0.0)
-  let exps = linspace(logStart, logStop, steps, dtype)?
+  let exps = linspace(logStart, logStop, steps, Dtypes.Float64)?
   let ev = Tensors.values(&exps)
   var vals: Array[Float64] = []
 
@@ -143,7 +151,7 @@ export fn geomspace(start: Float64, stop: Float64, steps: Int, dtype: DType) -> 
     } else if i == ev.length() - 1 {
       stop
     } else {
-      sign * F.exp(ev[i])
+      settled(sign * F.exp(ev[i]), dtype)
     }
 
     vals = vals.push(v)

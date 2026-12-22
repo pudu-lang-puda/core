@@ -9,6 +9,8 @@ import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Ops.Order as Order
+import Kit.Tensor.Ops.Reduce as Reduce
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -88,13 +90,20 @@ export fn quantile(tensor: &Tensor, q: Float64) -> Result[Float64, KitError] {
 
   if n == 0 { return Error.fail(Error.InvalidArgument, "quantile requires a non-empty tensor") }
 
-  let sorted = mergeSort(&Tensors.values(tensor))
+  let values = Tensors.values(tensor)
+  let order = Order.ranked(&values, false)
+
+  if F.isNan(values[order[n - 1]]) { return Ok(values[order[n - 1]]) }
+
   let pos = q * F.fromInt(n - 1)
   let lo = toIndex(F.floor(pos), n - 1)
   let hi = if lo + 1 < n { lo + 1 } else { lo }
   let frac = pos - F.fromInt(lo)
 
-  Ok(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
+  // An exact position needs no neighbour, whose infinity would turn a zero weight into NaN.
+  if frac == 0.0 { return Ok(values[order[lo]]) }
+
+  Ok(values[order[lo]] * (1.0 - frac) + values[order[hi]] * frac)
 }
 
 /**
@@ -172,7 +181,7 @@ export fn correlation(left: &Tensor, right: &Tensor) -> Result[Float64, KitError
  */
 
 @since("0.1.0")
-export fn argmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] { argExtremum(tensor, axis, true) }
+export fn argmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] { Reduce.argmax(tensor, axis, false) }
 
 /**
  * Returns the index of the minimum element along `axis` as an `Int64` tensor.
@@ -183,99 +192,7 @@ export fn argmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] { argEx
  */
 
 @since("0.1.0")
-export fn argmin(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] { argExtremum(tensor, axis, false) }
-
-/// Shared implementation for `argmax` (`pickMax == true`) and `argmin`.
-fn argExtremum(tensor: &Tensor, axis: Int, pickMax: Bool) -> Result[Tensor, KitError] {
-  let r = Tensors.rank(tensor)
-
-  if r == 0 { return Error.fail(Error.InvalidArgument, "arg-extremum requires rank >= 1") }
-
-  let resolved = Shape.normalizeAxis(axis, r)?
-  let axisSize = tensor.shape[resolved]
-
-  if axisSize == 0 { return Error.fail(Error.InvalidArgument, "arg-extremum cannot reduce an empty axis") }
-
-  let vals = Tensors.values(tensor)
-  var outer = 1
-  var inner = 1
-  var outShape: Array[Int] = []
-
-  for i in 0..r {
-    if i < resolved {
-      outer = outer * tensor.shape[i]
-      outShape = outShape.push(tensor.shape[i])
-    } else if i > resolved {
-      inner = inner * tensor.shape[i]
-      outShape = outShape.push(tensor.shape[i])
-    }
-  }
-
-  var out: Array[Float64] = []
-
-  for o in 0..outer {
-    for inn in 0..inner {
-      var bestIdx = 0
-      var bestVal = vals[(o * axisSize) * inner + inn]
-
-      for k in 1..axisSize {
-        let candidate = vals[(o * axisSize + k) * inner + inn]
-        let better = if pickMax { candidate > bestVal } else { candidate < bestVal }
-
-        if better {
-          bestVal = candidate
-          bestIdx = k
-        }
-      }
-
-      out = out.push(F.fromInt(bestIdx))
-    }
-  }
-
-  Tensors.fromValues(&out, &outShape, Dtypes.Int64)
-}
-
-/// Deterministic merge sort over `Float64` values.
-fn mergeSort(values: &Array[Float64]) -> Array[Float64] {
-  let n = values.length()
-
-  if n <= 1 { return *values }
-
-  let mid = n / 2
-  let left = mergeSort(&values.slice(0, mid))
-  let right = mergeSort(&values.slice(mid, n))
-
-  mergeArrays(&left, &right)
-}
-
-/// Merges two sorted float arrays.
-fn mergeArrays(left: &Array[Float64], right: &Array[Float64]) -> Array[Float64] {
-  var out: Array[Float64] = []
-  var i = 0
-  var j = 0
-
-  while i < left.length() && j < right.length() {
-    if left[i] <= right[j] {
-      out = out.push(left[i])
-      i = i + 1
-    } else {
-      out = out.push(right[j])
-      j = j + 1
-    }
-  }
-
-  while i < left.length() {
-    out = out.push(left[i])
-    i = i + 1
-  }
-
-  while j < right.length() {
-    out = out.push(right[j])
-    j = j + 1
-  }
-
-  out
-}
+export fn argmin(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] { Reduce.argmin(tensor, axis, false) }
 
 /// Converts a non-negative integer-valued `Float64` to an `Int` clamped to `upper`.
 fn toIndex(value: Float64, upper: Int) -> Int {

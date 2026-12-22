@@ -55,7 +55,7 @@ export fn fromDense(tensor: &Tensor, tolerance: Float64) -> Result[CsrMatrix, Ki
     for c in 0..cols {
       let v = raw[r * cols + c]
 
-      if F.abs(v) > tolerance {
+      if !(F.abs(v) <= tolerance) {
         values = values.push(v)
         colIndices = colIndices.push(c)
       }

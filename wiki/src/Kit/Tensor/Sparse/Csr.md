@@ -44,7 +44,7 @@ export fn spmm(matrix: &CsrMatrix, dense: &Tensor) -> Result[Tensor, KitError]
 
 ## Algorithm
 
-- `fromDense` scans row-major, keeping entries with `|v| > tolerance`.
+- `fromDense` scans row-major, keeping an entry unless `|v| <= tolerance`. A NaN entry is never at most the tolerance, so NaN is stored and the dense round trip returns it. Dropping by a comparison that NaN fails would hide a failed value as a zero.
 - `spmv` and `spmm` iterate only over non-zero entries in each row range `rowPtrs[r]..rowPtrs[r+1]`.
 
 ## Negative Logic (Prohibited Paths)
@@ -59,7 +59,9 @@ DEPTH DEEP. Compact, JSON-serializable sparse representation with exact sparse-d
 
 - **Q:** Should `fromDense` accept a zero tolerance?
   **A:** Yes; `tolerance >= 0.0` drops values with `|v| <= tolerance` (so `0.0` drops exact zeros). _Rationale:_ supports both exact sparsity and pruned weights. _Rejected:_ hardcoding `0.0`. **RESOLVED**
+- **Q:** Should a NaN entry be dropped as a zero when it is converted?
+  **A:** No. The drop test is `|v| <= tolerance`, which NaN never satisfies, so NaN is stored and the failure stays visible in the matrix. _Rejected:_ the test `|v| > tolerance` for keeping, which drops NaN silently. **RESOLVED**
 
 ## Referenced by
 
-[[src/Kit/Tensor/_MOC]] · [[test/Kit/TensorTest]]
+[[src/Kit/Tensor/_MOC]] · [[test/Kit/TensorTest]] · [[test/Kit/OrderingTest]]

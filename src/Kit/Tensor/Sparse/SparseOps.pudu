@@ -42,7 +42,7 @@ export fn cooFromDense(tensor: &Tensor, tolerance: Float64) -> Result[CooMatrix,
     for c in 0..cols {
       let v = vals[r * cols + c]
 
-      if F.abs(v) > tolerance {
+      if !(F.abs(v) <= tolerance) {
         rIdx = rIdx.push(r)
         cIdx = cIdx.push(c)
         vOut = vOut.push(v)

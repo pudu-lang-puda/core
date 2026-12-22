@@ -77,7 +77,7 @@ fn blockHasNonZero(raw: &Array[Float64], cols: Int, br: Int, bc: Int, blockR: In
     let rowOff = (rBase + dr) * cols + cBase
 
     for dc in 0..blockC {
-      if F.abs(raw[rowOff + dc]) > 0.0 { return true }
+      if raw[rowOff + dc] != 0.0 { return true }
     }
   }
 

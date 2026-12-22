@@ -8,6 +8,7 @@ import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Ops.Order as Order
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -151,29 +152,12 @@ export fn topk(tensor: &Tensor, k: Int, largest: Bool) -> Result[TopKResult, Kit
   var outIdxs: Array[Float64] = []
 
   for row in 0..rows {
-    var used: Array[Bool] = []
+    let rowVals = vals.slice(row * cols, (row + 1) * cols)
+    let order = Order.ranked(&rowVals, largest)
 
-    for _ in 0..cols { used = used.push(false) }
-
-    for _ in 0..k {
-      var bestIdx = -1
-      var bestVal = 0.0
-
-      for c in 0..cols {
-        if !used[c] {
-          let v = vals[row * cols + c]
-          let better = if bestIdx == -1 { true } else if largest { v > bestVal } else { v < bestVal }
-
-          if better {
-            bestIdx = c
-            bestVal = v
-          }
-        }
-      }
-
-      used[bestIdx] = true
-      outVals = outVals.push(bestVal)
-      outIdxs = outIdxs.push(F.fromInt(bestIdx))
+    for place in 0..k {
+      outVals = outVals.push(rowVals[order[place]])
+      outIdxs = outIdxs.push(F.fromInt(order[place]))
     }
   }
 

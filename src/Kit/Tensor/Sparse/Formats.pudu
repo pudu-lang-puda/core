@@ -59,7 +59,7 @@ export fn cscFromDense(tensor: &Tensor, tolerance: Float64) -> Result[CscMatrix,
     for r in 0..rows {
       let v = raw[r * cols + c]
 
-      if F.abs(v) > tolerance {
+      if !(F.abs(v) <= tolerance) {
         values = values.push(v)
         rowIdxs = rowIdxs.push(r)
       }

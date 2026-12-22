@@ -196,6 +196,7 @@ export fn concat(tape: &Tape, inputs: &Array[Var], axis: Int) -> Result[(Tape, V
 export fn sliceAxis(tape: &Tape, input: &Var, axis: Int, start: Int, stop: Int) -> Result[(Tape, Var), KitError] {
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(&input.value))?
   let value = View.slice(&input.value, resolved, start, stop, 1)?
+  let low = View.clampIndex(start, input.value.shape[resolved])
 
-  Ok(Tapes.record(tape, Ops.SliceAxis, [*input], value, Params{..Tapes.NO_PARAMS, axis: resolved, order: [start, stop], shape: input.value.shape}))
+  Ok(Tapes.record(tape, Ops.SliceAxis, [*input], value, Params{..Tapes.NO_PARAMS, axis: resolved, order: [low, low + value.shape[resolved]], shape: input.value.shape}))
 }

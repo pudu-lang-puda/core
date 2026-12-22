@@ -48,6 +48,7 @@ export fn checkSparseTensorInvariants(csr: &CsrMatrix) -> Result[Bool, KitError]
 - Lives in `tensor` tier `Sparse`; imports only `Std.*`, `Kit.Core.*`, `Kit.Tensor.Storage.*`, and `Kit.Tensor.Sparse.*`.
 - `BsrMatrix` and `BscMatrix` derive `Show, Ord, Encode, Decode` to match `CsrMatrix`, `CscMatrix`, and `CooMatrix`.
 - Block constructors validate positive block extents and exact divisibility of matrix dimensions before scanning blocks.
+- An entry is dropped only when its magnitude is at most the tolerance, so NaN is stored. A block is kept when any of its entries is kept, so a block holding NaN is never dropped.
 
 ### Linkage
 

@@ -15,6 +15,10 @@ Coordinate-list (COO) sparse matrices, coalescing, COO/CSR conversion, `spdiags`
 - `cooFromDense`, `cooToDense`, `coalesce`, `cooToCsr`
 - `spdiags`, `sparseMask`, `sampledAddmm`, `spsolve`
 
+## Contract
+
+- `cooFromDense` drops an entry only when its magnitude is at most the tolerance it is given. A NaN entry is stored, so `cooToDense` returns it.
+
 ## Grill Log
 
 - **Q**: Why does `sampledAddmm` iterate only over `mask.rowPtrs` / `mask.colIndices`?

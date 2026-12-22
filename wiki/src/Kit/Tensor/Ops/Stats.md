@@ -38,18 +38,19 @@ export fn argmin(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
 - Empty tensors are refused with `InvalidArgument`.
 - Unbiased variance/covariance on a 1-element tensor is refused with `InvalidArgument`.
 - `quantile` refuses `q` outside `[0, 1]`.
+- `quantile` and `median` answer NaN when any value is NaN.
 
 ### Linkage
 
-- **Requires:** `Std.Lanes`, `Std.Math.Float`, `Kit.Core.Errors.Error`, `Kit.Core.Types.DType`, `Kit.Core.Types.Shape`, `Kit.Tensor.Storage.Tensor`.
+- **Requires:** `Std.Lanes`, `Std.Math.Float`, `Kit.Core.Errors.Error`, `Kit.Core.Types.DType`, `Kit.Core.Types.Shape`, `Kit.Tensor.Storage.Tensor`, [[src/Kit/Tensor/Ops/Order]], [[src/Kit/Tensor/Ops/Reduce]].
 - **Consumed by:** `Kit.Training`, `Kit.Inference`, `test/Kit/TensorTest`.
 
 ## Algorithm
 
 - `mean` uses `Lanes.sum` divided by count.
 - `variance` computes two-pass centered sum of squares over `Std.Lanes` (`Lanes.addScalar`, `Lanes.dot`) for numerical stability.
-- `quantile` sorts values via merge sort and linearly interpolates at `q * (n - 1)`.
-- `argmax` / `argmin` iterate slices along the normalized axis and return `Int64`-typed index tensors.
+- `quantile` takes the sorted positions from [[src/Kit/Tensor/Ops/Order]] `ranked`, returns NaN when any value is NaN, and otherwise linearly interpolates at `q * (n - 1)`.
+- `argmax` / `argmin` delegate to `Reduce.argmax` and `Reduce.argmin`, so one definition exists. The first NaN wins, and the result is an `Int64`-typed index tensor.
 
 ## Negative Logic (Prohibited Paths)
 
@@ -63,7 +64,11 @@ DEPTH DEEP. Clean statistical primitives with numerical stability and explicit e
 
 - **Q:** Should `argmax`/`argmin` return `Int64` tensors?
   **A:** Yes, matching standard index tensor convention across losses and decoding. _Rationale:_ direct compatibility with classification targets and token IDs. _Rejected:_ `Float64` indices. **RESOLVED**
+- **Q:** Why does `quantile` answer NaN for the whole result when one value is NaN?
+  **A:** A quantile of a set with an unknown member is not known, and a value computed from the remaining members would look valid. _Rationale:_ failures stay visible. _Rejected:_ dropping NaN before ranking. **RESOLVED**
+- **Q:** Why do `argmax` and `argmin` delegate to `Reduce` instead of keeping their own loop?
+  **A:** `Reduce` already defines the first-occurrence rule and NaN handling, so a second loop could disagree with it on ties or NaN. _Rationale:_ one definition for argument search. _Rejected:_ a separate loop in `Stats`. **RESOLVED**
 
 ## Referenced by
 
-[[src/Kit/Tensor/_MOC]] · [[test/Kit/TensorTest]]
+[[src/Kit/Tensor/_MOC]] · [[test/Kit/TensorTest]] · [[test/Kit/OrderingTest]]

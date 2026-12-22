@@ -112,7 +112,8 @@ export fn slice(tensor: &Tensor, axis: Int, start: Int, stop: Int, step: Int) ->
 }
 
 /// `index` counted from the front, negative counted from the end, clamped into [0, size].
-fn clampIndex(index: Int, size: Int) -> Int {
+@since("0.1.0")
+export fn clampIndex(index: Int, size: Int) -> Int {
   let resolved = if index < 0 { index + size } else { index }
 
   if resolved < 0 { 0 } else if resolved > size { size } else { resolved }
