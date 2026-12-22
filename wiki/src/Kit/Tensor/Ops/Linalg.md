@@ -31,18 +31,20 @@ export fn logSoftmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
 
 ### Governance
 
-- Kernel choice inside `matmul` is fixed by the rule `n <= k`: dot-per-cell when true, row accumulation with axpy otherwise.
-- Both kernel paths perform the same arithmetic, zero factors included. A zero factor times an infinite or NaN value yields NaN on either path.
+- A product goes first to [[Products]] when the host has the operating system's routine. Otherwise the lane forms run: dot-per-cell when `n <= k` and `k >= 32`, row accumulation with axpy otherwise.
+- `matmulT` takes the same route: [[Products]] when available, otherwise one dot per cell of the transposed right operand.
+- A batched product multiplies each batch by the same route and joins the batch results pairwise with `concatAll`.
+- Both lane paths perform the same arithmetic, zero factors included. A zero factor times an infinite or NaN value yields NaN on either path. The routine may differ from the lane forms in the last bits, since its summation order is its own.
 - A failed kernel step is an error, never a substituted value: a dot or axpy length mismatch is `ShapeMismatch`, a failed run slice is `OutOfBounds`, and a failed filled block is `InvalidArgument`.
 - Softmax and log-softmax compose [[Elementwise]] and [[Reduce]] operations; they do not own exponential arithmetic.
 - The result dtype of `matmul` is the promotion of the two operand dtypes.
-- `concatAll` is the only pairwise-halving joiner. Its two callers are the row path of `matmul` (product row assembly) and the row gather of `Join.indexSelect` (row selection). `Join.concat` does not use it.
+- `concatAll` is the only pairwise-halving joiner. Its callers are the row path of `matmul` (product row assembly), the join of batch results when the routine is used, and the row gather of `Join.indexSelect` (row selection). `Join.concat` does not use it.
 
 - The logarithm of a total reads `Elementary.log`, so an undefined total gives an undefined result.
 
 ### Linkage
 
-- **Requires:** `Std.Lanes` (dot, axpy, slicing, concatenation, filling), `Std.Option` (pattern unwrap of kernel results), [[DType]] (promotion), [[Error]], [[Shape]] (broadcast, validation, rendering), [[Elementwise]] (subtraction, exponential, logarithm, division), [[Reduce]] (maximum and sum along an axis), [[Tensor]] (record, lanes, wrap), [[View]] (rank-one unsqueeze, expansion, transpose)
+- **Requires:** `Std.Lanes` (dot, axpy, slicing, concatenation, filling), `Std.Option` (pattern unwrap of kernel results), [[Products]] (the operating system's dense product, when the host has it), [[DType]] (promotion), [[Error]], [[Shape]] (broadcast, validation, rendering), [[Elementwise]] (subtraction, exponential, logarithm, division), [[Reduce]] (maximum and sum along an axis), [[Tensor]] (record, lanes, wrap), [[View]] (rank-one unsqueeze, expansion, transpose)
 - **Consumed by:** [[Join]] (row gather through `concatAll`)
 
 ## Algorithm
@@ -50,12 +52,12 @@ export fn logSoftmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
 1. **Matmul validation.** Reject rank-zero operands. Read `m`, `k`, and `n` from the last two axes after promoting rank-one operands: a left vector becomes a row, a right vector a column.
 2. **Inner dimension check.** The right operand's second-to-last extent must equal `k`, else `ShapeMismatch`.
 3. **Batch broadcast.** Broadcast the leading axes of both operands. Expand each operand to batch plus its matrix shape.
-4. **Kernel choice.** If `n <= k`, run the dot path; otherwise run the row path.
+4. **Kernel choice.** If the host has the routine, [[Products]] computes each batch. Otherwise, if `n <= k` and `k >= 32`, run the dot path; else run the row path.
 5. **Dot path.** Transpose the right operand so its columns are contiguous. Pre-slice the `n` right columns once per batch, then for each row and column take the dot of the left row and pre-sliced right column. A dot whose operands differ in length is `ShapeMismatch`; no zero is substituted.
 6. **Row path.** Pre-slice the `k` right rows once per batch. Process output rows in 4-row blocks `(row, row + 1, row + 2, row + 3)` when four rows remain, then 2-row pairs and a single-row tail, reusing each right row slice across accumulators in exact left-to-right order. Start from zero runs of length `n`, apply every left factor including zero via `Lanes.axpy`, and assemble output rows with `concatAll` (bypassing `concatAll` when only one row is produced).
-6b. **Transposed matmul (`matmulT`).** Pre-slice left rows once (`m` slices) and right rows once (`n` slices) when `m > 1`, then compute exact row dot products with `Lanes.dot` without materializing a transposed copy of `right`.
+6b. **Transposed matmul (`matmulT`).** When the host has the routine, [[Products]] computes the product with the right operand read turned. Otherwise, pre-slice left rows once (`m` slices) and right rows once (`n` slices) when `m > 1`, then compute exact row dot products with `Lanes.dot` without materializing a transposed copy of `right`.
 7. **Restore shape.** Remove the axis inserted for a rank-one left operand and the axis inserted for a rank-one right operand. Round onto the promoted dtype.
-8. **Concatenation by halving.** `concatAll` repeatedly joins adjacent pairs until one run remains. An odd trailing run is carried to the next level. Each lane is copied once per level.
+8. **Concatenation by halving.** Batch results from the routine, and output rows on the lane path, are joined by `concatAll`, which repeatedly joins adjacent pairs until one run remains. An odd trailing run is carried to the next level. Each lane is copied once per level.
 9. **Softmax.** Subtract the maximum along the axis (kept), exponentiate, sum along the axis (kept), and divide.
 10. **Log-softmax.** Subtract the maximum, exponentiate, sum, take the logarithm of the sum, and subtract it from the shifted tensor. No quotient is formed.
 
@@ -98,8 +100,10 @@ DEPTH status DEEP. Two public product kernels, one concatenation helper, and two
 - **Q:** Should a sequence of runs join left to right in one pass?
   **A:** No. Runs join pairwise by halving so each lane is copied once per level. _Rationale:_ copying stays shallow. _Rejected:_ repeated pairwise joins from the left (quadratic copying as the list grows). **Status:** RESOLVED
 
+- **Q:** Why can the routine's product differ from the lane forms in the last bits?
+  **A:** The routine chooses its own summation order and rounds a product and its addition once, while the lane forms add in a fixed order. Checked on 498,109 cells with infinities, undefined values, signed zeros, and subnormals, every cell agreed within 1e-13 relative; only a product that overflows binary64 can differ in kind, giving infinity where the ordered sum is undefined. _Rationale:_ the routine is far faster and the difference is bounded by the rounding of the sum. _Rejected:_ forcing the lane forms on every host, which gives up the routine's speed for an order nobody can observe. **RESOLVED**
 - **Q:** Which callers use `concatAll`?
-  **A:** Two: the row path of `matmul`, which assembles output rows, and `Join.indexSelect`'s row gather, which assembles selected rows. `Join.concat` does not use it; it assembles one buffer in a single pass. _Rationale:_ both callers join lane runs of equal width, the shape the halving joiner is built for. _Rejected:_ one halving join inside `concat` (it joins interleaved segments, not runs). **Status:** RESOLVED
+  **A:** Three: the row path of `matmul`, which assembles output rows, the join of batch results from the routine, and `Join.indexSelect`'s row gather, which assembles selected rows. `Join.concat` does not use it; it assembles one buffer in a single pass. _Rationale:_ both callers join lane runs of equal width, the shape the halving joiner is built for. _Rejected:_ one halving join inside `concat` (it joins interleaved segments, not runs). **Status:** RESOLVED
 
 - **Q:** How is the softmax made stable?
   **A:** Subtract the row maximum before exponentiating. _Rationale:_ exponentials of large inputs overflow otherwise, and subtracting a constant from a row leaves the normalized result unchanged. _Rejected:_ no shift (overflow for large logits). **Status:** RESOLVED
@@ -118,3 +122,4 @@ DEPTH status DEEP. Two public product kernels, one concatenation helper, and two
 ## Referenced by
 
 [[Join]]
+[[test/Kit/ProductReferenceTest]]

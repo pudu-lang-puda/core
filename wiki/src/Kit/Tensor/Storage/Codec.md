@@ -47,7 +47,7 @@ One table of exact little-endian bit layouts for every storage dtype. Physical s
 
 ## Linkage
 
-- **Requires:** [[src/Kit/Core/Types/DType]], [[src/Kit/Core/Errors/Error]], [[src/Kit/Core/Numeric/Rounding]], [[src/Kit/Core/Numeric/Precision]], `Std.Lanes`, `Std.Bytes`
+- **Requires:** [[src/Kit/Core/Types/DType]], [[src/Kit/Core/Errors/Error]], [[src/Kit/Core/Numeric/Rounding]], `Std.Lanes`, `Std.Bytes`
 - **Consumed by:** [[src/Kit/Tensor/Storage/Physical]], [[src/Kit/Safetensors/Codec/Archive]], [[src/Kit/Safetensors/Codec/Binary]]
 
 ## Referenced by

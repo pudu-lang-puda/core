@@ -1,0 +1,65 @@
+/** @Kit.Core.Platform.Products — dense matrix products by the operating system's own routine
+ *
+ * The routine reads both operands where they lie and drives the processor's matrix unit. It sums
+ * in an order of its own and rounds a product and its addition once, so a cell may differ from the
+ * ordered sum in its last bits. Hosts without the routine answer nothing and the caller computes.
+ */
+
+@since("0.1.0")
+module Kit.Core.Platform.Products
+
+import Std.Darwin as Darwin
+import Std.Lanes as Lanes
+import Std.Sys.Native as Sys
+
+/** @Kit.Core.Platform.Products.Extents — the shape of one product
+ *
+ * @field rows    rows of the left matrix and of the result
+ * @field inner   columns of the left matrix, which the right one is summed over
+ * @field columns columns of the result
+ * @field turned  whether the right matrix is stored `[columns, inner]`
+ */
+
+@since("0.1.0")
+export type Extents = { rows: Int, inner: Int, columns: Int, turned: Bool }
+
+/// Row-major storage, a matrix as stored, and a matrix read turned, as the routine names them.
+const ROW_MAJOR: Int32 = 101i32
+const AS_STORED: Int32 = 111i32
+const TURNED: Int32 = 112i32
+
+/// Largest extent the routine's 32-bit parameters hold.
+const WIDEST: Int = 2147483647
+
+foreign "/System/Library/Frameworks/Accelerate.framework/Accelerate" {
+  fn multiplyRaw symbol "cblas_dgemm" (order: Int32, turnLeft: Int32, turnRight: Int32, rows: Int32, columns: Int32, inner: Int32, factor: Float64, left: Bytes, leftStep: Int32, right: Bytes, rightStep: Int32, keep: Float64, result: &mut Array[Float64], resultStep: Int32) -> ()
+}
+
+/**
+ * Multiplies two row-major matrices.
+ *
+ * @param left  lanes of a `[rows, inner]` matrix
+ * @param right lanes of an `[inner, columns]` matrix, or of a `[columns, inner]` one when turned
+ * @param by    the extents of the product
+ * @returns lanes of the `[rows, columns]` product; None on a host without the routine, for an extent
+ *          the routine cannot take, or when the lanes do not hold the matrices
+ */
+
+@since("0.1.0")
+export fn multiply(left: &Lanes.Lanes, right: &Lanes.Lanes, by: &Extents) -> Option[Lanes.Lanes] {
+  if !fits(by) || !Darwin.isAvailable() { return None }
+  if Lanes.count(left) != by.rows * by.inner || Lanes.count(right) != by.inner * by.columns { return None }
+
+  let (rows, inner, columns) = (Sys.intToI32(by.rows), Sys.intToI32(by.inner), Sys.intToI32(by.columns))
+  let (turn, step) = if by.turned { (TURNED, inner) } else { (AS_STORED, columns) }
+  var made = Lanes.toArray(&Lanes.filled(by.rows * by.columns, 0.0)?)
+
+  // The counts were checked against the extents, so the routine stays within the three buffers.
+  unsafe(foreign) { multiplyRaw(ROW_MAJOR, AS_STORED, turn, rows, columns, inner, 1.0, Lanes.toBytes(left), inner, Lanes.toBytes(right), step, 0.0, &mut made, columns) }
+
+  Some(Lanes.fromArray(&made))
+}
+
+fn fits(by: &Extents) -> Bool {
+  by.rows > 0 && by.inner > 0 && by.columns > 0 && by.rows <= WIDEST && by.inner <= WIDEST && by.columns <= WIDEST
+}

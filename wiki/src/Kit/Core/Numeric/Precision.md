@@ -119,6 +119,5 @@ DEPTH DEEP. One public rounding entry, one hot form, and the format table that e
 ## Referenced by
 
 - [[src/Kit/Core/Numeric/Rounding]]
-- [[src/Kit/Tensor/Storage/Codec]]
 - [[test/Kit/BulkRoundingTest]]
 - [[test/Kit/RoundingReferenceTest]]
