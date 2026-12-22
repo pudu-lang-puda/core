@@ -118,7 +118,7 @@ fn runLongContextAndResume() -> Fallible[LongContextFacts] {
     let (t0, bound) = Stores.bind(&Tapes.empty(), &store)
     let (t1, xVar) = Tapes.constant(&t0, x)
     let (t2, yVar) = Tapes.constant(&t1, y)
-    let pass0 = Modules.Pass{tape: t2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(step + 1), prefix: "", updates: []}
+    let pass0 = Modules.begin(&t2, &bound, Modules.TRAINING, Streams.seeded(step + 1))
     let (pass1, logits) = Modules.run(&model, &pass0, &xVar)?
     let (t3, flat) = Structure.reshape(&pass1.tape, &logits, &[4, 8])?
     let (t4, lossVar) = Classification.crossEntropyIndices(&t3, &flat, &yVar)?

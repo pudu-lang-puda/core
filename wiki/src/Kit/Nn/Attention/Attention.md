@@ -23,12 +23,15 @@ Builds multi-head self-attention over `[batch, time, embed]` inputs from recorde
 
 ```pudu
 export fn create(stream: &Stream, name: Str, embed: Int, heads: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Drawn[Module]
+export fn createMasked(stream: &Stream, name: Str, embed: Int, heads: Int, dropout: Float64, useBias: Bool, dtype: DType, kind: MaskKind) -> Drawn[Module]
 export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Drawn[Module]
 ```
 
 ### Governance
 
 - `embed`, `heads`, and `hidden` must be positive; `embed` must be divisible by `heads`; `dropout` must lie in `[0, 1)`; dtype must be floating (`InvalidArgument` otherwise).
+- `create` is `createMasked` with kind `Everything`. `createMasked` takes a `MaskKind` from [[Masks]], which says which steps a query may read by position. With kind `Causal`, a step reads only the steps at or before its own position.
+- Forward reads the padding from `pass.visible`, a bool `[batch, time]` mask carried by the pass. A step whose key is absent is not read, and a query with no visible key reads zero. Padding that is `None` means every step exists.
 - `create` builds four linear projections named `query`, `key`, `value`, and `output`; their parameter stores are merged under those child names. Each projection uses `embed` inputs and outputs, except feed-forward layers which map `embed -> hidden -> embed`.
 - Forward requires input rank three with last extent `embed` (`ShapeMismatch` otherwise) and produces `[batch, time, embed]`.
 - Head dimension is `embed / heads`; scores are scaled by `1 / sqrt(headDimension)`.
@@ -37,14 +40,14 @@ export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int,
 
 ### Linkage
 
-- **Requires:** [[Linear]], [[Norm]], [[Activation]], [[Dropout]], [[Compose]], [[Kit]], [[Structure]], [[Arith]], [[Composite functions]], [[Tape]], [[Tensor]], [[Error]].
+- **Requires:** [[Linear]], [[Norm]], [[Activation]], [[Dropout]], [[Compose]], [[Kit]], [[Masks]], [[Structure]], [[Arith]], [[Composite functions]], [[Tape]], [[Tensor]], [[Error]].
 - **Consumed by:** transformer models, tests.
 
 ## Algorithm
 
 1. `create` constructs the four projection modules via `Linear.create`, threading the stream; merges their stores under child names; builds a step that captures the projections and head configuration.
 2. Forward runs the three input projections, reshapes each to `[B, T, H, D]`, and permutes to `[B, H, T, D]`.
-3. Records `scores = (queries @ transpose(keys)) * scale`; records softmax over the last axis; optionally runs `Dropout.apply` on the probabilities in training.
+3. Delegates to `Masks.attend`, which records `scores = (queries @ transpose(keys)) * scale`, applies the kind and padding mask to the scores, runs softmax over the last axis, and runs `Dropout.apply` on the weights in training.
 4. Records `context = probabilities @ values`; permutes back to `[B, T, H, D]`, reshapes to `[B, T, E]`, runs the output projection, and returns the pass with output.
 5. `block` creates layer norms, attention, and two feed-forward linears with a GELU module, composes each stage with `Compose.residual` and `Compose.sequential`, and returns the sequential block module.
 
@@ -52,7 +55,7 @@ export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int,
 
 - Do NOT normalize scores with an unshifted exponential; `Composite functions` owns stabilized softmax.
 - Do NOT omit the scale factor; unscaled dot products saturate softmax as head dimension grows.
-- Do NOT drop scores before softmax; a masked score becomes an ordinary score that softmax still weights.
+- Do NOT leave a hidden key with weight. Hidden scores are replaced before softmax, and their weights are set to exact zero after it.
 - Do NOT return rank-four context; reshape after the head merge.
 - Do NOT let dropout run during evaluation; `Dropout.apply` checks the pass settings.
 
@@ -79,4 +82,4 @@ DEPTH DEEP. Multi-head reshaping, scaled scoring, dropout threading, output proj
 
 ## Referenced by
 
-[[Kit.NnTest]] · [[test/Kit/TrainingSemanticsTest]]
+[[Kit.NnTest]] · [[test/Kit/TrainingSemanticsTest]] · [[test/Kit/AttentionMaskTest]] · [[Masks]]

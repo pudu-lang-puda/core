@@ -18,6 +18,7 @@ import Kit.Nn.Layers.FunctionalExt as FunctionalExt
 import Kit.Nn.Layers.FunctionalFinal as FunctionalFinal
 import Kit.Nn.Layers.GridAndPool as GridAndPool
 import Kit.Nn.Layers.Patches as Patches
+import Kit.Nn.Layers.Resample as Resample
 import Kit.Nn.Layers.Spatial as Spatial
 import Kit.Nn.Losses.Sequence as Sequence
 import Kit.Nn.Modules.Module {Module}
@@ -224,42 +225,12 @@ export fn affineGridGenerator(theta: &Tensor, outH: Int, outW: Int) -> Fallible[
 @since("0.1.0")
 export fn gridSampler2d(input: &Tensor, grid: &Tensor) -> Fallible[Tensor] { GridAndPool.gridSample2d(input, grid) }
 
-/// Bounds-checked voxel lookup for `gridSampler3d`.
-fn voxelAt(iv: &Array[Float64], off: Int, d: Int, h: Int, w: Int, z: Int, y: Int, x: Int) -> Float64 {
-  if z >= 0 && z < d && y >= 0 && y < h && x >= 0 && x < w { iv[off + (z * h + y) * w + x] } else { 0.0 }
-}
-
 /** Trilinear 3D grid sampler over `[N, C, D, H, W]` input and `[N, outD, outH, outW, 3]` normalized coordinates. */
 @since("0.1.0")
 export fn gridSampler3d(input: &Tensor, grid: &Tensor) -> Fallible[Tensor] {
-  if Tensors.rank(input) != 5 || Tensors.rank(grid) != 5 || grid.shape[0] != input.shape[0] || grid.shape[4] != 3 {
-    return Error.fail(Error.ShapeMismatch, "gridSampler3d requires input [N,C,D,H,W] and grid [N,outD,outH,outW,3]")
-  }
-  let (n, c, d, h, w) = (input.shape[0], input.shape[1], input.shape[2], input.shape[3], input.shape[4])
-  let (outD, outH, outW) = (grid.shape[1], grid.shape[2], grid.shape[3])
-  let (iv, gv) = (Tensors.values(input), Tensors.values(grid))
-  var out: Array[Float64] = []
-  for bi in 0..n {
-    for ci in 0..c {
-      let volOff = (bi * c + ci) * d * h * w
-      for od in 0..outD {
-        for oh in 0..outH {
-          for ow in 0..outW {
-            let gOff = (((bi * outD + od) * outH + oh) * outW + ow) * 3
-            let (gx, gy, gz) = ((gv[gOff] + 1.0) * 0.5 * F.fromInt(w - 1), (gv[gOff + 1] + 1.0) * 0.5 * F.fromInt(h - 1), (gv[gOff + 2] + 1.0) * 0.5 * F.fromInt(d - 1))
-            let (x0, y0, z0) = (Option.unwrapOr(F.toInt(F.floor(gx)), 0), Option.unwrapOr(F.toInt(F.floor(gy)), 0), Option.unwrapOr(F.toInt(F.floor(gz)), 0))
-            let (wx, wy, wz) = (gx - F.fromInt(x0), gy - F.fromInt(y0), gz - F.fromInt(z0))
-            let c00 = voxelAt(&iv, volOff, d, h, w, z0, y0, x0) * (1.0 - wx) + voxelAt(&iv, volOff, d, h, w, z0, y0, x0 + 1) * wx
-            let c01 = voxelAt(&iv, volOff, d, h, w, z0, y0 + 1, x0) * (1.0 - wx) + voxelAt(&iv, volOff, d, h, w, z0, y0 + 1, x0 + 1) * wx
-            let c10 = voxelAt(&iv, volOff, d, h, w, z0 + 1, y0, x0) * (1.0 - wx) + voxelAt(&iv, volOff, d, h, w, z0 + 1, y0, x0 + 1) * wx
-            let c11 = voxelAt(&iv, volOff, d, h, w, z0 + 1, y0 + 1, x0) * (1.0 - wx) + voxelAt(&iv, volOff, d, h, w, z0 + 1, y0 + 1, x0 + 1) * wx
-            out = out.push((c00 * (1.0 - wy) + c01 * wy) * (1.0 - wz) + (c10 * (1.0 - wy) + c11 * wy) * wz)
-          }
-        }
-      }
-    }
-  }
-  Tensors.fromValues(&out, &[n, c, outD, outH, outW], input.dtype)
+  if Tensors.rank(input) != 5 { return Error.fail(Error.ShapeMismatch, "gridSampler3d requires input [N,C,D,H,W]") }
+
+  Resample.sample(input, grid, Resample.Corners)
 }
 
 /** Stateless batch normalization returning `(output, saveMean, saveInvstd)`. */

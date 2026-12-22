@@ -1,0 +1,173 @@
+/** @Test.Kit.ReplicaTest — replicas over parts of a batch find the loss, gradients, and buffers that one model finds over all of it */
+module ReplicaTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Loader.Dataset {Batch}
+import Kit.Distributed.Parallel.Replicas as Replicas
+import Kit.Distributed.Parallel.Replicas {Replication}
+import Kit.Nn.Layers.Activation as Activation
+import Kit.Nn.Layers.Dropout as Dropout
+import Kit.Nn.Layers.Linear as Linear
+import Kit.Nn.Layers.Norm as Norm
+import Kit.Nn.Losses.Regression as Regression
+import Kit.Nn.Modules.Compose as Compose
+import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Engine.Trainer {LossInput}
+import PuduLangValidator.Validator as Validator
+
+type ReplicaFacts = {
+  sameLoss: Bool,
+  sameGradients: Bool,
+  sameUnderThreads: Bool,
+  buffersAveraged: Bool,
+  drawsDiffer: Bool,
+  accepted: Array[Str]
+}
+
+fn ramp(shape: Array[Int], count: Int) -> Fallible[Tensor] {
+  let values = (0..count).toArray().map(|at: Int| F.sin(F.fromInt(3 * at + 1)))
+
+  Tensors.fromValues(&values, &shape, Dtypes.Float64)
+}
+
+fn batchOf(rows: Int) -> Fallible[Batch] { Ok(Batch{features: ramp([rows, 3], 3 * rows)?, labels: ramp([rows, 2], 2 * rows)?, size: rows}) }
+
+fn network() -> Fallible[Module] {
+  let (next, first) = Linear.create(&Streams.seeded(2), "in", 3, 4, true, Dtypes.Float64)?
+  let (_, last) = Linear.create(&next, "out", 4, 2, true, Dtypes.Float64)?
+
+  Compose.sequential("net", &[first, Activation.gelu("act"), last])
+}
+
+fn close(left: &Store, right: &Store) -> Fallible[Bool] {
+  if Stores.names(left) != Stores.names(right) { return Ok(false) }
+
+  for name in Stores.names(left) {
+    let (a, b) = (Tensors.values(&Stores.get(left, name)?), Tensors.values(&Stores.get(right, name)?))
+
+    for at in 0..a.length() {
+      if !(F.abs(a[at] - b[at]) < 1e-12) { return Ok(false) }
+    }
+  }
+
+  Ok(true)
+}
+
+fn step(model: &Module, rows: Int, replicas: Int, workers: Int) -> Fallible[Replicas.ReplicaStep] {
+  Replicas.step(model, &Modules.assemble(model), &batchOf(rows)?, |given: LossInput| Regression.mse(&given.tape, &given.prediction, &given.target), &Replication{replicas: replicas, workers: workers, seed: 5})
+}
+
+/// The gradients of one model over the whole batch, without any replica.
+fn whole(model: &Module, rows: Int) -> Fallible[(Float64, Store)] {
+  let store = Modules.assemble(model)
+  let batch = batchOf(rows)?
+  let (bare, bound) = Stores.bind(&Tapes.empty(), &store)
+  let (first, input) = Tapes.leaf(&bare, batch.features)
+  let (second, target) = Tapes.constant(&first, batch.labels)
+  let (ran, out) = Modules.forward(model, &second, &bound, Modules.TRAINING, 5, &input)?
+  let (scored, loss) = Regression.mse(&ran.tape, &out, &target)?
+  let (_, grads) = Backward.backward(&scored, &loss)?
+
+  Ok((Tensors.values(&loss.value)[0], Stores.gradientsOf(&grads, &bound, &Stores.trainable(&store))?))
+}
+
+/// Running statistics become the mean over replicas, weighed by rows, and parameters stay untouched.
+fn buffersAveraged() -> Fallible[Bool] {
+  let model = Norm.batchNorm("bn", 3, 0.5, 1e-5, Dtypes.Float64)?
+  let store = Modules.assemble(&model)
+  let batch = batchOf(6)?
+  let run = Replicas.step(&model, &store, &Batch{..batch, labels: batch.features}, |given: LossInput| Regression.mse(&given.tape, &given.prediction, &given.target), &Replication{replicas: 2, workers: 1, seed: 5})?
+  let values = Tensors.values(&batch.features)
+  let means = Tensors.values(&Stores.get(&run.store, "bn.running_mean")?)
+  var same = true
+
+  for column in 0..3 {
+    var total = 0.0
+
+    for row in 0..6 { total = total + values[row * 3 + column] }
+
+    if !(F.abs(means[column] - 0.5 * total / 6.0) < 1e-12) { same = false }
+  }
+
+  for name in Stores.names(&Stores.trainable(&store)) {
+    if Stores.get(&run.store, name)? != Stores.get(&store, name)? { same = false }
+  }
+
+  Ok(same)
+}
+
+/// Replicas draw apart: two equal halves of a batch are not dropped alike, so the loss is not that of one half.
+fn drawsDiffer() -> Fallible[Bool] {
+  let model = Dropout.create("drop", 0.5)?
+  let ones = |rows: Int| Tensors.fromValues(&(0..rows * 8).toArray().map(|_at: Int| 1.0), &[rows, 8], Dtypes.Float64)
+  let score = |given: LossInput| Regression.mse(&given.tape, &given.prediction, &given.target)
+  let zeros = |rows: Int| Tensors.fromValues(&(0..rows * 8).toArray().map(|at: Int| F.fromInt(at % 8)), &[rows, 8], Dtypes.Float64)
+  let one = Replicas.step(&model, &Stores.empty(), &Batch{features: ones(1)?, labels: zeros(1)?, size: 1}, score, &Replication{replicas: 1, workers: 1, seed: 5})?
+  let two = Replicas.step(&model, &Stores.empty(), &Batch{features: ones(2)?, labels: zeros(2)?, size: 2}, score, &Replication{replicas: 2, workers: 1, seed: 5})?
+
+  Ok(one.loss != two.loss)
+}
+
+fn accepted[T](name: Str, found: Fallible[T]) -> Array[Str] {
+  match found {
+    case Ok(_) => [name + " is accepted"]
+    case Err(_) => []
+  }
+}
+
+fn measured() -> Fallible[ReplicaFacts] {
+  let model = network()?
+  let (loss, gradients) = whole(&model, 7)?
+  let apart = step(&model, 7, 3, 1)?
+  let threaded = step(&model, 7, 3, 3)?
+
+  Ok(ReplicaFacts {
+      sameLoss: F.abs(apart.loss - loss) < 1e-12,
+      sameGradients: close(&apart.gradients, &gradients)?,
+      sameUnderThreads: threaded.loss == apart.loss && threaded.gradients == apart.gradients,
+      buffersAveraged: buffersAveraged()?,
+      drawsDiffer: drawsDiffer()?,
+      accepted: accepted("no replica", step(&model, 4, 0, 1)).concat(accepted("more replicas than rows", step(&model, 2, 3, 1))).concat(accepted("no worker", step(&model, 4, 2, 0)))
+    })
+}
+
+fn replicaSchema() -> Validator.Validator[ReplicaFacts] {
+  Rules.schema([
+      Rules.check("sameLoss", |f: ReplicaFacts| f.sameLoss, Rules.isTrue, "Loss", "Uneven parts answer the loss of the whole batch."),
+      Rules.check("sameGradients", |f: ReplicaFacts| f.sameGradients, Rules.isTrue, "Gradients", "Uneven parts answer the gradients of the whole batch."),
+      Rules.check("sameUnderThreads", |f: ReplicaFacts| f.sameUnderThreads, Rules.isTrue, "Threads", "The number of workers changes nothing."),
+      Rules.check("buffersAveraged", |f: ReplicaFacts| f.buffersAveraged, Rules.isTrue, "Buffers", "Running statistics are the mean over replicas."),
+      Rules.check("drawsDiffer", |f: ReplicaFacts| f.drawsDiffer, Rules.isTrue, "Draws", "Replicas draw their own dropout."),
+      Rules.check("accepted", |f: ReplicaFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Counts that cannot run are refused.")
+    ])
+}
+
+fn main() -> Int {
+  match measured() {
+    case Err(problem) => {
+      let _reported = Io.writeErrorLine("replicas failed: " + problem.message)
+
+      1
+    }
+    case Ok(facts) => {
+      let ran = Test.run(&Test.suite("Replica", &[Test.that("replicas equal one model", Rules.holds(&replicaSchema(), facts))]))
+
+      for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+      Test.report(&ran)
+    }
+  }
+}

@@ -15,6 +15,10 @@ source: src/Kit/Nn/Layers/Spatial.pudu
 - `adaptiveAvgPool2d`, `adaptiveMaxPool2d`
 - `interpolateNearest2d`, `interpolateBilinear2d`
 
+## Resampling
+
+`interpolateBilinear2d` answers `Resample.resize` to the two output extents under `Resample.Corners`, so the first and last pixels of each axis lie on its ends. `interpolateNearest2d` keeps its own rule, which takes input index `floor(output index * input extent / output extent)` on each axis.
+
 ## Grill Log
 
 - **Q**: Why split spatial 4D ops from elementwise functional activations?

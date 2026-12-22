@@ -15,6 +15,8 @@ import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Attention.Attention as Attention
+import Kit.Nn.Attention.Masks {Heads}
+import Kit.Nn.Attention.Masks as Masks
 import Kit.Nn.Init.Schemes as Schemes
 import Kit.Nn.Layers.Activation as Activation
 import Kit.Nn.Layers.Dropout as Dropout
@@ -197,7 +199,7 @@ export fn createTransformerDecoderLayer(
   }
 
   let selfNorm = Norm.layerNorm("self_norm", dModel, TRANSFORMER_NORM_EPS, dtype)?
-  let (s1, selfAttn) = Attention.create(stream, "self_attn", dModel, nhead, dropout, useBias, dtype)?
+  let (s1, selfAttn) = Attention.createMasked(stream, "self_attn", dModel, nhead, dropout, useBias, dtype, Masks.Causal)?
   let selfPath = Compose.sequential("self_path", &[selfNorm, selfAttn])?
   let selfAttnStage = Compose.residual("self_stage", selfPath)?
   let crossNorm = Norm.layerNorm("cross_norm", dModel, TRANSFORMER_NORM_EPS, dtype)?
@@ -227,15 +229,8 @@ export fn createTransformerDecoderLayer(
       }))
 }
 
-/// Reshapes `[B, T, H * Dh]` into `[B, H, T, Dh]`.
-fn splitHeads(tape: &Tape, input: &Var, batch: Int, time: Int, heads: Int, headDim: Int) -> Taped[Var] {
-  let (t1, grouped) = Structure.reshape(tape, input, &[batch, time, heads, headDim])?
-
-  Structure.permute(&t1, &grouped, &[0, 2, 1, 3])
-}
-
 /// Runs scaled multi-head cross-attention where queries come from normalized `tgt` and keys/values come from `memory`.
-fn crossAttentionResidual(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Var, memory: &Var) -> Passed[Var] {
+fn crossAttentionResidual(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Var, memory: &Var, seen: &Option[Tensor]) -> Passed[Var] {
   let tShape = tgt.value.shape
   let mShape = memory.value.shape
 
@@ -243,38 +238,29 @@ fn crossAttentionResidual(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Va
     return Error.fail(Error.ShapeMismatch, "decoder cross-attention expects [B, T_tgt, D] and [B, T_src, D], got " + Shape.render(&tShape) + " and " + Shape.render(&mShape))
   }
 
-  let batch = tShape[0]
-  let tgtLen = tShape[1]
-  let srcLen = mShape[1]
-  let headDim = layer.dModel / layer.nhead
   let (pNorm, normedTgt) = Modules.run(&layer.crossNorm, pass, tgt)?
   let (pQ, queries) = Modules.run(&layer.crossQuery, &pNorm, &normedTgt)?
   let (pK, keys) = Modules.run(&layer.crossKey, &pQ, memory)?
   let (pV, values) = Modules.run(&layer.crossValue, &pK, memory)?
-  let (t1, qH) = splitHeads(&pV.tape, &queries, batch, tgtLen, layer.nhead, headDim)?
-  let (t2, kH) = splitHeads(&t1, &keys, batch, srcLen, layer.nhead, headDim)?
-  let (t3, vH) = splitHeads(&t2, &values, batch, srcLen, layer.nhead, headDim)?
-  let (t4, kT) = Structure.transpose(&t3, &kH)?
-  let (t5, prod) = Structure.matmul(&t4, &qH, &kT)?
-  let scale = 1.0 / Option.unwrapOr(F.sqrt(F.fromInt(headDim)), 1.0)
-  let (t6, scores) = Arith.scale(&t5, &prod, scale)?
-  let (pDrop, dropped) = Dropout.apply(&Modules.withTape(&pV, t6), &scores, layer.dropout)?
-  let (t7, probs) = Functions.softmax(&pDrop.tape, &dropped, 3)?
-  let (t8, ctx) = Structure.matmul(&t7, &probs, &vH)?
-  let (t9, merged) = Structure.permute(&t8, &ctx, &[0, 2, 1, 3])?
-  let (t10, flat) = Structure.reshape(&t9, &merged, &[batch, tgtLen, layer.dModel])?
-  let (pOut, projected) = Modules.run(&layer.crossOutput, &Modules.withTape(&pDrop, t10), &flat)?
-  let (t11, residual) = Arith.add(&pOut.tape, tgt, &projected)?
+  let heads = Heads{count: layer.nhead, dropout: layer.dropout, kind: Masks.Everything}
+  let (attended, context) = Masks.attend(&pV, &heads, &queries, &keys, &values, seen)?
+  let (pOut, projected) = Modules.run(&layer.crossOutput, &attended, &context)?
+  let (summed, residual) = Arith.add(&pOut.tape, tgt, &projected)?
 
-  Ok((Modules.withTape(&pOut, t11), residual))
+  Ok((Modules.withTape(&pOut, summed), residual))
 }
 
 /** Runs `layer` over `(tgt, memory)` under `pass`, scoping parameters by `layer.name`. */
 @since("0.1.0")
 export fn transformerDecoderLayerForward(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Var, memory: &Var) -> Passed[Var] {
+  decodeLayer(layer, pass, tgt, memory, &None)
+}
+
+/// One decoder layer whose cross-attention reads only the memory steps that `seen` holds.
+fn decodeLayer(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Var, memory: &Var, seen: &Option[Tensor]) -> Passed[Var] {
   let scopedPass = Pass{..*pass, prefix: Modules.scoped(&pass.prefix, layer.name)}
   let (pSelf, afterSelf) = Modules.run(&layer.selfAttnStage, &scopedPass, tgt)?
-  let (pCross, afterCross) = crossAttentionResidual(layer, &pSelf, &afterSelf, memory)?
+  let (pCross, afterCross) = crossAttentionResidual(layer, &pSelf, &afterSelf, memory, seen)?
   let (pFfn, out) = Modules.run(&layer.ffnStage, &pCross, &afterCross)?
 
   Ok((Pass{..pFfn, prefix: pass.prefix}, out))
@@ -328,11 +314,16 @@ export fn createTransformerDecoder(
 /** Runs `decoder` over `(tgt, memory)` and finishes with `decoder.norm`. */
 @since("0.1.0")
 export fn transformerDecoderForward(decoder: &TransformerDecoder, pass: &Pass, tgt: &Var, memory: &Var) -> Passed[Var] {
+  decode(decoder, pass, tgt, memory, &None)
+}
+
+/// Every decoder layer in order, then the final norm, reading only the memory steps that `seen` holds.
+fn decode(decoder: &TransformerDecoder, pass: &Pass, tgt: &Var, memory: &Var, seen: &Option[Tensor]) -> Passed[Var] {
   var currentPass = Pass{..*pass, prefix: Modules.scoped(&pass.prefix, decoder.name)}
   var currentTgt = *tgt
 
   for layer in decoder.layers {
-    let (nextPass, nextTgt) = transformerDecoderLayerForward(&layer, &currentPass, &currentTgt, memory)?
+    let (nextPass, nextTgt) = decodeLayer(&layer, &currentPass, &currentTgt, memory, seen)?
 
     currentPass = nextPass
     currentTgt = nextTgt
@@ -383,11 +374,17 @@ export fn createTransformer(
 /** Runs `model` by encoding `src` into memory and decoding `tgt` against that memory. */
 @since("0.1.0")
 export fn transformerForward(model: &Transformer, pass: &Pass, src: &Var, tgt: &Var) -> Passed[Var] {
-  let scopedPass = Pass{..*pass, prefix: Modules.scoped(&pass.prefix, model.name)}
-  let (pEnc, memory) = transformerEncoderForward(&model.encoder, &scopedPass, src)?
-  let (pDec, out) = transformerDecoderForward(&model.decoder, &pEnc, tgt, &memory)?
+  transformerForwardMasked(model, pass, src, tgt, None, None)
+}
 
-  Ok((Pass{..pDec, prefix: pass.prefix}, out))
+/** Runs `model` where `seenSource` and `seenTarget` are bool `[batch, time]` masks of the steps that exist. */
+@since("0.1.0")
+export fn transformerForwardMasked(model: &Transformer, pass: &Pass, src: &Var, tgt: &Var, seenSource: Option[Tensor], seenTarget: Option[Tensor]) -> Passed[Var] {
+  let scopedPass = Pass{..*pass, prefix: Modules.scoped(&pass.prefix, model.name), visible: seenSource}
+  let (pEnc, memory) = transformerEncoderForward(&model.encoder, &scopedPass, src)?
+  let (pDec, out) = decode(&model.decoder, &Modules.withVisible(&pEnc, seenTarget), tgt, &memory, &seenSource)?
+
+  Ok((Pass{..pDec, prefix: pass.prefix, visible: pass.visible}, out))
 }
 
 /** Assembles all encoder and decoder parameters of `model` under `model.name`. */

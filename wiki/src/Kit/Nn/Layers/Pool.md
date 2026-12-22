@@ -22,6 +22,10 @@ Builds parameter-free pooling modules over `[N, C, *spatial]` tensors using wind
 ### Signatures
 
 ```pudu
+export type PoolSpec = { kernel: Array[Int], stride: Array[Int], padding: Array[Int], rounding: Rounding }
+
+export fn maxPoolOf(name: Str, spec: &PoolSpec) -> Module
+export fn avgPoolOf(name: Str, spec: &PoolSpec) -> Module
 export fn maxPool(name: Str, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Module
 export fn avgPool(name: Str, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Module
 export fn maxPool1d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module
@@ -35,6 +39,8 @@ export fn avgPool3d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module
 ### Governance
 
 - Pooling modules carry no parameters; their stores are empty.
+- `PoolSpec` holds one extent per spatial axis for `kernel`, `stride`, and `padding`, and a `Rounding` from [[Patches]]. `maxPoolOf` and `avgPoolOf` build the module from a spec.
+- `maxPool` and `avgPool` use `Down` rounding, which drops a last window that hangs over the end of the input. With `Up`, a window that hangs over the end is kept, as long as it starts inside the input or its leading padding. This is ceiling pooling.
 - Window geometry is validated on every forward through [[Patches]]; invalid kernel, stride, padding, rank, or all-padded windows fail with `KitError`.
 - Max pooling compares values in row-major logical order; ties keep the first position. Padded positions are never candidates.
 - Average pooling divides by the number of valid positions in each window, excluding padding.
@@ -48,8 +54,8 @@ export fn avgPool3d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module
 ## Algorithm
 
 1. Each constructor builds an empty-store module whose step captures kernel, stride, and padding.
-2. **Max:** call `Patches.windows` with unit dilation; read input values; for each `(channel plane, position)` scan kernel positions where the mask is one and keep the flattened index of the largest value; fail when a window has no valid position. Flatten the input by reshape, record gather with chosen indices, and reshape to `[N, C, *outSpatial]`.
-3. **Avg:** call `Patches.windows`; build the constant weight mask `[positions, span]` with `1 / validCount` at valid entries and zero elsewhere, refusing an all-padded window before any gather; flatten and gather all window positions; reshape to `[N, C, positions, span]`; multiply and record `sumAlong` over the last axis; reshape to `[N, C, *outSpatial]`.
+2. **Max:** call `Patches.roundedWindows` with unit dilation and the spec's rounding; read input values; for each `(channel plane, position)` scan kernel positions where the mask is one and keep the flattened index of the largest value; fail when a window has no valid position. Flatten the input by reshape, record gather with chosen indices, and reshape to `[N, C, *outSpatial]`.
+3. **Avg:** call `Patches.roundedWindows` with the spec's rounding; build the constant weight mask `[positions, span]` with `1 / validCount` at valid entries and zero elsewhere, refusing an all-padded window before any gather; flatten and gather all window positions; reshape to `[N, C, positions, span]`; multiply and record `sumAlong` over the last axis; reshape to `[N, C, *outSpatial]`.
 
 ## Negative Logic (Prohibited Paths)
 
@@ -63,6 +69,8 @@ export fn avgPool3d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module
 - Overlapping windows with stride smaller than kernel are allowed; max-pool gradients accumulate at shared selected positions, and average-pool weights overlap additively.
 - A kernel equal to the spatial extent with matching stride yields one spatial position.
 - Padding larger than needed for the last window can create an all-padded window when stride skips far; that forward fails with `InvalidArgument`.
+- With `Up` rounding, a last window whose start lies at or beyond the input plus its leading padding is dropped, so the output extent does not grow.
+- A window whose valid positions tie for the maximum selects the first one in row-major order.
 
 ## Depth
 
@@ -79,4 +87,4 @@ DEPTH MODERATE. Index selection, weight-mask construction, and the gather/sum pi
 
 ## Referenced by
 
-[[Kit.NnTest]]
+[[Kit.NnTest]] · [[test/Kit/LayerFeatureTest]]

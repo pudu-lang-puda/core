@@ -10,6 +10,7 @@ Dated ledger of logic deltas. Newest first. Each entry names the units it touche
 
 ## 2026-12-21
 
+- Layer features: attention masks (`Kit.Nn.Attention.Masks`), taped losses (`Kit.Nn.Losses.Recorded`), grouped convolution and ceiling pooling (`Kit.Nn.Layers.Conv`, `Kit.Nn.Layers.Pool`, `Kit.Nn.Layers.Patches`), stacked and bidirectional cells (`Kit.Nn.Recurrent.Stack`), pixel-center resizing and grid sampling (`Kit.Nn.Layers.Resample`), and replica steps (`Kit.Distributed.Parallel.Replicas`). Checked by [[test/Kit/AttentionMaskTest]], [[test/Kit/RecordedLossTest]], [[test/Kit/LayerFeatureTest]], and [[test/Kit/ReplicaTest]].
 - Evaluation metrics: confusion tables and their averages (`Kit.Training.Metrics.Classification`), ranking areas and average precision (`Kit.Training.Metrics.Ranking`), residual sums (`Kit.Training.Metrics.Residuals`), and text overlap and edit distance (`Kit.Training.Metrics.Text`). Checked by [[test/Kit/MetricReferenceTest]].
 - **Undefined settings are refused (range checks in `Kit.Nn`, `Kit.Tensor`, `Kit.Optim`, `Kit.Research`, `Kit.Data`, `Kit.Arch`, `Kit.Autograd`, `Kit.Peft`, `Kit.Inference`).** A NaN setting fails each range check, which is written as a negated comparison, so the call is refused and never answers. Checked by [[test/Kit/UndefinedArgumentTest]].
 - **Pruned fractions round to the nearest count (`Kit.Nn.State.Pruning`).** `pruneCount` rounds to the nearest whole entry with ties to even, and random unstructured and random structured pruning drop exactly that count. Checked by [[test/Kit/ModuleSurfaceTest]].

@@ -1,0 +1,159 @@
+/** @Kit.Distributed.Parallel.Replicas — one training step of a model replicated over the parts of a batch
+ *
+ * Every replica reads the same parameters, takes its own rows and its own random stream, and records its
+ * own graph. Losses, gradients, and running statistics are averaged with each replica weighed by its rows,
+ * so for a loss that is a mean over rows the step answers what one model would find over the whole batch.
+ * Replicas run on bounded threads, and the number of workers never changes the answer.
+ */
+
+@since("0.1.0")
+module Kit.Distributed.Parallel.Replicas
+
+import Std.Concurrent as Concurrent
+import Std.Math.Float as F
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Data.Loader.Dataset {Batch}
+import Kit.Nn.Modules.Module {Module, Update}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Engine.Trainer {LossFn, LossInput}
+
+/** @Kit.Distributed.Parallel.Replicas.Replication — how a batch is spread
+ *
+ * @field replicas  parts that the batch splits into, at most one per row
+ * @field workers   threads that run replicas at once
+ * @field seed      seed that every replica forks its own stream from
+ */
+
+@since("0.1.0")
+export type Replication = { replicas: Int, workers: Int, seed: Int }
+
+/** @Kit.Distributed.Parallel.Replicas.ReplicaStep — what the replicas found together
+ *
+ * @field loss       mean loss over the rows of the batch
+ * @field gradients  mean gradient of every trainable parameter
+ * @field store      the given store with averaged running statistics
+ */
+
+@since("0.1.0")
+export type ReplicaStep = { loss: Float64, gradients: Store, store: Store }
+
+/// The rows and the random lane of one replica.
+type Part = { batch: Batch, lane: Int }
+
+/// What one replica found over its rows.
+type Finding = { rows: Int, loss: Float64, gradients: Store, updates: Array[Update] }
+
+/// `batch` in `parts` runs of rows whose sizes differ by at most one.
+@since("0.1.0")
+export fn shard(batch: &Batch, parts: Int) -> Fallible[Array[Batch]] {
+  let rows = if Tensors.rank(&batch.features) == 0 { 0 } else { batch.features.shape[0] }
+
+  if parts < 1 || parts > rows {
+    return Error.fail(Error.InvalidArgument, "a batch of " + rows.toText() + " rows cannot be spread over " + parts.toText() + " replicas")
+  }
+
+  let sizes = (0..parts).toArray().map(|part: Int| rows / parts + (if part < rows % parts { 1 } else { 0 }))
+  let features = Join.split(&batch.features, 0, &sizes)?
+  let labels = Join.split(&batch.labels, 0, &sizes)?
+
+  Ok((0..parts).toArray().map(|part: Int| Batch{features: features[part], labels: labels[part], size: sizes[part]}))
+}
+
+/**
+ * Runs `model` once over every part of `batch` and averages what the replicas find.
+ *
+ * @param model module that every replica runs in training mode
+ * @param store parameters and buffers that every replica reads
+ * @param batch rows to spread
+ * @param lossFn scalar loss that is a mean over rows
+ * @param replication how the batch is spread
+ * @returns the averaged loss, gradients, and running statistics
+ */
+
+@since("0.1.0")
+export fn step(model: &Module, store: &Store, batch: &Batch, lossFn: LossFn, replication: &Replication) -> Fallible[ReplicaStep] {
+  if replication.workers < 1 { return Error.fail(Error.InvalidArgument, "replicas need a worker, got " + replication.workers.toText()) }
+
+  let shards = shard(batch, replication.replicas)?
+  let parts = (0..shards.length()).toArray().map(|lane: Int| Part{batch: shards[lane], lane: lane})
+  let (shared, values, seed) = (*model, *store, replication.seed)
+  let findings = match Concurrent.mapResultBounded(&parts, replication.workers, |part: Part| replica(&shared, &values, &part, lossFn, seed)) {
+    case Ok(found) => found?
+    case Err(problem) => Error.fail(Error.ResourceExhausted, "a replica did not finish: " + show(problem))?
+  }
+
+  merge(store, &findings)
+}
+
+/// One forward and backward pass over the rows of `part`.
+fn replica(model: &Module, store: &Store, part: &Part, lossFn: LossFn, seed: Int) -> Fallible[Finding] {
+  let (bare, bound) = Stores.bind(&Tapes.empty(), store)
+  let (fed, input) = Tapes.constant(&bare, part.batch.features)
+  let (ready, target) = Tapes.constant(&fed, part.batch.labels)
+  let pass = Modules.begin(&ready, &bound, Modules.TRAINING, Streams.fork(&Streams.seeded(seed), part.lane))
+  let (ran, prediction) = Modules.run(model, &pass, &input)?
+  let (scored, loss) = lossFn(LossInput{tape: ran.tape, prediction: prediction, target: target})?
+
+  if Tensors.count(&loss.value) != 1 { return Error.fail(Error.ShapeMismatch, "a replica loss must be one number") }
+
+  let (_, grads) = Backward.backward(&scored, &loss)?
+  let gradients = Stores.gradientsOf(&grads, &bound, &Stores.trainable(store))?
+
+  Ok(Finding{rows: part.batch.size, loss: Tensors.values(&loss.value)[0], gradients: gradients, updates: ran.updates})
+}
+
+/// Averages the findings, each weighed by its rows.
+fn merge(store: &Store, findings: &Array[Finding]) -> Fallible[ReplicaStep] {
+  var rows = 0
+
+  for finding in *findings { rows = rows + finding.rows }
+
+  let shares = findings.map(|finding: Finding| F.fromInt(finding.rows) / F.fromInt(rows))
+  var loss = 0.0
+  var gradients = Stores.empty()
+  var settled = *store
+
+  for at in 0..findings.length() { loss = loss + shares[at] * findings[at].loss }
+
+  for name in Stores.names(&findings[0].gradients) {
+    var parts: Array[Tensor] = []
+
+    for finding in *findings { parts = parts.push(Stores.get(&finding.gradients, name)?) }
+
+    gradients = Stores.insert(&gradients, name, blend(&parts, &shares)?)?
+  }
+
+  for slot in 0..findings[0].updates.length() {
+    let name = findings[0].updates[slot].name
+    let averaged = blend(&findings.map(|finding: Finding| finding.updates[slot].tensor), &shares)?
+
+    settled = Stores.freeze(&Stores.upsert(&settled, name, averaged)?, name)?
+  }
+
+  Ok(ReplicaStep{loss: loss, gradients: gradients, store: settled})
+}
+
+/// The sum of `parts`, each times its share.
+fn blend(parts: &Array[Tensor], shares: &Array[Float64]) -> Fallible[Tensor] {
+  let lanes = parts.map(|part: Tensor| Tensors.values(&part))
+  var out: Array[Float64] = []
+
+  for at in 0..lanes[0].length() {
+    var total = 0.0
+
+    for part in 0..lanes.length() { total = total + shares[part] * lanes[part][at] }
+
+    out = out.push(total)
+  }
+
+  Tensors.fromValues(&out, &parts[0].shape, parts[0].dtype)
+}

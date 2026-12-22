@@ -44,10 +44,11 @@ export type Update = { name: Str, tensor: Tensor }
  * @field settings  training or evaluation mode and the working dtype
  * @field stream    the seeded random stream advanced by stochastic steps
  * @field updates   buffer replacements gathered for `commit`
+ * @field visible   bool `[batch, time]` holding where the sequence exists, or `None` when all of it does
  */
 
 @since("0.1.0")
-export type Pass = { tape: Tape, bound: Bound, prefix: Str, settings: Settings, stream: Stream, updates: Array[Update] }
+export type Pass = { tape: Tape, bound: Bound, prefix: Str, settings: Settings, stream: Stream, updates: Array[Update], visible: Option[Tensor] }
 
 /** @Kit.Nn.Modules.Module.Passed — the state of the forward pass beside a value */
 @since("0.1.0")
@@ -94,12 +95,16 @@ export fn scoped(prefix: &Str, name: Str) -> Str { *prefix + name + "." }
 /// A pass rooted at the empty prefix with `tape`, `bound`, `settings`, `stream`, and no updates.
 @since("0.1.0")
 export fn begin(tape: &Tape, bound: &Bound, settings: Settings, stream: Stream) -> Pass {
-  Pass{tape: *tape, bound: *bound, prefix: "", settings: settings, stream: stream, updates: []}
+  Pass{tape: *tape, bound: *bound, prefix: "", settings: settings, stream: stream, updates: [], visible: None}
 }
 
 /// Returns `pass` with its active autograd `tape` replaced by `nextTape`.
 @since("0.1.0")
 export fn withTape(pass: &Pass, nextTape: Tape) -> Pass { Pass{..*pass, tape: nextTape} }
+
+/// `pass` whose sequence modules see only the positions that `visible` holds.
+@since("0.1.0")
+export fn withVisible(pass: &Pass, visible: Option[Tensor]) -> Pass { Pass{..*pass, visible: visible} }
 
 /// Runs `target` over `input`, scoping `pass` by the target's name before calling its step.
 /// The returned pass restores the caller's prefix so siblings each scope from the same parent.

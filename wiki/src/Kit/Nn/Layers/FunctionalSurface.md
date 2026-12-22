@@ -16,6 +16,10 @@ Stateless functional convolution, linear, embedding, and CTC wrappers, 2D/3D gri
 - `ScalingAlgorithm`, `ScalingType`, `SwizzleType`, `scaledGroupedMm`, `quantizeTensor`, `quantizeTensorDual`
 - `upsamplingBilinear2d`, `upsamplingNearest2d`, `LinearCrossEntropyOptions`, `linearCrossEntropyLoss`, `fuseConvBnEval`, `fuseLinearBnEval`, `convertConv2dWeightMemoryFormat`, `convertConv3dWeightMemoryFormat`, `functionalCall`
 
+## Sampling
+
+`affineGridGenerator` and `gridSampler2d` delegate to the functions of [[GridAndPool]], which answer [[Resample]] under the corner rule. `gridSampler3d` calls `Resample.sample` under the same rule directly. `upsamplingBilinear2d` delegates to `Spatial.interpolateBilinear2d`, which answers `Resample.resize`.
+
 ## Grill Log
 
 - **Q**: How do `conv1d`, `conv2d`, `conv3d`, and `convolution` avoid duplicating sliding-window logic?

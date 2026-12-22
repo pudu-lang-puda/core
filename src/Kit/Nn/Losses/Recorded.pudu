@@ -1,0 +1,264 @@
+/** @Kit.Nn.Losses.Recorded — losses on the tape that answer the same mean as their plain twins
+ *
+ * Each loss is a mean over its elements or rows, answers a rank-zero variable, and passes gradients to
+ * every input that is not a class or a side. Comparisons select a branch and carry no gradient, so a
+ * loss with a corner takes the slope of the branch that it is on.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Losses.Recorded
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Select as Select
+import Kit.Autograd.Ops.Smooth as Smooth
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Losses.Regression as Regression
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// The least product of squared norms that a cosine divides by.
+const NORM_FLOOR: Float64 = 1e-24
+
+/// Refuses inputs of `loss` whose shapes differ.
+fn matched(loss: Str, first: &Var, others: &Array[Var]) -> Fallible[()] {
+  for other in *others {
+    if other.value.shape != first.value.shape {
+      return Error.fail(Error.ShapeMismatch, loss + " needs one shape, got " + Shape.render(&first.value.shape) + " and " + Shape.render(&other.value.shape))
+    }
+  }
+
+  Ok(())
+}
+
+/// Refuses scores that are not `[rows, classes]` beside `[rows]` whole classes, and answers those classes.
+fn classesOf(loss: Str, scores: &Var, classes: &Var) -> Fallible[Array[Int]] {
+  let shape = scores.value.shape
+
+  if shape.length() != 2 || classes.value.shape != [shape[0]] {
+    return Error.fail(Error.ShapeMismatch, loss + " needs scores [n, c] and classes [n], got " + Shape.render(&shape) + " and " + Shape.render(&classes.value.shape))
+  }
+
+  var found: Array[Int] = []
+
+  for value in Tensors.values(&classes.value) {
+    if !F.isFinite(value) || value != F.floor(value) { return Error.fail(Error.InvalidArgument, loss + " classes must be whole, got " + value.toText()) }
+
+    let class = Option.unwrapOr(F.toInt(value), -1)
+
+    if class < 0 || class >= shape[1] { return Error.fail(Error.OutOfBounds, loss + " class " + class.toText() + " is outside " + shape[1].toText() + " classes") }
+
+    found = found.push(class)
+  }
+
+  Ok(found)
+}
+
+/// The score of each row's class, as `[rows]`.
+fn pick(tape: &Tape, scores: &Var, classes: &Array[Int]) -> Taped[Var] {
+  let width = scores.value.shape[1]
+  let (first, flat) = Structure.reshape(tape, scores, &[Tensors.count(&scores.value)])?
+
+  Structure.gather(&first, &flat, &(0..classes.length()).toArray().map(|row: Int| row * width + classes[row]))
+}
+
+/// `whenTrue` where `input` is at least `bound`, and `whenFalse` elsewhere.
+fn atLeast(tape: &Tape, input: &Var, bound: Float64, whenTrue: &Var, whenFalse: &Var) -> Taped[Var] {
+  let (first, mask) = Select.holds(tape, Elementwise.GreaterEqual, input, bound)?
+
+  Select.choose(&first, &mask, whenTrue, whenFalse)
+}
+
+/// `margin - input`, or zero where that is negative.
+fn shortfall(tape: &Tape, input: &Var, margin: Float64) -> Taped[Var] {
+  let (first, negated) = Arith.negate(tape, input)?
+  let (second, gap) = Arith.shift(&first, &negated, margin)?
+
+  Arith.relu(&second, &gap)
+}
+
+/// Squared error over `beta` within `beta` of the target, and absolute error beyond it.
+@since("0.1.0")
+export fn smoothL1(tape: &Tape, prediction: &Var, target: &Var, beta: Float64) -> Taped[Var] {
+  matched("smoothL1", prediction, &[*target])?
+
+  let (first, loss) = Regression.huber(tape, prediction, target, beta)?
+
+  Arith.scale(&first, &loss, 1.0 / beta)
+}
+
+/// Negative log-likelihood of `[rows]` classes under `[rows, classes]` log-probabilities.
+@since("0.1.0")
+export fn nll(tape: &Tape, logProbabilities: &Var, classes: &Var) -> Taped[Var] {
+  let (first, picked) = pick(tape, logProbabilities, &classesOf("nll", logProbabilities, classes)?)?
+  let (second, mean) = Structure.mean(&first, &picked)?
+
+  Arith.negate(&second, &mean)
+}
+
+/// Poisson negative log-likelihood; `input` holds log-rates when `logInput`, and rates otherwise.
+/// A rate that is not above `-eps` has no logarithm and is refused.
+@since("0.1.0")
+export fn poissonNll(tape: &Tape, input: &Var, target: &Var, logInput: Bool, eps: Float64) -> Taped[Var] {
+  matched("poissonNll", input, &[*target])?
+
+  let (rated, rate, logRate) = if logInput {
+    let (next, grown) = Arith.exp(tape, input)?
+
+    (next, grown, *input)
+  } else {
+    if !Tensors.values(&input.value).filter(|value: Float64| !(value + eps > 0.0)).isEmpty() {
+      return Error.fail(Error.InvalidArgument, "poissonNll rates must be above " + (-eps).toText())
+    }
+
+    let (first, lifted) = Arith.shift(tape, input, eps)?
+    let (second, logged) = Arith.log(&first, &lifted)?
+
+    (second, *input, logged)
+  }
+  let (third, expected) = Arith.multiply(&rated, target, &logRate)?
+  let (fourth, terms) = Arith.subtract(&third, &rate, &expected)?
+
+  Structure.mean(&fourth, &terms)
+}
+
+/// Gaussian negative log-likelihood without its constant, where a variance below `eps` counts as `eps`.
+@since("0.1.0")
+export fn gaussianNll(tape: &Tape, input: &Var, target: &Var, variance: &Var, eps: Float64) -> Taped[Var] {
+  matched("gaussianNll", input, &[*target, *variance])?
+
+  if !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "gaussianNll eps must be positive, got " + eps.toText()) }
+
+  let (first, floor) = Tapes.constant(tape, Create.scalar(eps, variance.value.dtype))
+  let (second, spread) = atLeast(&first, variance, eps, variance, &floor)?
+  let (third, logged) = Arith.log(&second, &spread)?
+  let (fourth, difference) = Arith.subtract(&third, input, target)?
+  let (fifth, squared) = Arith.multiply(&fourth, &difference, &difference)?
+  let (sixth, relative) = Arith.divide(&fifth, &squared, &spread)?
+  let (seventh, terms) = Arith.add(&sixth, &logged, &relative)?
+  let (eighth, mean) = Structure.mean(&seventh, &terms)?
+
+  Arith.scale(&eighth, &mean, 0.5)
+}
+
+/// The distance itself where the side is not negative, and its shortfall from `margin` elsewhere.
+@since("0.1.0")
+export fn hingeEmbedding(tape: &Tape, input: &Var, sides: &Var, margin: Float64) -> Taped[Var] {
+  matched("hingeEmbedding", input, &[*sides])?
+
+  let (first, apart) = shortfall(tape, input, margin)?
+  let (second, terms) = atLeast(&first, sides, 0.0, input, &apart)?
+
+  Structure.mean(&second, &terms)
+}
+
+/// How far `sides * (left - right)` falls short of `margin`.
+@since("0.1.0")
+export fn marginRanking(tape: &Tape, left: &Var, right: &Var, sides: &Var, margin: Float64) -> Taped[Var] {
+  matched("marginRanking", left, &[*right, *sides])?
+
+  let (first, difference) = Arith.subtract(tape, left, right)?
+  let (second, lead) = Arith.multiply(&first, sides, &difference)?
+  let (third, terms) = shortfall(&second, &lead, margin)?
+
+  Structure.mean(&third, &terms)
+}
+
+/// `ln(1 + exp(-side * input))`.
+@since("0.1.0")
+export fn softMargin(tape: &Tape, input: &Var, sides: &Var) -> Taped[Var] {
+  matched("softMargin", input, &[*sides])?
+
+  let (first, lead) = Arith.multiply(tape, input, sides)?
+  let (second, negated) = Arith.negate(&first, &lead)?
+  let (third, terms) = Smooth.softplus(&second, &negated)?
+
+  Structure.mean(&third, &terms)
+}
+
+/// Binary focal loss on logits: `-alpha * (1 - p)^gamma * ln(p)`, with `p` the chance of the true flag.
+/// Both factors come from softplus, so far logits keep finite values and slopes.
+@since("0.1.0")
+export fn focal(tape: &Tape, logits: &Var, flags: &Var, alpha: Float64, gamma: Float64) -> Taped[Var] {
+  matched("focal", logits, &[*flags])?
+
+  if !(gamma >= 0.0) || !F.isFinite(alpha) { return Error.fail(Error.InvalidArgument, "focal needs a finite alpha and gamma >= 0") }
+
+  let dtype = logits.value.dtype
+  let isSet = Elementwise.compare(Elementwise.GreaterEqual, &flags.value, &Create.scalar(0.5, flags.value.dtype))?
+  let (first, side) = Tapes.constant(tape, Elementwise.choose(&isSet, &Create.scalar(1.0, dtype), &Create.scalar(-1.0, dtype))?)
+  let (second, share) = Tapes.constant(&first, Elementwise.choose(&isSet, &Create.scalar(alpha, dtype), &Create.scalar(1.0 - alpha, dtype))?)
+  let (third, toward) = Arith.multiply(&second, logits, &side)?
+  let (fourth, away) = Arith.negate(&third, &toward)?
+  let (fifth, surprise) = Smooth.softplus(&fourth, &away)?
+  let (sixth, doubt) = Smooth.softplus(&fifth, &toward)?
+  let (seventh, exponent) = Arith.scale(&sixth, &doubt, -gamma)?
+  let (eighth, focus) = Arith.exp(&seventh, &exponent)?
+  let (ninth, weighed) = Arith.multiply(&eighth, &focus, &surprise)?
+  let (tenth, terms) = Arith.multiply(&ninth, &weighed, &share)?
+
+  Structure.mean(&tenth, &terms)
+}
+
+/// The sum of `left * right` over the last axis of `[rows, width]`.
+fn rowDot(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] {
+  let (first, product) = Arith.multiply(tape, left, right)?
+
+  Structure.sumAlong(&first, &product, 1, false)
+}
+
+/// `1 - cosine` for rows on one side, and how far the cosine exceeds `margin` for rows on opposite sides.
+@since("0.1.0")
+export fn cosineEmbedding(tape: &Tape, left: &Var, right: &Var, sides: &Var, margin: Float64) -> Taped[Var] {
+  matched("cosineEmbedding", left, &[*right])?
+
+  if left.value.shape.length() != 2 || sides.value.shape != [left.value.shape[0]] {
+    return Error.fail(Error.ShapeMismatch, "cosineEmbedding needs vectors [n, d] and sides [n]")
+  }
+
+  let (first, dot) = rowDot(tape, left, right)?
+  let (second, leftSquare) = rowDot(&first, left, left)?
+  let (third, rightSquare) = rowDot(&second, right, right)?
+  let (fourth, squares) = Arith.multiply(&third, &leftSquare, &rightSquare)?
+  let (fifth, floor) = Tapes.constant(&fourth, Create.scalar(NORM_FLOOR, left.value.dtype))
+  let (sixth, held) = Select.maximum(&fifth, &squares, &floor)?
+  let (seventh, norms) = Smooth.sqrt(&sixth, &held)?
+  let (eighth, cosine) = Arith.divide(&seventh, &dot, &norms)?
+  let (ninth, negated) = Arith.negate(&eighth, &cosine)?
+  let (tenth, together) = Arith.shift(&ninth, &negated, 1.0)?
+  let (eleventh, excess) = Arith.shift(&tenth, &cosine, -margin)?
+  let (twelfth, apart) = Arith.relu(&eleventh, &excess)?
+  let (thirteenth, terms) = atLeast(&twelfth, sides, 0.0, &together, &apart)?
+
+  Structure.mean(&thirteenth, &terms)
+}
+
+/// How far each other class comes within `margin` of the true one, to the power `p` of one or two.
+@since("0.1.0")
+export fn multiMargin(tape: &Tape, scores: &Var, classes: &Var, p: Float64, margin: Float64) -> Taped[Var] {
+  if p != 1.0 && p != 2.0 { return Error.fail(Error.InvalidArgument, "multiMargin p must be 1 or 2, got " + p.toText()) }
+
+  let chosen = classesOf("multiMargin", scores, classes)?
+  let (rows, width) = (scores.value.shape[0], scores.value.shape[1])
+  let others = (0..rows * width).toArray().map(|at: Int| if chosen[at / width] == at % width { 0.0 } else { 1.0 })
+  let (first, picked) = pick(tape, scores, &chosen)?
+  let (second, truth) = Structure.reshape(&first, &picked, &[rows, 1])?
+  let (third, lead) = Arith.subtract(&second, &truth, scores)?
+  let (fourth, gaps) = shortfall(&third, &lead, margin)?
+  let (fifth, mask) = Tapes.constant(&fourth, Tensors.fromValues(&others, &[rows, width], scores.value.dtype)?)
+  let (sixth, kept) = Arith.multiply(&fifth, &gaps, &mask)?
+
+  if p == 1.0 { return Structure.mean(&sixth, &kept) }
+
+  let (seventh, squared) = Arith.multiply(&sixth, &kept, &kept)?
+
+  Structure.mean(&seventh, &squared)
+}

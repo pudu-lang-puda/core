@@ -24,7 +24,7 @@ Owns the shape every neural module shares. A module is a record with a local nam
 ```pudu
 export type Settings = { training: Bool, dtype: DType }
 export type Update = { name: Str, tensor: Tensor }
-export type Pass = { tape: Tape, bound: Bound, prefix: Str, settings: Settings, stream: Stream, updates: Array[Update] }
+export type Pass = { tape: Tape, bound: Bound, prefix: Str, settings: Settings, stream: Stream, updates: Array[Update], visible: Option[Tensor] }
 export type Passed[T] = Threaded[Pass, T]
 export type Call = { pass: Pass, input: Var }
 export type Step = Mapper[Call, Passed[Var]]
@@ -36,6 +36,8 @@ export fn empty(name: Str) -> Module
 export fn build(name: Str, params: Store, step: Step) -> Module
 export fn scoped(prefix: &Str, name: Str) -> Str
 export fn begin(tape: &Tape, bound: &Bound, settings: Settings, stream: Stream) -> Pass
+export fn withTape(pass: &Pass, nextTape: Tape) -> Pass
+export fn withVisible(pass: &Pass, visible: Option[Tensor]) -> Pass
 export fn run(target: &Module, pass: &Pass, input: &Var) -> Passed[Var]
 export fn forward(target: &Module, tape: &Tape, bound: &Bound, settings: Settings, seed: Int, input: &Var) -> Passed[Var]
 export fn evaluate(target: &Module, tape: &Tape, bound: &Bound, input: &Var) -> Passed[Var]
@@ -48,6 +50,7 @@ export fn unfreeze(target: &Module, store: &Store) -> Fallible[Store]
 
 ### Governance
 
+- `visible` is a bool `[batch, time]` mask of the sequence steps that exist, or `None` when every step exists. `begin` sets it to `None`. `withVisible` replaces it, and sequence modules such as attention read it from the pass they receive.
 - `scoped(prefix, name)` appends `name` and a dot to the prefix; the root prefix is empty, so a root module named `mlp` owns parameters under `mlp.`.
 - `run` scopes the pass prefix by `target.name` through `scoped` and calls `target.step`; the returned pass restores the caller's prefix so siblings each scope from the same parent. A leaf reads a parameter with `pass.prefix + localName`.
 - `forward` builds a pass at the root prefix with a seeded stream and runs the module; `evaluate` does the same with evaluation settings and stream seed zero.
@@ -57,12 +60,12 @@ export fn unfreeze(target: &Module, store: &Store) -> Fallible[Store]
 
 ### Linkage
 
-- **Requires:** [[Store]], [[Tape]], [[Var]], [[Settings]], [[Callback]] (`Mapper`), [[Random stream]], [[Error]].
+- **Requires:** [[Store]], [[Tape]], [[Var]], [[Settings]], [[Callback]] (`Mapper`), [[Random stream]], [[Error]], [[Tensor]], [[Option]].
 - **Consumed by:** every layer, [[Compose]], [[Attention]], [[Recurrent]], and tests.
 
 ## Algorithm
 
-1. `begin` copies the tape and bound parameters into a pass with the empty prefix, given settings, stream, and no updates.
+1. `begin` copies the tape and bound parameters into a pass with the empty prefix, given settings, stream, no updates, and no visibility mask.
 2. `run` copies the pass with `prefix = scoped(&pass.prefix, target.name)`, invokes the step with `Call{pass, input}`, and restores the caller's prefix on the returned pass.
 3. `forward` seeds `Stream.seeded(seed)` and delegates to `begin` and `run`.
 4. `evaluate` delegates to `forward` with `EVALUATION` and seed zero.

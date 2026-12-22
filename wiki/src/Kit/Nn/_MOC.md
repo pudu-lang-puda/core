@@ -22,6 +22,7 @@ The neural unit is layered in seven tiers, lowest first: Init, State, Losses, Mo
 - [[Losses/Classification]]: cross-entropy (soft targets and indices), binary cross-entropy, KL divergence.
 - [[Losses/Sequence]]: scaled CTC negative log-likelihood.
 - [[Losses/Metric]]: triplet and contrastive embedding losses.
+- [[Losses/Recorded]]: tape-recorded losses whose values and slopes match their plain twins.
 
 ## Modules
 
@@ -38,11 +39,14 @@ The neural unit is layered in seven tiers, lowest first: Init, State, Losses, Mo
 - [[Layers/Activation]]: stateless activation modules.
 - [[Layers/Dropout]]: inverted dropout with stream-threaded masks.
 - [[Layers/Norm]]: layer, RMS, group, and batch normalization.
+- [[Layers/Resample]]: linear resizing, affine grids, and grid sampling under one alignment rule.
 
 ## Attention
 
 - [[Attention/Attention]]: multi-head attention and pre-norm transformer block.
+- [[Attention/Masks]]: causal and padding visibility rules, and masked scaled dot-product attention.
 
 ## Recurrent
 
 - [[Recurrent/Recurrent]]: LSTM and GRU sequence modules.
+- [[Recurrent/Stack]]: stacked and bidirectional LSTM and GRU layers.

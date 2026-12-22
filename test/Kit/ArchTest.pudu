@@ -181,7 +181,7 @@ fn runTrainableScenario() -> Fallible[TrainableFacts] {
     let (tape0, bound) = Stores.bind(&Tapes.empty(), &store)
     let (tape1, xVar) = Tapes.constant(&tape0, inputIds)
     let (tape2, yVar) = Tapes.constant(&tape1, targets)
-    let pass0 = Modules.Pass{tape: tape2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(step + 1), prefix: "", updates: []}
+    let pass0 = Modules.begin(&tape2, &bound, Modules.TRAINING, Streams.seeded(step + 1))
     let (pass1, logitsVar) = Modules.run(&model, &pass0, &xVar)?
 
     outShape = logitsVar.value.shape

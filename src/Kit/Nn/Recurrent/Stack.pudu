@@ -1,0 +1,158 @@
+/** @Kit.Nn.Recurrent.Stack — recurrent layers in depth and in both directions
+ *
+ * A stack is built from the single-layer sequence modules. Each layer runs one cell per direction, joins
+ * their answers along the feature axis, and feeds the next layer. A backward cell reads the sequence in
+ * reverse and its answer is turned back, so every step sees the steps after it. Dropout acts between
+ * layers and never on the last answer.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Recurrent.Stack
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Layers.Dropout as Dropout
+import Kit.Nn.Modules.Compose as Compose
+import Kit.Nn.Modules.Module {Call, Module, Passed}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.Recurrent.Recurrent as Recurrent
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Drawn, Stream}
+
+/** @Kit.Nn.Recurrent.Stack.CellKind — the recurrent cell of every layer */
+@since("0.1.0")
+export type CellKind =
+  | Lstm
+  | Gru
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Nn.Recurrent.Stack.Direction — the ways that each layer reads the sequence */
+@since("0.1.0")
+export type Direction =
+  | Forward
+  | Backward
+  | Bidirectional
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Nn.Recurrent.Stack.StackSpec — the shape of a stack
+ *
+ * @field cell       recurrent cell of every layer
+ * @field inputSize  features of the input
+ * @field hidden     features that one cell answers
+ * @field layers     number of layers
+ * @field direction  ways that each layer reads the sequence
+ * @field dropout    chance that a feature between layers is dropped while training
+ */
+
+@since("0.1.0")
+export type StackSpec = { cell: CellKind, inputSize: Int, hidden: Int, layers: Int, direction: Direction, dropout: Float64 } derives Show, Ord, Encode, Decode
+
+/** @Kit.Nn.Recurrent.Stack.CellBuilder — draws one sequence module from its name and sizes */
+@since("0.1.0")
+export type CellBuilder = fn(&Stream, Str, Int, Int, DType) -> Drawn[Module]
+
+/// One reading of the sequence: the name of its cell, and whether it runs from the end.
+type Way = { name: Str, reversed: Bool }
+
+const CELLS: Map[CellKind, CellBuilder] = mapOf([(Lstm, Recurrent.lstm), (Gru, Recurrent.gru)])
+
+const AHEAD: Way = Way{name: "forward", reversed: false}
+
+const BEHIND: Way = Way{name: "backward", reversed: true}
+
+const WAYS: Map[Direction, Array[Way]] = mapOf([(Forward, [AHEAD]), (Backward, [BEHIND]), (Bidirectional, [AHEAD, BEHIND])])
+
+/// The features that a stack answers for each step.
+@since("0.1.0")
+export fn outputSize(spec: &StackSpec) -> Int { spec.hidden * waysOf(spec.direction).length() }
+
+/// The readings of `direction`, in the order that their answers are joined.
+fn waysOf(direction: Direction) -> Array[Way] { Option.unwrapOr(WAYS.get(direction), [AHEAD]) }
+
+/// A recurrent stack over `[batch, time, inputSize]` answering `[batch, time, outputSize(spec)]`.
+/// Cells are named `forward_0`, `backward_0`, `forward_1`, and so on.
+@since("0.1.0")
+export fn create(stream: &Stream, name: Str, spec: &StackSpec, dtype: DType) -> Drawn[Module] {
+  if spec.layers < 1 { return Error.fail(Error.InvalidArgument, "a recurrent stack needs a layer, got " + spec.layers.toText()) }
+
+  let _checked = Dropout.create("between", spec.dropout)?
+  let build = Option.unwrapOr(CELLS.get(spec.cell), Recurrent.lstm)
+  let ways = waysOf(spec.direction)
+  var current = *stream
+  var params = Stores.empty()
+  var layers: Array[Array[Module]] = []
+
+  for depth in 0..spec.layers {
+    let width = if depth == 0 { spec.inputSize } else { outputSize(spec) }
+    var cells: Array[Module] = []
+
+    for way in ways {
+      let (advanced, cell) = build(&current, way.name + "_" + depth.toText(), width, spec.hidden, dtype)?
+
+      params = Stores.merge(&params, &Compose.prefixed(cell.name + ".", &cell.params)?)?
+      cells = cells.push(cell)
+      current = advanced
+    }
+
+    layers = layers.push(cells)
+  }
+
+  let rate = spec.dropout
+
+  Ok((current, Modules.build(name, params, |call: Call| forward(&call, &layers, &ways, rate))))
+}
+
+/// Every layer in order, with dropout between them.
+fn forward(call: &Call, layers: &Array[Array[Module]], ways: &Array[Way], dropout: Float64) -> Passed[Var] {
+  let shape = call.input.value.shape
+
+  if shape.length() != 3 { return Error.fail(Error.ShapeMismatch, "a recurrent stack expects [batch, time, features], got " + Shape.render(&shape)) }
+
+  var pass = call.pass
+  var current = call.input
+
+  for depth in 0..layers.length() {
+    if depth > 0 {
+      let (thinned, kept) = Dropout.apply(&pass, &current, dropout)?
+
+      pass = thinned
+      current = kept
+    }
+
+    var answers: Array[Var] = []
+
+    for at in 0..ways.length() {
+      let (turned, input) = facing(&pass.tape, &current, ways[at].reversed)?
+      let (ran, output) = Modules.run(&layers[depth][at], &Modules.withTape(&pass, turned), &input)?
+      let (settled, answer) = facing(&ran.tape, &output, ways[at].reversed)?
+
+      pass = Modules.withTape(&ran, settled)
+      answers = answers.push(answer)
+    }
+
+    let (joined, features) = Structure.concat(&pass.tape, &answers, 2)?
+
+    pass = Modules.withTape(&pass, joined)
+    current = features
+  }
+
+  Ok((pass, current))
+}
+
+/// `sequence` itself, or with its time axis reversed.
+fn facing(tape: &Tape, sequence: &Var, reversed: Bool) -> Taped[Var] {
+  if !reversed { return Ok((*tape, *sequence)) }
+
+  let time = sequence.value.shape[1]
+  let (first, timeFirst) = Structure.permute(tape, sequence, &[1, 0, 2])?
+  let (second, turned) = Structure.gather(&first, &timeFirst, &(0..time).toArray().map(|step: Int| time - 1 - step))?
+
+  Structure.permute(&second, &turned, &[1, 0, 2])
+}

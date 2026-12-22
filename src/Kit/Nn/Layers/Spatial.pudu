@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Nn.Layers.Resample as Resample
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -261,42 +262,6 @@ export fn interpolateNearest2d(x: &Tensor, outH: Int, outW: Int) -> Fallible[Ten
 @since("0.1.0")
 export fn interpolateBilinear2d(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "interpolateBilinear2d requires a 4D NCHW tensor") }
-  if outH < 1 || outW < 1 { return Error.fail(Error.InvalidArgument, "interpolateBilinear2d output dims must be >= 1") }
 
-  let n = x.shape[0]
-  let c = x.shape[1]
-  let inH = x.shape[2]
-  let inW = x.shape[3]
-  let vals = Tensors.values(x)
-  var out: Array[Float64] = []
-
-  for bi in 0..n {
-    for ci in 0..c {
-      let planeOff = (bi * c + ci) * inH * inW
-
-      for oh in 0..outH {
-        let fy = if outH == 1 { 0.0 } else { F.fromInt(oh) * F.fromInt(inH - 1) / F.fromInt(outH - 1) }
-        let y0 = Option.unwrapOr(F.toInt(F.floor(fy)), 0)
-        let y1 = if y0 + 1 < inH { y0 + 1 } else { y0 }
-        let wy = fy - F.fromInt(y0)
-
-        for ow in 0..outW {
-          let fx = if outW == 1 { 0.0 } else { F.fromInt(ow) * F.fromInt(inW - 1) / F.fromInt(outW - 1) }
-          let x0 = Option.unwrapOr(F.toInt(F.floor(fx)), 0)
-          let x1 = if x0 + 1 < inW { x0 + 1 } else { x0 }
-          let wx = fx - F.fromInt(x0)
-          let v00 = vals[planeOff + y0 * inW + x0]
-          let v01 = vals[planeOff + y0 * inW + x1]
-          let v10 = vals[planeOff + y1 * inW + x0]
-          let v11 = vals[planeOff + y1 * inW + x1]
-          let top = v00 * (1.0 - wx) + v01 * wx
-          let bot = v10 * (1.0 - wx) + v11 * wx
-
-          out = out.push(top * (1.0 - wy) + bot * wy)
-        }
-      }
-    }
-  }
-
-  Tensors.fromValues(&out, &[n, c, outH, outW], x.dtype)
+  Resample.resize(x, &[outH, outW], Resample.Corners)
 }
