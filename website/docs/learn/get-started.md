@@ -25,8 +25,6 @@ cd my-app
 pudu install https://github.com/pudu-lang-puda/core.git
 ```
 
-The repository README shows `pudu add @pudu-lang-puda/core`. Pudu 0.1.5 has no `add` command and reports `unknown command 'add'`, so use `pudu install` as shown above.
-
 ## Multiply two matrices
 
 Let `A` be a matrix with 2 rows and 3 columns, and `B` a matrix with 3 rows and 2 columns. Their product `C = A B` is a 2 by 2 matrix whose entries are `c_ij = sum_k a_ik b_kj`, a sum over the shared inner index. For the matrices below, the product works out as shown.
