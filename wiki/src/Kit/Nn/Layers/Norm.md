@@ -22,10 +22,10 @@ Builds normalization modules over recorded autograd operations. Layer norm and R
 ### Signatures
 
 ```pudu
-export fn layerNorm(name: Str, features: Int, epsilon: Float64, dtype: DType) -> Result[Module, KitError]
-export fn rmsNorm(name: Str, features: Int, epsilon: Float64, dtype: DType) -> Result[Module, KitError]
-export fn groupNorm(name: Str, groups: Int, channels: Int, epsilon: Float64, dtype: DType) -> Result[Module, KitError]
-export fn batchNorm(name: Str, channels: Int, momentum: Float64, epsilon: Float64, dtype: DType) -> Result[Module, KitError]
+export fn layerNorm(name: Str, features: Int, epsilon: Float64, dtype: DType) -> Fallible[Module]
+export fn rmsNorm(name: Str, features: Int, epsilon: Float64, dtype: DType) -> Fallible[Module]
+export fn groupNorm(name: Str, groups: Int, channels: Int, epsilon: Float64, dtype: DType) -> Fallible[Module]
+export fn batchNorm(name: Str, channels: Int, momentum: Float64, epsilon: Float64, dtype: DType) -> Fallible[Module]
 ```
 
 ### Governance

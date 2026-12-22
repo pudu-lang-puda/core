@@ -6,7 +6,7 @@ import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Storage.Tensor {Tensor}
 
 /** @Kit.Autograd.Engine.ForwardAdApi.UnpackedDualTensor — unpacked primal and tangent tensors of a forward-mode dual value
@@ -74,7 +74,7 @@ fn containsInt(items: &Array[Int], target: Int) -> Bool {
 }
 
 /// Validates that all `indices` are non-negative and appends unique entries to `existing`.
-fn appendUniqueIndices(existing: &Array[Int], indices: &Array[Int], label: Str) -> Result[Array[Int], KitError] {
+fn appendUniqueIndices(existing: &Array[Int], indices: &Array[Int], label: Str) -> Fallible[Array[Int]] {
   var next = *existing
 
   for idx in *indices {
@@ -104,7 +104,7 @@ export fn enterDualLevel(state: &DualLevelState) -> DualLevelState { DualLevelSt
  */
 
 @since("0.1.0")
-export fn exitDualLevel(state: &DualLevelState) -> Result[DualLevelState, KitError] {
+export fn exitDualLevel(state: &DualLevelState) -> Fallible[DualLevelState] {
   if state.depth <= 0 { return Error.fail(Error.InvalidArgument, "cannot exit dual level when depth is 0") }
 
   Ok(DualLevelState{depth: state.depth - 1})
@@ -213,7 +213,7 @@ export fn saveForBackward(ctx: &FunctionCtx, tensors: &Array[Tensor]) -> Functio
  */
 
 @since("0.1.0")
-export fn markDirty(ctx: &FunctionCtx, indices: &Array[Int]) -> Result[FunctionCtx, KitError] {
+export fn markDirty(ctx: &FunctionCtx, indices: &Array[Int]) -> Fallible[FunctionCtx] {
   let dirty = appendUniqueIndices(&ctx.dirtyIndices, indices, "markDirty")?
 
   Ok(FunctionCtx{..*ctx, dirtyIndices: dirty})
@@ -228,7 +228,7 @@ export fn markDirty(ctx: &FunctionCtx, indices: &Array[Int]) -> Result[FunctionC
  */
 
 @since("0.1.0")
-export fn markNonDifferentiable(ctx: &FunctionCtx, indices: &Array[Int]) -> Result[FunctionCtx, KitError] {
+export fn markNonDifferentiable(ctx: &FunctionCtx, indices: &Array[Int]) -> Fallible[FunctionCtx] {
   let nonDiff = appendUniqueIndices(&ctx.nonDiffIndices, indices, "markNonDifferentiable")?
 
   Ok(FunctionCtx{..*ctx, nonDiffIndices: nonDiff})
@@ -278,7 +278,7 @@ export fn makeVariable(data: Tensor, requiresGrad: Bool) -> Variable {
  */
 
 @since("0.1.0")
-export fn retainGrad(variable: &Variable) -> Result[Variable, KitError] {
+export fn retainGrad(variable: &Variable) -> Fallible[Variable] {
   if !variable.requiresGrad {
     return Error.fail(Error.InvalidArgument, "cannot retain gradient on a variable that does not require gradients")
   }

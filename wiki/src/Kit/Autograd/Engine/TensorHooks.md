@@ -35,7 +35,7 @@ Provides an immutable, value-semantic registry for post-accumulate gradient hook
 ## Negative Logic (Prohibited Paths)
 
 - `runPostAccumulateGradHooks` short-circuits on the first hook returning `Err(KitError)` and never invokes subsequent hooks after a failure.
-- `PostAccumulateGradHook` uses `Kit.Core.Functions.Callback.TryTransform[Tensor, KitError]` rather than an inline function type.
+- `PostAccumulateGradHook` uses `Attempt[Tensor]` rather than an inline function type.
 - This module lives in the `Engine` tier and never imports `Check` or `Composite`.
 
 ## Grill Log

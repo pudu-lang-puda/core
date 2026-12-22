@@ -6,7 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Std.Time as Time
 import Kit.Compute.Contracts.Backend {Backend}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Cpu.Backend.Cpu as CpuBackend
 import Kit.Metal.Backend.Bridge as MetalBridge
@@ -65,7 +65,7 @@ fn benchRect(
   k: Int,
   n: Int,
   iters: Int
-) -> Result[Str, KitError] {
+) -> Fallible[Str] {
   var aVals: Array[Float64] = []
   var bVals: Array[Float64] = []
 
@@ -123,7 +123,7 @@ fn benchRect(
   Ok(label + ": amxMedUs=" + amxMed.toText() + " (diff=" + amxDiff.toText() + ") | gpuMedUs=" + gpuMed.toText() + " p95Us=" + gpuP95.toText() + " (diff=" + gpuDiff.toText() + ") | cpuMedUs=" + cpuMed.toText() + " | best=" + bestGf.toText() + " GF/s (" + speedup.toText() + "x)")
 }
 
-fn runBench() -> Result[Array[Str], KitError] {
+fn runBench() -> Fallible[Array[Str]] {
   let tCold = Time.monotonicNanos()
   let gpu = Metal.defaultDevice()
   let coldInitMs = F.fromInt(Time.monotonicNanos() - tCold) / 1000000.0

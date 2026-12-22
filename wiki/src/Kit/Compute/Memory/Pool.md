@@ -27,9 +27,9 @@ export type Block = { id: Int, requestedBytes: Int, alignedBytes: Int, inUse: Bo
 export type SyncEvent = { id: Int, streamId: Int, sequence: Int, signaled: Bool } derives Show, Ord, Encode, Decode
 export type MemoryPool = { config: PoolConfig, nextId: Int, blocks: Array[Block], activeBytes: Int, cachedBytes: Int, peakBytes: Int, cacheHits: Int, allocations: Int, events: Map[Int, SyncEvent] } derives Show, Ord, Encode, Decode
 
-export fn create(config: PoolConfig) -> Result[MemoryPool, KitError]
-export fn allocate(pool: &MemoryPool, bytes: Int) -> Result[(MemoryPool, Int), KitError]
-export fn release(pool: &MemoryPool, blockId: Int) -> Result[MemoryPool, KitError]
+export fn create(config: PoolConfig) -> Fallible[MemoryPool]
+export fn allocate(pool: &MemoryPool, bytes: Int) -> Fallible[(MemoryPool, Int)]
+export fn release(pool: &MemoryPool, blockId: Int) -> Fallible[MemoryPool]
 export fn trim(pool: &MemoryPool) -> MemoryPool
 export fn fragmentation(pool: &MemoryPool) -> Float64
 export fn signalEvent(pool: &MemoryPool, eventId: Int, streamId: Int, sequence: Int) -> MemoryPool

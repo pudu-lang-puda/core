@@ -6,7 +6,7 @@ import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Distributed.Collectives.Comm as Comm
 import Kit.Distributed.Config.Topology as Topo
 import Kit.Nn.State.Store {Store}
@@ -28,7 +28,7 @@ export type PipelineStep = { stage: Int, microBatch: Int, isBackward: Bool } der
  */
 
 @since("0.1.0")
-export fn dataParallelAverage(replicaGrads: &Array[Store]) -> Result[Store, KitError] {
+export fn dataParallelAverage(replicaGrads: &Array[Store]) -> Fallible[Store] {
   if replicaGrads.isEmpty() { return Error.fail(Error.InvalidArgument, "dataParallelAverage requires at least one replica") }
 
   let first = replicaGrads[0]
@@ -58,7 +58,7 @@ export fn dataParallelAverage(replicaGrads: &Array[Store]) -> Result[Store, KitE
  */
 
 @since("0.1.0")
-export fn columnParallelLinear(x: &Tensor, weight: &Tensor, tpSize: Int) -> Result[Array[Tensor], KitError] {
+export fn columnParallelLinear(x: &Tensor, weight: &Tensor, tpSize: Int) -> Fallible[Array[Tensor]] {
   if Tensors.rank(weight) != 2 || tpSize <= 0 || weight.shape[1] % tpSize != 0 {
     return Error.fail(Error.ShapeMismatch, "columnParallelLinear requires rank-2 weight with outDim divisible by tpSize")
   }
@@ -87,7 +87,7 @@ export fn columnParallelLinear(x: &Tensor, weight: &Tensor, tpSize: Int) -> Resu
  */
 
 @since("0.1.0")
-export fn rowParallelLinear(shardedInputs: &Array[Tensor], weight: &Tensor, tpSize: Int) -> Result[Tensor, KitError] {
+export fn rowParallelLinear(shardedInputs: &Array[Tensor], weight: &Tensor, tpSize: Int) -> Fallible[Tensor] {
   if shardedInputs.length() != tpSize || Tensors.rank(weight) != 2 || tpSize <= 0 || weight.shape[0] % tpSize != 0 {
     return Error.fail(Error.ShapeMismatch, "rowParallelLinear requires tpSize shards matching row-divisible weight")
   }
@@ -120,7 +120,7 @@ export fn rowParallelLinear(shardedInputs: &Array[Tensor], weight: &Tensor, tpSi
  */
 
 @since("0.1.0")
-export fn schedule1F1B(numStages: Int, numMicroBatches: Int) -> Result[Array[PipelineStep], KitError] {
+export fn schedule1F1B(numStages: Int, numMicroBatches: Int) -> Fallible[Array[PipelineStep]] {
   if numStages < 1 || numMicroBatches < 1 {
     return Error.fail(Error.InvalidArgument, "schedule1F1B requires at least one stage and one micro-batch")
   }

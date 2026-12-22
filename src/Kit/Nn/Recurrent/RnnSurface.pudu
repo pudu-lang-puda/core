@@ -4,13 +4,13 @@ module Kit.Nn.Recurrent.RnnSurface
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Nn.Recurrent.Cells as Cells
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// Dequantizes an affine-quantized tensor `(q - zeroPoint) * scale`.
-fn dequantizeWeight(qWeight: &Tensor, scale: Float64, zeroPoint: Int) -> Result[Tensor, KitError] {
+fn dequantizeWeight(qWeight: &Tensor, scale: Float64, zeroPoint: Int) -> Fallible[Tensor] {
   if !F.isFinite(scale) || scale <= 0.0 {
     return Error.fail(Error.InvalidArgument, "quantized recurrent cell scale must be finite and > 0")
   }
@@ -32,7 +32,7 @@ fn rolloutRnn(
   bIh: &Tensor,
   bHh: &Tensor,
   useRelu: Bool
-) -> Result[(Tensor, Tensor), KitError] {
+) -> Fallible[(Tensor, Tensor)] {
   if Tensors.rank(input) != 3 || Tensors.rank(h0) != 2 {
     return Error.fail(Error.ShapeMismatch, "rnn rollout requires input [seqLen, batch, inDim] and h0 [batch, hiddenDim]")
   }
@@ -82,7 +82,7 @@ fn rolloutRnn(
  */
 
 @since("0.1.0")
-export fn rnnReluCell(x: &Tensor, h: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Result[Tensor, KitError] {
+export fn rnnReluCell(x: &Tensor, h: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Fallible[Tensor] {
   Cells.rnnCell(x, h, wIh, wHh, bIh, bHh, true)
 }
 
@@ -99,7 +99,7 @@ export fn rnnReluCell(x: &Tensor, h: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &
  */
 
 @since("0.1.0")
-export fn rnnTanhCell(x: &Tensor, h: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Result[Tensor, KitError] {
+export fn rnnTanhCell(x: &Tensor, h: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Fallible[Tensor] {
   Cells.rnnCell(x, h, wIh, wHh, bIh, bHh, false)
 }
 
@@ -116,7 +116,7 @@ export fn rnnTanhCell(x: &Tensor, h: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &
  */
 
 @since("0.1.0")
-export fn rnnRelu(input: &Tensor, h0: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Result[(Tensor, Tensor), KitError] {
+export fn rnnRelu(input: &Tensor, h0: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Fallible[(Tensor, Tensor)] {
   rolloutRnn(input, h0, wIh, wHh, bIh, bHh, true)
 }
 
@@ -133,7 +133,7 @@ export fn rnnRelu(input: &Tensor, h0: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: 
  */
 
 @since("0.1.0")
-export fn rnnTanh(input: &Tensor, h0: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Result[(Tensor, Tensor), KitError] {
+export fn rnnTanh(input: &Tensor, h0: &Tensor, wIh: &Tensor, wHh: &Tensor, bIh: &Tensor, bHh: &Tensor) -> Fallible[(Tensor, Tensor)] {
   rolloutRnn(input, h0, wIh, wHh, bIh, bHh, false)
 }
 
@@ -165,7 +165,7 @@ export fn quantizedGruCell(
   zeroIh: Int,
   scaleHh: Float64,
   zeroHh: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
   let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
 
@@ -202,7 +202,7 @@ export fn quantizedLstmCell(
   zeroIh: Int,
   scaleHh: Float64,
   zeroHh: Int
-) -> Result[(Tensor, Tensor), KitError] {
+) -> Fallible[(Tensor, Tensor)] {
   let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
   let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
 
@@ -237,7 +237,7 @@ export fn quantizedRnnReluCell(
   zeroIh: Int,
   scaleHh: Float64,
   zeroHh: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
   let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
 
@@ -272,7 +272,7 @@ export fn quantizedRnnTanhCell(
   zeroIh: Int,
   scaleHh: Float64,
   zeroHh: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let dwIh = dequantizeWeight(wIh, scaleIh, zeroIh)?
   let dwHh = dequantizeWeight(wHh, scaleHh, zeroHh)?
 

@@ -4,10 +4,9 @@ module Kit.Inference.Sampling.Sampler
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
 import Kit.Inference.Config.Generation as GenCfg
 import Kit.Inference.Config.Generation {GenerationConfig}
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 
 type Candidate = { id: Int, score: Float64 }
@@ -31,7 +30,7 @@ export fn sampleNext(
   allowedTokens: &Array[Int],
   config: &GenerationConfig,
   stream: &Stream
-) -> Result[(Stream, Int), KitError] {
+) -> Drawn[Int] {
   let vocab = rawLogits.length()
 
   if vocab == 0 { return Error.fail(Error.InvalidArgument, "sampler requires non-empty logits") }

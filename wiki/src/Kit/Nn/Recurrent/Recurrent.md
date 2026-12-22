@@ -22,8 +22,8 @@ Builds single-layer LSTM and GRU modules over batch-first sequences `[B, T, I]`,
 ### Signatures
 
 ```pudu
-export fn lstm(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Stream, Module), KitError]
-export fn gru(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Stream, Module), KitError]
+export fn lstm(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Drawn[Module]
+export fn gru(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Drawn[Module]
 ```
 
 ### Governance

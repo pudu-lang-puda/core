@@ -22,10 +22,10 @@ Implements numerically stable classification losses from recorded autograd opera
 ### Signatures
 
 ```pudu
-export fn crossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result[(Tape, Var), KitError]
-export fn crossEntropyIndices(tape: &Tape, logits: &Var, indices: &Var) -> Result[(Tape, Var), KitError]
-export fn binaryCrossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result[(Tape, Var), KitError]
-export fn klDivergence(tape: &Tape, logProbabilities: &Var, targets: &Var) -> Result[(Tape, Var), KitError]
+export fn crossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Taped[Var]
+export fn crossEntropyIndices(tape: &Tape, logits: &Var, indices: &Var) -> Taped[Var]
+export fn binaryCrossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Taped[Var]
+export fn klDivergence(tape: &Tape, logProbabilities: &Var, targets: &Var) -> Taped[Var]
 ```
 
 ### Governance

@@ -23,6 +23,7 @@ Supplies the random source for initialization and dropout masks. The algorithm i
 
 ```pudu
 export type Stream = { state: UInt64 }
+export type Drawn[T] = Threaded[Stream, T]
 
 export fn seeded(seed: Int) -> Stream
 export fn nextBits(stream: &Stream) -> (Stream, UInt64)
@@ -42,7 +43,7 @@ export fn fork(stream: &Stream, lane: Int) -> Stream
 
 ### Linkage
 
-- **Requires:** `Std.Math.Float` (the standard float module, imported as `F`), [[Callback]] (`Projection` alias for the `many` draw).
+- **Requires:** `Std.Math.Float` (the standard float module, imported as `F`), [[Callback]] (`Projection` alias for the `many` draw), [[Error]] (`Threaded`).
 - **Consumed by:** none inside the audited set. Initializers and dropout masks are outside this set.
 
 ## Algorithm

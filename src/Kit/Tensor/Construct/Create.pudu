@@ -5,18 +5,18 @@ module Kit.Tensor.Construct.Create
 import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.Shape as Shape
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// A tensor of `shape` with every element `value`.
 @since("0.1.0")
-export fn full(shape: &Array[Int], value: Float64, dtype: DType) -> Result[Tensor, KitError] {
+export fn full(shape: &Array[Int], value: Float64, dtype: DType) -> Fallible[Tensor] {
   let total = Shape.validate(shape)?
 
   match Lanes.filled(total, Precision.round(dtype, value)) {
@@ -27,11 +27,11 @@ export fn full(shape: &Array[Int], value: Float64, dtype: DType) -> Result[Tenso
 
 /// A tensor of `shape` filled with zeros.
 @since("0.1.0")
-export fn zeros(shape: &Array[Int], dtype: DType) -> Result[Tensor, KitError] { full(shape, 0.0, dtype) }
+export fn zeros(shape: &Array[Int], dtype: DType) -> Fallible[Tensor] { full(shape, 0.0, dtype) }
 
 /// A tensor of `shape` filled with ones.
 @since("0.1.0")
-export fn ones(shape: &Array[Int], dtype: DType) -> Result[Tensor, KitError] { full(shape, 1.0, dtype) }
+export fn ones(shape: &Array[Int], dtype: DType) -> Fallible[Tensor] { full(shape, 1.0, dtype) }
 
 /// A rank-zero tensor holding `value`.
 @since("0.1.0")
@@ -41,7 +41,7 @@ export fn scalar(value: Float64, dtype: DType) -> Tensor {
 
 /// A rank-one tensor of `start`, `start + step`, … stopping before `stop`.
 @since("0.1.0")
-export fn arange(start: Float64, stop: Float64, step: Float64, dtype: DType) -> Result[Tensor, KitError] {
+export fn arange(start: Float64, stop: Float64, step: Float64, dtype: DType) -> Fallible[Tensor] {
   if step == 0.0 { return Error.fail(Error.InvalidArgument, "arange step must not be zero") }
 
   let span = F.ceil((stop - start) / step)
@@ -61,7 +61,7 @@ export fn arange(start: Float64, stop: Float64, step: Float64, dtype: DType) -> 
 
 /// An `n` by `n` identity matrix.
 @since("0.1.0")
-export fn eye(n: Int, dtype: DType) -> Result[Tensor, KitError] {
+export fn eye(n: Int, dtype: DType) -> Fallible[Tensor] {
   let shape = [n, n]
   let _ = Shape.validate(&shape)?
   var cells: Array[Float64] = []
@@ -75,7 +75,7 @@ export fn eye(n: Int, dtype: DType) -> Result[Tensor, KitError] {
 
 /// A tensor of `shape` with independent uniform draws in [low, high), and the stream after them.
 @since("0.1.0")
-export fn uniform(stream: &Stream, shape: &Array[Int], low: Float64, high: Float64, dtype: DType) -> Result[(Stream, Tensor), KitError] {
+export fn uniform(stream: &Stream, shape: &Array[Int], low: Float64, high: Float64, dtype: DType) -> Drawn[Tensor] {
   let total = Shape.validate(shape)?
   let (next, draws) = Streams.many(stream, total, |source: &Stream| Streams.between(source, low, high))
 
@@ -84,7 +84,7 @@ export fn uniform(stream: &Stream, shape: &Array[Int], low: Float64, high: Float
 
 /// A tensor of `shape` with independent normal draws of `mean` and `deviation`, and the stream after them.
 @since("0.1.0")
-export fn normal(stream: &Stream, shape: &Array[Int], mean: Float64, deviation: Float64, dtype: DType) -> Result[(Stream, Tensor), KitError] {
+export fn normal(stream: &Stream, shape: &Array[Int], mean: Float64, deviation: Float64, dtype: DType) -> Drawn[Tensor] {
   let total = Shape.validate(shape)?
   let (next, draws) = Streams.many(stream, total, Streams.normal)
   let scaled = Lanes.addScalar(&Lanes.scale(&Lanes.fromArray(&draws), deviation), mean)
@@ -94,4 +94,4 @@ export fn normal(stream: &Stream, shape: &Array[Int], mean: Float64, deviation: 
 
 /// A tensor shaped like `like` filled with `value`.
 @since("0.1.0")
-export fn fullLike(like: &Tensor, value: Float64) -> Result[Tensor, KitError] { full(&like.shape, value, like.dtype) }
+export fn fullLike(like: &Tensor, value: Float64) -> Fallible[Tensor] { full(&like.shape, value, like.dtype) }

@@ -32,8 +32,8 @@ export type Window = {
   inputCount: Int
 }
 
-export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Result[Int, KitError]
-export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Result[Window, KitError]
+export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Fallible[Int]
+export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Fallible[Window]
 ```
 
 ### Governance

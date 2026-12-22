@@ -5,7 +5,7 @@ module Kit.Nn.Losses.Functional
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -21,7 +21,7 @@ fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
  */
 
 @since("0.1.0")
-export fn smoothL1Loss(prediction: &Tensor, target: &Tensor, beta: Float64) -> Result[Float64, KitError] {
+export fn smoothL1Loss(prediction: &Tensor, target: &Tensor, beta: Float64) -> Fallible[Float64] {
   if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "smoothL1Loss shapes must match") }
   if beta <= 0.0 { return Error.fail(Error.InvalidArgument, "smoothL1Loss beta must be > 0") }
 
@@ -50,7 +50,7 @@ export fn smoothL1Loss(prediction: &Tensor, target: &Tensor, beta: Float64) -> R
  */
 
 @since("0.1.0")
-export fn nllLoss(logProbs: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+export fn nllLoss(logProbs: &Tensor, targets: &Tensor) -> Fallible[Float64] {
   if Tensors.rank(logProbs) != 2 || Tensors.rank(targets) != 1 || logProbs.shape[0] != targets.shape[0] {
     return Error.fail(Error.ShapeMismatch, "nllLoss requires logProbs [n, c] and targets [n]")
   }
@@ -86,7 +86,7 @@ export fn nllLoss(logProbs: &Tensor, targets: &Tensor) -> Result[Float64, KitErr
  */
 
 @since("0.1.0")
-export fn poissonNllLoss(input: &Tensor, target: &Tensor, logInput: Bool, eps: Float64) -> Result[Float64, KitError] {
+export fn poissonNllLoss(input: &Tensor, target: &Tensor, logInput: Bool, eps: Float64) -> Fallible[Float64] {
   if input.shape != target.shape { return Error.fail(Error.ShapeMismatch, "poissonNllLoss shapes must match") }
 
   let iv = Tensors.values(input)
@@ -116,7 +116,7 @@ export fn poissonNllLoss(input: &Tensor, target: &Tensor, logInput: Bool, eps: F
  */
 
 @since("0.1.0")
-export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, eps: Float64) -> Result[Float64, KitError] {
+export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, eps: Float64) -> Fallible[Float64] {
   if input.shape != target.shape || input.shape != variance.shape {
     return Error.fail(Error.ShapeMismatch, "gaussianNllLoss requires matching shapes")
   }
@@ -150,7 +150,7 @@ export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, ep
  */
 
 @since("0.1.0")
-export fn hingeEmbeddingLoss(input: &Tensor, target: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+export fn hingeEmbeddingLoss(input: &Tensor, target: &Tensor, margin: Float64) -> Fallible[Float64] {
   if input.shape != target.shape { return Error.fail(Error.ShapeMismatch, "hingeEmbeddingLoss shapes must match") }
 
   let iv = Tensors.values(input)
@@ -184,7 +184,7 @@ export fn hingeEmbeddingLoss(input: &Tensor, target: &Tensor, margin: Float64) -
  */
 
 @since("0.1.0")
-export fn marginRankingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+export fn marginRankingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float64) -> Fallible[Float64] {
   if x1.shape != x2.shape || x1.shape != y.shape { return Error.fail(Error.ShapeMismatch, "marginRankingLoss shapes must match") }
 
   let v1 = Tensors.values(x1)
@@ -213,7 +213,7 @@ export fn marginRankingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float6
  */
 
 @since("0.1.0")
-export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Result[Float64, KitError] {
+export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Fallible[Float64] {
   if input.shape != target.shape { return Error.fail(Error.ShapeMismatch, "softMarginLoss shapes must match") }
 
   let iv = Tensors.values(input)
@@ -244,7 +244,7 @@ export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Result[Float64, Kit
  */
 
 @since("0.1.0")
-export fn focalLoss(logits: &Tensor, targets: &Tensor, alpha: Float64, gamma: Float64) -> Result[Float64, KitError] {
+export fn focalLoss(logits: &Tensor, targets: &Tensor, alpha: Float64, gamma: Float64) -> Fallible[Float64] {
   if logits.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "focalLoss shapes must match") }
   if gamma < 0.0 { return Error.fail(Error.InvalidArgument, "focalLoss gamma must be >= 0") }
 

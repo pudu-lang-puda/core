@@ -25,15 +25,15 @@ Bounds gradients before an optimizer step. A closed `Mode` enum keys a const tab
 export type Mode = | GlobalNorm | PerTensorNorm | Value
 export type Clip = { mode: Mode, threshold: Float64 }
 export type Invocation = { grads: Store, clip: Clip }
-export type Clipper = Mapper[Invocation, Result[(Store, Float64), KitError]]
+export type Clipper = Mapper[Invocation, Stored[Float64]]
 
 export const ALL: Array[Mode]
 export fn globalNorm(threshold: Float64) -> Clip
 export fn perTensorNorm(threshold: Float64) -> Clip
 export fn value(threshold: Float64) -> Clip
 export fn validateClip(clip: &Clip) -> Validation.ValidationResult
-export fn checkedClip(clip: Clip) -> Result[Clip, KitError]
-export fn clip(grads: &Store, clip: &Clip) -> Result[(Store, Float64), KitError]
+export fn checkedClip(clip: Clip) -> Fallible[Clip]
+export fn clip(grads: &Store, clip: &Clip) -> Stored[Float64]
 ```
 
 ### Governance

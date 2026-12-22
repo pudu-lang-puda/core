@@ -26,15 +26,15 @@ export type NormKind = | L1 | L2 | Inf derives Show, Ord, Encode, Decode
 export type LuFactor = { l: Tensor, u: Tensor, pivot: Array[Int], sign: Float64 }
 export type QrFactor = { q: Tensor, r: Tensor }
 
-export fn trace(matrix: &Tensor) -> Result[Float64, KitError]
-export fn norm(tensor: &Tensor, kind: NormKind) -> Result[Float64, KitError]
-export fn outer(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-export fn cholesky(matrix: &Tensor) -> Result[Tensor, KitError]
-export fn lu(matrix: &Tensor) -> Result[LuFactor, KitError]
-export fn qr(matrix: &Tensor) -> Result[QrFactor, KitError]
-export fn solve(matrix: &Tensor, rhs: &Tensor) -> Result[Tensor, KitError]
-export fn det(matrix: &Tensor) -> Result[Float64, KitError]
-export fn inv(matrix: &Tensor) -> Result[Tensor, KitError]
+export fn trace(matrix: &Tensor) -> Fallible[Float64]
+export fn norm(tensor: &Tensor, kind: NormKind) -> Fallible[Float64]
+export fn outer(left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+export fn cholesky(matrix: &Tensor) -> Fallible[Tensor]
+export fn lu(matrix: &Tensor) -> Fallible[LuFactor]
+export fn qr(matrix: &Tensor) -> Fallible[QrFactor]
+export fn solve(matrix: &Tensor, rhs: &Tensor) -> Fallible[Tensor]
+export fn det(matrix: &Tensor) -> Fallible[Float64]
+export fn inv(matrix: &Tensor) -> Fallible[Tensor]
 ```
 
 ### Governance

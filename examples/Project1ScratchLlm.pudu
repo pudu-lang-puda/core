@@ -9,7 +9,7 @@ import Kit.Arch.Language.Trainable as Trainable
 import Kit.Autograd.Engine.Backward as Backward
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Structure as Structure
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Data.Pipeline.Engineering as DataEng
 import Kit.Inference.Batching.Scheduler as Sched
@@ -38,7 +38,7 @@ fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
 }
 
-fn runProject1() -> Result[Str, KitError] {
+fn runProject1() -> Fallible[Str] {
   // 1. Data curation: audit quality, deduplicate, and record cryptographic FNV-1a lineage.
   let rawDocs = [
     "native pudu models train fast",

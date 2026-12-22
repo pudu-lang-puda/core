@@ -25,7 +25,7 @@ Provides deterministic SHA-256 digests over parameter stores (capturing every ke
 export type SignedTransition = { runId: Str, parentDigest: Str, resultDigest: Str, steps: Int, learningRate: Float64, signatureHex: Str }
 
 export fn digestStore(store: &Store) -> Str
-export fn signTransition(secretSeed: &Bytes, runId: Str, parentDigest: Str, resultStore: &Store, steps: Int, learningRate: Float64) -> Result[SignedTransition, KitError]
+export fn signTransition(secretSeed: &Bytes, runId: Str, parentDigest: Str, resultStore: &Store, steps: Int, learningRate: Float64) -> Fallible[SignedTransition]
 export fn verifyTransition(publicKey: &Bytes, transition: &SignedTransition, replayedStore: &Store) -> Bool
 ```
 

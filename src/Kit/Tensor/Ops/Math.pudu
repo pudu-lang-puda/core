@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.Math
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Combine, Transform}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -290,7 +290,7 @@ const UNARY_REAL: Map[UnaryMath, Bool] = mapOf([
 
 /// Applies an extended unary math function elementwise to `tensor`.
 @since("0.1.0")
-export fn unaryMath(kind: UnaryMath, tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn unaryMath(kind: UnaryMath, tensor: &Tensor) -> Fallible[Tensor] {
   let Some(op) = UNARY_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown unary math op") }
   var out: Array[Float64] = []
 
@@ -304,7 +304,7 @@ export fn unaryMath(kind: UnaryMath, tensor: &Tensor) -> Result[Tensor, KitError
 
 /// Applies an extended binary math or logical function with standard broadcasting.
 @since("0.1.0")
-export fn binaryMath(kind: BinaryMath, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn binaryMath(kind: BinaryMath, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let Some(op) = BINARY_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown binary math op") }
   let targetShape = Shape.broadcast(&left.shape, &right.shape)?
   let a = Tensors.values(&View.expand(left, &targetShape)?)
@@ -321,7 +321,7 @@ export fn binaryMath(kind: BinaryMath, left: &Tensor, right: &Tensor) -> Result[
 
 /// Elementwise logical NOT returning a `Bool` tensor.
 @since("0.1.0")
-export fn logicalNot(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn logicalNot(tensor: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) { out = out.push(if v == 0.0 { 1.0 } else { 0.0 }) }
@@ -331,7 +331,7 @@ export fn logicalNot(tensor: &Tensor) -> Result[Tensor, KitError] {
 
 /// Linear interpolation `start + weight * (end - start)` with broadcasting.
 @since("0.1.0")
-export fn lerp(start: &Tensor, end: &Tensor, weight: Float64) -> Result[Tensor, KitError] {
+export fn lerp(start: &Tensor, end: &Tensor, weight: Float64) -> Fallible[Tensor] {
   let target = Shape.broadcast(&start.shape, &end.shape)?
   let sv = Tensors.values(&View.expand(start, &target)?)
   let ev = Tensors.values(&View.expand(end, &target)?)
@@ -344,7 +344,7 @@ export fn lerp(start: &Tensor, end: &Tensor, weight: Float64) -> Result[Tensor, 
 
 /// Fused multiply-add `input + value * t1 * t2` with broadcasting.
 @since("0.1.0")
-export fn addcmul(input: &Tensor, t1: &Tensor, t2: &Tensor, value: Float64) -> Result[Tensor, KitError] {
+export fn addcmul(input: &Tensor, t1: &Tensor, t2: &Tensor, value: Float64) -> Fallible[Tensor] {
   let target = Shape.broadcast(&input.shape, &Shape.broadcast(&t1.shape, &t2.shape)?)?
   let iv = Tensors.values(&View.expand(input, &target)?)
   let v1 = Tensors.values(&View.expand(t1, &target)?)
@@ -358,7 +358,7 @@ export fn addcmul(input: &Tensor, t1: &Tensor, t2: &Tensor, value: Float64) -> R
 
 /// Fused divide-add `input + value * (t1 / t2)` with broadcasting.
 @since("0.1.0")
-export fn addcdiv(input: &Tensor, t1: &Tensor, t2: &Tensor, value: Float64) -> Result[Tensor, KitError] {
+export fn addcdiv(input: &Tensor, t1: &Tensor, t2: &Tensor, value: Float64) -> Fallible[Tensor] {
   let target = Shape.broadcast(&input.shape, &Shape.broadcast(&t1.shape, &t2.shape)?)?
   let iv = Tensors.values(&View.expand(input, &target)?)
   let v1 = Tensors.values(&View.expand(t1, &target)?)
@@ -372,7 +372,7 @@ export fn addcdiv(input: &Tensor, t1: &Tensor, t2: &Tensor, value: Float64) -> R
 
 /// Replaces `NaN`, `+Inf`, and `-Inf` elements with finite substitutes.
 @since("0.1.0")
-export fn nanToNum(tensor: &Tensor, nanSub: Float64, posInf: Float64, negInf: Float64) -> Result[Tensor, KitError] {
+export fn nanToNum(tensor: &Tensor, nanSub: Float64, posInf: Float64, negInf: Float64) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) {
@@ -392,7 +392,7 @@ export fn nanToNum(tensor: &Tensor, nanSub: Float64, posInf: Float64, negInf: Fl
 
 /// Returns a `Bool` tensor marking `NaN` elements.
 @since("0.1.0")
-export fn isnan(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn isnan(tensor: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) { out = out.push(if F.isNan(v) { 1.0 } else { 0.0 }) }
@@ -402,7 +402,7 @@ export fn isnan(tensor: &Tensor) -> Result[Tensor, KitError] {
 
 /// Returns a `Bool` tensor marking infinite elements.
 @since("0.1.0")
-export fn isinf(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn isinf(tensor: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) { out = out.push(if F.isInfinite(v) { 1.0 } else { 0.0 }) }
@@ -412,7 +412,7 @@ export fn isinf(tensor: &Tensor) -> Result[Tensor, KitError] {
 
 /// Returns a `Bool` tensor marking finite elements.
 @since("0.1.0")
-export fn isfinite(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn isfinite(tensor: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) { out = out.push(if F.isFinite(v) { 1.0 } else { 0.0 }) }
@@ -422,7 +422,7 @@ export fn isfinite(tensor: &Tensor) -> Result[Tensor, KitError] {
 
 /// Elementwise closeness test `|a - b| <= atol + rtol * |b|` with broadcasting.
 @since("0.1.0")
-export fn isclose(a: &Tensor, b: &Tensor, rtol: Float64, atol: Float64) -> Result[Tensor, KitError] {
+export fn isclose(a: &Tensor, b: &Tensor, rtol: Float64, atol: Float64) -> Fallible[Tensor] {
   let target = Shape.broadcast(&a.shape, &b.shape)?
   let av = Tensors.values(&View.expand(a, &target)?)
   let bv = Tensors.values(&View.expand(b, &target)?)
@@ -435,7 +435,7 @@ export fn isclose(a: &Tensor, b: &Tensor, rtol: Float64, atol: Float64) -> Resul
 
 /// Returns `true` iff every element satisfies `isclose(a, b, rtol, atol)`.
 @since("0.1.0")
-export fn allclose(a: &Tensor, b: &Tensor, rtol: Float64, atol: Float64) -> Result[Bool, KitError] {
+export fn allclose(a: &Tensor, b: &Tensor, rtol: Float64, atol: Float64) -> Fallible[Bool] {
   let mask = isclose(a, b, rtol, atol)?
 
   for v in Tensors.values(&mask) {

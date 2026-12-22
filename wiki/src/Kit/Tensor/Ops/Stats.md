@@ -22,15 +22,15 @@ Provides native statistical operations over tensors: mean, variance, standard de
 ### Signatures
 
 ```pudu
-export fn mean(tensor: &Tensor) -> Result[Float64, KitError]
-export fn variance(tensor: &Tensor, unbiased: Bool) -> Result[Float64, KitError]
-export fn std(tensor: &Tensor, unbiased: Bool) -> Result[Float64, KitError]
-export fn quantile(tensor: &Tensor, q: Float64) -> Result[Float64, KitError]
-export fn median(tensor: &Tensor) -> Result[Float64, KitError]
-export fn covariance(left: &Tensor, right: &Tensor, unbiased: Bool) -> Result[Float64, KitError]
-export fn correlation(left: &Tensor, right: &Tensor) -> Result[Float64, KitError]
-export fn argmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
-export fn argmin(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
+export fn mean(tensor: &Tensor) -> Fallible[Float64]
+export fn variance(tensor: &Tensor, unbiased: Bool) -> Fallible[Float64]
+export fn std(tensor: &Tensor, unbiased: Bool) -> Fallible[Float64]
+export fn quantile(tensor: &Tensor, q: Float64) -> Fallible[Float64]
+export fn median(tensor: &Tensor) -> Fallible[Float64]
+export fn covariance(left: &Tensor, right: &Tensor, unbiased: Bool) -> Fallible[Float64]
+export fn correlation(left: &Tensor, right: &Tensor) -> Fallible[Float64]
+export fn argmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
+export fn argmin(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
 ```
 
 ### Governance

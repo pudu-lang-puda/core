@@ -9,7 +9,7 @@ import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Host as Host
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
@@ -17,7 +17,7 @@ import Kit.Core.Validation.Rules as Rules
 import Kit.Models.Checkpoint.State as Checkpoints
 import Kit.Models.Config.Spec {ModelConfig}
 import Kit.Models.Config.Spec as Spec
-import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
 import Kit.Optim.Engine.Optimizers as Optimizers
 import Kit.Optim.Groups.Parameters {Hyper}
@@ -67,7 +67,7 @@ fn sameBits(left: &Array[Float64], right: &Array[Float64]) -> Bool {
   true
 }
 
-fn refusedAs[T](outcome: Result[T, KitError], kind: Error.ErrorKind) -> Bool {
+fn refusedAs[T](outcome: Fallible[T], kind: Error.ErrorKind) -> Bool {
   match outcome {
     case Ok(_) => false
     case Err(failure) => failure.kind == kind
@@ -76,7 +76,7 @@ fn refusedAs[T](outcome: Result[T, KitError], kind: Error.ErrorKind) -> Bool {
 
 fn hexBytes(text: Str) -> Bytes { Result.unwrapOr(Bytes.decodeHex(text), Bytes.empty()) }
 
-fn runCodec() -> Result[CodecFacts, KitError] {
+fn runCodec() -> Fallible[CodecFacts] {
   var mismatches: Array[Str] = []
 
   for reference in REFERENCES {
@@ -113,7 +113,7 @@ fn foreignFile(header: Str, data: Str) -> Bytes {
   Bytes.join(&[Bytes.putU64Le(size), text, hexBytes(data)])
 }
 
-fn runArchive() -> Result[ArchiveFacts, KitError] {
+fn runArchive() -> Fallible[ArchiveFacts] {
   let path = Host.joinPath(Env.temporaryDirectory(), "kit_storage_codec_test.safetensors")
   let weight = Tensors.fromValues(&[1.5, -2.0, 0.25, 8.0], &[2, 2], Dtypes.Float32)?
   let steps = Tensors.fromValues(&[7.0], &[1], Dtypes.Int64)?
@@ -143,7 +143,7 @@ fn runArchive() -> Result[ArchiveFacts, KitError] {
 const ADAM: Optimizers.Config = Optimizers.Config{algorithm: Optimizers.Adam, hyper: Hyper{learningRate: 0.05, weightDecay: 0.0, momentum: 0.0, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}, groups: []}
 
 /// Runs `steps` updates on the gradient of the sum of squares.
-fn descend(params: &Store, state: &Optimizers.State, steps: Int) -> Result[(Store, Optimizers.State), KitError] {
+fn descend(params: &Store, state: &Optimizers.State, steps: Int) -> Stored[Optimizers.State] {
   var held = *params
   var optimizer = *state
 
@@ -160,7 +160,7 @@ fn descend(params: &Store, state: &Optimizers.State, steps: Int) -> Result[(Stor
   Ok((held, optimizer))
 }
 
-fn runResume() -> Result[ResumeFacts, KitError] {
+fn runResume() -> Fallible[ResumeFacts] {
   let config = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 1, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
   let start = Stores.insert(&Stores.empty(), "w", Tensors.fromValues(&[1.0, -3.0, 0.3], &[3], Dtypes.Float64)?)?
   let (whole, _) = descend(&start, &Optimizers.emptyState(), 20)?

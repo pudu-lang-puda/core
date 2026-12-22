@@ -5,7 +5,7 @@ module Kit.Training.Engine.FastLinear
 import Std.Lanes as Lanes
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Layout.View as View
@@ -56,7 +56,7 @@ fn tileBias(bLanes: &Lanes.Lanes, rows: Int) -> Lanes.Lanes {
 }
 
 @since("0.1.0")
-export fn linearForward(x: &Tensor, w: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn linearForward(x: &Tensor, w: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   let prod = Linalg.matmul(x, w)?
   let m = prod.shape[0]
   let n = prod.shape[1]
@@ -80,7 +80,7 @@ export fn linearForward(x: &Tensor, w: &Tensor, b: &Tensor) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn linearSse(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor) -> Result[Float64, KitError] {
+export fn linearSse(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor) -> Fallible[Float64] {
   let pred = linearForward(x, w, b)?
   let diff = Elementwise.binary(Elementwise.Subtract, &pred, y)?
   let dLanes = Tensors.lanes(&diff)
@@ -102,7 +102,7 @@ export fn linearSse(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor) -> Result[Fl
  */
 
 @since("0.1.0")
-export fn preparedFit(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor, lr: Float64, steps: Int) -> Result[(Tensor, Tensor), KitError] {
+export fn preparedFit(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor, lr: Float64, steps: Int) -> Fallible[(Tensor, Tensor)] {
   if !(lr >= 0.0) || steps < 0 {
     return Error.fail(Error.InvalidArgument, "preparedFit requires non-negative lr and steps")
   }
@@ -147,7 +147,7 @@ export fn preparedFit(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor, lr: Float6
  */
 
 @since("0.1.0")
-export fn momentumFit(state: &MomentumState, x: &Tensor, y: &Tensor, steps: Int) -> Result[MomentumState, KitError] {
+export fn momentumFit(state: &MomentumState, x: &Tensor, y: &Tensor, steps: Int) -> Fallible[MomentumState] {
   if !(state.learningRate >= 0.0) || !(state.beta >= 0.0 && state.beta < 1.0) || steps < 0 {
     return Error.fail(Error.InvalidArgument, "momentumFit requires lr >= 0, beta in [0, 1), steps >= 0")
   }
@@ -190,7 +190,7 @@ export fn momentumFit(state: &MomentumState, x: &Tensor, y: &Tensor, steps: Int)
  */
 
 @since("0.1.0")
-export fn checkedPermutation(n: Int, seed: Int) -> Result[Array[Int], KitError] {
+export fn checkedPermutation(n: Int, seed: Int) -> Fallible[Array[Int]] {
   if n < 0 { return Error.fail(Error.InvalidArgument, "checkedPermutation requires non-negative length") }
 
   var perm = (0..n).toArray()
@@ -250,7 +250,7 @@ export fn verifyPermutation(perm: &Array[Int], n: Int) -> Bool {
  */
 
 @since("0.1.0")
-export fn columnSplitMatmul(x: &Tensor, left: &Tensor, right: &Tensor) -> Result[(Tensor, Tensor), KitError] {
+export fn columnSplitMatmul(x: &Tensor, left: &Tensor, right: &Tensor) -> Fallible[(Tensor, Tensor)] {
   let a = Linalg.matmul(x, left)?
   let b = Linalg.matmul(x, right)?
 
@@ -269,7 +269,7 @@ export fn columnSplitMatmul(x: &Tensor, left: &Tensor, right: &Tensor) -> Result
  */
 
 @since("0.1.0")
-export fn mlpForward(x: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor) -> Result[Tensor, KitError] {
+export fn mlpForward(x: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor) -> Fallible[Tensor] {
   let pre = linearForward(x, w1, b1)?
   let hidden = Elementwise.unary(Elementwise.Relu, &pre)?
 
@@ -299,7 +299,7 @@ export fn mlpStep(
   w2: &Tensor,
   b2: &Tensor,
   lr: Float64
-) -> Result[(Tensor, Tensor, Tensor, Tensor), KitError] {
+) -> Fallible[(Tensor, Tensor, Tensor, Tensor)] {
   if !(lr >= 0.0) { return Error.fail(Error.InvalidArgument, "mlpStep requires non-negative lr") }
 
   let m = x.shape[0]

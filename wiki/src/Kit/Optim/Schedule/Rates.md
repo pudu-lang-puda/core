@@ -34,8 +34,8 @@ export fn exponential(base: Float64, decay: Float64, minimum: Float64) -> Plan
 export fn cosine(base: Float64, total: Int, minimum: Float64) -> Plan
 export fn warmupCosine(base: Float64, warmup: Int, total: Int, minimum: Float64) -> Plan
 export fn validatePlan(plan: &Plan) -> Validation.ValidationResult
-export fn checked(plan: Plan) -> Result[Plan, KitError]
-export fn rate(plan: &Plan, step: Int) -> Result[Float64, KitError]
+export fn checked(plan: Plan) -> Fallible[Plan]
+export fn rate(plan: &Plan, step: Int) -> Fallible[Float64]
 ```
 
 ### Governance

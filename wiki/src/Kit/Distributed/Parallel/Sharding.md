@@ -17,7 +17,7 @@ tags: [module, distributed, tensor-parallel, pipeline-parallel, data-parallel]
 ### `schedule1F1B(numStages, numMicroBatches)`
 
 ```pudu
-export fn schedule1F1B(numStages: Int, numMicroBatches: Int) -> Result[Array[PipelineStep], KitError]
+export fn schedule1F1B(numStages: Int, numMicroBatches: Int) -> Fallible[Array[PipelineStep]]
 ```
 
 - Simulates one step per stage per clock tick. Each stage runs a backward step as soon as one is ready, otherwise a forward step.

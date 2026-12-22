@@ -15,7 +15,7 @@ import Kit.Compute.Contracts.Backend {Backend}
 import Kit.Compute.Dispatch.Diagnostics as Diag
 import Kit.Compute.Dispatch.Runtime as Runtimes
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Cpu.Backend.Cpu as Cpu
 import Kit.Metal.Backend.Bridge as Bridge
@@ -194,7 +194,7 @@ fn argmaxRow(vals: &Array[Float64], width: Int) -> Int {
   bestIdx
 }
 
-fn makeMatrix(rows: Int, cols: Int, seed: Float64) -> Result[Tensor, KitError] {
+fn makeMatrix(rows: Int, cols: Int, seed: Float64) -> Fallible[Tensor] {
   var vals: Array[Float64] = []
 
   for i in 0..rows * cols { vals = vals.push(F.sin(seed + 0.031 * F.fromInt(i))) }
@@ -202,7 +202,7 @@ fn makeMatrix(rows: Int, cols: Int, seed: Float64) -> Result[Tensor, KitError] {
   Tensors.fromValues(&vals, &[rows, cols], Dtypes.Float32)
 }
 
-fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
+fn qualifyLevels1To7() -> Fallible[Array[Str]] {
   var lines: Array[Str] = []
   let hw = Metal.hardwareInfo()
   let abiOk = hw.abiVersion == Bridge.EXPECTED_ABI_VERSION && hw.available
@@ -562,7 +562,7 @@ fn qualifyLevels1To7() -> Result[Array[Str], KitError] {
   Ok(lines)
 }
 
-fn qualifySmolLm2OnMetal(metaPath: Str) -> Result[Str, KitError] {
+fn qualifySmolLm2OnMetal(metaPath: Str) -> Fallible[Str] {
   let Ok(raw) = Io.read(metaPath) else { return Ok("[SKIP] L8 SmolLM2-135M Metal: fixture " + metaPath + " not present") }
   let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
   let Ok(meta) = SmolMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid SmolMeta") }
@@ -631,7 +631,7 @@ fn qualifySmolLm2OnMetal(metaPath: Str) -> Result[Str, KitError] {
   Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8 SmolLM2-135M Metal RuntimeForward+ResidentHead: load=" + loadMs.toText() + "ms prefill=" + prefillMs.toText() + "ms decodeMed=" + medMs.toText() + "ms p95=" + p95Ms.toText() + "ms (" + tokPerSec.toText() + " tok/s) headResMB=" + (lmResBytes / (1024 * 1024)).toText() + " nextTok=" + predNext.toText() + "/" + meta.refNextToken.toText() + " maxAbs=" + mLogits.maxAbsError.toText() + " cos=" + mLogits.cosineSimilarity.toText() + " | " + Diag.formatSummary(&repPrefill))
 }
 
-fn bertGather(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+fn bertGather(table: &Tensor, ids: &Array[Int]) -> Fallible[Tensor] {
   let d = table.shape[1]
   let vals = Tensors.values(table)
   var out: Array[Float64] = []
@@ -643,7 +643,7 @@ fn bertGather(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
   Tensors.fromValues(&out, &[ids.length(), d], Dtypes.Float32)
 }
 
-fn bertAddBias(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
+fn bertAddBias(x: &Tensor, bias: &Tensor) -> Fallible[Tensor] {
   let rows = x.shape[0]
   let cols = x.shape[1]
   let xv = Tensors.values(x)
@@ -657,7 +657,7 @@ fn bertAddBias(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
   Tensors.fromValues(&out, &[rows, cols], Dtypes.Float32)
 }
 
-fn bertLinearGpu(gpu: &Metal.Metal, x: &Tensor, store: &Stores.Store, wKey: Str, bKey: Str) -> Result[Tensor, KitError] {
+fn bertLinearGpu(gpu: &Metal.Metal, x: &Tensor, store: &Stores.Store, wKey: Str, bKey: Str) -> Fallible[Tensor] {
   let w = Stores.get(store, wKey)?
   let b = Stores.get(store, bKey)?
   let mm = gpu.matmulT(x, &w)?
@@ -665,7 +665,7 @@ fn bertLinearGpu(gpu: &Metal.Metal, x: &Tensor, store: &Stores.Store, wKey: Str,
   bertAddBias(&mm, &b)
 }
 
-fn qualifyBertOnMetal(metaPath: Str) -> Result[Str, KitError] {
+fn qualifyBertOnMetal(metaPath: Str) -> Fallible[Str] {
   let Ok(raw) = Io.read(metaPath) else { return Ok("[SKIP] L8b BERT-Tiny Metal: fixture " + metaPath + " not present") }
   let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
   let Ok(meta) = BertMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid BertMeta") }
@@ -727,7 +727,7 @@ fn qualifyBertOnMetal(metaPath: Str) -> Result[Str, KitError] {
   Ok((if passed { "[PASS]" } else { "[FAIL]" }) + " L8b BERT-Tiny Strict Metal GPU: infer=" + inferMs.toText() + "ms layer1Cos=" + mL1.cosineSimilarity.toText() + " maxAbs=" + mL1.maxAbsError.toText() + " mlmTop1=" + predTop1.toText() + "/" + meta.top5RefIds[0].toText())
 }
 
-fn qualifyMobileNetHeadOnMetal(metaPath: Str) -> Result[Str, KitError] {
+fn qualifyMobileNetHeadOnMetal(metaPath: Str) -> Fallible[Str] {
   let Ok(raw) = Io.read(metaPath) else { return Ok("[SKIP] L8c MobileNetV2 Metal: fixture " + metaPath + " not present") }
   let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
   let Ok(meta) = MobileNetMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid MobileNetMeta") }

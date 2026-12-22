@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Arch.Modalities.ImagePreprocess as ImgPrep
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
@@ -52,7 +52,7 @@ export fn preprocessRgb(
   rescaleFactor: Float64,
   mean: &Array[Float64],
   std: &Array[Float64]
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   ImgPrep.preprocessRgb(rgbU8, height, width, rescaleFactor, mean, std)
 }
 
@@ -69,7 +69,7 @@ export fn preprocessRgb(
  */
 
 @since("0.1.0")
-export fn conv2dNchw(input: &Tensor, weight: &Tensor, stride: Int, groups: Int, tfPadding: Bool) -> Result[Tensor, KitError] {
+export fn conv2dNchw(input: &Tensor, weight: &Tensor, stride: Int, groups: Int, tfPadding: Bool) -> Fallible[Tensor] {
   if Tensors.rank(input) != 4 || Tensors.rank(weight) != 4 || input.shape[0] != 1 {
     return Error.fail(Error.ShapeMismatch, "conv2dNchw requires rank-4 [1, C, H, W] input and [C_out, C_in/g, Kh, Kw] weight")
   }
@@ -136,7 +136,7 @@ export fn batchNorm2dEval(
   runningMean: &Tensor,
   runningVar: &Tensor,
   eps: Float64
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   if Tensors.rank(input) != 4 || input.shape[0] != 1 {
     return Error.fail(Error.ShapeMismatch, "batchNorm2dEval requires an input shaped [1, C, H, W]")
   }
@@ -179,7 +179,7 @@ export fn batchNorm2dEval(
  */
 
 @since("0.1.0")
-export fn relu6Tensor(input: &Tensor) -> Result[Tensor, KitError] {
+export fn relu6Tensor(input: &Tensor) -> Fallible[Tensor] {
   let xLanes = Tensors.lanes(input)
 
   Ok(Tensors.wrap(Lanes.clamp(&xLanes, 0.0, 6.0), input.shape, Dtypes.Float64))
@@ -193,7 +193,7 @@ export fn relu6Tensor(input: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn globalAvgPool2d(input: &Tensor) -> Result[Tensor, KitError] {
+export fn globalAvgPool2d(input: &Tensor) -> Fallible[Tensor] {
   let c = input.shape[1]
   let hw = input.shape[2] * input.shape[3]
   let xLanes = Tensors.lanes(input)
@@ -222,7 +222,7 @@ export fn globalAvgPool2d(input: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Result[MobileNetOutput, KitError] {
+export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Fallible[MobileNetOutput] {
   var h = convBnAct(weights, input, "mobilenet_v2.conv_stem.first_conv", 2, 1, true, eps, true)?
 
   h = convBnAct(weights, &h, "mobilenet_v2.conv_stem.conv_3x3", 1, h.shape[1], true, eps, true)?
@@ -268,7 +268,7 @@ fn convBnAct(
   tfPadding: Bool,
   eps: Float64,
   useRelu6: Bool
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let cw = Stores.get(weights, prefix + ".convolution.weight")?
   let conv = conv2dNchw(input, &cw, stride, groups, tfPadding)?
   let bw = Stores.get(weights, prefix + ".normalization.weight")?
@@ -280,7 +280,7 @@ fn convBnAct(
   if useRelu6 { relu6Tensor(&normed) } else { Ok(normed) }
 }
 
-fn pointwiseConv1x1(input: &Tensor, weight: &Tensor, cIn: Int, cOut: Int, h: Int, w: Int) -> Result[Tensor, KitError] {
+fn pointwiseConv1x1(input: &Tensor, weight: &Tensor, cIn: Int, cOut: Int, h: Int, w: Int) -> Fallible[Tensor] {
   let hw = h * w
   let xMat = View.reshape(input, &[cIn, hw])?
   let wMat = View.reshape(weight, &[cOut, cIn])?
@@ -302,7 +302,7 @@ fn depthwiseConv(
   stride: Int,
   padTop: Int,
   padLeft: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for ch in 0..c {
@@ -351,7 +351,7 @@ fn depthwiseConvStride1Simd(
   kw: Int,
   padTop: Int,
   padLeft: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let xLanes = Tensors.lanes(input)
   let wv = Tensors.values(weight)
   let Some(zeroRow) = Lanes.filled(wOut, 0.0) else { return Error.fail(Error.InvalidArgument, "invalid output width") }
@@ -425,7 +425,7 @@ fn standardConvIm2Col(
   stride: Int,
   padTop: Int,
   padLeft: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let kDim = cIn * kh * kw
   let hwOut = hOut * wOut
   var cols: Array[Float64] = []

@@ -4,7 +4,7 @@ module Kit.Tensor.Ops.FftN
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.FinalExt as FinalExt
 import Kit.Tensor.Ops.Signal {ComplexPair}
@@ -24,7 +24,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn fftn(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
+export fn fftn(real: &Tensor, imag: &Tensor) -> Fallible[ComplexPair] {
   if real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "fftn requires matching real and imag shapes") }
 
   let r = Tensors.rank(real)
@@ -45,7 +45,7 @@ export fn fftn(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn ifftn(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
+export fn ifftn(real: &Tensor, imag: &Tensor) -> Fallible[ComplexPair] {
   if real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "ifftn requires matching real and imag shapes") }
 
   let r = Tensors.rank(real)
@@ -65,7 +65,7 @@ export fn ifftn(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn rfftn(real: &Tensor) -> Result[ComplexPair, KitError] {
+export fn rfftn(real: &Tensor) -> Fallible[ComplexPair] {
   let r = Tensors.rank(real)
 
   if r == 1 { return rfft1OneSided(real) }
@@ -74,7 +74,7 @@ export fn rfftn(real: &Tensor) -> Result[ComplexPair, KitError] {
   Error.fail(Error.ShapeMismatch, "rfftn supports rank 1 or 2 tensors")
 }
 
-fn rfft1OneSided(real: &Tensor) -> Result[ComplexPair, KitError] {
+fn rfft1OneSided(real: &Tensor) -> Fallible[ComplexPair] {
   let full = Signal.rfft(real)?
   let half = real.shape[0] / 2 + 1
   let fr = Tensors.values(&full.real)
@@ -103,7 +103,7 @@ fn rfft1OneSided(real: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn irfftn(real: &Tensor, imag: &Tensor, outLast: Int) -> Result[Tensor, KitError] {
+export fn irfftn(real: &Tensor, imag: &Tensor, outLast: Int) -> Fallible[Tensor] {
   if real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "irfftn requires matching real and imag shapes") }
 
   let r = Tensors.rank(real)
@@ -124,7 +124,7 @@ export fn irfftn(real: &Tensor, imag: &Tensor, outLast: Int) -> Result[Tensor, K
  */
 
 @since("0.1.0")
-export fn hfftn(real: &Tensor, imag: &Tensor, outLast: Int) -> Result[Tensor, KitError] {
+export fn hfftn(real: &Tensor, imag: &Tensor, outLast: Int) -> Fallible[Tensor] {
   if real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "hfftn requires matching real and imag shapes") }
 
   let r = Tensors.rank(real)
@@ -143,7 +143,7 @@ export fn hfftn(real: &Tensor, imag: &Tensor, outLast: Int) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn ihfftn(signal: &Tensor) -> Result[ComplexPair, KitError] {
+export fn ihfftn(signal: &Tensor) -> Fallible[ComplexPair] {
   let r = Tensors.rank(signal)
 
   if r == 1 {

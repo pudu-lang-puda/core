@@ -15,7 +15,7 @@ import Std.Show {Show}
 import Kit.Compute.Contracts.Backend {Backend, Capability}
 import Kit.Compute.Contracts.Backend as Backends
 import Kit.Compute.Contracts.Reference as RefOps
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType as Dtypes
 import Kit.Cpu.Config.Options as Configs
@@ -51,7 +51,7 @@ const DTYPES: Array[Dtypes.DType] = [
 
 /// A CPU backend honouring `options`, or why they are refused.
 @since("0.1.0")
-export fn create(options: Options) -> Result[Cpu, KitError] {
+export fn create(options: Options) -> Fallible[Cpu] {
   let accepted = Configs.checked(options)?
 
   Ok(Cpu{workers: accepted.workers})
@@ -73,23 +73,23 @@ impl Backend for Cpu {
     }
   }
 
-  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] { Elementwise.binary(op, left, right) }
+  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Fallible[Tensor] { Elementwise.binary(op, left, right) }
 
-  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(op, tensor) }
+  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Fallible[Tensor] { Elementwise.unary(op, tensor) }
 
-  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(op, left, right) }
+  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Fallible[Tensor] { Elementwise.compare(op, left, right) }
 
-  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] {
+  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor] {
     Reduce.along(op, tensor, axis, keep)
   }
 
-  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] { Linalg.matmul(left, right) }
+  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Fallible[Tensor] { Linalg.matmul(left, right) }
 
-  fn matmulT(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] { Linalg.matmulT(left, right) }
+  fn matmulT(self: &Self, left: &Tensor, right: &Tensor) -> Fallible[Tensor] { Linalg.matmulT(left, right) }
 
-  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] { Linalg.softmax(tensor, axis) }
+  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Fallible[Tensor] { Linalg.softmax(tensor, axis) }
 
-  fn rmsNorm(self: &Self, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+  fn rmsNorm(self: &Self, input: &Tensor, weight: &Tensor, eps: Float64) -> Fallible[Tensor] {
     let sq = Elementwise.unary(Elementwise.Square, input)?
     let meanSq = Reduce.along(Reduce.Mean, &sq, 1, true)?
     let shifted = Elementwise.withScalar(Elementwise.Add, &meanSq, eps)?
@@ -99,21 +99,21 @@ impl Backend for Cpu {
     Elementwise.binary(Elementwise.Multiply, &normed, weight)
   }
 
-  fn swiglu(self: &Self, gate: &Tensor, up: &Tensor) -> Result[Tensor, KitError] {
+  fn swiglu(self: &Self, gate: &Tensor, up: &Tensor) -> Fallible[Tensor] {
     let activated = Elementwise.unary(Elementwise.Silu, gate)?
 
     Elementwise.binary(Elementwise.Multiply, &activated, up)
   }
 
-  fn rope(self: &Self, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
+  fn rope(self: &Self, input: &Tensor, posOffset: Int, theta: Float64) -> Fallible[Tensor] {
     RefOps.rope(input, posOffset, theta)
   }
 
-  fn sdpaCausal(self: &Self, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
+  fn sdpaCausal(self: &Self, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Fallible[Tensor] {
     RefOps.sdpaCausal(q, k, v, pastLen, causal)
   }
 
-  fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError] { Ok(*tensor) }
+  fn upload(self: &Self, tensor: &Tensor) -> Fallible[Tensor] { Ok(*tensor) }
 
-  fn download(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError] { Ok(*tensor) }
+  fn download(self: &Self, tensor: &Tensor) -> Fallible[Tensor] { Ok(*tensor) }
 }

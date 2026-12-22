@@ -11,7 +11,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Numeric.ErrorFunction as ErrorFunction
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Store {Store}
@@ -56,7 +56,7 @@ export type BertEncoded = { inputIds: Array[Int], tokenTypeIds: Array[Int], atte
  */
 
 @since("0.1.0")
-export fn loadWordPieceVocab(path: Str) -> Result[Map[Str, Int], KitError] {
+export fn loadWordPieceVocab(path: Str) -> Fallible[Map[Str, Int]] {
   let Ok(lines) = Io.readLines(path) else {
     return Error.fail(Error.CorruptArtifact, "failed to read WordPiece vocab `" + path + "`")
   }
@@ -83,7 +83,7 @@ export fn loadWordPieceVocab(path: Str) -> Result[Map[Str, Int], KitError] {
  */
 
 @since("0.1.0")
-export fn encodeSentencePair(vocab: &Map[Str, Int], textA: Str, textB: Str, padToLen: Int) -> Result[BertEncoded, KitError] {
+export fn encodeSentencePair(vocab: &Map[Str, Int], textA: Str, textB: Str, padToLen: Int) -> Fallible[BertEncoded] {
   let clsId = Option.unwrapOr(Map.get(vocab, "[CLS]"), 101)
   let sepId = Option.unwrapOr(Map.get(vocab, "[SEP]"), 102)
   let padId = Option.unwrapOr(Map.get(vocab, "[PAD]"), 0)
@@ -211,7 +211,7 @@ export fn forward(
   inputIds: &Array[Int],
   tokenTypeIds: &Array[Int],
   attentionMask: &Array[Int]
-) -> Result[BertOutput, KitError] {
+) -> Fallible[BertOutput] {
   let seqLen = inputIds.length()
 
   if seqLen == 0 { return Error.fail(Error.InvalidArgument, "BERT forward requires at least one token") }
@@ -248,7 +248,7 @@ export fn forward(
   Ok(BertOutput{embeddings: embeddings, layerHiddenStates: layerStates, finalHidden: hidden, pooled: pooled, mlmLogits: mlmLogits})
 }
 
-fn encoderLayer(config: &BertConfig, weights: &Store, hidden: &Tensor, attentionMask: &Array[Int], layer: Int) -> Result[Tensor, KitError] {
+fn encoderLayer(config: &BertConfig, weights: &Store, hidden: &Tensor, attentionMask: &Array[Int], layer: Int) -> Fallible[Tensor] {
   let p = "bert.encoder.layer." + layer.toText() + "."
   let seqLen = hidden.shape[0]
   let d = config.hiddenSize
@@ -281,7 +281,7 @@ fn bidirectionalAttention(
   seqLen: Int,
   heads: Int,
   headDim: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let d = heads * headDim
   let qv = Tensors.values(q)
   let kv = Tensors.values(k)
@@ -335,7 +335,7 @@ fn bidirectionalAttention(
   Tensors.fromValues(&out, &[seqLen, d], Dtypes.Float64)
 }
 
-fn computePooler(weights: &Store, hidden: &Tensor) -> Result[Option[Tensor], KitError] {
+fn computePooler(weights: &Store, hidden: &Tensor) -> Fallible[Option[Tensor]] {
   let Ok(pw) = Stores.get(weights, "bert.pooler.dense.weight") else { return Ok(None) }
   let Ok(pb) = Stores.get(weights, "bert.pooler.dense.bias") else { return Ok(None) }
   let d = hidden.shape[1]
@@ -348,7 +348,7 @@ fn computePooler(weights: &Store, hidden: &Tensor) -> Result[Option[Tensor], Kit
   Ok(Some(pooled))
 }
 
-fn computeMlmHead(config: &BertConfig, weights: &Store, hidden: &Tensor, wordEmb: &Tensor) -> Result[Option[Tensor], KitError] {
+fn computeMlmHead(config: &BertConfig, weights: &Store, hidden: &Tensor, wordEmb: &Tensor) -> Fallible[Option[Tensor]] {
   let Ok(tw) = Stores.get(weights, "cls.predictions.transform.dense.weight") else { return Ok(None) }
   let Ok(tb) = Stores.get(weights, "cls.predictions.transform.dense.bias") else { return Ok(None) }
   let Ok(lnW) = Stores.get(weights, "cls.predictions.transform.LayerNorm.weight") else { return Ok(None) }
@@ -362,7 +362,7 @@ fn computeMlmHead(config: &BertConfig, weights: &Store, hidden: &Tensor, wordEmb
   Ok(Some(logits))
 }
 
-fn linear2d(x: &Tensor, weights: &Store, wKey: Str, bKey: Str) -> Result[Tensor, KitError] {
+fn linear2d(x: &Tensor, weights: &Store, wKey: Str, bKey: Str) -> Fallible[Tensor] {
   let w = Stores.get(weights, wKey)?
   let b = Stores.get(weights, bKey)?
   let prod = Linalg.matmulT(x, &w)?
@@ -370,7 +370,7 @@ fn linear2d(x: &Tensor, weights: &Store, wKey: Str, bKey: Str) -> Result[Tensor,
   addBias2d(&prod, &b)
 }
 
-fn addBias2d(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
+fn addBias2d(x: &Tensor, bias: &Tensor) -> Fallible[Tensor] {
   let rows = x.shape[0]
   let cols = x.shape[1]
   let xLanes = Tensors.lanes(x)
@@ -391,7 +391,7 @@ fn addBias2d(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
   Ok(Tensors.wrap(Linalg.concatAll(&pieces), [rows, cols], Dtypes.Float64))
 }
 
-fn layerNorm2d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+fn layerNorm2d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: Float64) -> Fallible[Tensor] {
   let rows = x.shape[0]
   let cols = x.shape[1]
   let xLanes = Tensors.lanes(x)
@@ -423,7 +423,7 @@ fn layerNorm2d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: Float64) -> Resu
 }
 
 /// The Gaussian error linear unit `0.5 x (1 + erf(x / sqrt(2)))`, on the shared error function.
-fn geluExact(x: &Tensor) -> Result[Tensor, KitError] {
+fn geluExact(x: &Tensor) -> Fallible[Tensor] {
   let vals = Tensors.values(x)
   let invSqrt2 = 0.7071067811865475244
   var out: Array[Float64] = []
@@ -433,7 +433,7 @@ fn geluExact(x: &Tensor) -> Result[Tensor, KitError] {
   Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
 }
 
-fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Fallible[Tensor] {
   let vocab = table.shape[0]
   let dim = table.shape[1]
   let tLanes = Tensors.lanes(table)

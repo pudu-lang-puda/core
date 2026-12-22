@@ -8,7 +8,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -50,7 +50,7 @@ const SCALERS: Map[RopeKind, Mapper[FreqRequest, Array[Float64]]] = mapOf([
  */
 
 @since("0.1.0")
-export fn buildTable(config: RopeConfig, seqLen: Int) -> Result[RotaryTable, KitError] {
+export fn buildTable(config: RopeConfig, seqLen: Int) -> Fallible[RotaryTable] {
   if config.headDim <= 0 || config.headDim % 2 != 0 || seqLen <= 0 || config.theta <= 0.0 {
     return Error.fail(Error.InvalidArgument, "RoPE requires positive even headDim, positive seqLen, and positive theta")
   }
@@ -88,7 +88,7 @@ export fn buildTable(config: RopeConfig, seqLen: Int) -> Result[RotaryTable, Kit
  */
 
 @since("0.1.0")
-export fn apply(x: &Tensor, table: &RotaryTable, startPos: Int) -> Result[Tensor, KitError] {
+export fn apply(x: &Tensor, table: &RotaryTable, startPos: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 3 { return Error.fail(Error.ShapeMismatch, "RoPE apply requires rank-3 [seqLen, heads, headDim]") }
 
   let seqLen = x.shape[0]

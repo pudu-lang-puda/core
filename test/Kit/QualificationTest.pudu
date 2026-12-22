@@ -13,7 +13,7 @@ import Kit.Arch.Language.Transformer as Transformer
 import Kit.Arch.Modalities.AudioClip as AudioClip
 import Kit.Arch.Modalities.Vision as Vision
 import Kit.Compute.Memory.Pool as Pool
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Data.Formats.Parse as Parse
@@ -72,7 +72,7 @@ fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
 }
 
-fn runQualification() -> Result[QualFacts, KitError] {
+fn runQualification() -> Fallible[QualFacts] {
   // Scenario A: Train -> Checkpoint -> Restore
   let (_, layer) = Linear.create(&Streams.seeded(3), "lm", 2, 1, true, Dtypes.Float64)?
   let initParams = Modules.assemble(&layer)

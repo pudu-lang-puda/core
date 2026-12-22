@@ -3,7 +3,7 @@
 module Kit.Autograd.Engine.Forward
 
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Construct.Create as Create
@@ -30,7 +30,7 @@ export type Dual = { primal: Tensor, tangent: Tensor }
  */
 
 @since("0.1.0")
-export fn dual(primal: Tensor, tangent: Tensor) -> Result[Dual, KitError] {
+export fn dual(primal: Tensor, tangent: Tensor) -> Fallible[Dual] {
   if primal.shape != tangent.shape {
     return Error.fail(Error.ShapeMismatch, "dual tangent shape " + Shape.render(&tangent.shape) + " does not match primal " + Shape.render(&primal.shape))
   }
@@ -46,7 +46,7 @@ export fn dual(primal: Tensor, tangent: Tensor) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn constant(primal: Tensor) -> Result[Dual, KitError] {
+export fn constant(primal: Tensor) -> Fallible[Dual] {
   let zeros = Create.fullLike(&primal, 0.0)?
 
   Ok(Dual{primal: primal, tangent: zeros})
@@ -61,7 +61,7 @@ export fn constant(primal: Tensor) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn add(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+export fn add(a: &Dual, b: &Dual) -> Fallible[Dual] {
   let p = Elementwise.binary(Elementwise.Add, &a.primal, &b.primal)?
   let t = Elementwise.binary(Elementwise.Add, &a.tangent, &b.tangent)?
 
@@ -77,7 +77,7 @@ export fn add(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn sub(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+export fn sub(a: &Dual, b: &Dual) -> Fallible[Dual] {
   let p = Elementwise.binary(Elementwise.Subtract, &a.primal, &b.primal)?
   let t = Elementwise.binary(Elementwise.Subtract, &a.tangent, &b.tangent)?
 
@@ -93,7 +93,7 @@ export fn sub(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn mul(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+export fn mul(a: &Dual, b: &Dual) -> Fallible[Dual] {
   let p = Elementwise.binary(Elementwise.Multiply, &a.primal, &b.primal)?
   let t1 = Elementwise.binary(Elementwise.Multiply, &a.tangent, &b.primal)?
   let t2 = Elementwise.binary(Elementwise.Multiply, &a.primal, &b.tangent)?
@@ -111,7 +111,7 @@ export fn mul(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn div(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+export fn div(a: &Dual, b: &Dual) -> Fallible[Dual] {
   let p = Elementwise.binary(Elementwise.Divide, &a.primal, &b.primal)?
   let num1 = Elementwise.binary(Elementwise.Multiply, &a.tangent, &b.primal)?
   let num2 = Elementwise.binary(Elementwise.Multiply, &a.primal, &b.tangent)?
@@ -130,7 +130,7 @@ export fn div(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn exp(x: &Dual) -> Result[Dual, KitError] {
+export fn exp(x: &Dual) -> Fallible[Dual] {
   let p = Elementwise.unary(Elementwise.Exp, &x.primal)?
   let t = Elementwise.binary(Elementwise.Multiply, &p, &x.tangent)?
 
@@ -145,7 +145,7 @@ export fn exp(x: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn log(x: &Dual) -> Result[Dual, KitError] {
+export fn log(x: &Dual) -> Fallible[Dual] {
   let p = Elementwise.unary(Elementwise.Log, &x.primal)?
   let t = Elementwise.binary(Elementwise.Divide, &x.tangent, &x.primal)?
 
@@ -160,7 +160,7 @@ export fn log(x: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn tanh(x: &Dual) -> Result[Dual, KitError] {
+export fn tanh(x: &Dual) -> Fallible[Dual] {
   let p = Elementwise.unary(Elementwise.Tanh, &x.primal)?
   let sq = Elementwise.binary(Elementwise.Multiply, &p, &p)?
   let negSq = Elementwise.unary(Elementwise.Negate, &sq)?
@@ -178,7 +178,7 @@ export fn tanh(x: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn sigmoid(x: &Dual) -> Result[Dual, KitError] {
+export fn sigmoid(x: &Dual) -> Fallible[Dual] {
   let p = Elementwise.unary(Elementwise.Sigmoid, &x.primal)?
   let negP = Elementwise.unary(Elementwise.Negate, &p)?
   let oneMinus = Elementwise.withScalar(Elementwise.Add, &negP, 1.0)?
@@ -197,7 +197,7 @@ export fn sigmoid(x: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn matmul(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
+export fn matmul(a: &Dual, b: &Dual) -> Fallible[Dual] {
   let p = Linalg.matmul(&a.primal, &b.primal)?
   let t1 = Linalg.matmul(&a.tangent, &b.primal)?
   let t2 = Linalg.matmul(&a.primal, &b.tangent)?
@@ -214,7 +214,7 @@ export fn matmul(a: &Dual, b: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn sum(x: &Dual) -> Result[Dual, KitError] {
+export fn sum(x: &Dual) -> Fallible[Dual] {
   let p = Reduce.all(Reduce.Sum, &x.primal)?
   let t = Reduce.all(Reduce.Sum, &x.tangent)?
 
@@ -231,7 +231,7 @@ export fn sum(x: &Dual) -> Result[Dual, KitError] {
  */
 
 @since("0.1.0")
-export fn jvp(f: Mapper[Dual, Result[Dual, KitError]], primal: Tensor, tangent: Tensor) -> Result[Dual, KitError] {
+export fn jvp(f: Mapper[Dual, Fallible[Dual]], primal: Tensor, tangent: Tensor) -> Fallible[Dual] {
   let input = dual(primal, tangent)?
 
   f(input)

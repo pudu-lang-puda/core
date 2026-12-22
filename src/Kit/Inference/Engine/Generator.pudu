@@ -8,7 +8,7 @@ import Std.Show {Show}
 import Kit.Arch.Language.Transformer {LayerCache}
 import Kit.Arch.Language.Transformer as Transformer
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Gate}
 import Kit.Inference.Config.Generation {GenerationConfig}
 import Kit.Inference.Sampling.Sampler as Sampler
@@ -53,7 +53,7 @@ export fn generate(
   genCfg: GenerationConfig,
   allowedTokens: &Array[Int],
   onToken: TokenCallback
-) -> Result[GenerationResult, KitError] {
+) -> Fallible[GenerationResult] {
   let cfg = GenSchemas.enforceConfig(genCfg)?
 
   if promptIds.isEmpty() { return Error.fail(Error.InvalidArgument, "generate requires a non-empty prompt") }
@@ -101,7 +101,7 @@ export fn generate(
  */
 
 @since("0.1.0")
-export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig) -> Result[Array[Int], KitError] {
+export fn beamSearch(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig) -> Fallible[Array[Int]] {
   let cfg = GenSchemas.enforceConfig(genCfg)?
 
   if promptIds.isEmpty() { return Error.fail(Error.InvalidArgument, "beamSearch requires a non-empty prompt") }
@@ -180,7 +180,7 @@ export fn speculativeDecode(
   maxNewTokens: Int,
   draftSteps: Int,
   eosTokenId: Int
-) -> Result[GenerationResult, KitError] {
+) -> Fallible[GenerationResult] {
   if promptIds.isEmpty() || maxNewTokens <= 0 || draftSteps <= 0 {
     return Error.fail(Error.InvalidArgument, "speculativeDecode requires non-empty prompt and positive limits")
   }

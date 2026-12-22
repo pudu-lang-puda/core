@@ -22,10 +22,10 @@ Provides activation functions that own no operation kind and no backward rule. E
 ### Signatures
 
 ```pudu
-export fn leakyRelu(tape: &Tape, input: &Var, slope: Float64) -> Result[(Tape, Var), KitError]
-export fn elu(tape: &Tape, input: &Var, alpha: Float64) -> Result[(Tape, Var), KitError]
-export fn hardtanh(tape: &Tape, input: &Var, low: Float64, high: Float64) -> Result[(Tape, Var), KitError]
-export fn mish(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
+export fn leakyRelu(tape: &Tape, input: &Var, slope: Float64) -> Taped[Var]
+export fn elu(tape: &Tape, input: &Var, alpha: Float64) -> Taped[Var]
+export fn hardtanh(tape: &Tape, input: &Var, low: Float64, high: Float64) -> Taped[Var]
+export fn mish(tape: &Tape, input: &Var) -> Taped[Var]
 ```
 
 ### Governance

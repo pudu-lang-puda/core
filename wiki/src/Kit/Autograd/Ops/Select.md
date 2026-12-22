@@ -22,12 +22,12 @@ Records the operations that choose between values by a condition, and the operat
 ### Signatures
 
 ```pudu
-export fn choose(tape: &Tape, mask: &Var, whenTrue: &Var, whenFalse: &Var) -> Result[(Tape, Var), KitError]
-export fn abs(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn maximum(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError]
-export fn minimum(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError]
-export fn clamp(tape: &Tape, input: &Var, low: Float64, high: Float64) -> Result[(Tape, Var), KitError]
-export fn holds(tape: &Tape, op: Elementwise.Compare, input: &Var, bound: Float64) -> Result[(Tape, Var), KitError]
+export fn choose(tape: &Tape, mask: &Var, whenTrue: &Var, whenFalse: &Var) -> Taped[Var]
+export fn abs(tape: &Tape, input: &Var) -> Taped[Var]
+export fn maximum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var]
+export fn minimum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var]
+export fn clamp(tape: &Tape, input: &Var, low: Float64, high: Float64) -> Taped[Var]
+export fn holds(tape: &Tape, op: Elementwise.Compare, input: &Var, bound: Float64) -> Taped[Var]
 ```
 
 ### Governance

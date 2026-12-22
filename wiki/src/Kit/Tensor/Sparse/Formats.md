@@ -24,16 +24,16 @@ Extends the sparse subsystem with `CscMatrix` (`cscFromDense`, `cscToDense`), ze
 ```pudu
 export type CscMatrix = { rows: Int, cols: Int, values: Array[Float64], rowIndices: Array[Int], colPtrs: Array[Int], dtype: DType } derives Show, Ord, Encode, Decode
 
-export fn cscFromDense(tensor: &Tensor, tolerance: Float64) -> Result[CscMatrix, KitError]
-export fn cscToDense(matrix: &CscMatrix) -> Result[Tensor, KitError]
-export fn toSparseCsc(tensor: &Tensor) -> Result[CscMatrix, KitError]
-export fn toSparseCsr(tensor: &Tensor) -> Result[CsrMatrix, KitError]
-export fn toSparseCoo(tensor: &Tensor) -> Result[CooMatrix, KitError]
-export fn sparseCooTensor(rowIndices: &Array[Int], colIndices: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Result[CooMatrix, KitError]
-export fn sparseCsrTensor(crowIdx: &Array[Int], colIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Result[CsrMatrix, KitError]
-export fn sparseCscTensor(ccolIdx: &Array[Int], rowIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Result[CscMatrix, KitError]
+export fn cscFromDense(tensor: &Tensor, tolerance: Float64) -> Fallible[CscMatrix]
+export fn cscToDense(matrix: &CscMatrix) -> Fallible[Tensor]
+export fn toSparseCsc(tensor: &Tensor) -> Fallible[CscMatrix]
+export fn toSparseCsr(tensor: &Tensor) -> Fallible[CsrMatrix]
+export fn toSparseCoo(tensor: &Tensor) -> Fallible[CooMatrix]
+export fn sparseCooTensor(rowIndices: &Array[Int], colIndices: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Fallible[CooMatrix]
+export fn sparseCsrTensor(crowIdx: &Array[Int], colIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Fallible[CsrMatrix]
+export fn sparseCscTensor(ccolIdx: &Array[Int], rowIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Fallible[CscMatrix]
 export fn isSparseCsr(matrix: &CsrMatrix) -> Bool
-export fn checkSparseInvariants(matrix: &CsrMatrix) -> Result[Bool, KitError]
+export fn checkSparseInvariants(matrix: &CsrMatrix) -> Fallible[Bool]
 export fn crowIndices(matrix: &CsrMatrix) -> Array[Int]
 export fn colIndices(matrix: &CsrMatrix) -> Array[Int]
 export fn rowIndices(matrix: &CscMatrix) -> Array[Int]

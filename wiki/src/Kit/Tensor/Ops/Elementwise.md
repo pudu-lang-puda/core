@@ -29,14 +29,14 @@ export type LaneKernel = Pairwise[Lanes.Lanes, Option[Lanes.Lanes]]
 export type Scalar2 = Combine[Float64]
 export type Scalar1 = Transform[Float64]
 
-export fn binary(op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-export fn withScalar(op: Binary, tensor: &Tensor, value: Float64) -> Result[Tensor, KitError]
-export fn unary(op: Unary, tensor: &Tensor) -> Result[Tensor, KitError]
-export fn referenceUnary(op: Unary, value: Float64) -> Result[Float64, KitError]
-export fn referenceBinary(op: Binary, left: Float64, right: Float64) -> Result[Float64, KitError]
-export fn compare(op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-export fn choose(mask: &Tensor, whenTrue: &Tensor, whenFalse: &Tensor) -> Result[Tensor, KitError]
-export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Result[Tensor, KitError]
+export fn binary(op: Binary, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+export fn withScalar(op: Binary, tensor: &Tensor, value: Float64) -> Fallible[Tensor]
+export fn unary(op: Unary, tensor: &Tensor) -> Fallible[Tensor]
+export fn referenceUnary(op: Unary, value: Float64) -> Fallible[Float64]
+export fn referenceBinary(op: Binary, left: Float64, right: Float64) -> Fallible[Float64]
+export fn compare(op: Compare, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+export fn choose(mask: &Tensor, whenTrue: &Tensor, whenFalse: &Tensor) -> Fallible[Tensor]
+export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Fallible[Tensor]
 ```
 
 ### Governance

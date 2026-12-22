@@ -28,20 +28,20 @@ The host implementation of the [[src/Kit/Compute/Contracts/Backend|Backend contr
 ```pudu
 type Cpu = { workers: Int }
 
-fn create(options: Options) -> Result[Cpu, KitError]
+fn create(options: Options) -> Fallible[Cpu]
 
 fn host() -> Cpu
 
 impl Backend for Cpu {
   fn capability(self: &Self) -> Capability
-  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Result[Tensor, KitError]
-  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError]
-  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
-  fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
-  fn download(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
+  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Fallible[Tensor]
+  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor]
+  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Fallible[Tensor]
+  fn upload(self: &Self, tensor: &Tensor) -> Fallible[Tensor]
+  fn download(self: &Self, tensor: &Tensor) -> Fallible[Tensor]
 }
 ```
 

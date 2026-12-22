@@ -10,7 +10,7 @@ import Std.Option as Option
 import Std.Time as Time
 import Kit.Arch.Language.Transformer as Transformer
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Host as Host
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Config.Parser as ConfigParser
@@ -90,7 +90,7 @@ fn maxAbsDiff(a: &Tensor, b: &Tensor) -> Float64 {
   worst
 }
 
-fn loadFrozenSmol(meta: &SmolMeta) -> Result[Stores.Store, KitError] {
+fn loadFrozenSmol(meta: &SmolMeta) -> Fallible[Stores.Store] {
   let blob = BinSt.loadBinaryFile(meta.binPath)?
   var store = Stores.empty()
 
@@ -106,7 +106,7 @@ fn loadFrozenSmol(meta: &SmolMeta) -> Result[Stores.Store, KitError] {
   Ok(store)
 }
 
-fn runProjectA() -> Result[Array[Str], KitError] {
+fn runProjectA() -> Fallible[Array[Str]] {
   let tTotal = Time.monotonicNanos()
   let metaPath = ".research/fixtures/smollm2_135m_meta.json"
   let modelsRoot = Env.variableOr("KIT_MODELS_DIR", "models")

@@ -5,7 +5,7 @@ module Kit.Arch.Modalities.ImagePreprocess
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -31,7 +31,7 @@ export fn preprocessRgb(
   rescaleFactor: Float64,
   mean: &Array[Float64],
   std: &Array[Float64]
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   if height <= 0 || width <= 0 || rgbU8.length() != height * width * 3 || mean.length() != 3 || std.length() != 3 {
     return Error.fail(Error.ShapeMismatch, "preprocessRgb requires valid HxWx3 RGB buffer and 3-channel mean/std")
   }
@@ -66,7 +66,7 @@ export fn preprocessRgb(
  */
 
 @since("0.1.0")
-export fn resizeBilinearRgb(rgb: &Array[Float64], srcH: Int, srcW: Int, dstH: Int, dstW: Int) -> Result[Array[Float64], KitError] {
+export fn resizeBilinearRgb(rgb: &Array[Float64], srcH: Int, srcW: Int, dstH: Int, dstW: Int) -> Fallible[Array[Float64]] {
   if srcH <= 0 || srcW <= 0 || dstH <= 0 || dstW <= 0 || rgb.length() != srcH * srcW * 3 {
     return Error.fail(Error.ShapeMismatch, "resizeBilinearRgb requires valid positive dimensions and H*W*3 buffer")
   }
@@ -117,7 +117,7 @@ export fn resizeBilinearRgb(rgb: &Array[Float64], srcH: Int, srcW: Int, dstH: In
  */
 
 @since("0.1.0")
-export fn centerCropRgb(rgb: &Array[Float64], srcH: Int, srcW: Int, cropH: Int, cropW: Int) -> Result[Array[Float64], KitError] {
+export fn centerCropRgb(rgb: &Array[Float64], srcH: Int, srcW: Int, cropH: Int, cropW: Int) -> Fallible[Array[Float64]] {
   if cropH <= 0 || cropW <= 0 || cropH > srcH || cropW > srcW || rgb.length() != srcH * srcW * 3 {
     return Error.fail(Error.ShapeMismatch, "centerCropRgb requires crop dims <= source dims")
   }
@@ -155,7 +155,7 @@ export fn preprocessShortestEdgeCrop(
   rescaleFactor: Float64,
   mean: &Array[Float64],
   std: &Array[Float64]
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   if srcH <= 0 || srcW <= 0 || shortestEdge <= 0 || cropH <= 0 || cropW <= 0 {
     return Error.fail(Error.InvalidArgument, "preprocessShortestEdgeCrop requires positive source, edge, and crop extents")
   }

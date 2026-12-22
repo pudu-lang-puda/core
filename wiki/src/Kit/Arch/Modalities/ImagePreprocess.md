@@ -22,10 +22,10 @@ Implements the complete image preprocessing contract for pretrained vision class
 ### Signatures
 
 ```pudu
-export fn preprocessRgb(rgbU8: &Array[Float64], height: Int, width: Int, rescaleFactor: Float64, mean: &Array[Float64], std: &Array[Float64]) -> Result[Tensor, KitError]
-export fn resizeBilinearRgb(rgb: &Array[Float64], srcH: Int, srcW: Int, dstH: Int, dstW: Int) -> Result[Array[Float64], KitError]
-export fn centerCropRgb(rgb: &Array[Float64], srcH: Int, srcW: Int, cropH: Int, cropW: Int) -> Result[Array[Float64], KitError]
-export fn preprocessShortestEdgeCrop(rgbU8: &Array[Float64], srcH: Int, srcW: Int, shortestEdge: Int, cropH: Int, cropW: Int, rescaleFactor: Float64, mean: &Array[Float64], std: &Array[Float64]) -> Result[Tensor, KitError]
+export fn preprocessRgb(rgbU8: &Array[Float64], height: Int, width: Int, rescaleFactor: Float64, mean: &Array[Float64], std: &Array[Float64]) -> Fallible[Tensor]
+export fn resizeBilinearRgb(rgb: &Array[Float64], srcH: Int, srcW: Int, dstH: Int, dstW: Int) -> Fallible[Array[Float64]]
+export fn centerCropRgb(rgb: &Array[Float64], srcH: Int, srcW: Int, cropH: Int, cropW: Int) -> Fallible[Array[Float64]]
+export fn preprocessShortestEdgeCrop(rgbU8: &Array[Float64], srcH: Int, srcW: Int, shortestEdge: Int, cropH: Int, cropW: Int, rescaleFactor: Float64, mean: &Array[Float64], std: &Array[Float64]) -> Fallible[Tensor]
 ```
 
 ### Governance

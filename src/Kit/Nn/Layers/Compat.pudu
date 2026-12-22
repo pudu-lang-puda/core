@@ -6,7 +6,7 @@ module Kit.Nn.Layers.Compat
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Nn.Layers.FunctionalExt as FunctionalExt
 import Kit.Nn.Layers.GridAndPool as GridAndPool
 import Kit.Nn.Layers.PadOps {CircularMode, ConstantMode, PadMode, ReflectMode, ReplicateMode}
@@ -37,7 +37,7 @@ fn mapPadIdx(idx: Int, len: Int, mode: PadMode) -> Int {
 }
 
 /// Shared volumetric 5D `[N, C, D, H, W]` padding kernel.
-fn pad3dCore(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int, mode: PadMode, value: Float64) -> Result[Tensor, KitError] {
+fn pad3dCore(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int, mode: PadMode, value: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 5 || left < 0 || right < 0 || top < 0 || bottom < 0 || front < 0 || back < 0 {
     return Error.fail(Error.InvalidArgument, "pad3d requires 5D NCDHW tensor and non-negative pads")
   }
@@ -84,49 +84,49 @@ fn pad3dCore(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: In
 
 /** Pads 5D `[N, C, D, H, W]` with a constant `value`. */
 @since("0.1.0")
-export fn constantPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int, value: Float64) -> Result[Tensor, KitError] {
+export fn constantPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int, value: Float64) -> Fallible[Tensor] {
   pad3dCore(x, left, right, top, bottom, front, back, ConstantMode, value)
 }
 
 /** Pads 5D `[N, C, D, H, W]` with zeros. */
 @since("0.1.0")
-export fn zeroPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Result[Tensor, KitError] {
+export fn zeroPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Fallible[Tensor] {
   pad3dCore(x, left, right, top, bottom, front, back, ConstantMode, 0.0)
 }
 
 /** Pads 5D `[N, C, D, H, W]` by reflecting interior elements across boundaries. */
 @since("0.1.0")
-export fn reflectionPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Result[Tensor, KitError] {
+export fn reflectionPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Fallible[Tensor] {
   pad3dCore(x, left, right, top, bottom, front, back, ReflectMode, 0.0)
 }
 
 /** Pads 5D `[N, C, D, H, W]` by replicating boundary voxels. */
 @since("0.1.0")
-export fn replicationPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Result[Tensor, KitError] {
+export fn replicationPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Fallible[Tensor] {
   pad3dCore(x, left, right, top, bottom, front, back, ReplicateMode, 0.0)
 }
 
 /** Pads 5D `[N, C, D, H, W]` with circular wrap-around along depth, height, and width. */
 @since("0.1.0")
-export fn circularPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Result[Tensor, KitError] {
+export fn circularPad3d(x: &Tensor, left: Int, right: Int, top: Int, bottom: Int, front: Int, back: Int) -> Fallible[Tensor] {
   pad3dCore(x, left, right, top, bottom, front, back, CircularMode, 0.0)
 }
 
 /** 2D nearest-neighbor upsampling of 4D `[N, C, H, W]` to `[N, C, outH, outW]`. */
 @since("0.1.0")
-export fn upsampleNearest(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn upsampleNearest(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   Spatial.interpolateNearest2d(x, outH, outW)
 }
 
 /** 2D bilinear upsampling of 4D `[N, C, H, W]` to `[N, C, outH, outW]`. */
 @since("0.1.0")
-export fn upsampleBilinear(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn upsampleBilinear(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   Spatial.interpolateBilinear2d(x, outH, outW)
 }
 
 /** 2D spatial interpolation supporting `"nearest"` and `"bilinear"` modes. */
 @since("0.1.0")
-export fn interpolate(x: &Tensor, outH: Int, outW: Int, mode: Str) -> Result[Tensor, KitError] {
+export fn interpolate(x: &Tensor, outH: Int, outW: Int, mode: Str) -> Fallible[Tensor] {
   if mode == "nearest" { return Spatial.interpolateNearest2d(x, outH, outW) }
   if mode == "bilinear" { return Spatial.interpolateBilinear2d(x, outH, outW) }
 
@@ -135,25 +135,25 @@ export fn interpolate(x: &Tensor, outH: Int, outW: Int, mode: Str) -> Result[Ten
 
 /** Extracts sliding local 2D blocks from `[N, C, H, W]` into `[N, C * kH * kW, outH * outW]`. */
 @since("0.1.0")
-export fn unfold(x: &Tensor, kH: Int, kW: Int, sH: Int, sW: Int) -> Result[Tensor, KitError] {
+export fn unfold(x: &Tensor, kH: Int, kW: Int, sH: Int, sW: Int) -> Fallible[Tensor] {
   FunctionalExt.unfold2d(x, kH, kW, sH, sW)
 }
 
 /** Generates a 2D normalized sampling grid `[N, outH, outW, 2]` from `[N, 2, 3]` affine matrices. */
 @since("0.1.0")
-export fn affineGrid(theta: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn affineGrid(theta: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   GridAndPool.affineGrid2d(theta, outH, outW)
 }
 
 /** Bilinearly samples `[N, C, H, W]` at normalized coordinates `grid [N, outH, outW, 2]`. */
 @since("0.1.0")
-export fn gridSample(input: &Tensor, grid: &Tensor) -> Result[Tensor, KitError] {
+export fn gridSample(input: &Tensor, grid: &Tensor) -> Fallible[Tensor] {
   GridAndPool.gridSample2d(input, grid)
 }
 
 /** Instance normalization dispatching across 3D `[N, C, L]`, 4D `[N, C, H, W]`, and 5D `[N, C, D, H, W]` tensors. */
 @since("0.1.0")
-export fn instanceNorm(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn instanceNorm(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
   let r = Tensors.rank(x)
 
   if r == 3 { return PadOps.instanceNorm1d(x, eps) }
@@ -165,7 +165,7 @@ export fn instanceNorm(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
 
 /** Mean Kullback-Leibler divergence between `logProbs` and `targets` (probabilities or log-probabilities). */
 @since("0.1.0")
-export fn klDiv(logProbs: &Tensor, targets: &Tensor, logTarget: Bool) -> Result[Float64, KitError] {
+export fn klDiv(logProbs: &Tensor, targets: &Tensor, logTarget: Bool) -> Fallible[Float64] {
   if logProbs.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "klDiv shapes must match") }
 
   let iv = Tensors.values(logProbs)
@@ -187,7 +187,7 @@ export fn klDiv(logProbs: &Tensor, targets: &Tensor, logTarget: Bool) -> Result[
 
 /** Numerically stable mean binary cross-entropy from raw `logits` and `targets` in `[0, 1]`. */
 @since("0.1.0")
-export fn binaryCrossEntropyWithLogits(logits: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+export fn binaryCrossEntropyWithLogits(logits: &Tensor, targets: &Tensor) -> Fallible[Float64] {
   if logits.shape != targets.shape {
     return Error.fail(Error.ShapeMismatch, "binaryCrossEntropyWithLogits shapes must match")
   }
@@ -213,7 +213,7 @@ export fn binaryCrossEntropyWithLogits(logits: &Tensor, targets: &Tensor) -> Res
 
 /** Triplet margin loss using Minkowski `p`-norm distance (`p >= 1.0`) with optional positive-negative distance swap. */
 @since("0.1.0")
-export fn tripletMarginWithDistanceLoss(anchor: &Tensor, positive: &Tensor, negative: &Tensor, margin: Float64, swap: Bool, p: Float64) -> Result[Float64, KitError] {
+export fn tripletMarginWithDistanceLoss(anchor: &Tensor, positive: &Tensor, negative: &Tensor, margin: Float64, swap: Bool, p: Float64) -> Fallible[Float64] {
   if Tensors.rank(anchor) != 2 || anchor.shape != positive.shape || anchor.shape != negative.shape {
     return Error.fail(Error.ShapeMismatch, "tripletMarginWithDistanceLoss requires matching rank-2 tensors")
   }
@@ -257,7 +257,7 @@ fn logSumExpSlice(vals: &Array[Float64], start: Int, end: Int) -> Float64 {
 
 /** Adaptive log-softmax negative log-likelihood loss over `[n, c]` logits partitioned by ascending `cutoffs`. */
 @since("0.1.0")
-export fn adaptiveLogSoftmaxWithLoss(logits: &Tensor, targets: &Tensor, cutoffs: &Array[Int]) -> Result[Float64, KitError] {
+export fn adaptiveLogSoftmaxWithLoss(logits: &Tensor, targets: &Tensor, cutoffs: &Array[Int]) -> Fallible[Float64] {
   if Tensors.rank(logits) != 2 || Tensors.rank(targets) != 1 || logits.shape[0] != targets.shape[0] {
     return Error.fail(Error.ShapeMismatch, "adaptiveLogSoftmaxWithLoss requires logits [n, c] and targets [n]")
   }
@@ -354,7 +354,7 @@ fn fractionalStarts(inSize: Int, k: Int, outSize: Int, ratio: Float64) -> Array[
 
 /** 2D fractional max pooling over `[N, C, H, W]` producing `[N, C, outH, outW]` using fractional ratios in `[0.0, 1.0)`. */
 @since("0.1.0")
-export fn fractionalMaxPool2d(x: &Tensor, kH: Int, kW: Int, outH: Int, outW: Int, ratioH: Float64, ratioW: Float64) -> Result[Tensor, KitError] {
+export fn fractionalMaxPool2d(x: &Tensor, kH: Int, kW: Int, outH: Int, outW: Int, ratioH: Float64, ratioW: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 || kH < 1 || kW < 1 || outH < 1 || outW < 1 {
     return Error.fail(Error.InvalidArgument, "fractionalMaxPool2d requires 4D NCHW tensor and positive kernel/output sizes")
   }

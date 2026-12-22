@@ -5,7 +5,7 @@ module Kit.Nn.Layers.GradClipExt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -58,7 +58,7 @@ fn sortFloats(xs: &Array[Float64]) -> Array[Float64] {
  */
 
 @since("0.1.0")
-export fn globalUnstructured(params: &Array[Tensor], amount: Float64) -> Result[Array[Tensor], KitError] {
+export fn globalUnstructured(params: &Array[Tensor], amount: Float64) -> Fallible[Array[Tensor]] {
   if !F.isFinite(amount) || amount < 0.0 || amount > 1.0 {
     return Error.fail(Error.InvalidArgument, "globalUnstructured amount must lie in [0.0, 1.0]")
   }
@@ -118,7 +118,7 @@ export fn globalUnstructured(params: &Array[Tensor], amount: Float64) -> Result[
  */
 
 @since("0.1.0")
-export fn clipGradValue(grads: &Array[Tensor], clipVal: Float64) -> Result[Array[Tensor], KitError] {
+export fn clipGradValue(grads: &Array[Tensor], clipVal: Float64) -> Fallible[Array[Tensor]] {
   if !F.isFinite(clipVal) || clipVal < 0.0 {
     return Error.fail(Error.InvalidArgument, "clipGradValue clipVal must be finite and >= 0")
   }
@@ -151,7 +151,7 @@ export fn clipGradValue(grads: &Array[Tensor], clipVal: Float64) -> Result[Array
  */
 
 @since("0.1.0")
-export fn clipGradsWithNorm(grads: &Array[Tensor], maxNorm: Float64, totalNorm: Float64) -> Result[Array[Tensor], KitError] {
+export fn clipGradsWithNorm(grads: &Array[Tensor], maxNorm: Float64, totalNorm: Float64) -> Fallible[Array[Tensor]] {
   if !F.isFinite(maxNorm) || maxNorm < 0.0 || !F.isFinite(totalNorm) || totalNorm < 0.0 {
     return Error.fail(Error.InvalidArgument, "clipGradsWithNorm maxNorm and totalNorm must be finite and >= 0")
   }

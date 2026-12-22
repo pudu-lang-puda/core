@@ -5,7 +5,7 @@ module Kit.Optim.Engine.AdvancedOpt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -47,7 +47,7 @@ export fn adadeltaStep(
   lr: Float64,
   rho: Float64,
   eps: Float64
-) -> Result[(Tensor, AdadeltaState), KitError] {
+) -> Fallible[(Tensor, AdadeltaState)] {
   if param.shape != grad.shape || param.shape != state.sqGrad.shape || param.shape != state.sqDelta.shape {
     return Error.fail(Error.ShapeMismatch, "adadeltaStep tensor shapes must match")
   }
@@ -102,7 +102,7 @@ export fn nadamStep(
   beta2: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Tensor, NAdamState), KitError] {
+) -> Fallible[(Tensor, NAdamState)] {
   if param.shape != grad.shape || param.shape != state.m.shape || param.shape != state.v.shape {
     return Error.fail(Error.ShapeMismatch, "nadamStep tensor shapes must match")
   }
@@ -160,7 +160,7 @@ export fn rpropStep(
   etaPlus: Float64,
   minStep: Float64,
   maxStep: Float64
-) -> Result[(Tensor, RpropState), KitError] {
+) -> Fallible[(Tensor, RpropState)] {
   if param.shape != grad.shape || param.shape != state.prevGrad.shape || param.shape != state.stepSizes.shape {
     return Error.fail(Error.ShapeMismatch, "rpropStep tensor shapes must match")
   }
@@ -213,7 +213,7 @@ export fn adafactorStep(
   lr: Float64,
   beta2: Float64,
   eps: Float64
-) -> Result[(Tensor, AdafactorState), KitError] {
+) -> Fallible[(Tensor, AdafactorState)] {
   if Tensors.rank(param) != 2 || param.shape != grad.shape {
     return Error.fail(Error.ShapeMismatch, "adafactorStep requires matching rank-2 param and grad")
   }
@@ -289,7 +289,7 @@ export fn adafactorStep(
  */
 
 @since("0.1.0")
-export fn swaUpdate(averaged: &Tensor, model: &Tensor, nAveraged: Int) -> Result[Tensor, KitError] {
+export fn swaUpdate(averaged: &Tensor, model: &Tensor, nAveraged: Int) -> Fallible[Tensor] {
   if averaged.shape != model.shape { return Error.fail(Error.ShapeMismatch, "swaUpdate shapes must match") }
   if nAveraged < 0 { return Error.fail(Error.InvalidArgument, "swaUpdate nAveraged must be >= 0") }
 
@@ -314,7 +314,7 @@ export fn swaUpdate(averaged: &Tensor, model: &Tensor, nAveraged: Int) -> Result
  */
 
 @since("0.1.0")
-export fn emaUpdate(averaged: &Tensor, model: &Tensor, decay: Float64) -> Result[Tensor, KitError] {
+export fn emaUpdate(averaged: &Tensor, model: &Tensor, decay: Float64) -> Fallible[Tensor] {
   if averaged.shape != model.shape { return Error.fail(Error.ShapeMismatch, "emaUpdate shapes must match") }
   if decay < 0.0 || decay > 1.0 { return Error.fail(Error.InvalidArgument, "emaUpdate decay must be in [0, 1]") }
 

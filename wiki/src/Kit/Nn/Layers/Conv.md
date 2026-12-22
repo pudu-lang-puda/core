@@ -22,9 +22,9 @@ Builds convolution modules for 1D, 2D, and 3D spatial inputs `[N, C, *spatial]`.
 ### Signatures
 
 ```pudu
-export fn create1d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: Int, stride: Int, padding: Int, dilation: Int, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError]
-export fn create2d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError]
-export fn create3d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError]
+export fn create1d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: Int, stride: Int, padding: Int, dilation: Int, useBias: Bool, dtype: DType) -> Drawn[Module]
+export fn create2d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Drawn[Module]
+export fn create3d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Drawn[Module]
 ```
 
 ### Governance

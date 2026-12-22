@@ -14,8 +14,8 @@ tags: [module, arch, transformer, llm]
 
 ## Contract
 
-- `familySpec(family) -> Result[FamilySpec, KitError]` returns the rules of a family from the table. A family without language model rules, such as a vision family, is refused with `UnsupportedOperation`. There is no fallback to another family's rules.
-- `enforceContext(config: &ModelConfig, pastLen: Int, seqLen: Int) -> Result[(), KitError]` refuses an empty token list, and a context longer than `maxSeqLen` with `OutOfBounds`. Forward passes and the KV cache apply it, so a context past `maxSeqLen` is refused in one call and through caches.
+- `familySpec(family) -> Fallible[FamilySpec]` returns the rules of a family from the table. A family without language model rules, such as a vision family, is refused with `UnsupportedOperation`. There is no fallback to another family's rules.
+- `enforceContext(config: &ModelConfig, pastLen: Int, seqLen: Int) -> Fallible[()]` refuses an empty token list, and a context longer than `maxSeqLen` with `OutOfBounds`. Forward passes and the KV cache apply it, so a context past `maxSeqLen` is refused in one call and through caches.
 - A family with query, key, and value biases (Qwen2) reads them from the store. A missing bias is refused, and `initWeights` draws them.
 - A family without rotary positions (Gpt, Bert) adds the learned table `pos_embed.weight`, shape `[maxSeqLen, hiddenSize]`, to the token embeddings. Rows are indexed by absolute position, so cached decoding continues where the prefill stopped. `initWeights` draws the table, and a store without it is refused.
 - T5 has no entry in the family table and is refused, because the shared forward pass applies no relative position bias. `t5RelativeBucket` stays available for callers that compute the bias themselves.

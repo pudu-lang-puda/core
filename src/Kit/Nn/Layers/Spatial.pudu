@@ -5,7 +5,7 @@ module Kit.Nn.Layers.Spatial
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -18,7 +18,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn pixelShuffle(x: &Tensor, upscaleFactor: Int) -> Result[Tensor, KitError] {
+export fn pixelShuffle(x: &Tensor, upscaleFactor: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "pixelShuffle requires a 4D NCHW tensor") }
   if upscaleFactor < 1 { return Error.fail(Error.InvalidArgument, "upscaleFactor must be >= 1") }
 
@@ -65,7 +65,7 @@ export fn pixelShuffle(x: &Tensor, upscaleFactor: Int) -> Result[Tensor, KitErro
  */
 
 @since("0.1.0")
-export fn pixelUnshuffle(x: &Tensor, downscaleFactor: Int) -> Result[Tensor, KitError] {
+export fn pixelUnshuffle(x: &Tensor, downscaleFactor: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "pixelUnshuffle requires a 4D NCHW tensor") }
   if downscaleFactor < 1 { return Error.fail(Error.InvalidArgument, "downscaleFactor must be >= 1") }
 
@@ -117,7 +117,7 @@ export fn pixelUnshuffle(x: &Tensor, downscaleFactor: Int) -> Result[Tensor, Kit
  */
 
 @since("0.1.0")
-export fn adaptiveAvgPool2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn adaptiveAvgPool2d(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "adaptiveAvgPool2d requires a 4D NCHW tensor") }
   if outH < 1 || outW < 1 { return Error.fail(Error.InvalidArgument, "adaptiveAvgPool2d output dims must be >= 1") }
 
@@ -168,7 +168,7 @@ export fn adaptiveAvgPool2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, 
  */
 
 @since("0.1.0")
-export fn adaptiveMaxPool2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn adaptiveMaxPool2d(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "adaptiveMaxPool2d requires a 4D NCHW tensor") }
   if outH < 1 || outW < 1 { return Error.fail(Error.InvalidArgument, "adaptiveMaxPool2d output dims must be >= 1") }
 
@@ -219,7 +219,7 @@ export fn adaptiveMaxPool2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, 
  */
 
 @since("0.1.0")
-export fn interpolateNearest2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn interpolateNearest2d(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "interpolateNearest2d requires a 4D NCHW tensor") }
   if outH < 1 || outW < 1 { return Error.fail(Error.InvalidArgument, "interpolateNearest2d output dims must be >= 1") }
 
@@ -259,7 +259,7 @@ export fn interpolateNearest2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tenso
  */
 
 @since("0.1.0")
-export fn interpolateBilinear2d(x: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn interpolateBilinear2d(x: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "interpolateBilinear2d requires a 4D NCHW tensor") }
   if outH < 1 || outW < 1 { return Error.fail(Error.InvalidArgument, "interpolateBilinear2d output dims must be >= 1") }
 

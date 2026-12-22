@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.FinalExt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Decomp as Decomp
@@ -41,7 +41,7 @@ export type EigenPair = { value: Float64, vector: Tensor }
  */
 
 @since("0.1.0")
-export fn histogram(tensor: &Tensor, bins: Int, rangeMin: Float64, rangeMax: Float64) -> Result[HistogramResult, KitError] {
+export fn histogram(tensor: &Tensor, bins: Int, rangeMin: Float64, rangeMax: Float64) -> Fallible[HistogramResult] {
   if bins < 1 || rangeMin >= rangeMax { return Error.fail(Error.InvalidArgument, "histogram requires bins >= 1 and rangeMin < rangeMax") }
 
   let span = rangeMax - rangeMin
@@ -75,7 +75,7 @@ export fn histogram(tensor: &Tensor, bins: Int, rangeMin: Float64, rangeMax: Flo
  */
 
 @since("0.1.0")
-export fn luUnpack(lu: &LuFactor) -> Result[LuUnpacked, KitError] {
+export fn luUnpack(lu: &LuFactor) -> Fallible[LuUnpacked] {
   let n = lu.pivot.length()
   var pVals: Array[Float64] = []
 
@@ -96,7 +96,7 @@ export fn luUnpack(lu: &LuFactor) -> Result[LuUnpacked, KitError] {
  */
 
 @since("0.1.0")
-export fn householderProduct(v: &Tensor, tau: Float64) -> Result[Tensor, KitError] {
+export fn householderProduct(v: &Tensor, tau: Float64) -> Fallible[Tensor] {
   if Tensors.rank(v) != 1 { return Error.fail(Error.ShapeMismatch, "householderProduct requires a rank-1 vector") }
 
   let n = v.shape[0]
@@ -124,7 +124,7 @@ export fn householderProduct(v: &Tensor, tau: Float64) -> Result[Tensor, KitErro
  */
 
 @since("0.1.0")
-export fn lobpcgTop1(matrix: &Tensor, maxIter: Int, tol: Float64) -> Result[EigenPair, KitError] {
+export fn lobpcgTop1(matrix: &Tensor, maxIter: Int, tol: Float64) -> Fallible[EigenPair] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
     return Error.fail(Error.ShapeMismatch, "lobpcgTop1 requires a non-empty square matrix")
   }
@@ -180,7 +180,7 @@ fn lengthOf(v: &Array[Float64]) -> Float64 {
  */
 
 @since("0.1.0")
-export fn tensorinv(a: &Tensor, ind: Int) -> Result[Tensor, KitError] {
+export fn tensorinv(a: &Tensor, ind: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(a)
 
   if ind < 1 || ind >= r { return Error.fail(Error.InvalidArgument, "tensorinv ind out of range") }
@@ -215,7 +215,7 @@ export fn tensorinv(a: &Tensor, ind: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn tensorsolve(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn tensorsolve(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   let rb = Tensors.rank(b)
   let ra = Tensors.rank(a)
 
@@ -256,7 +256,7 @@ export fn tensorsolve(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn hfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Result[Tensor, KitError] {
+export fn hfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Fallible[Tensor] {
   let inv = SpectralExt.irfft2(real, imag, outCols)?
   let scale = F.fromInt(real.shape[0] * outCols)
   var out: Array[Float64] = []
@@ -274,7 +274,7 @@ export fn hfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn ihfft2(signal: &Tensor) -> Result[ComplexPair, KitError] {
+export fn ihfft2(signal: &Tensor) -> Fallible[ComplexPair] {
   let spec = SpectralExt.rfft2(signal)?
   let scale = 1.0 / F.fromInt(signal.shape[0] * signal.shape[1])
   var re: Array[Float64] = []
@@ -297,7 +297,7 @@ export fn ihfft2(signal: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn complexConj(z: &ComplexPair) -> Result[ComplexPair, KitError] {
+export fn complexConj(z: &ComplexPair) -> Fallible[ComplexPair] {
   var negIm: Array[Float64] = []
 
   for v in Tensors.values(&z.imag) { negIm = negIm.push(-v) }
@@ -315,7 +315,7 @@ export fn complexConj(z: &ComplexPair) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn complexAngle(z: &ComplexPair) -> Result[Tensor, KitError] { Math.binaryMath(Math.Atan2, &z.imag, &z.real) }
+export fn complexAngle(z: &ComplexPair) -> Fallible[Tensor] { Math.binaryMath(Math.Atan2, &z.imag, &z.real) }
 
 /**
  * Convenience accessor for 2D `fft2` magnitude spectrum `sqrt(real^2 + imag^2)`.
@@ -326,7 +326,7 @@ export fn complexAngle(z: &ComplexPair) -> Result[Tensor, KitError] { Math.binar
  */
 
 @since("0.1.0")
-export fn fft2Magnitude(real: &Tensor, imag: &Tensor) -> Result[Tensor, KitError] {
+export fn fft2Magnitude(real: &Tensor, imag: &Tensor) -> Fallible[Tensor] {
   let spec = Spectral.fft2(real, imag)?
 
   Math.binaryMath(Math.Hypot, &spec.real, &spec.imag)

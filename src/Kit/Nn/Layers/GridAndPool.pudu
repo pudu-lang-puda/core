@@ -5,7 +5,7 @@ module Kit.Nn.Layers.GridAndPool
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -19,7 +19,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn affineGrid2d(theta: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn affineGrid2d(theta: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(theta) != 3 || theta.shape[1] != 2 || theta.shape[2] != 3 || outH < 1 || outW < 1 {
     return Error.fail(Error.InvalidArgument, "affineGrid2d requires theta [N, 2, 3] and positive outH, outW")
   }
@@ -61,7 +61,7 @@ export fn affineGrid2d(theta: &Tensor, outH: Int, outW: Int) -> Result[Tensor, K
  */
 
 @since("0.1.0")
-export fn gridSample2d(input: &Tensor, grid: &Tensor) -> Result[Tensor, KitError] {
+export fn gridSample2d(input: &Tensor, grid: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(input) != 4 || Tensors.rank(grid) != 4 || grid.shape[0] != input.shape[0] || grid.shape[3] != 2 {
     return Error.fail(Error.ShapeMismatch, "gridSample2d requires input [N,C,H,W] and grid [N,outH,outW,2]")
   }
@@ -118,7 +118,7 @@ export fn gridSample2d(input: &Tensor, grid: &Tensor) -> Result[Tensor, KitError
  */
 
 @since("0.1.0")
-export fn lpPool2d(x: &Tensor, p: Float64, kH: Int, kW: Int, sH: Int, sW: Int) -> Result[Tensor, KitError] {
+export fn lpPool2d(x: &Tensor, p: Float64, kH: Int, kW: Int, sH: Int, sW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 || p <= 0.0 || kH < 1 || kW < 1 || sH < 1 || sW < 1 || kH > x.shape[2] || kW > x.shape[3] {
     return Error.fail(Error.InvalidArgument, "invalid lpPool2d arguments")
   }
@@ -167,7 +167,7 @@ export fn lpPool2d(x: &Tensor, p: Float64, kH: Int, kW: Int, sH: Int, sW: Int) -
  */
 
 @since("0.1.0")
-export fn maxUnpool1d(x: &Tensor, indices: &Tensor, outLen: Int) -> Result[Tensor, KitError] {
+export fn maxUnpool1d(x: &Tensor, indices: &Tensor, outLen: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 3 || x.shape != indices.shape || outLen < 1 {
     return Error.fail(Error.InvalidArgument, "maxUnpool1d requires matching 3D x and indices and outLen >= 1")
   }
@@ -208,7 +208,7 @@ export fn maxUnpool1d(x: &Tensor, indices: &Tensor, outLen: Int) -> Result[Tenso
  */
 
 @since("0.1.0")
-export fn multilabelMarginLoss(input: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+export fn multilabelMarginLoss(input: &Tensor, targets: &Tensor) -> Fallible[Float64] {
   if Tensors.rank(input) != 2 || input.shape != targets.shape {
     return Error.fail(Error.ShapeMismatch, "multilabelMarginLoss requires matching [n, c] input and targets")
   }

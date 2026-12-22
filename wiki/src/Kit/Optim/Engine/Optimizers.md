@@ -30,14 +30,14 @@ export type State = { step: Int, slots: Map[Str, Slot] }
 export type Config = { algorithm: Algorithm, hyper: Hyper, groups: Array[Group] }
 export type Request = { hyper: Hyper, param: Tensor, grad: Tensor, first: Tensor, second: Tensor, step: Int }
 export type Outcome = { param: Tensor, first: Tensor, second: Tensor }
-export type Update = Mapper[Request, Result[Outcome, KitError]]
+export type Update = Mapper[Request, Fallible[Outcome]]
 
 export const ALGORITHMS: Array[Algorithm]
 export fn info(algorithm: Algorithm) -> Info
 export fn emptyState() -> State
 export fn validateConfig(config: &Config) -> Validation.ValidationResult
-export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> Result[Config, KitError]
-export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -> Result[(Store, State), KitError]
+export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> Fallible[Config]
+export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -> Stored[State]
 ```
 
 ### Governance

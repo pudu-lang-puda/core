@@ -22,15 +22,15 @@ Holds the rule bodies for the nine pointwise kinds: `SquareRoot`, `Sine`, `Cosin
 ### Signatures
 
 ```pudu
-export fn squareRootRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError]
-export fn sineRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError]
-export fn cosineRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError]
-export fn errorFunctionRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError]
-export fn softplusRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError]
-export fn absoluteRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError]
-export fn maximumRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError]
-export fn minimumRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError]
-export fn chooseRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError]
+export fn squareRootRule(tape: &Tape, node: &Node, grad: &Var) -> Taped[Array[Var]]
+export fn sineRule(tape: &Tape, node: &Node, grad: &Var) -> Taped[Array[Var]]
+export fn cosineRule(tape: &Tape, node: &Node, grad: &Var) -> Taped[Array[Var]]
+export fn errorFunctionRule(tape: &Tape, node: &Node, grad: &Var) -> Taped[Array[Var]]
+export fn softplusRule(tape: &Tape, node: &Node, grad: &Var) -> Taped[Array[Var]]
+export fn absoluteRule(tape: &Tape, node: &Node, grad: &Var) -> Taped[Array[Var]]
+export fn maximumRule(tape: &Tape, node: &Node, grad: &Var) -> Taped[Array[Var]]
+export fn minimumRule(tape: &Tape, node: &Node, grad: &Var) -> Taped[Array[Var]]
+export fn chooseRule(tape: &Tape, node: &Node, grad: &Var) -> Taped[Array[Var]]
 ```
 
 ### Governance

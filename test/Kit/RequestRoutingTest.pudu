@@ -5,7 +5,7 @@ import Std.Io as Io
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Numeric.Hash as Hash
 import Kit.Core.Validation.Rules as Rules
 import Kit.Inference.Serving.Production as Production
@@ -22,9 +22,9 @@ type RoutingFacts = { shareErrors: Array[Str], stable: Bool, monotone: Bool, dig
 
 fn rollout(percent: Int) -> RolloutConfig { RolloutConfig{primaryVersion: "v1", canaryVersion: "v2", canaryPercent: percent} }
 
-fn toCanary(percent: Int, key: Str) -> Result[Bool, KitError] { Ok(Production.routeRequest(&rollout(percent), key)? == "v2") }
+fn toCanary(percent: Int, key: Str) -> Fallible[Bool] { Ok(Production.routeRequest(&rollout(percent), key)? == "v2") }
 
-fn runRouting() -> Result[RoutingFacts, KitError] {
+fn runRouting() -> Fallible[RoutingFacts] {
   var shareErrors: Array[Str] = []
 
   for percent in [0, 10, 50, 100] {

@@ -6,7 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -36,7 +36,7 @@ export fn groupedAttention(
   causal: Bool,
   queryOffset: Int,
   windowSize: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   if Tensors.rank(q) != 3 || Tensors.rank(k) != 3 || Tensors.rank(v) != 3 {
     return Error.fail(Error.ShapeMismatch, "groupedAttention requires rank-3 Q, K, V tensors")
   }

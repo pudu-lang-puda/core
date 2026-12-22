@@ -30,12 +30,12 @@ export type GpuHardwareInfo = {
 export fn hardwareInfo() -> GpuHardwareInfo
 export fn isAccelerateAvailable() -> Bool
 export fn isGpuAvailable() -> Bool
-export fn amxMatmulF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError]
-export fn matmulGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError]
-export fn binaryGpu(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Result[Lanes.Lanes, KitError]
-export fn unaryGpu(opCode: Int, input: &Lanes.Lanes) -> Result[Lanes.Lanes, KitError]
-export fn softmaxRowsGpu(input: &Lanes.Lanes, rows: Int, cols: Int) -> Result[Lanes.Lanes, KitError]
-export fn rmsNormRowsGpu(input: &Lanes.Lanes, weight: &Lanes.Lanes, rows: Int, cols: Int, eps: Float64) -> Result[Lanes.Lanes, KitError]
+export fn amxMatmulF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Fallible[Lanes.Lanes]
+export fn matmulGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int) -> Fallible[Lanes.Lanes]
+export fn binaryGpu(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Fallible[Lanes.Lanes]
+export fn unaryGpu(opCode: Int, input: &Lanes.Lanes) -> Fallible[Lanes.Lanes]
+export fn softmaxRowsGpu(input: &Lanes.Lanes, rows: Int, cols: Int) -> Fallible[Lanes.Lanes]
+export fn rmsNormRowsGpu(input: &Lanes.Lanes, weight: &Lanes.Lanes, rows: Int, cols: Int, eps: Float64) -> Fallible[Lanes.Lanes]
 ```
 
 ## Grill Log

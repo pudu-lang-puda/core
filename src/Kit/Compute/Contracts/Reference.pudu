@@ -6,7 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -21,7 +21,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn rope(input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
+export fn rope(input: &Tensor, posOffset: Int, theta: Float64) -> Fallible[Tensor] {
   if Tensors.rank(input) != 3 { return Error.fail(Error.ShapeMismatch, "rope requires rank-3 [seqLen, heads, headDim]") }
 
   let seqLen = input.shape[0]
@@ -67,7 +67,7 @@ export fn rope(input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor,
  */
 
 @since("0.1.0")
-export fn sdpaCausal(q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
+export fn sdpaCausal(q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Fallible[Tensor] {
   if Tensors.rank(q) != 3 || Tensors.rank(k) != 3 || Tensors.rank(v) != 3 {
     return Error.fail(Error.ShapeMismatch, "sdpaCausal requires rank-3 q, k, v")
   }

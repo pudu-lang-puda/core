@@ -9,7 +9,7 @@ import Std.Show {Show}
 import Kit.Arch.Blocks.Attention as Attn
 import Kit.Arch.Blocks.Rope as Rope
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Linalg as Linalg
@@ -87,7 +87,7 @@ export fn forward(
   hidden: &Tensor,
   pastCache: Option[LatentCache],
   causal: Bool
-) -> Result[MlaOutput, KitError] {
+) -> Fallible[MlaOutput] {
   if Tensors.rank(hidden) != 2 || hidden.shape[1] != cfg.hiddenSize {
     return Error.fail(Error.ShapeMismatch, "MLA forward expects [seqLen, hiddenSize]")
   }
@@ -161,19 +161,19 @@ export fn forward(
   Ok(MlaOutput{output: out, cache: LatentCache{latentKv: fullLatent, ropeK: fullRopeK, seqLen: totalLen}})
 }
 
-fn concatRows(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+fn concatRows(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   let merged = Tensors.values(a).concat(Tensors.values(b))
 
   Tensors.fromValues(&merged, &[a.shape[0] + b.shape[0], a.shape[1]], Dtypes.Float64)
 }
 
-fn concatSeq3d(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+fn concatSeq3d(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   let merged = Tensors.values(a).concat(Tensors.values(b))
 
   Tensors.fromValues(&merged, &[a.shape[0] + b.shape[0], a.shape[1], a.shape[2]], Dtypes.Float64)
 }
 
-fn concatLastDim(a: &Array[Float64], b: &Array[Float64], seqLen: Int, heads: Int, da: Int, db: Int) -> Result[Tensor, KitError] {
+fn concatLastDim(a: &Array[Float64], b: &Array[Float64], seqLen: Int, heads: Int, da: Int, db: Int) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for t in 0..seqLen {
@@ -188,7 +188,7 @@ fn concatLastDim(a: &Array[Float64], b: &Array[Float64], seqLen: Int, heads: Int
   Tensors.fromValues(&out, &[seqLen, heads, da + db], Dtypes.Float64)
 }
 
-fn padLastDim(vals: &Array[Float64], seqLen: Int, heads: Int, srcDim: Int, dstDim: Int) -> Result[Tensor, KitError] {
+fn padLastDim(vals: &Array[Float64], seqLen: Int, heads: Int, srcDim: Int, dstDim: Int) -> Fallible[Tensor] {
   if srcDim > dstDim { return Error.fail(Error.InvalidArgument, "MLA vHeadDim cannot exceed nopeHeadDim + ropeHeadDim") }
 
   var out: Array[Float64] = []
@@ -205,7 +205,7 @@ fn padLastDim(vals: &Array[Float64], seqLen: Int, heads: Int, srcDim: Int, dstDi
   Tensors.fromValues(&out, &[seqLen, heads, dstDim], Dtypes.Float64)
 }
 
-fn sliceLastDim(vals: &Array[Float64], seqLen: Int, heads: Int, srcDim: Int, keepDim: Int) -> Result[Tensor, KitError] {
+fn sliceLastDim(vals: &Array[Float64], seqLen: Int, heads: Int, srcDim: Int, keepDim: Int) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for t in 0..seqLen {

@@ -24,7 +24,7 @@ Keeps `PoolConfig` validation rules isolated in the `Schemas` tier rather than i
 ```pudu
 export fn poolConfigSchema() -> Validator.Validator[PoolConfig]
 export fn validatePoolConfig(config: &PoolConfig) -> Validation.ValidationResult
-export fn enforcePoolConfig(config: PoolConfig) -> Result[PoolConfig, KitError]
+export fn enforcePoolConfig(config: PoolConfig) -> Fallible[PoolConfig]
 ```
 
 ## Grill Log

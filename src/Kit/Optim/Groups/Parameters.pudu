@@ -12,7 +12,7 @@ import Std.Json {Decode, Encode}
 import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Provider {HasValidator, enforce, isValid, run, validate}
 import Kit.Core.Validation.Rules as Rules
 import PuduLangValidator.Result as Validation
@@ -72,7 +72,7 @@ export fn validateGroups(groups: &Array[Group]) -> Validation.ValidationResult {
 
 /// Assigns hyperparameters to every name: first matching group wins, else `base`.
 @since("0.1.0")
-export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Result[Array[Assignment], KitError] {
+export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Fallible[Array[Assignment]] {
   let _ = enforce(&base)?
   let _ = Rules.enforce(&groupsValidator(), *groups)?
   let groupList = *groups

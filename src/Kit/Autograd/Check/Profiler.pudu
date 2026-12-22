@@ -7,7 +7,7 @@ import Std.Json as Json
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /** @Kit.Autograd.Check.Profiler.Interval — microsecond execution interval `[startUs, endUs]` */
 @since("0.1.0")
@@ -231,7 +231,7 @@ fn findAvgIndex(buckets: &Array[FunctionEventAvg], key: Str) -> Int {
  */
 
 @since("0.1.0")
-export fn recordFunction(list: &EventList, event: FunctionEvent) -> Result[EventList, KitError] {
+export fn recordFunction(list: &EventList, event: FunctionEvent) -> Fallible[EventList] {
   if event.name == "" { return Error.fail(Error.InvalidArgument, "recordFunction requires a non-empty event name") }
 
   if event.interval.endUs < event.interval.startUs {
@@ -388,7 +388,7 @@ export fn exportChromeTrace(list: &EventList) -> Str {
  */
 
 @since("0.1.0")
-export fn registerPrehook(table: &PrehookTable, nodeId: Int, hookName: Str) -> Result[PrehookTable, KitError] {
+export fn registerPrehook(table: &PrehookTable, nodeId: Int, hookName: Str) -> Fallible[PrehookTable] {
   if nodeId < 0 { return Error.fail(Error.OutOfBounds, "registerPrehook requires a non-negative nodeId") }
 
   if hookName == "" { return Error.fail(Error.InvalidArgument, "registerPrehook requires a non-empty hookName") }
@@ -412,7 +412,7 @@ export fn registerPrehook(table: &PrehookTable, nodeId: Int, hookName: Str) -> R
  */
 
 @since("0.1.0")
-export fn recordMemory(acc: &MemRecordsAcc, timestampUs: Int, deltaBytes: Int) -> Result[MemRecordsAcc, KitError] {
+export fn recordMemory(acc: &MemRecordsAcc, timestampUs: Int, deltaBytes: Int) -> Fallible[MemRecordsAcc] {
   if timestampUs < 0 { return Error.fail(Error.InvalidArgument, "recordMemory requires a non-negative timestampUs") }
 
   let nextTotal = acc.totalAllocatedBytes + deltaBytes
@@ -455,7 +455,7 @@ export fn internString(table: &StringTable, value: Str) -> (StringTable, Int) {
  */
 
 @since("0.1.0")
-export fn checkUnique(guard: &EnforceUnique, key: Str) -> Result[EnforceUnique, KitError] {
+export fn checkUnique(guard: &EnforceUnique, key: Str) -> Fallible[EnforceUnique] {
   if key == "" { return Error.fail(Error.InvalidArgument, "checkUnique requires a non-empty key") }
 
   if findStringIndex(&guard.seen, key) >= 0 {

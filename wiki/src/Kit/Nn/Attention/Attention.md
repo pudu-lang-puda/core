@@ -22,8 +22,8 @@ Builds multi-head self-attention over `[batch, time, embed]` inputs from recorde
 ### Signatures
 
 ```pudu
-export fn create(stream: &Stream, name: Str, embed: Int, heads: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError]
-export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError]
+export fn create(stream: &Stream, name: Str, embed: Int, heads: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Drawn[Module]
+export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Drawn[Module]
 ```
 
 ### Governance

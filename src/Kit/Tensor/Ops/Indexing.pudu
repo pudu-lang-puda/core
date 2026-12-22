@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.Indexing
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Order as Order
@@ -26,7 +26,7 @@ export type TopKResult = { values: Tensor, indices: Tensor }
  */
 
 @since("0.1.0")
-export fn clamp(tensor: &Tensor, minVal: Float64, maxVal: Float64) -> Result[Tensor, KitError] {
+export fn clamp(tensor: &Tensor, minVal: Float64, maxVal: Float64) -> Fallible[Tensor] {
   if minVal > maxVal { return Error.fail(Error.InvalidArgument, "clamp requires minVal <= maxVal") }
 
   let vals = Tensors.values(tensor)
@@ -49,7 +49,7 @@ export fn clamp(tensor: &Tensor, minVal: Float64, maxVal: Float64) -> Result[Ten
  */
 
 @since("0.1.0")
-export fn cumsum(tensor: &Tensor) -> Result[Tensor, KitError] { scanLast(tensor, false) }
+export fn cumsum(tensor: &Tensor) -> Fallible[Tensor] { scanLast(tensor, false) }
 
 /**
  * Computes the inclusive cumulative product along the last axis of a rank-1 or rank-2 tensor.
@@ -59,9 +59,9 @@ export fn cumsum(tensor: &Tensor) -> Result[Tensor, KitError] { scanLast(tensor,
  */
 
 @since("0.1.0")
-export fn cumprod(tensor: &Tensor) -> Result[Tensor, KitError] { scanLast(tensor, true) }
+export fn cumprod(tensor: &Tensor) -> Fallible[Tensor] { scanLast(tensor, true) }
 
-fn scanLast(tensor: &Tensor, isProd: Bool) -> Result[Tensor, KitError] {
+fn scanLast(tensor: &Tensor, isProd: Bool) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "cumulative scan expects rank 1 or 2") }
@@ -94,7 +94,7 @@ fn scanLast(tensor: &Tensor, isProd: Bool) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn triu(matrix: &Tensor, diagonal: Int) -> Result[Tensor, KitError] { triMask(matrix, diagonal, true) }
+export fn triu(matrix: &Tensor, diagonal: Int) -> Fallible[Tensor] { triMask(matrix, diagonal, true) }
 
 /**
  * Returns the lower triangular part of rank-2 `matrix`, zeroing elements above the `diagonal`-th diagonal.
@@ -105,9 +105,9 @@ export fn triu(matrix: &Tensor, diagonal: Int) -> Result[Tensor, KitError] { tri
  */
 
 @since("0.1.0")
-export fn tril(matrix: &Tensor, diagonal: Int) -> Result[Tensor, KitError] { triMask(matrix, diagonal, false) }
+export fn tril(matrix: &Tensor, diagonal: Int) -> Fallible[Tensor] { triMask(matrix, diagonal, false) }
 
-fn triMask(matrix: &Tensor, diagonal: Int, upper: Bool) -> Result[Tensor, KitError] {
+fn triMask(matrix: &Tensor, diagonal: Int, upper: Bool) -> Fallible[Tensor] {
   if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "triu/tril requires a rank-2 matrix") }
 
   let rows = matrix.shape[0]
@@ -137,7 +137,7 @@ fn triMask(matrix: &Tensor, diagonal: Int, upper: Bool) -> Result[Tensor, KitErr
  */
 
 @since("0.1.0")
-export fn topk(tensor: &Tensor, k: Int, largest: Bool) -> Result[TopKResult, KitError] {
+export fn topk(tensor: &Tensor, k: Int, largest: Bool) -> Fallible[TopKResult] {
   let r = Tensors.rank(tensor)
 
   if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "topk requires rank 1 or 2") }
@@ -179,7 +179,7 @@ export fn topk(tensor: &Tensor, k: Int, largest: Bool) -> Result[TopKResult, Kit
  */
 
 @since("0.1.0")
-export fn scatterAdd(target: &Tensor, indices: &Array[Int], src: &Tensor) -> Result[Tensor, KitError] {
+export fn scatterAdd(target: &Tensor, indices: &Array[Int], src: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(target) != 2 || Tensors.rank(src) != 2 {
     return Error.fail(Error.ShapeMismatch, "scatterAdd requires rank-2 target and src")
   }
@@ -218,7 +218,7 @@ export fn scatterAdd(target: &Tensor, indices: &Array[Int], src: &Tensor) -> Res
  */
 
 @since("0.1.0")
-export fn bincount(tensor: &Tensor, minLength: Int) -> Result[Tensor, KitError] {
+export fn bincount(tensor: &Tensor, minLength: Int) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 1 { return Error.fail(Error.ShapeMismatch, "bincount requires a rank-1 tensor") }
   if minLength < 0 { return Error.fail(Error.InvalidArgument, "bincount minLength must be >= 0") }
 
@@ -256,7 +256,7 @@ export fn bincount(tensor: &Tensor, minLength: Int) -> Result[Tensor, KitError] 
  */
 
 @since("0.1.0")
-export fn histc(tensor: &Tensor, bins: Int, minVal: Float64, maxVal: Float64) -> Result[Tensor, KitError] {
+export fn histc(tensor: &Tensor, bins: Int, minVal: Float64, maxVal: Float64) -> Fallible[Tensor] {
   if bins < 1 { return Error.fail(Error.InvalidArgument, "histc bins must be >= 1") }
   if minVal >= maxVal { return Error.fail(Error.InvalidArgument, "histc requires minVal < maxVal") }
 
@@ -289,7 +289,7 @@ export fn histc(tensor: &Tensor, bins: Int, minVal: Float64, maxVal: Float64) ->
  */
 
 @since("0.1.0")
-export fn searchsorted(sortedSeq: &Tensor, values: &Tensor, right: Bool) -> Result[Tensor, KitError] {
+export fn searchsorted(sortedSeq: &Tensor, values: &Tensor, right: Bool) -> Fallible[Tensor] {
   if Tensors.rank(sortedSeq) != 1 { return Error.fail(Error.ShapeMismatch, "searchsorted requires a rank-1 sorted sequence") }
 
   let seq = Tensors.values(sortedSeq)
@@ -322,7 +322,7 @@ export fn searchsorted(sortedSeq: &Tensor, values: &Tensor, right: Bool) -> Resu
  */
 
 @since("0.1.0")
-export fn isin(elements: &Tensor, testElements: &Tensor) -> Result[Tensor, KitError] {
+export fn isin(elements: &Tensor, testElements: &Tensor) -> Fallible[Tensor] {
   let refs = Tensors.values(testElements)
   var out: Array[Float64] = []
 
@@ -368,7 +368,7 @@ export fn countNonzero(tensor: &Tensor) -> Int {
  */
 
 @since("0.1.0")
-export fn nonzero(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn nonzero(tensor: &Tensor) -> Fallible[Tensor] {
   let vals = Tensors.values(tensor)
   var out: Array[Float64] = []
 

@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.SpecialExt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -18,7 +18,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), 0.0 / 0.0) }
 
-fn lgammaScalar(x: Float64) -> Result[Float64, KitError] {
+fn lgammaScalar(x: Float64) -> Fallible[Float64] {
   let t = Tensors.fromValues(&[x], &[1], Dtypes.Float64)?
   let r = Special.specialUnary(Special.Lgamma, &t)?
 
@@ -73,7 +73,7 @@ fn igammacCF(a: Float64, x: Float64, logGammaA: Float64) -> Float64 {
   F.exp(-x + a * lnSafe(x) - logGammaA) * h
 }
 
-fn igammaScalar(a: Float64, x: Float64) -> Result[Float64, KitError] {
+fn igammaScalar(a: Float64, x: Float64) -> Fallible[Float64] {
   if a <= 0.0 || x < 0.0 { return Error.fail(Error.InvalidArgument, "igamma requires a > 0 and x >= 0") }
   if x == 0.0 { return Ok(0.0) }
 
@@ -93,7 +93,7 @@ fn igammaScalar(a: Float64, x: Float64) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn igamma(a: &Tensor, x: &Tensor) -> Result[Tensor, KitError] {
+export fn igamma(a: &Tensor, x: &Tensor) -> Fallible[Tensor] {
   let target = Shape.broadcast(&a.shape, &x.shape)?
   let av = Tensors.values(&View.expand(a, &target)?)
   let xv = Tensors.values(&View.expand(x, &target)?)
@@ -113,7 +113,7 @@ export fn igamma(a: &Tensor, x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn igammac(a: &Tensor, x: &Tensor) -> Result[Tensor, KitError] {
+export fn igammac(a: &Tensor, x: &Tensor) -> Fallible[Tensor] {
   let p = igamma(a, x)?
   var out: Array[Float64] = []
 
@@ -131,7 +131,7 @@ export fn igammac(a: &Tensor, x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn mvlgamma(x: &Tensor, p: Int) -> Result[Tensor, KitError] {
+export fn mvlgamma(x: &Tensor, p: Int) -> Fallible[Tensor] {
   if p < 1 { return Error.fail(Error.InvalidArgument, "mvlgamma p must be >= 1") }
 
   let pf = F.fromInt(p)
@@ -160,7 +160,7 @@ export fn mvlgamma(x: &Tensor, p: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn polygamma(n: Int, x: &Tensor) -> Result[Tensor, KitError] {
+export fn polygamma(n: Int, x: &Tensor) -> Fallible[Tensor] {
   if n < 0 { return Error.fail(Error.InvalidArgument, "polygamma order n must be >= 0") }
   if n == 0 { return Special.specialUnary(Special.Digamma, x) }
 
@@ -202,7 +202,7 @@ export fn polygamma(n: Int, x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn nextafter(input: &Tensor, other: &Tensor) -> Result[Tensor, KitError] {
+export fn nextafter(input: &Tensor, other: &Tensor) -> Fallible[Tensor] {
   let target = Shape.broadcast(&input.shape, &other.shape)?
   let iv = Tensors.values(&View.expand(input, &target)?)
   let ov = Tensors.values(&View.expand(other, &target)?)
@@ -243,7 +243,7 @@ export fn nextafter(input: &Tensor, other: &Tensor) -> Result[Tensor, KitError] 
  */
 
 @since("0.1.0")
-export fn addbmm(input: &Tensor, batch1: &Tensor, batch2: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+export fn addbmm(input: &Tensor, batch1: &Tensor, batch2: &Tensor, beta: Float64, alpha: Float64) -> Fallible[Tensor] {
   if Tensors.rank(input) != 2 || Tensors.rank(batch1) != 3 || Tensors.rank(batch2) != 3 {
     return Error.fail(Error.ShapeMismatch, "addbmm requires input [m,n] and rank-3 batches")
   }
@@ -280,7 +280,7 @@ export fn addbmm(input: &Tensor, batch1: &Tensor, batch2: &Tensor, beta: Float64
  */
 
 @since("0.1.0")
-export fn ihfft(signal: &Tensor) -> Result[ComplexPair, KitError] {
+export fn ihfft(signal: &Tensor) -> Fallible[ComplexPair] {
   let spec = Signal.rfft(signal)?
   let scale = 1.0 / F.fromInt(signal.shape[0])
   var re: Array[Float64] = []
@@ -305,7 +305,7 @@ export fn ihfft(signal: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn istft(realSpec: &Tensor, imagSpec: &Tensor, hopLength: Int) -> Result[Tensor, KitError] {
+export fn istft(realSpec: &Tensor, imagSpec: &Tensor, hopLength: Int) -> Fallible[Tensor] {
   if Tensors.rank(realSpec) != 2 || realSpec.shape != imagSpec.shape || hopLength < 1 {
     return Error.fail(Error.InvalidArgument, "istft requires matching [frames, nFft] spectra and hopLength >= 1")
   }

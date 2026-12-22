@@ -3,7 +3,7 @@
 module Kit.Tensor.Layout.Transform
 
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -19,7 +19,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn flattenRange(tensor: &Tensor, startDim: Int, endDim: Int) -> Result[Tensor, KitError] {
+export fn flattenRange(tensor: &Tensor, startDim: Int, endDim: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r == 0 { return View.reshape(tensor, &[1]) }
@@ -54,7 +54,7 @@ export fn flattenRange(tensor: &Tensor, startDim: Int, endDim: Int) -> Result[Te
  */
 
 @since("0.1.0")
-export fn unflatten(tensor: &Tensor, dim: Int, sizes: &Array[Int]) -> Result[Tensor, KitError] {
+export fn unflatten(tensor: &Tensor, dim: Int, sizes: &Array[Int]) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
   let d = Shape.normalizeAxis(dim, r)?
   let _ = Shape.validate(sizes)?
@@ -85,7 +85,7 @@ export fn unflatten(tensor: &Tensor, dim: Int, sizes: &Array[Int]) -> Result[Ten
  */
 
 @since("0.1.0")
-export fn moveaxis(tensor: &Tensor, src: Int, dst: Int) -> Result[Tensor, KitError] {
+export fn moveaxis(tensor: &Tensor, src: Int, dst: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
   let s = Shape.normalizeAxis(src, r)?
   let d = Shape.normalizeAxis(dst, r)?
@@ -110,7 +110,7 @@ export fn moveaxis(tensor: &Tensor, src: Int, dst: Int) -> Result[Tensor, KitErr
  */
 
 @since("0.1.0")
-export fn swapaxes(tensor: &Tensor, dim0: Int, dim1: Int) -> Result[Tensor, KitError] { View.transpose(tensor, dim0, dim1) }
+export fn swapaxes(tensor: &Tensor, dim0: Int, dim1: Int) -> Fallible[Tensor] { View.transpose(tensor, dim0, dim1) }
 
 /**
  * Narrows `tensor` along `dim` to `[start, start + length)`.
@@ -123,7 +123,7 @@ export fn swapaxes(tensor: &Tensor, dim0: Int, dim1: Int) -> Result[Tensor, KitE
  */
 
 @since("0.1.0")
-export fn narrow(tensor: &Tensor, dim: Int, start: Int, length: Int) -> Result[Tensor, KitError] {
+export fn narrow(tensor: &Tensor, dim: Int, start: Int, length: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
   let d = Shape.normalizeAxis(dim, r)?
   let extent = tensor.shape[d]
@@ -146,7 +146,7 @@ export fn narrow(tensor: &Tensor, dim: Int, start: Int, length: Int) -> Result[T
  */
 
 @since("0.1.0")
-export fn chunk(tensor: &Tensor, chunks: Int, dim: Int) -> Result[Array[Tensor], KitError] {
+export fn chunk(tensor: &Tensor, chunks: Int, dim: Int) -> Fallible[Array[Tensor]] {
   if chunks < 1 { return Error.fail(Error.InvalidArgument, "chunk count must be >= 1") }
 
   let r = Tensors.rank(tensor)
@@ -175,7 +175,7 @@ export fn chunk(tensor: &Tensor, chunks: Int, dim: Int) -> Result[Array[Tensor],
  */
 
 @since("0.1.0")
-export fn unbind(tensor: &Tensor, dim: Int) -> Result[Array[Tensor], KitError] {
+export fn unbind(tensor: &Tensor, dim: Int) -> Fallible[Array[Tensor]] {
   let r = Tensors.rank(tensor)
   let d = Shape.normalizeAxis(dim, r)?
   let extent = tensor.shape[d]
@@ -195,7 +195,7 @@ export fn unbind(tensor: &Tensor, dim: Int) -> Result[Array[Tensor], KitError] {
  */
 
 @since("0.1.0")
-export fn flip(tensor: &Tensor, dims: &Array[Int]) -> Result[Tensor, KitError] {
+export fn flip(tensor: &Tensor, dims: &Array[Int]) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
   var flipFlags: Array[Bool] = []
 
@@ -241,7 +241,7 @@ export fn flip(tensor: &Tensor, dims: &Array[Int]) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn fliplr(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn fliplr(tensor: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) < 2 { return Error.fail(Error.ShapeMismatch, "fliplr requires rank >= 2") }
 
   flip(tensor, &[1])
@@ -255,7 +255,7 @@ export fn fliplr(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn flipud(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn flipud(tensor: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) < 1 { return Error.fail(Error.ShapeMismatch, "flipud requires rank >= 1") }
 
   flip(tensor, &[0])
@@ -270,7 +270,7 @@ export fn flipud(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn rot90(tensor: &Tensor, k: Int) -> Result[Tensor, KitError] {
+export fn rot90(tensor: &Tensor, k: Int) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "rot90 requires a rank-2 tensor") }
 
   let turns = ((k % 4) + 4) % 4
@@ -292,7 +292,7 @@ export fn rot90(tensor: &Tensor, k: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn roll(tensor: &Tensor, shift: Int, dim: Int) -> Result[Tensor, KitError] {
+export fn roll(tensor: &Tensor, shift: Int, dim: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
   let d = Shape.normalizeAxis(dim, r)?
   let extent = tensor.shape[d]
@@ -335,7 +335,7 @@ export fn roll(tensor: &Tensor, shift: Int, dim: Int) -> Result[Tensor, KitError
  */
 
 @since("0.1.0")
-export fn repeat(tensor: &Tensor, repeats: &Array[Int]) -> Result[Tensor, KitError] {
+export fn repeat(tensor: &Tensor, repeats: &Array[Int]) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if repeats.length() != r { return Error.fail(Error.InvalidArgument, "repeat count length must match tensor rank") }

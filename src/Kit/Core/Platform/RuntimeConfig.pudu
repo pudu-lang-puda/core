@@ -6,7 +6,7 @@ import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Errors
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device {Device, DeviceKind}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType {DType}
@@ -96,7 +96,7 @@ const UNKNOWN_DETERMINISTIC_MODE: DeterministicModeInfo = DeterministicModeInfo{
 const DEFAULT_PRINT_OPTIONS: PrintOptions = PrintOptions{precision: 4, threshold: 1000, edgeitems: 3, linewidth: 80, sciMode: None}
 
 /// Checks that `dtype` is a real floating-point dtype.
-fn requireFloating(dtype: DType, label: Str) -> Result[DType, KitError] {
+fn requireFloating(dtype: DType, label: Str) -> Fallible[DType] {
   if DTypes.isFloating(dtype) {
     Ok(dtype)
   } else {
@@ -105,7 +105,7 @@ fn requireFloating(dtype: DType, label: Str) -> Result[DType, KitError] {
 }
 
 /// Checks that a thread count is positive.
-fn requirePositiveThreads(threads: Int, label: Str) -> Result[Int, KitError] {
+fn requirePositiveThreads(threads: Int, label: Str) -> Fallible[Int] {
   if threads >= 1 {
     Ok(threads)
   } else {
@@ -165,7 +165,7 @@ export fn getDefaultDtype(settings: &RuntimeSettings) -> DType { settings.defaul
 
 /** Returns updated settings with `defaultDtype` set to `dtype`, refusing non-floating dtypes. */
 @since("0.1.0")
-export fn setDefaultDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError] {
+export fn setDefaultDtype(settings: &RuntimeSettings, dtype: DType) -> Fallible[RuntimeSettings] {
   let valid = requireFloating(dtype, "default dtype")?
 
   Ok(RuntimeSettings{..*settings, defaultDtype: valid})
@@ -177,7 +177,7 @@ export fn getDefaultDevice(settings: &RuntimeSettings) -> Device { settings.defa
 
 /** Returns updated settings with `defaultDevice` set to `device`, refusing negative ordinals. */
 @since("0.1.0")
-export fn setDefaultDevice(settings: &RuntimeSettings, device: Device) -> Result[RuntimeSettings, KitError] {
+export fn setDefaultDevice(settings: &RuntimeSettings, device: Device) -> Fallible[RuntimeSettings] {
   if device.ordinal < 0 {
     return Errors.fail(Errors.InvalidArgument, "device ordinal must be non-negative, got " + device.ordinal.toText())
   }
@@ -187,7 +187,7 @@ export fn setDefaultDevice(settings: &RuntimeSettings, device: Device) -> Result
 
 /** Returns updated settings with both `defaultDtype` and `defaultDevice` updated atomically. */
 @since("0.1.0")
-export fn setDefaultTensorType(settings: &RuntimeSettings, dtype: DType, device: Device) -> Result[RuntimeSettings, KitError] {
+export fn setDefaultTensorType(settings: &RuntimeSettings, dtype: DType, device: Device) -> Fallible[RuntimeSettings] {
   let withDtype = setDefaultDtype(settings, dtype)?
 
   setDefaultDevice(&withDtype, device)
@@ -199,7 +199,7 @@ export fn getNumThreads(settings: &RuntimeSettings) -> Int { settings.numThreads
 
 /** Returns updated settings with `numThreads` set to `threads`, refusing counts below 1. */
 @since("0.1.0")
-export fn setNumThreads(settings: &RuntimeSettings, threads: Int) -> Result[RuntimeSettings, KitError] {
+export fn setNumThreads(settings: &RuntimeSettings, threads: Int) -> Fallible[RuntimeSettings] {
   let valid = requirePositiveThreads(threads, "numThreads")?
 
   Ok(RuntimeSettings{..*settings, numThreads: valid})
@@ -211,7 +211,7 @@ export fn getNumInteropThreads(settings: &RuntimeSettings) -> Int { settings.num
 
 /** Returns updated settings with `numInteropThreads` set to `threads`, refusing counts below 1. */
 @since("0.1.0")
-export fn setNumInteropThreads(settings: &RuntimeSettings, threads: Int) -> Result[RuntimeSettings, KitError] {
+export fn setNumInteropThreads(settings: &RuntimeSettings, threads: Int) -> Fallible[RuntimeSettings] {
   let valid = requirePositiveThreads(threads, "numInteropThreads")?
 
   Ok(RuntimeSettings{..*settings, numInteropThreads: valid})
@@ -295,7 +295,7 @@ export fn setFlushDenormal(settings: &RuntimeSettings, enabled: Bool) -> Runtime
 
 /** Returns updated settings with `printOptions` set to `options`, refusing invalid bounds. */
 @since("0.1.0")
-export fn setPrintoptions(settings: &RuntimeSettings, options: PrintOptions) -> Result[RuntimeSettings, KitError] {
+export fn setPrintoptions(settings: &RuntimeSettings, options: PrintOptions) -> Fallible[RuntimeSettings] {
   if options.precision < 0 { return Errors.fail(Errors.InvalidArgument, "print precision must be non-negative") }
   if options.threshold < 0 { return Errors.fail(Errors.InvalidArgument, "print threshold must be non-negative") }
   if options.edgeitems < 0 { return Errors.fail(Errors.InvalidArgument, "print edgeitems must be non-negative") }
@@ -330,7 +330,7 @@ export fn getAutocastDtype(settings: &RuntimeSettings) -> DType { settings.autoc
 
 /** Returns updated settings with `autocastDtype` set to `dtype`, refusing non-floating dtypes. */
 @since("0.1.0")
-export fn setAutocastDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError] {
+export fn setAutocastDtype(settings: &RuntimeSettings, dtype: DType) -> Fallible[RuntimeSettings] {
   let valid = requireFloating(dtype, "autocast dtype")?
 
   Ok(RuntimeSettings{..*settings, autocastDtype: valid})
@@ -342,7 +342,7 @@ export fn getAutocastCpuDtype(settings: &RuntimeSettings) -> DType { settings.au
 
 /** Returns updated settings with `autocastCpuDtype` set to `dtype`, refusing non-floating dtypes. */
 @since("0.1.0")
-export fn setAutocastCpuDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError] {
+export fn setAutocastCpuDtype(settings: &RuntimeSettings, dtype: DType) -> Fallible[RuntimeSettings] {
   let valid = requireFloating(dtype, "autocast CPU dtype")?
 
   Ok(RuntimeSettings{..*settings, autocastCpuDtype: valid})
@@ -354,7 +354,7 @@ export fn getAutocastGpuDtype(settings: &RuntimeSettings) -> DType { settings.au
 
 /** Returns updated settings with `autocastGpuDtype` set to `dtype`, refusing non-floating dtypes. */
 @since("0.1.0")
-export fn setAutocastGpuDtype(settings: &RuntimeSettings, dtype: DType) -> Result[RuntimeSettings, KitError] {
+export fn setAutocastGpuDtype(settings: &RuntimeSettings, dtype: DType) -> Fallible[RuntimeSettings] {
   let valid = requireFloating(dtype, "autocast GPU dtype")?
 
   Ok(RuntimeSettings{..*settings, autocastGpuDtype: valid})
@@ -384,7 +384,7 @@ export fn autocastIncrementNesting(settings: &RuntimeSettings) -> RuntimeSetting
 
 /** Decrements the autocast scope nesting depth by one, refusing underflow below zero. */
 @since("0.1.0")
-export fn autocastDecrementNesting(settings: &RuntimeSettings) -> Result[RuntimeSettings, KitError] {
+export fn autocastDecrementNesting(settings: &RuntimeSettings) -> Fallible[RuntimeSettings] {
   if settings.autocastNesting <= 0 {
     return Errors.fail(Errors.InvalidArgument, "autocast nesting depth cannot drop below 0")
   }
@@ -414,7 +414,7 @@ export fn isDistributed(settings: &RuntimeSettings) -> Bool { settings.distribut
 
 /** Validates `device` and performs a host-side synchronization barrier. */
 @since("0.1.0")
-export fn synchronize(device: &Device) -> Result[(), KitError] {
+export fn synchronize(device: &Device) -> Fallible[()] {
   if device.ordinal < 0 {
     return Errors.fail(Errors.DeviceUnavailable, "cannot synchronize invalid device " + Devices.render(device))
   }
@@ -424,7 +424,7 @@ export fn synchronize(device: &Device) -> Result[(), KitError] {
 
 /** Validates `device` and waits for pending work on that device. */
 @since("0.1.0")
-export fn wait(device: &Device) -> Result[(), KitError] {
+export fn wait(device: &Device) -> Fallible[()] {
   if device.ordinal < 0 {
     return Errors.fail(Errors.DeviceUnavailable, "cannot wait on invalid device " + Devices.render(device))
   }
@@ -434,6 +434,6 @@ export fn wait(device: &Device) -> Result[(), KitError] {
 
 /** Returns `Ok(())` when `condition` holds, else an invalid-argument `KitError` carrying `message`. */
 @since("0.1.0")
-export fn assertCondition(condition: Bool, message: Str) -> Result[(), KitError] {
+export fn assertCondition(condition: Bool, message: Str) -> Fallible[()] {
   if condition { Ok(()) } else { Errors.fail(Errors.InvalidArgument, message) }
 }

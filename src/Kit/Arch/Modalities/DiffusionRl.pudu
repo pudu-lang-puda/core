@@ -8,7 +8,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Ops.Linalg as Linalg
@@ -37,7 +37,7 @@ export type DdimOutput = { predOriginal: Tensor, prevSample: Tensor }
  */
 
 @since("0.1.0")
-export fn linearDdimSchedule(numSteps: Int, betaStart: Float64, betaEnd: Float64) -> Result[DdimSchedule, KitError] {
+export fn linearDdimSchedule(numSteps: Int, betaStart: Float64, betaEnd: Float64) -> Fallible[DdimSchedule] {
   if numSteps <= 0 || betaStart <= 0.0 || betaEnd >= 1.0 || betaStart >= betaEnd {
     return Error.fail(Error.InvalidArgument, "invalid DDIM beta schedule bounds")
   }
@@ -74,7 +74,7 @@ export fn ddimStep(
   timestep: Int,
   prevTimestep: Int,
   sample: &Tensor
-) -> Result[DdimOutput, KitError] {
+) -> Fallible[DdimOutput] {
   if timestep < 0 || timestep >= schedule.numSteps {
     return Error.fail(Error.OutOfBounds, "DDIM timestep " + timestep.toText() + " out of range")
   }
@@ -103,7 +103,7 @@ export fn ddimStep(
  */
 
 @since("0.1.0")
-export fn scaleLatents(latents: &Tensor) -> Result[Tensor, KitError] {
+export fn scaleLatents(latents: &Tensor) -> Fallible[Tensor] {
   Elementwise.withScalar(Elementwise.Multiply, latents, VAE_SCALE)
 }
 
@@ -116,7 +116,7 @@ export fn scaleLatents(latents: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn sinusoidalTimeEmbedding(timestep: Int, dim: Int) -> Result[Tensor, KitError] {
+export fn sinusoidalTimeEmbedding(timestep: Int, dim: Int) -> Fallible[Tensor] {
   if timestep < 0 || dim < 2 || dim % 2 != 0 {
     return Error.fail(Error.InvalidArgument, "sinusoidalTimeEmbedding requires timestep >= 0 and positive even dim")
   }
@@ -160,7 +160,7 @@ export fn unetBlock(
   timeEmb: &Tensor,
   w1: &Tensor,
   w2: &Tensor
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let merged = Elementwise.binary(Elementwise.Add, x, skip)?
   let act1 = Elementwise.unary(Elementwise.Silu, &merged)?
   let h1 = Linalg.matmul(&act1, w1)?
@@ -179,7 +179,7 @@ export fn unetBlock(
  */
 
 @since("0.1.0")
-export fn unscaleLatents(latents: &Tensor) -> Result[Tensor, KitError] {
+export fn unscaleLatents(latents: &Tensor) -> Fallible[Tensor] {
   Elementwise.withScalar(Elementwise.Multiply, latents, 1.0 / VAE_SCALE)
 }
 
@@ -194,7 +194,7 @@ export fn unscaleLatents(latents: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn gaeAdvantages(rewards: &Array[Float64], values: &Array[Float64], gamma: Float64, lambda: Float64) -> Result[Array[Float64], KitError] {
+export fn gaeAdvantages(rewards: &Array[Float64], values: &Array[Float64], gamma: Float64, lambda: Float64) -> Fallible[Array[Float64]] {
   let n = rewards.length()
 
   if values.length() != n + 1 {
@@ -235,7 +235,7 @@ export fn ppoClipLoss(
   oldLogProbs: &Array[Float64],
   advantages: &Array[Float64],
   clipEps: Float64
-) -> Result[Float64, KitError] {
+) -> Fallible[Float64] {
   let n = newLogProbs.length()
 
   if n == 0 || oldLogProbs.length() != n || advantages.length() != n {
@@ -276,7 +276,7 @@ export fn dpoLoss(
   refChosen: &Array[Float64],
   refRejected: &Array[Float64],
   beta: Float64
-) -> Result[Float64, KitError] {
+) -> Fallible[Float64] {
   let n = policyChosen.length()
 
   if n == 0 || policyRejected.length() != n || refChosen.length() != n || refRejected.length() != n {
@@ -312,7 +312,7 @@ export fn dpoLoss(
  */
 
 @since("0.1.0")
-export fn grpoAdvantages(groupRewards: &Array[Float64], eps: Float64) -> Result[Array[Float64], KitError] {
+export fn grpoAdvantages(groupRewards: &Array[Float64], eps: Float64) -> Fallible[Array[Float64]] {
   let n = groupRewards.length()
 
   if n == 0 || eps <= 0.0 || !F.isFinite(eps) {
@@ -352,7 +352,7 @@ export fn grpoAdvantages(groupRewards: &Array[Float64], eps: Float64) -> Result[
  */
 
 @since("0.1.0")
-export fn flowMatchingPair(x0: &Tensor, x1: &Tensor, t: Float64) -> Result[(Tensor, Tensor), KitError] {
+export fn flowMatchingPair(x0: &Tensor, x1: &Tensor, t: Float64) -> Fallible[(Tensor, Tensor)] {
   if x0.shape != x1.shape || t < 0.0 || t > 1.0 || !F.isFinite(t) {
     return Error.fail(Error.InvalidArgument, "flowMatchingPair requires matching shapes and t in [0, 1]")
   }
@@ -374,7 +374,7 @@ export fn flowMatchingPair(x0: &Tensor, x1: &Tensor, t: Float64) -> Result[(Tens
  */
 
 @since("0.1.0")
-export fn flowMatchingLoss(predVel: &Tensor, targetVel: &Tensor) -> Result[Float64, KitError] {
+export fn flowMatchingLoss(predVel: &Tensor, targetVel: &Tensor) -> Fallible[Float64] {
   if predVel.shape != targetVel.shape {
     return Error.fail(Error.ShapeMismatch, "flowMatchingLoss requires matching velocity shapes")
   }
@@ -404,7 +404,7 @@ export fn flowMatchingLoss(predVel: &Tensor, targetVel: &Tensor) -> Result[Float
  */
 
 @since("0.1.0")
-export fn eulerFlowStep(sample: &Tensor, velocity: &Tensor, dt: Float64) -> Result[Tensor, KitError] {
+export fn eulerFlowStep(sample: &Tensor, velocity: &Tensor, dt: Float64) -> Fallible[Tensor] {
   let step = Elementwise.withScalar(Elementwise.Multiply, velocity, dt)?
 
   Elementwise.binary(Elementwise.Add, sample, &step)

@@ -6,11 +6,11 @@ import Std.Map as Map
 import Std.Math.Float as F
 import Std.Test as Test
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
-import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
 import Kit.Optim.Clipping.Gradients {Clip}
 import Kit.Optim.Clipping.Gradients as Gradients
@@ -107,7 +107,7 @@ fn tensor(values: Array[Float64], shape: Array[Int]) -> Tensor {
 fn scalar(value: Float64) -> Tensor { Create.scalar(value, Dtypes.Float64) }
 
 /// The code of a refused result, or an empty string on success.
-fn codeOf[T](result: Result[T, KitError]) -> Str {
+fn codeOf[T](result: Fallible[T]) -> Str {
   match result {
     case Ok(_) => ""
     case Err(problem) => Error.code(&problem)
@@ -202,7 +202,7 @@ fn ratesSchema() -> Validator.Validator[RatesFacts] {
 }
 
 /// A store of two trainable and one frozen two-element gradient tensor.
-fn clippingStore() -> Result[Store, KitError] {
+fn clippingStore() -> Fallible[Store] {
   var store = Stores.insert(&Stores.empty(), "a", tensor([3.0, 4.0], [2]))?
   store = Stores.insert(&store, "b", tensor([0.0, 12.0], [2]))?
   store = Stores.insert(&store, "c", tensor([0.0, 20.0], [2]))?
@@ -363,7 +363,7 @@ fn groupOf(name: Str, prefixes: Array[Str], hyper: Hyper) -> Group {
 }
 
 /// The assigned learning rates, or an empty array when assignment failed.
-fn assignedRates(result: Result[Array[Parameters.Assignment], KitError]) -> Array[Float64] {
+fn assignedRates(result: Fallible[Array[Parameters.Assignment]]) -> Array[Float64] {
   match result {
     case Ok(items) => items.map(|item: Parameters.Assignment| item.hyper.learningRate)
     case Err(_) => []
@@ -371,7 +371,7 @@ fn assignedRates(result: Result[Array[Parameters.Assignment], KitError]) -> Arra
 }
 
 /// The assigned parameter names, or an empty array when assignment failed.
-fn assignedNames(result: Result[Array[Parameters.Assignment], KitError]) -> Array[Str] {
+fn assignedNames(result: Fallible[Array[Parameters.Assignment]]) -> Array[Str] {
   match result {
     case Ok(items) => items.map(|item: Parameters.Assignment| item.name)
     case Err(_) => []
@@ -379,7 +379,7 @@ fn assignedNames(result: Result[Array[Parameters.Assignment], KitError]) -> Arra
 }
 
 /// The first assigned learning rate, or minus one on failure or empty input.
-fn firstRate(result: Result[Array[Parameters.Assignment], KitError]) -> Float64 {
+fn firstRate(result: Fallible[Array[Parameters.Assignment]]) -> Float64 {
   let rates = assignedRates(result)
   if rates.isEmpty() { -1.0 } else { rates[0] }
 }
@@ -516,7 +516,7 @@ fn hasSlot(state: &Optimizers.State, name: Str) -> Bool {
 }
 
 /// One optimizer step through a validated configuration.
-fn step(algorithm: Optimizers.Algorithm, hyper: Hyper, params: &Store, grads: &Store, state: &Optimizers.State) -> Result[(Store, Optimizers.State), KitError] {
+fn step(algorithm: Optimizers.Algorithm, hyper: Hyper, params: &Store, grads: &Store, state: &Optimizers.State) -> Stored[Optimizers.State] {
   let config = Optimizers.create(algorithm, hyper, &[])?
   Optimizers.apply(&config, params, grads, state)
 }

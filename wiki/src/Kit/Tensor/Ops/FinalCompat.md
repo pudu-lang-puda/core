@@ -19,11 +19,11 @@ Portable tensor fill, diagonal fill, indexed reduction, axis-excluding norm, inc
 ## Grill Log
 
 - **Q**: How do random distribution draws advance PRNG state?
-  **A**: Every draw takes `stream: &Stream` and threads the updated `Stream` value across elements, returning `Result[(Stream, Tensor), KitError]` to match `Kit.Tensor.Construct.Create`.
+  **A**: Every draw takes `stream: &Stream` and threads the updated `Stream` value across elements, returning `Drawn[Tensor]` to match `Kit.Tensor.Construct.Create`.
 - **Q**: How are complex tensors represented without a separate complex storage dtype?
   **A**: Real and imaginary components are carried in `ComplexPair` (`Kit.Tensor.Ops.Signal`), with `viewAsComplex` and `viewAsReal` converting between `ComplexPair` and trailing-dimension `[..., 2]` tensors.
 - **Q**: How does `vmap` stay free of inline function types?
-  **A**: Its callback parameter uses `TryProjection[Tensor, Tensor, KitError]` from `Kit.Core.Functions.Callback`.
+  **A**: Its callback parameter uses `AttemptOn[Tensor]` from `Kit.Core.Functions.Callback`.
 
 ## Referenced by
 

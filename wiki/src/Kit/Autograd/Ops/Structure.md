@@ -22,20 +22,20 @@ Records the differentiable structural operations: matrix products, reshape, perm
 ### Signatures
 
 ```pudu
-export fn matmul(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError]
-export fn reshape(tape: &Tape, input: &Var, target: &Array[Int]) -> Result[(Tape, Var), KitError]
-export fn permute(tape: &Tape, input: &Var, order: &Array[Int]) -> Result[(Tape, Var), KitError]
-export fn transpose(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
+export fn matmul(tape: &Tape, left: &Var, right: &Var) -> Taped[Var]
+export fn reshape(tape: &Tape, input: &Var, target: &Array[Int]) -> Taped[Var]
+export fn permute(tape: &Tape, input: &Var, order: &Array[Int]) -> Taped[Var]
+export fn transpose(tape: &Tape, input: &Var) -> Taped[Var]
 export fn inverse(order: &Array[Int]) -> Array[Int]
-export fn broadcastTo(tape: &Tape, input: &Var, target: &Array[Int]) -> Result[(Tape, Var), KitError]
-export fn sumTo(tape: &Tape, input: &Var, target: &Array[Int]) -> Result[(Tape, Var), KitError]
-export fn sumAlong(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Result[(Tape, Var), KitError]
-export fn sum(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn meanAlong(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Result[(Tape, Var), KitError]
-export fn mean(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn sliceAxis(tape: &Tape, input: &Var, axis: Int, start: Int, stop: Int) -> Result[(Tape, Var), KitError]
-export fn gather(tape: &Tape, input: &Var, indices: &Array[Int]) -> Result[(Tape, Var), KitError]
-export fn scatterAdd(tape: &Tape, input: &Var, indices: &Array[Int], extent: Int) -> Result[(Tape, Var), KitError]
+export fn broadcastTo(tape: &Tape, input: &Var, target: &Array[Int]) -> Taped[Var]
+export fn sumTo(tape: &Tape, input: &Var, target: &Array[Int]) -> Taped[Var]
+export fn sumAlong(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Taped[Var]
+export fn sum(tape: &Tape, input: &Var) -> Taped[Var]
+export fn meanAlong(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Taped[Var]
+export fn mean(tape: &Tape, input: &Var) -> Taped[Var]
+export fn sliceAxis(tape: &Tape, input: &Var, axis: Int, start: Int, stop: Int) -> Taped[Var]
+export fn gather(tape: &Tape, input: &Var, indices: &Array[Int]) -> Taped[Var]
+export fn scatterAdd(tape: &Tape, input: &Var, indices: &Array[Int], extent: Int) -> Taped[Var]
 ```
 
 ### Governance

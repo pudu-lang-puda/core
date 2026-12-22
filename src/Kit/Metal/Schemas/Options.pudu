@@ -2,7 +2,7 @@
 @since("0.1.0")
 module Kit.Metal.Schemas.Options
 
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Predicates as Predicates
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
@@ -46,7 +46,7 @@ export fn validateOptions(options: &MetalOptions) -> Validation.ValidationResult
  */
 
 @since("0.1.0")
-export fn checked(options: MetalOptions) -> Result[MetalOptions, KitError] {
+export fn checked(options: MetalOptions) -> Fallible[MetalOptions] {
   let schema = optionsSchema()
 
   Rules.enforce(&schema, options)

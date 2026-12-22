@@ -8,7 +8,7 @@ import Std.Order {Ord}
 import Std.Result as Result
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Sparse.Csr as Csr
@@ -40,7 +40,7 @@ export type CscMatrix = { rows: Int, cols: Int, values: Array[Float64], rowIndic
  */
 
 @since("0.1.0")
-export fn cscFromDense(tensor: &Tensor, tolerance: Float64) -> Result[CscMatrix, KitError] {
+export fn cscFromDense(tensor: &Tensor, tolerance: Float64) -> Fallible[CscMatrix] {
   if Tensors.rank(tensor) != 2 {
     return Error.fail(Error.ShapeMismatch, "CSC cscFromDense requires a rank-2 tensor, got " + Shape.render(&tensor.shape))
   }
@@ -79,7 +79,7 @@ export fn cscFromDense(tensor: &Tensor, tolerance: Float64) -> Result[CscMatrix,
  */
 
 @since("0.1.0")
-export fn cscToDense(matrix: &CscMatrix) -> Result[Tensor, KitError] {
+export fn cscToDense(matrix: &CscMatrix) -> Fallible[Tensor] {
   let _ = validateCsc(matrix)?
   let total = matrix.rows * matrix.cols
   var out: Array[Float64] = []
@@ -104,7 +104,7 @@ export fn cscToDense(matrix: &CscMatrix) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn toSparseCsc(tensor: &Tensor) -> Result[CscMatrix, KitError] { cscFromDense(tensor, 0.0) }
+export fn toSparseCsc(tensor: &Tensor) -> Fallible[CscMatrix] { cscFromDense(tensor, 0.0) }
 
 /**
  * Converts a rank-2 dense tensor to CSR format, dropping exact zeros.
@@ -114,7 +114,7 @@ export fn toSparseCsc(tensor: &Tensor) -> Result[CscMatrix, KitError] { cscFromD
  */
 
 @since("0.1.0")
-export fn toSparseCsr(tensor: &Tensor) -> Result[CsrMatrix, KitError] { Csr.fromDense(tensor, 0.0) }
+export fn toSparseCsr(tensor: &Tensor) -> Fallible[CsrMatrix] { Csr.fromDense(tensor, 0.0) }
 
 /**
  * Converts a rank-2 dense tensor to COO format, dropping exact zeros.
@@ -124,7 +124,7 @@ export fn toSparseCsr(tensor: &Tensor) -> Result[CsrMatrix, KitError] { Csr.from
  */
 
 @since("0.1.0")
-export fn toSparseCoo(tensor: &Tensor) -> Result[CooMatrix, KitError] { SparseOps.cooFromDense(tensor, 0.0) }
+export fn toSparseCoo(tensor: &Tensor) -> Fallible[CooMatrix] { SparseOps.cooFromDense(tensor, 0.0) }
 
 /**
  * Constructs a validated `CooMatrix` from explicit coordinate arrays and values.
@@ -139,7 +139,7 @@ export fn toSparseCoo(tensor: &Tensor) -> Result[CooMatrix, KitError] { SparseOp
  */
 
 @since("0.1.0")
-export fn sparseCooTensor(rowIdxs: &Array[Int], colIdxs: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Result[CooMatrix, KitError] {
+export fn sparseCooTensor(rowIdxs: &Array[Int], colIdxs: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Fallible[CooMatrix] {
   if rows < 0 || cols < 0 { return Error.fail(Error.InvalidArgument, "sparseCooTensor dimensions must be non-negative") }
 
   let nnz = values.length()
@@ -173,7 +173,7 @@ export fn sparseCooTensor(rowIdxs: &Array[Int], colIdxs: &Array[Int], values: &A
  */
 
 @since("0.1.0")
-export fn sparseCsrTensor(crowIdx: &Array[Int], colIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Result[CsrMatrix, KitError] {
+export fn sparseCsrTensor(crowIdx: &Array[Int], colIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Fallible[CsrMatrix] {
   let candidate = CsrMatrix {
     rows: rows,
     cols: cols,
@@ -200,7 +200,7 @@ export fn sparseCsrTensor(crowIdx: &Array[Int], colIdx: &Array[Int], values: &Ar
  */
 
 @since("0.1.0")
-export fn sparseCscTensor(ccolIdx: &Array[Int], rowIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Result[CscMatrix, KitError] {
+export fn sparseCscTensor(ccolIdx: &Array[Int], rowIdx: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, dtype: DType) -> Fallible[CscMatrix] {
   let candidate = CscMatrix {
     rows: rows,
     cols: cols,
@@ -234,7 +234,7 @@ export fn isSparseCsr(matrix: &CsrMatrix) -> Bool { Result.isOk(&checkSparseInva
  */
 
 @since("0.1.0")
-export fn checkSparseInvariants(matrix: &CsrMatrix) -> Result[Bool, KitError] {
+export fn checkSparseInvariants(matrix: &CsrMatrix) -> Fallible[Bool] {
   if matrix.rows < 0 || matrix.cols < 0 {
     return Error.fail(Error.InvalidArgument, "CSR matrix dimensions must be non-negative")
   }
@@ -306,7 +306,7 @@ export fn rowIndices(matrix: &CscMatrix) -> Array[Int] { matrix.rowIndices }
 export fn ccolIndices(matrix: &CscMatrix) -> Array[Int] { matrix.colPtrs }
 
 /// Verifies all CSC structural invariants before construction or materialization.
-fn validateCsc(matrix: &CscMatrix) -> Result[Bool, KitError] {
+fn validateCsc(matrix: &CscMatrix) -> Fallible[Bool] {
   if matrix.rows < 0 || matrix.cols < 0 {
     return Error.fail(Error.InvalidArgument, "CSC matrix dimensions must be non-negative")
   }

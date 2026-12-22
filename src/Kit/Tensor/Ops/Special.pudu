@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.Special
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Combine, Transform}
 import Kit.Core.Numeric.ErrorFunction as ErrorFunction
 import Kit.Core.Types.DType as Dtypes
@@ -208,7 +208,7 @@ fn xlogyPair(x: Float64, y: Float64) -> Float64 { if x == 0.0 && !F.isNan(y) { 0
  */
 
 @since("0.1.0")
-export fn specialUnary(kind: SpecialUnary, tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn specialUnary(kind: SpecialUnary, tensor: &Tensor) -> Fallible[Tensor] {
   let Some(op) = SPECIAL_UNARY.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown special unary op") }
   var out: Array[Float64] = []
 
@@ -227,7 +227,7 @@ export fn specialUnary(kind: SpecialUnary, tensor: &Tensor) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn specialBinary(kind: SpecialBinary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn specialBinary(kind: SpecialBinary, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let Some(op) = SPECIAL_BINARY.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown special binary op") }
   let target = Shape.broadcast(&left.shape, &right.shape)?
   let a = Tensors.values(&View.expand(left, &target)?)

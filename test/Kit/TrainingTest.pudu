@@ -6,7 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Data.Loader.Dataset as Datasets
@@ -36,7 +36,7 @@ fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
 }
 
-fn runTrainScenario() -> Result[TrainFacts, KitError] {
+fn runTrainScenario() -> Fallible[TrainFacts] {
   let stream = Streams.seeded(11)
   let (_, layer) = Linear.create(&stream, "fc", 2, 1, true, Dtypes.Float64)?
   let params = Modules.assemble(&layer)

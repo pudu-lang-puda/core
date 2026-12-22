@@ -30,12 +30,12 @@ derives Show, Ord, Encode, Decode
 
 export type Metal = { options: MetalOptions, device: Device, mode: ExecutionMode } derives Show, Ord, Encode, Decode
 
-export fn create(options: MetalOptions) -> Result[Metal, KitError]
+export fn create(options: MetalOptions) -> Fallible[Metal]
 export fn defaultDevice() -> Metal
 export fn withMode(mode: ExecutionMode) -> Metal
 export fn executionMode(backend: &Metal) -> ExecutionMode
 export fn hardwareInfo() -> Bridge.GpuHardwareInfo
-export fn rmsNorm(backend: &Metal, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError]
+export fn rmsNorm(backend: &Metal, input: &Tensor, weight: &Tensor, eps: Float64) -> Fallible[Tensor]
 ```
 
 ### Dispatch Architecture

@@ -11,7 +11,7 @@ import Std.Show {Show}
 import Kit.Arch.Blocks.Attention as Attn
 import Kit.Arch.Blocks.Rope as Rope
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Config.Spec {ArchFamily, ModelConfig}
 import Kit.Models.Config.Spec as Spec
@@ -19,6 +19,7 @@ import Kit.Models.Schemas.Config as ModelSchemas
 import Kit.Nn.Init.Schemes as Schemes
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Drawn}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Elementwise as Elementwise
@@ -114,7 +115,7 @@ export fn t5RelativeBucket(relativePos: Int, bidirectional: Bool, numBuckets: In
  */
 
 @since("0.1.0")
-export fn familySpec(family: ArchFamily) -> Result[FamilySpec, KitError] {
+export fn familySpec(family: ArchFamily) -> Fallible[FamilySpec] {
   match FAMILY_SPECS.get(family) {
     case Some(spec) => Ok(spec)
     case None => Error.fail(Error.UnsupportedOperation, "family " + show(family) + " has no language model rules")
@@ -131,7 +132,7 @@ export fn familySpec(family: ArchFamily) -> Result[FamilySpec, KitError] {
  */
 
 @since("0.1.0")
-export fn enforceContext(config: &ModelConfig, pastLen: Int, seqLen: Int) -> Result[(), KitError] {
+export fn enforceContext(config: &ModelConfig, pastLen: Int, seqLen: Int) -> Fallible[()] {
   if seqLen < 1 { return Error.fail(Error.InvalidArgument, "a forward pass requires at least one token") }
   if pastLen + seqLen > config.maxSeqLen {
     return Error.fail(Error.OutOfBounds, "context of " + (pastLen + seqLen).toText() + " tokens exceeds maxSeqLen " + config.maxSeqLen.toText())
@@ -149,7 +150,7 @@ export fn enforceContext(config: &ModelConfig, pastLen: Int, seqLen: Int) -> Res
  */
 
 @since("0.1.0")
-export fn initWeights(config: ModelConfig, seed: Int) -> Result[Store, KitError] {
+export fn initWeights(config: ModelConfig, seed: Int) -> Fallible[Store] {
   let cfg = ModelSchemas.enforceConfig(config)?
   let fSpec = familySpec(cfg.family)?
   let d = cfg.hiddenSize
@@ -226,7 +227,7 @@ export fn forward(
   weights: &Store,
   tokenIds: &Array[Int],
   pastCaches: &Array[LayerCache]
-) -> Result[ForwardOutput, KitError] {
+) -> Fallible[ForwardOutput] {
   let (finalHidden, nextCaches) = forwardHidden(config, weights, tokenIds, pastCaches)?
   let headW = if config.tieWordEmbeddings { Stores.get(weights, "embed.weight")? } else { Stores.get(weights, "lm_head.weight")? }
   let logits = Linalg.matmulT(&finalHidden, &headW)?
@@ -252,7 +253,7 @@ export fn forwardLastLogits(
   weights: &Store,
   tokenIds: &Array[Int],
   pastCaches: &Array[LayerCache]
-) -> Result[ForwardOutput, KitError] {
+) -> Fallible[ForwardOutput] {
   let (finalHidden, nextCaches) = forwardHidden(config, weights, tokenIds, pastCaches)?
   let seqLen = finalHidden.shape[0]
   let d = finalHidden.shape[1]
@@ -284,7 +285,7 @@ export fn forwardHidden(
   weights: &Store,
   tokenIds: &Array[Int],
   pastCaches: &Array[LayerCache]
-) -> Result[(Tensor, Array[LayerCache]), KitError] {
+) -> Fallible[(Tensor, Array[LayerCache])] {
   let cfg = ModelSchemas.enforceConfig(*config)?
   let fSpec = familySpec(cfg.family)?
   let seqLen = tokenIds.length()
@@ -383,11 +384,11 @@ export fn forwardHidden(
   Ok((finalHidden, nextCaches))
 }
 
-fn drawWeight(stream: &Streams.Stream, shape: &Array[Int], fanIn: Int, fanOut: Int) -> Result[(Streams.Stream, Tensor), KitError] {
+fn drawWeight(stream: &Streams.Stream, shape: &Array[Int], fanIn: Int, fanOut: Int) -> Drawn[Tensor] {
   Schemes.draw(Schemes.GlorotUniform, Schemes.Draw{stream: *stream, shape: *shape, fanIn: fanIn, fanOut: fanOut, dtype: Dtypes.Float64})
 }
 
-fn ones1d(n: Int) -> Result[Tensor, KitError] {
+fn ones1d(n: Int) -> Fallible[Tensor] {
   var vals: Array[Float64] = []
 
   for _ in 0..n { vals = vals.push(1.0) }
@@ -395,7 +396,7 @@ fn ones1d(n: Int) -> Result[Tensor, KitError] {
   Tensors.fromValues(&vals, &[n], Dtypes.Float64)
 }
 
-fn zeros1d(n: Int) -> Result[Tensor, KitError] {
+fn zeros1d(n: Int) -> Fallible[Tensor] {
   var vals: Array[Float64] = []
 
   for _ in 0..n { vals = vals.push(0.0) }
@@ -403,11 +404,11 @@ fn zeros1d(n: Int) -> Result[Tensor, KitError] {
   Tensors.fromValues(&vals, &[n], Dtypes.Float64)
 }
 
-fn addBias(x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitError] {
+fn addBias(x: &Tensor, weights: &Store, key: Str) -> Fallible[Tensor] {
   Elementwise.binary(Elementwise.Add, x, &Stores.get(weights, key)?)
 }
 
-fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Fallible[Tensor] {
   let vocab = table.shape[0]
   let dim = table.shape[1]
   let tLanes = Tensors.lanes(table)
@@ -426,7 +427,7 @@ fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
   Ok(Tensors.wrap(Linalg.concatAll(&pieces), [ids.length(), dim], Dtypes.Float64))
 }
 
-fn applyNorm(x: &Tensor, weight: &Tensor, eps: Float64, useRms: Bool, gemmaShift: Bool) -> Result[Tensor, KitError] {
+fn applyNorm(x: &Tensor, weight: &Tensor, eps: Float64, useRms: Bool, gemmaShift: Bool) -> Fallible[Tensor] {
   let rows = x.shape[0]
   let cols = x.shape[1]
   let xLanes = Tensors.lanes(x)
@@ -453,7 +454,7 @@ fn applyNorm(x: &Tensor, weight: &Tensor, eps: Float64, useRms: Bool, gemmaShift
   Ok(Tensors.wrap(Linalg.concatAll(&pieces), [rows, cols], Dtypes.Float64))
 }
 
-fn runMlp(x: &Tensor, wGate: &Tensor, wUp: &Tensor, wDown: &Tensor, gated: Bool, useGelu: Bool) -> Result[Tensor, KitError] {
+fn runMlp(x: &Tensor, wGate: &Tensor, wUp: &Tensor, wDown: &Tensor, gated: Bool, useGelu: Bool) -> Fallible[Tensor] {
   let gateLin = Linalg.matmul(x, wGate)?
   let actKind = if useGelu { Elementwise.GeluTanh } else { Elementwise.Silu }
   let activated = Elementwise.unary(actKind, &gateLin)?
@@ -466,7 +467,7 @@ fn runMlp(x: &Tensor, wGate: &Tensor, wUp: &Tensor, wDown: &Tensor, gated: Bool,
   Linalg.matmul(&hidden, wDown)
 }
 
-fn concatSeq(prev: &Tensor, cur: &Tensor) -> Result[Tensor, KitError] {
+fn concatSeq(prev: &Tensor, cur: &Tensor) -> Fallible[Tensor] {
   let combined = Tensors.values(prev).concat(Tensors.values(cur))
 
   Tensors.fromValues(&combined, &[prev.shape[0] + cur.shape[0], prev.shape[1], prev.shape[2]], Dtypes.Float64)

@@ -24,11 +24,11 @@ Owns every computation on a shape as a plain array of extents: validating untrus
 ```pudu
 export fn render(shape: &Array[Int]) -> Str
 export fn count(shape: &Array[Int]) -> Int
-export fn validate(shape: &Array[Int]) -> Result[Int, KitError]
+export fn validate(shape: &Array[Int]) -> Fallible[Int]
 export fn rowMajor(shape: &Array[Int]) -> Array[Int]
-export fn broadcast(left: &Array[Int], right: &Array[Int]) -> Result[Array[Int], KitError]
-export fn broadcastStrides(shape: &Array[Int], strides: &Array[Int], target: &Array[Int]) -> Result[Array[Int], KitError]
-export fn normalizeAxis(axis: Int, rank: Int) -> Result[Int, KitError]
+export fn broadcast(left: &Array[Int], right: &Array[Int]) -> Fallible[Array[Int]]
+export fn broadcastStrides(shape: &Array[Int], strides: &Array[Int], target: &Array[Int]) -> Fallible[Array[Int]]
+export fn normalizeAxis(axis: Int, rank: Int) -> Fallible[Int]
 export fn isRowMajor(shape: &Array[Int], strides: &Array[Int]) -> Bool
 ```
 

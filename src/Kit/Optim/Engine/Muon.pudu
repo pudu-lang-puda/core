@@ -10,9 +10,9 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
-import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Elementwise as Elementwise
@@ -65,7 +65,7 @@ export fn emptyState() -> MuonState { MuonState{step: 0, buffers: Map.empty()} }
  */
 
 @since("0.1.0")
-export fn newtonSchulz(g: &Tensor, steps: Int) -> Result[Tensor, KitError] {
+export fn newtonSchulz(g: &Tensor, steps: Int) -> Fallible[Tensor] {
   if Tensors.rank(g) != 2 { return Error.fail(Error.ShapeMismatch, "newtonSchulz requires a rank-2 matrix") }
   if steps < 1 || steps > 20 { return Error.fail(Error.InvalidArgument, "newtonSchulz steps must be in [1, 20]") }
 
@@ -120,7 +120,7 @@ export fn apply(
   params: &Store,
   grads: &Store,
   state: &MuonState
-) -> Result[(Store, MuonState), KitError] {
+) -> Stored[MuonState] {
   if cfg.learningRate <= 0.0 || !F.isFinite(cfg.learningRate) || cfg.momentum < 0.0 || cfg.momentum >= 1.0 {
     return Error.fail(Error.InvalidArgument, "invalid MuonConfig learningRate or momentum")
   }

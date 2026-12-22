@@ -6,7 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Peft.Adapters.Lora {LoraAdapter}
 import Kit.Tensor.Construct.Create as Create
@@ -38,7 +38,7 @@ export type LoraAdamState = { mA: Tensor, vA: Tensor, mB: Tensor, vB: Tensor, st
  */
 
 @since("0.1.0")
-export fn loraLinearGrad(input: &Tensor, dOut: &Tensor, adapter: &LoraAdapter) -> Result[(LoraGrad, Tensor), KitError] {
+export fn loraLinearGrad(input: &Tensor, dOut: &Tensor, adapter: &LoraAdapter) -> Fallible[(LoraGrad, Tensor)] {
   if Tensors.rank(input) != 2 || Tensors.rank(dOut) != 2 || input.shape[0] != dOut.shape[0] {
     return Error.fail(Error.ShapeMismatch, "loraLinearGrad requires matching 2D [T, inDim] and [T, outDim] tensors")
   }
@@ -76,7 +76,7 @@ export fn loraCrossEntropyGrad(
   baseLogits: &Tensor,
   targets: &Array[Int],
   adapter: &LoraAdapter
-) -> Result[LoraGrad, KitError] {
+) -> Fallible[LoraGrad] {
   if Tensors.rank(hidden) != 2 || Tensors.rank(baseLogits) != 2 {
     return Error.fail(Error.ShapeMismatch, "loraCrossEntropyGrad requires 2D hidden and baseLogits")
   }
@@ -154,7 +154,7 @@ export fn loraCrossEntropyGrad(
  */
 
 @since("0.1.0")
-export fn accumulateLoraGrads(accum: &LoraGrad, incoming: &LoraGrad) -> Result[LoraGrad, KitError] {
+export fn accumulateLoraGrads(accum: &LoraGrad, incoming: &LoraGrad) -> Fallible[LoraGrad] {
   let gradA = Elementwise.binary(Elementwise.Add, &accum.gradA, &incoming.gradA)?
   let gradB = Elementwise.binary(Elementwise.Add, &accum.gradB, &incoming.gradB)?
   let gaL = Tensors.lanes(&gradA)
@@ -173,7 +173,7 @@ export fn accumulateLoraGrads(accum: &LoraGrad, incoming: &LoraGrad) -> Result[L
  */
 
 @since("0.1.0")
-export fn scaleLoraGrad(grad: &LoraGrad, factor: Float64) -> Result[LoraGrad, KitError] {
+export fn scaleLoraGrad(grad: &LoraGrad, factor: Float64) -> Fallible[LoraGrad] {
   let gradA = Elementwise.withScalar(Elementwise.Multiply, &grad.gradA, factor)?
   let gradB = Elementwise.withScalar(Elementwise.Multiply, &grad.gradB, factor)?
 
@@ -188,7 +188,7 @@ export fn scaleLoraGrad(grad: &LoraGrad, factor: Float64) -> Result[LoraGrad, Ki
  */
 
 @since("0.1.0")
-export fn initialAdamState(adapter: &LoraAdapter) -> Result[LoraAdamState, KitError] {
+export fn initialAdamState(adapter: &LoraAdapter) -> Fallible[LoraAdamState] {
   Ok(LoraAdamState {
       mA: Create.zeros(&adapter.a.shape, Dtypes.Float64)?,
       vA: Create.zeros(&adapter.a.shape, Dtypes.Float64)?,
@@ -224,7 +224,7 @@ export fn loraAdamWStep(
   eps: Float64,
   weightDecay: Float64,
   maxGradNorm: Float64
-) -> Result[(LoraAdapter, LoraAdamState), KitError] {
+) -> Fallible[(LoraAdapter, LoraAdamState)] {
   let clipScale = if maxGradNorm > 0.0 && grad.gradNorm > maxGradNorm { maxGradNorm / grad.gradNorm } else { 1.0 }
   let nextStep = state.step + 1
   let bc1 = 1.0 - powInt(beta1, nextStep)
@@ -251,7 +251,7 @@ fn adamWMatrix(
   bc2: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Tensor, Tensor, Tensor), KitError] {
+) -> Fallible[(Tensor, Tensor, Tensor)] {
   let gL = if clipScale < 1.0 { Lanes.scale(&Tensors.lanes(grad), clipScale) } else { Tensors.lanes(grad) }
   let mScaled = Lanes.scale(&Tensors.lanes(mPrev), beta1)
   let Some(mNext) = Lanes.axpy(&mScaled, 1.0 - beta1, &gL) else { return Error.fail(Error.ShapeMismatch, "adamW mNext") }

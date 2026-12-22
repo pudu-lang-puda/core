@@ -5,9 +5,9 @@ module Kit.Nn.State.Pruning
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Ops.Analytics as Analytics
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -30,7 +30,7 @@ export type FusedWeights = { weight: Tensor, bias: Tensor }
  */
 
 @since("0.1.0")
-export fn customFromMask(param: &Tensor, mask: &Tensor) -> Result[PrunedResult, KitError] {
+export fn customFromMask(param: &Tensor, mask: &Tensor) -> Fallible[PrunedResult] {
   if param.shape != mask.shape { return Error.fail(Error.ShapeMismatch, "customFromMask requires matching param and mask shapes") }
 
   let pv = Tensors.values(param)
@@ -53,7 +53,7 @@ export fn customFromMask(param: &Tensor, mask: &Tensor) -> Result[PrunedResult, 
  */
 
 @since("0.1.0")
-export fn l1Unstructured(param: &Tensor, amount: Float64) -> Result[PrunedResult, KitError] {
+export fn l1Unstructured(param: &Tensor, amount: Float64) -> Fallible[PrunedResult] {
   if amount < 0.0 || amount > 1.0 { return Error.fail(Error.InvalidArgument, "l1Unstructured amount must be in [0, 1]") }
 
   let pv = Tensors.values(param)
@@ -90,7 +90,7 @@ export fn l1Unstructured(param: &Tensor, amount: Float64) -> Result[PrunedResult
  */
 
 @since("0.1.0")
-export fn randomUnstructured(stream: &Stream, param: &Tensor, amount: Float64) -> Result[(Stream, PrunedResult), KitError] {
+export fn randomUnstructured(stream: &Stream, param: &Tensor, amount: Float64) -> Drawn[PrunedResult] {
   if amount < 0.0 || amount > 1.0 { return Error.fail(Error.InvalidArgument, "randomUnstructured amount must be in [0, 1]") }
 
   let n = Tensors.count(param)
@@ -115,7 +115,7 @@ export fn randomUnstructured(stream: &Stream, param: &Tensor, amount: Float64) -
  */
 
 @since("0.1.0")
-export fn lnStructured(matrix: &Tensor, amount: Float64, p: Float64) -> Result[PrunedResult, KitError] {
+export fn lnStructured(matrix: &Tensor, amount: Float64, p: Float64) -> Fallible[PrunedResult] {
   if Tensors.rank(matrix) != 2 || amount < 0.0 || amount > 1.0 || p < 1.0 {
     return Error.fail(Error.InvalidArgument, "lnStructured requires rank-2 matrix, amount in [0,1], p >= 1")
   }
@@ -181,7 +181,7 @@ export fn fuseLinearBnWeights(
   bnWeight: &Tensor,
   bnBias: &Tensor,
   eps: Float64
-) -> Result[FusedWeights, KitError] {
+) -> Fallible[FusedWeights] {
   if Tensors.rank(w) != 2 || Tensors.rank(b) != 1 || w.shape[0] != b.shape[0] || eps <= 0.0 {
     return Error.fail(Error.InvalidArgument, "invalid fuseLinearBnWeights shapes or eps")
   }

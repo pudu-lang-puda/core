@@ -7,7 +7,7 @@ import Std.Json as Json
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Numeric.Hash as Hash
 
 /** @Kit.Data.Formats.Parse.CsvTable — parsed CSV headers and rows */
@@ -109,7 +109,7 @@ fn parseCsvRecords(text: Str) -> Array[Array[Str]] {
  */
 
 @since("0.1.0")
-export fn parseJsonl(text: Str) -> Result[Array[Json.Json], KitError] {
+export fn parseJsonl(text: Str) -> Fallible[Array[Json.Json]] {
   let rawLines = text.replace("\r\n", "\n").split("\n")
   var out: Array[Json.Json] = []
 
@@ -145,7 +145,7 @@ export fn checksumFnv64(text: Str) -> UInt64 { Hash.fnv64(text) }
  */
 
 @since("0.1.0")
-export fn inspectParquetBytes(bytes: &Array[Int]) -> Result[ParquetHeader, KitError] {
+export fn inspectParquetBytes(bytes: &Array[Int]) -> Fallible[ParquetHeader] {
   let n = bytes.length()
 
   if n < 12 { return Error.fail(Error.CorruptArtifact, "parquet buffer shorter than 12 bytes") }

@@ -8,8 +8,8 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Nn.State.Store {Store}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
 import Kit.Optim.Engine.Optimizers {Algorithm, Config, Slot, State}
 import Kit.Optim.Engine.Optimizers as Optimizers
@@ -42,7 +42,7 @@ fn runStep(
   params: &Store,
   grads: &Store,
   state: &OptimizerState
-) -> Result[(Store, OptimizerState), KitError] {
+) -> Stored[OptimizerState] {
   let config = Optimizers.create(algorithm, hyper, &[])?
 
   Optimizers.apply(&config, params, grads, state)
@@ -68,7 +68,7 @@ export fn sgd(
   lr: Float64,
   momentum: Float64,
   weightDecay: Float64
-) -> Result[(Store, OptimizerState), KitError] {
+) -> Stored[OptimizerState] {
   let algorithm = if momentum > 0.0 { Optimizers.Momentum } else { Optimizers.Sgd }
   let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, momentum: momentum, weightDecay: weightDecay}
 
@@ -99,7 +99,7 @@ export fn adam(
   beta2: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Store, OptimizerState), KitError] {
+) -> Stored[OptimizerState] {
   let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta1: beta1, beta2: beta2, epsilon: eps, weightDecay: weightDecay}
 
   runStep(Optimizers.Adam, hyper, params, grads, state)
@@ -129,7 +129,7 @@ export fn adamw(
   beta2: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Store, OptimizerState), KitError] {
+) -> Stored[OptimizerState] {
   let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta1: beta1, beta2: beta2, epsilon: eps, weightDecay: weightDecay}
 
   runStep(Optimizers.AdamW, hyper, params, grads, state)
@@ -155,7 +155,7 @@ export fn adagrad(
   lr: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Store, OptimizerState), KitError] {
+) -> Stored[OptimizerState] {
   let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, epsilon: eps, weightDecay: weightDecay}
 
   runStep(Optimizers.Adagrad, hyper, params, grads, state)
@@ -185,7 +185,7 @@ export fn adamax(
   beta2: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Store, OptimizerState), KitError] {
+) -> Stored[OptimizerState] {
   let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta1: beta1, beta2: beta2, epsilon: eps, weightDecay: weightDecay}
 
   runStep(Optimizers.Adamax, hyper, params, grads, state)
@@ -215,7 +215,7 @@ export fn radam(
   beta2: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Store, OptimizerState), KitError] {
+) -> Stored[OptimizerState] {
   let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta1: beta1, beta2: beta2, epsilon: eps, weightDecay: weightDecay}
 
   runStep(Optimizers.RAdam, hyper, params, grads, state)
@@ -243,7 +243,7 @@ export fn rmsprop(
   alpha: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Store, OptimizerState), KitError] {
+) -> Stored[OptimizerState] {
   let hyper = Hyper{..Parameters.DEFAULT, learningRate: lr, beta2: alpha, epsilon: eps, weightDecay: weightDecay}
 
   runStep(Optimizers.RmsProp, hyper, params, grads, state)
@@ -258,7 +258,7 @@ export fn rmsprop(
  */
 
 @since("0.1.0")
-export fn stateDict(config: &Config, state: &OptimizerState) -> Result[OptimizerStateDict, KitError] {
+export fn stateDict(config: &Config, state: &OptimizerState) -> Fallible[OptimizerStateDict] {
   if state.step < 0 { return Error.fail(Error.InvalidArgument, "optimizer state step must be >= 0") }
 
   var moments = Stores.empty()
@@ -282,7 +282,7 @@ export fn stateDict(config: &Config, state: &OptimizerState) -> Result[Optimizer
  */
 
 @since("0.1.0")
-export fn loadStateDict(config: &Config, dict: &OptimizerStateDict) -> Result[(Config, OptimizerState), KitError] {
+export fn loadStateDict(config: &Config, dict: &OptimizerStateDict) -> Fallible[(Config, OptimizerState)] {
   if dict.step < 0 || dict.paramGroupCount < 0 {
     return Error.fail(Error.InvalidArgument, "OptimizerStateDict step and paramGroupCount must be >= 0")
   }
@@ -328,7 +328,7 @@ export fn loadStateDict(config: &Config, dict: &OptimizerStateDict) -> Result[(C
  */
 
 @since("0.1.0")
-export fn addParamGroup(config: &Config, group: Group) -> Result[Config, KitError] {
+export fn addParamGroup(config: &Config, group: Group) -> Fallible[Config] {
   let nextGroups = config.groups.push(group)
 
   Optimizers.create(config.algorithm, config.hyper, &nextGroups)
@@ -342,7 +342,7 @@ export fn addParamGroup(config: &Config, group: Group) -> Result[Config, KitErro
  */
 
 @since("0.1.0")
-export fn lrScheduler(schedule: Rates.Plan) -> Result[LRScheduler, KitError] {
+export fn lrScheduler(schedule: Rates.Plan) -> Fallible[LRScheduler] {
   let accepted = Rates.checked(schedule)?
   let initialLr = Rates.rate(&accepted, 0)?
 
@@ -357,7 +357,7 @@ export fn lrScheduler(schedule: Rates.Plan) -> Result[LRScheduler, KitError] {
  */
 
 @since("0.1.0")
-export fn schedulerStep(scheduler: &LRScheduler) -> Result[LRScheduler, KitError] {
+export fn schedulerStep(scheduler: &LRScheduler) -> Fallible[LRScheduler] {
   if scheduler.lastEpoch < 0 { return Error.fail(Error.InvalidArgument, "LRScheduler lastEpoch must be >= 0") }
 
   let nextEpoch = scheduler.lastEpoch + 1

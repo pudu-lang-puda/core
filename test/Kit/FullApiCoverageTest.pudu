@@ -7,6 +7,7 @@ import Std.Result as Result
 import Std.Test as Test
 import Kit.Autograd.Engine.HigherOrder as HigherOrder
 import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.Layers.ConvExt as ConvExt
@@ -55,7 +56,7 @@ fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
 
 fn near(a: Float64, b: Float64, tol: Float64) -> Bool { F.abs(a - b) <= tol }
 
-fn valsOf(res: Result[Tensor, Error.KitError]) -> Array[Float64] {
+fn valsOf(res: Fallible[Tensor]) -> Array[Float64] {
   match res {
     case Ok(x) => Tensors.values(&x)
     case Err(_) => []
@@ -269,13 +270,13 @@ fn batch3NnOptSchema() -> Validator.Validator[Batch3NnOptFacts] {
     ])
 }
 
-fn quadFn(x: &Tensor) -> Result[Float64, Error.KitError] {
+fn quadFn(x: &Tensor) -> Fallible[Float64] {
   let v = Tensors.values(x)
 
   Ok(v[0] * v[0] + 2.0 * v[1] * v[1])
 }
 
-fn vecFn(x: &Tensor) -> Result[Tensor, Error.KitError] {
+fn vecFn(x: &Tensor) -> Fallible[Tensor] {
   let v = Tensors.values(x)
 
   Tensors.fromValues(&[2.0 * v[0] + v[1], 3.0 * v[1]], &[2], Dtypes.Float64)

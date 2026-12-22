@@ -5,12 +5,12 @@ import Std.Io as Io
 import Std.Math.Float as F
 import Std.Test as Test
 import Kit.Autograd.Engine.Backward as Engine
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
@@ -31,7 +31,7 @@ import Kit.Nn.Losses.Metric as Metric
 import Kit.Nn.Losses.Regression as Regression
 import Kit.Nn.Losses.Sequence as Sequence
 import Kit.Nn.Modules.Compose as Compose
-import Kit.Nn.Modules.Module {Module, Pass, Settings, Update}
+import Kit.Nn.Modules.Module {Module, Passed, Settings, Update}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.Recurrent.Recurrent as Recurrent
 import Kit.Nn.State.Store {Store}
@@ -101,7 +101,7 @@ fn tensor(values: Array[Float64], shape: Array[Int]) -> Tensor { tensorOf(values
 fn scalar(value: Float64) -> Tensor { Create.scalar(value, Dtypes.Float64) }
 
 /// The code of a refused result, or an empty string on success.
-fn codeOf[T](result: Result[T, KitError]) -> Str {
+fn codeOf[T](result: Fallible[T]) -> Str {
   match result {
     case Ok(_) => ""
     case Err(problem) => Error.code(&problem)
@@ -179,7 +179,7 @@ fn containsAll(found: &Array[Str], wanted: &Array[Str]) -> Bool {
 }
 
 /// Commits `batchResult` updates to `store` when successful.
-fn commitBatchResult(batchResult: &Result[(Pass, Var), KitError], store: &Store) -> Store {
+fn commitBatchResult(batchResult: &Passed[Var], store: &Store) -> Store {
   let Ok((pass, _)) = *batchResult else { return *store }
   let Ok(found) = Modules.commit(&pass, store) else { return *store }
 
@@ -195,7 +195,7 @@ fn mseGradValues(tape: &Tape, prediction: &Var, target: &Var) -> Array[Float64] 
 }
 
 /// The scalar value of a loss result, or minus one on refusal.
-fn scalarOf(result: Result[(Tape, Var), KitError]) -> Float64 {
+fn scalarOf(result: Taped[Var]) -> Float64 {
   let Ok((_, found)) = result else { return -1.0 }
   let Ok(value) = Tensors.item(&found.value) else { return -1.0 }
 
@@ -203,7 +203,7 @@ fn scalarOf(result: Result[(Tape, Var), KitError]) -> Float64 {
 }
 
 /// The values of a forward result, empty on refusal.
-fn valuesOf(result: Result[(Pass, Var), KitError]) -> Array[Float64] {
+fn valuesOf(result: Passed[Var]) -> Array[Float64] {
   match result {
     case Ok((_, found)) => Tensors.values(&found.value)
     case Err(_) => []
@@ -211,7 +211,7 @@ fn valuesOf(result: Result[(Pass, Var), KitError]) -> Array[Float64] {
 }
 
 /// The output shape of a forward result, empty on refusal.
-fn shapeOf(result: Result[(Pass, Var), KitError]) -> Array[Int] {
+fn shapeOf(result: Passed[Var]) -> Array[Int] {
   match result {
     case Ok((_, found)) => found.value.shape
     case Err(_) => []
@@ -248,7 +248,7 @@ fn withParam(target: Module, name: Str, values: Array[Float64], shape: Array[Int
 }
 
 /// Runs `target` under `settings` with `seed` and `input` against an already assembled parameter `store`.
-fn forwarded(target: &Module, store: &Store, settings: Settings, seed: Int, input: Tensor) -> Result[(Pass, Var), KitError] {
+fn forwarded(target: &Module, store: &Store, settings: Settings, seed: Int, input: Tensor) -> Passed[Var] {
   let (tape, bound) = Stores.bind(&Tapes.empty(), store)
   let (next, inputVar) = Tapes.leaf(&tape, input)
 
@@ -256,7 +256,7 @@ fn forwarded(target: &Module, store: &Store, settings: Settings, seed: Int, inpu
 }
 
 /// Evaluates `target` against an already assembled parameter `store`.
-fn evaluated(target: &Module, store: &Store, input: Tensor) -> Result[(Pass, Var), KitError] {
+fn evaluated(target: &Module, store: &Store, input: Tensor) -> Passed[Var] {
   let (tape, bound) = Stores.bind(&Tapes.empty(), store)
   let (next, inputVar) = Tapes.leaf(&tape, input)
 
@@ -326,7 +326,7 @@ fn dropoutValidation() -> Array[Str] {
 }
 
 /// The gradients of a store's parameters under `2 * sum(alpha)`.
-fn storeGradients(store: &Store) -> Result[Store, KitError] {
+fn storeGradients(store: &Store) -> Fallible[Store] {
   let (tape, bound) = Stores.bind(&Tapes.empty(), store)
   let alpha = Stores.varOf(&bound, "alpha")?
   let (scaledTape, scaled) = Arith.scale(&tape, &alpha, 2.0)?
@@ -752,7 +752,7 @@ fn threeDConv() -> Module {
 }
 
 /// The input, weight, and bias gradients of `sum(conv(input))`.
-fn convGradientResult(target: &Module, store: &Store, input: Tensor) -> Result[(Array[Float64], Array[Float64], Array[Float64]), KitError] {
+fn convGradientResult(target: &Module, store: &Store, input: Tensor) -> Fallible[(Array[Float64], Array[Float64], Array[Float64])] {
   let (initial, bound) = Stores.bind(&Tapes.empty(), store)
   let (withInput, inputVar) = Tapes.leaf(&initial, input)
   let (pass, output) = Modules.forward(target, &withInput, &bound, Modules.TRAINING, 0, &inputVar)?
@@ -835,7 +835,7 @@ fn convSchema() -> Validator.Validator[ConvFacts] {
 }
 
 /// The gradient of `sum(max-pool(input))` with respect to the input.
-fn poolGradientResult(target: &Module, input: Tensor) -> Result[Array[Float64], KitError] {
+fn poolGradientResult(target: &Module, input: Tensor) -> Fallible[Array[Float64]] {
   let (initial, bound) = Stores.bind(&Tapes.empty(), &Stores.empty())
   let (withInput, inputVar) = Tapes.leaf(&initial, input)
   let (pass, output) = Modules.forward(target, &withInput, &bound, Modules.TRAINING, 0, &inputVar)?
@@ -997,7 +997,7 @@ fn normSchema() -> Validator.Validator[NormFacts] {
 }
 
 /// Two dense children feeding a sequence `seq`.
-fn sequentialCreated() -> Result[Module, KitError] {
+fn sequentialCreated() -> Fallible[Module] {
   let stream = Streams.seeded(7)
   let (afterFirst, first) = Linear.create(&stream, "first", 2, 2, true, Dtypes.Float64)?
   let (_, second) = Linear.create(&afterFirst, "second", 2, 2, true, Dtypes.Float64)?

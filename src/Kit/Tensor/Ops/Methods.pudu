@@ -3,7 +3,7 @@
 module Kit.Tensor.Ops.Methods
 
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -18,29 +18,29 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 /** Creates a zero-filled tensor of `shape` inheriting `self.dtype`. */
 @since("0.1.0")
-export fn newZeros(self: &Tensor, shape: &Array[Int]) -> Result[Tensor, KitError] { Create.zeros(shape, self.dtype) }
+export fn newZeros(self: &Tensor, shape: &Array[Int]) -> Fallible[Tensor] { Create.zeros(shape, self.dtype) }
 
 /** Creates a one-filled tensor of `shape` inheriting `self.dtype`. */
 @since("0.1.0")
-export fn newOnes(self: &Tensor, shape: &Array[Int]) -> Result[Tensor, KitError] { Create.ones(shape, self.dtype) }
+export fn newOnes(self: &Tensor, shape: &Array[Int]) -> Fallible[Tensor] { Create.ones(shape, self.dtype) }
 
 /** Creates a constant-filled tensor of `shape` inheriting `self.dtype`. */
 @since("0.1.0")
-export fn newFull(self: &Tensor, shape: &Array[Int], value: Float64) -> Result[Tensor, KitError] { Create.full(shape, value, self.dtype) }
+export fn newFull(self: &Tensor, shape: &Array[Int], value: Float64) -> Fallible[Tensor] { Create.full(shape, value, self.dtype) }
 
 /** Creates a tensor from `values` and `shape` inheriting `self.dtype`. */
 @since("0.1.0")
-export fn newTensor(self: &Tensor, values: &Array[Float64], shape: &Array[Int]) -> Result[Tensor, KitError] {
+export fn newTensor(self: &Tensor, values: &Array[Float64], shape: &Array[Int]) -> Fallible[Tensor] {
   Tensors.fromValues(values, shape, self.dtype)
 }
 
 /** Reshapes `self` to match `other.shape`. */
 @since("0.1.0")
-export fn reshapeAs(self: &Tensor, other: &Tensor) -> Result[Tensor, KitError] { View.reshape(self, &other.shape) }
+export fn reshapeAs(self: &Tensor, other: &Tensor) -> Fallible[Tensor] { View.reshape(self, &other.shape) }
 
 /** Alias for `reshapeAs`. */
 @since("0.1.0")
-export fn viewAs(self: &Tensor, other: &Tensor) -> Result[Tensor, KitError] { View.reshape(self, &other.shape) }
+export fn viewAs(self: &Tensor, other: &Tensor) -> Fallible[Tensor] { View.reshape(self, &other.shape) }
 
 /** Casts `self` to `other.dtype`. */
 @since("0.1.0")
@@ -68,7 +68,7 @@ export fn isSameSize(self: &Tensor, other: &Tensor) -> Bool { self.shape == othe
 
 /** Returns `true` for a single-element tensor whose scalar value is non-zero. */
 @since("0.1.0")
-export fn isNonzero(self: &Tensor) -> Result[Bool, KitError] {
+export fn isNonzero(self: &Tensor) -> Fallible[Bool] {
   if Tensors.count(self) != 1 { return Error.fail(Error.ShapeMismatch, "isNonzero requires a single-element tensor") }
 
   Ok(Tensors.values(self)[0] != 0.0)
@@ -84,19 +84,19 @@ export fn tolist(self: &Tensor) -> Array[Float64] { Tensors.values(self) }
 
 /** Extracts the `offset`-th diagonal of a rank-2 matrix. */
 @since("0.1.0")
-export fn diagonal(matrix: &Tensor, offset: Int) -> Result[Tensor, KitError] { Factories.diag(matrix, offset) }
+export fn diagonal(matrix: &Tensor, offset: Int) -> Fallible[Tensor] { Factories.diag(matrix, offset) }
 
 /** Moves axis `src` to `dst`. */
 @since("0.1.0")
-export fn movedim(tensor: &Tensor, src: Int, dst: Int) -> Result[Tensor, KitError] { Transform.moveaxis(tensor, src, dst) }
+export fn movedim(tensor: &Tensor, src: Int, dst: Int) -> Fallible[Tensor] { Transform.moveaxis(tensor, src, dst) }
 
 /** Swaps axes `d0` and `d1`. */
 @since("0.1.0")
-export fn swapdims(tensor: &Tensor, d0: Int, d1: Int) -> Result[Tensor, KitError] { Transform.swapaxes(tensor, d0, d1) }
+export fn swapdims(tensor: &Tensor, d0: Int, d1: Int) -> Fallible[Tensor] { Transform.swapaxes(tensor, d0, d1) }
 
 /** Sorts a rank-1 or rank-2 tensor ascending along its last axis, returning values only. */
 @since("0.1.0")
-export fn msort(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn msort(tensor: &Tensor) -> Fallible[Tensor] {
   let res = Analytics.sort(tensor, false)?
 
   Ok(res.values)
@@ -112,19 +112,19 @@ export fn any(tensor: &Tensor) -> Bool { Analytics.anyAll(tensor) }
 
 /** Inverse hyperbolic cosine elementwise. */
 @since("0.1.0")
-export fn arccosh(tensor: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Acosh, tensor) }
+export fn arccosh(tensor: &Tensor) -> Fallible[Tensor] { Math.unaryMath(Math.Acosh, tensor) }
 
 /** Inverse hyperbolic sine elementwise. */
 @since("0.1.0")
-export fn arcsinh(tensor: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Asinh, tensor) }
+export fn arcsinh(tensor: &Tensor) -> Fallible[Tensor] { Math.unaryMath(Math.Asinh, tensor) }
 
 /** Inverse hyperbolic tangent elementwise. */
 @since("0.1.0")
-export fn arctanh(tensor: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Atanh, tensor) }
+export fn arctanh(tensor: &Tensor) -> Fallible[Tensor] { Math.unaryMath(Math.Atanh, tensor) }
 
 /** Truncates elements toward zero (alias for `Trunc`). */
 @since("0.1.0")
-export fn fix(tensor: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Trunc, tensor) }
+export fn fix(tensor: &Tensor) -> Fallible[Tensor] { Math.unaryMath(Math.Trunc, tensor) }
 
 /**
  * Sums broadcast-expanded `tensor` back down to smaller `targetShape` (unbroadcasting reduction).
@@ -135,7 +135,7 @@ export fn fix(tensor: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math
  */
 
 @since("0.1.0")
-export fn sumToSize(tensor: &Tensor, targetShape: &Array[Int]) -> Result[Tensor, KitError] {
+export fn sumToSize(tensor: &Tensor, targetShape: &Array[Int]) -> Fallible[Tensor] {
   let _ = Shape.validate(targetShape)?
   let rSrc = Tensors.rank(tensor)
   let rDst = targetShape.length()

@@ -5,7 +5,7 @@ module Kit.Nn.Losses.Ranking
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -20,7 +20,7 @@ fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
  */
 
 @since("0.1.0")
-export fn bceWithLogitsLoss(logits: &Tensor, targets: &Tensor) -> Result[Float64, KitError] {
+export fn bceWithLogitsLoss(logits: &Tensor, targets: &Tensor) -> Fallible[Float64] {
   if logits.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "bceWithLogitsLoss shapes must match") }
 
   let lv = Tensors.values(logits)
@@ -50,7 +50,7 @@ export fn bceWithLogitsLoss(logits: &Tensor, targets: &Tensor) -> Result[Float64
  */
 
 @since("0.1.0")
-export fn l1Loss(prediction: &Tensor, target: &Tensor) -> Result[Float64, KitError] {
+export fn l1Loss(prediction: &Tensor, target: &Tensor) -> Fallible[Float64] {
   if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "l1Loss shapes must match") }
 
   let pv = Tensors.values(prediction)
@@ -74,7 +74,7 @@ export fn l1Loss(prediction: &Tensor, target: &Tensor) -> Result[Float64, KitErr
  */
 
 @since("0.1.0")
-export fn mseLoss(prediction: &Tensor, target: &Tensor) -> Result[Float64, KitError] {
+export fn mseLoss(prediction: &Tensor, target: &Tensor) -> Fallible[Float64] {
   if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "mseLoss shapes must match") }
 
   let pv = Tensors.values(prediction)
@@ -103,7 +103,7 @@ export fn mseLoss(prediction: &Tensor, target: &Tensor) -> Result[Float64, KitEr
  */
 
 @since("0.1.0")
-export fn huberLoss(prediction: &Tensor, target: &Tensor, delta: Float64) -> Result[Float64, KitError] {
+export fn huberLoss(prediction: &Tensor, target: &Tensor, delta: Float64) -> Fallible[Float64] {
   if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "huberLoss shapes must match") }
   if delta <= 0.0 { return Error.fail(Error.InvalidArgument, "huberLoss delta must be > 0") }
 
@@ -134,7 +134,7 @@ export fn huberLoss(prediction: &Tensor, target: &Tensor, delta: Float64) -> Res
  */
 
 @since("0.1.0")
-export fn cosineEmbeddingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+export fn cosineEmbeddingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Float64) -> Fallible[Float64] {
   if Tensors.rank(x1) != 2 || x1.shape != x2.shape || Tensors.rank(y) != 1 || y.shape[0] != x1.shape[0] {
     return Error.fail(Error.ShapeMismatch, "cosineEmbeddingLoss requires x1 [n,d], x2 [n,d], y [n]")
   }
@@ -188,7 +188,7 @@ export fn cosineEmbeddingLoss(x1: &Tensor, x2: &Tensor, y: &Tensor, margin: Floa
  */
 
 @since("0.1.0")
-export fn tripletMarginLoss(anchor: &Tensor, positive: &Tensor, negative: &Tensor, margin: Float64) -> Result[Float64, KitError] {
+export fn tripletMarginLoss(anchor: &Tensor, positive: &Tensor, negative: &Tensor, margin: Float64) -> Fallible[Float64] {
   if Tensors.rank(anchor) != 2 || anchor.shape != positive.shape || anchor.shape != negative.shape {
     return Error.fail(Error.ShapeMismatch, "tripletMarginLoss requires matching rank-2 [n, d] tensors")
   }
@@ -234,7 +234,7 @@ export fn tripletMarginLoss(anchor: &Tensor, positive: &Tensor, negative: &Tenso
  */
 
 @since("0.1.0")
-export fn multiMarginLoss(input: &Tensor, target: &Tensor, p: Float64, margin: Float64) -> Result[Float64, KitError] {
+export fn multiMarginLoss(input: &Tensor, target: &Tensor, p: Float64, margin: Float64) -> Fallible[Float64] {
   if Tensors.rank(input) != 2 || Tensors.rank(target) != 1 || input.shape[0] != target.shape[0] {
     return Error.fail(Error.ShapeMismatch, "multiMarginLoss requires input [n, c] and target [n]")
   }

@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.LinalgEx
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Layout.View as View
@@ -38,7 +38,7 @@ export type Histogram2dResult = { hist: Tensor, xEdges: Tensor, yEdges: Tensor }
 export type Gradient2dResult = { dRow: Tensor, dCol: Tensor }
 
 /// Converts a fallible `Result` into a status-code `ExResult`.
-fn toEx[T](res: Result[T, KitError]) -> ExResult[T] {
+fn toEx[T](res: Fallible[T]) -> ExResult[T] {
   match res {
     case Ok(v) => ExResult{value: Some(v), info: 0}
     case Err(_err) => ExResult{value: None, info: 1}
@@ -75,7 +75,7 @@ export fn ldlFactorEx(matrix: &Tensor) -> ExResult[LdlFactor] { toEx(LinalgCompl
  */
 
 @since("0.1.0")
-export fn triangularSolve(a: &Tensor, b: &Tensor, upper: Bool) -> Result[Tensor, KitError] {
+export fn triangularSolve(a: &Tensor, b: &Tensor, upper: Bool) -> Fallible[Tensor] {
   if Tensors.rank(b) == 1 {
     let bCol = View.reshape(b, &[b.shape[0], 1])?
     let sol = LinalgExt.solveTriangular(a, &bCol, upper)?
@@ -88,15 +88,15 @@ export fn triangularSolve(a: &Tensor, b: &Tensor, upper: Bool) -> Result[Tensor,
 
 /** Computes the chained matrix product `matrices[0] @ matrices[1] @ ... @ matrices[m - 1]`. */
 @since("0.1.0")
-export fn chainMatmul(matrices: &Array[Tensor]) -> Result[Tensor, KitError] { LinalgExt.multiDot(matrices) }
+export fn chainMatmul(matrices: &Array[Tensor]) -> Fallible[Tensor] { LinalgExt.multiDot(matrices) }
 
 /** Computes the Moore-Penrose pseudoinverse of rank-2 `matrix` with relative singular-value cutoff `rcond`. */
 @since("0.1.0")
-export fn pinverse(matrix: &Tensor, rcond: Float64) -> Result[Tensor, KitError] { LinalgExt.pinv(matrix, rcond) }
+export fn pinverse(matrix: &Tensor, rcond: Float64) -> Fallible[Tensor] { LinalgExt.pinv(matrix, rcond) }
 
 /** Computes the definite trapezoidal integral of rank-1 `y` with uniform spacing `dx`. */
 @since("0.1.0")
-export fn trapz(y: &Tensor, dx: Float64) -> Result[Float64, KitError] { NumericExt.trapezoid(y, dx) }
+export fn trapz(y: &Tensor, dx: Float64) -> Fallible[Float64] { NumericExt.trapezoid(y, dx) }
 
 /**
  * Computes the compact Householder QR factorization of rank-2 `matrix [m, n]`.
@@ -106,7 +106,7 @@ export fn trapz(y: &Tensor, dx: Float64) -> Result[Float64, KitError] { NumericE
  */
 
 @since("0.1.0")
-export fn geqrf(matrix: &Tensor) -> Result[GeqrfResult, KitError] {
+export fn geqrf(matrix: &Tensor) -> Fallible[GeqrfResult] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] < 1 || matrix.shape[1] < 1 {
     return Error.fail(Error.ShapeMismatch, "geqrf requires a non-empty rank-2 matrix")
   }
@@ -171,7 +171,7 @@ export fn geqrf(matrix: &Tensor) -> Result[GeqrfResult, KitError] {
  */
 
 @since("0.1.0")
-export fn orgqr(a: &Tensor, tau: &Tensor) -> Result[Tensor, KitError] {
+export fn orgqr(a: &Tensor, tau: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(a) != 2 || Tensors.rank(tau) != 1 {
     return Error.fail(Error.ShapeMismatch, "orgqr requires rank-2 a and rank-1 tau")
   }
@@ -204,7 +204,7 @@ export fn orgqr(a: &Tensor, tau: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn ormqr(a: &Tensor, tau: &Tensor, c: &Tensor, left: Bool, transpose: Bool) -> Result[Tensor, KitError] {
+export fn ormqr(a: &Tensor, tau: &Tensor, c: &Tensor, left: Bool, transpose: Bool) -> Fallible[Tensor] {
   if Tensors.rank(a) != 2 || Tensors.rank(tau) != 1 || Tensors.rank(c) != 2 {
     return Error.fail(Error.ShapeMismatch, "ormqr requires rank-2 a, rank-1 tau, and rank-2 c")
   }
@@ -269,7 +269,7 @@ export fn ormqr(a: &Tensor, tau: &Tensor, c: &Tensor, left: Bool, transpose: Boo
  */
 
 @since("0.1.0")
-export fn eig(matrix: &Tensor, maxIter: Int) -> Result[EigenFactor, KitError] {
+export fn eig(matrix: &Tensor, maxIter: Int) -> Fallible[EigenFactor] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 || maxIter < 1 {
     return Error.fail(Error.InvalidArgument, "eig requires a non-empty square matrix and maxIter >= 1")
   }
@@ -306,7 +306,7 @@ export fn eig(matrix: &Tensor, maxIter: Int) -> Result[EigenFactor, KitError] {
  */
 
 @since("0.1.0")
-export fn lobpcg(matrix: &Tensor, k: Int, maxIter: Int, tol: Float64) -> Result[EigenFactor, KitError] {
+export fn lobpcg(matrix: &Tensor, k: Int, maxIter: Int, tol: Float64) -> Fallible[EigenFactor] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
     return Error.fail(Error.ShapeMismatch, "lobpcg requires a non-empty square matrix")
   }
@@ -390,7 +390,7 @@ fn binIndex(v: Float64, lo: Float64, span: Float64, bins: Int) -> Int {
  */
 
 @since("0.1.0")
-export fn histogramdd2d(x: &Tensor, y: &Tensor, xBins: Int, yBins: Int) -> Result[Histogram2dResult, KitError] {
+export fn histogramdd2d(x: &Tensor, y: &Tensor, xBins: Int, yBins: Int) -> Fallible[Histogram2dResult] {
   if Tensors.rank(x) != 1 || Tensors.rank(y) != 1 || x.shape[0] != y.shape[0] || x.shape[0] < 1 {
     return Error.fail(Error.ShapeMismatch, "histogramdd2d requires non-empty matching rank-1 x and y")
   }
@@ -434,7 +434,7 @@ export fn histogramdd2d(x: &Tensor, y: &Tensor, xBins: Int, yBins: Int) -> Resul
  */
 
 @since("0.1.0")
-export fn gradient2d(matrix: &Tensor, dRow: Float64, dCol: Float64) -> Result[Gradient2dResult, KitError] {
+export fn gradient2d(matrix: &Tensor, dRow: Float64, dCol: Float64) -> Fallible[Gradient2dResult] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] < 2 || matrix.shape[1] < 2 {
     return Error.fail(Error.ShapeMismatch, "gradient2d requires rank-2 tensor with shape >= [2, 2]")
   }

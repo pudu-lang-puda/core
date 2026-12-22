@@ -4,7 +4,7 @@ module KernelReferenceTest
 import Std.Io as Io
 import Std.Math.Float as F
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Tensor.Ops.Elementwise as Elementwise
@@ -19,9 +19,9 @@ fn specials() -> Array[Float64] { [0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, 0.0, -0.0, 
 
 fn same(a: Float64, b: Float64) -> Bool { a == b || (F.isNan(a) && F.isNan(b)) }
 
-fn row(values: &Array[Float64]) -> Result[Tensor, KitError] { Tensors.fromValues(values, &[values.length()], Dtypes.Float64) }
+fn row(values: &Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(values, &[values.length()], Dtypes.Float64) }
 
-fn unaryMismatches() -> Result[Array[Str], KitError] {
+fn unaryMismatches() -> Fallible[Array[Str]] {
   let input = specials()
   var found: Array[Str] = []
 
@@ -40,7 +40,7 @@ fn unaryMismatches() -> Result[Array[Str], KitError] {
   Ok(found)
 }
 
-fn binaryMismatches() -> Result[Array[Str], KitError] {
+fn binaryMismatches() -> Fallible[Array[Str]] {
   var left: Array[Float64] = []
   var right: Array[Float64] = []
 
@@ -69,7 +69,7 @@ fn binaryMismatches() -> Result[Array[Str], KitError] {
 }
 
 /// The mismatches of one part, or the reason that it could not run.
-fn linesOf(part: Result[Array[Str], KitError]) -> Array[Str] {
+fn linesOf(part: Fallible[Array[Str]]) -> Array[Str] {
   match part {
     case Ok(lines) => lines
     case Err(problem) => ["scenario failed: " + problem.message]

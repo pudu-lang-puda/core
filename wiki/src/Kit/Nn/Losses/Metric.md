@@ -22,8 +22,8 @@ Provides embedding losses used for similarity learning. Both reduce pairwise Euc
 ### Signatures
 
 ```pudu
-export fn triplet(tape: &Tape, anchor: &Var, positive: &Var, negative: &Var, margin: Float64) -> Result[(Tape, Var), KitError]
-export fn contrastive(tape: &Tape, first: &Var, second: &Var, labels: &Var, margin: Float64) -> Result[(Tape, Var), KitError]
+export fn triplet(tape: &Tape, anchor: &Var, positive: &Var, negative: &Var, margin: Float64) -> Taped[Var]
+export fn contrastive(tape: &Tape, first: &Var, second: &Var, labels: &Var, margin: Float64) -> Taped[Var]
 ```
 
 ### Governance

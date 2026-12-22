@@ -5,9 +5,9 @@ import Std.Io as Io
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
+import Kit.Core.Errors.Error {Attempt, AttemptWith, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Callback, CallbackOf, Mapper, Predicate, Reducer, Transform, TryBiMapper, TryMapper, TryTransform}
+import Kit.Core.Functions.Callback {Callback, CallbackOf, Mapper, Predicate, Reducer, Transform}
 import Kit.Core.Functions.Combinators as Comb
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Platform.Host as Host
@@ -229,8 +229,8 @@ fn functionsFacts() -> FunctionsFacts {
   let dbl: Transform[Int] = fn(x: Int) -> Int { x * 2 }
   let incDbl = Comb.composeTransform(inc, dbl)
   let steps: Array[Transform[Int]] = [inc, incDbl]
-  let okStep: TryTransform[Int, KitError] = fn(x: Int) -> Result[Int, KitError] { Ok(x + 3) }
-  let failStep: TryTransform[Int, KitError] = fn(_x: Int) -> Result[Int, KitError] { Error.fail(Error.InvalidArgument, "stop") }
+  let okStep: Attempt[Int] = fn(x: Int) -> Fallible[Int] { Ok(x + 3) }
+  let failStep: Attempt[Int] = fn(_x: Int) -> Fallible[Int] { Error.fail(Error.InvalidArgument, "stop") }
   let okPipe = Comb.tryPipe(4, &[okStep, okStep])
   let errPipe = Comb.tryPipe(4, &[okStep, failStep, okStep])
   let isPos: Predicate[Int] = fn(x: &Int) -> Bool { *x > 0 }
@@ -242,10 +242,10 @@ fn functionsFacts() -> FunctionsFacts {
   let anyPred = Comb.anyOf(&[isBig, isEven])
   let nums = [1, 2, 3, 4, 5]
   let sumStep: Reducer[Int, Int] = fn(acc: Int, x: Int) -> Int { acc + x }
-  let failFold: TryBiMapper[Int, Int, Int, KitError] = fn(acc: Int, x: Int) -> Result[Int, KitError] {
+  let failFold: AttemptWith[Int, Int] = fn(acc: Int, x: Int) -> Fallible[Int] {
     if x == 3 { Error.fail(Error.InvalidArgument, "hit 3") } else { Ok(acc + x) }
   }
-  let failMap: TryMapper[Int, Int, KitError] = fn(x: Int) -> Result[Int, KitError] {
+  let failMap: Attempt[Int] = fn(x: Int) -> Fallible[Int] {
     if x == 4 { Error.fail(Error.InvalidArgument, "hit 4") } else { Ok(x * 10) }
   }
 

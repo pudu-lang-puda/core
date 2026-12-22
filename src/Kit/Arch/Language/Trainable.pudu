@@ -5,12 +5,12 @@ module Kit.Arch.Language.Trainable
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Autograd.Composite.Functions as Functions
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Models.Config.Spec {ModelConfig}
@@ -19,11 +19,11 @@ import Kit.Nn.Layers.Embedding as Embedding
 import Kit.Nn.Layers.Linear as Linear
 import Kit.Nn.Layers.Norm as Norm
 import Kit.Nn.Modules.Compose as Compose
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -40,7 +40,7 @@ const CAUSAL_MASK_BIAS: Float64 = -1e9
  */
 
 @since("0.1.0")
-export fn causalMask(seqLen: Int) -> Result[Tensor, KitError] {
+export fn causalMask(seqLen: Int) -> Fallible[Tensor] {
   if seqLen < 1 { return Error.fail(Error.InvalidArgument, "causalMask requires positive seqLen") }
 
   var vals: Array[Float64] = []
@@ -65,7 +65,7 @@ export fn causalMask(seqLen: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn causalAttention(stream: &Stream, name: Str, hidden: Int, heads: Int) -> Result[(Stream, Module), KitError] {
+export fn causalAttention(stream: &Stream, name: Str, hidden: Int, heads: Int) -> Drawn[Module] {
   if hidden < 1 || heads < 1 || hidden % heads != 0 {
     return Error.fail(Error.InvalidArgument, "causalAttention requires positive hidden divisible by heads")
   }
@@ -97,7 +97,7 @@ export fn causalAttention(stream: &Stream, name: Str, hidden: Int, heads: Int) -
  */
 
 @since("0.1.0")
-export fn swigluMlp(stream: &Stream, name: Str, hidden: Int, intermediate: Int) -> Result[(Stream, Module), KitError] {
+export fn swigluMlp(stream: &Stream, name: Str, hidden: Int, intermediate: Int) -> Drawn[Module] {
   if hidden < 1 || intermediate < 1 {
     return Error.fail(Error.InvalidArgument, "swigluMlp requires positive hidden and intermediate sizes")
   }
@@ -129,7 +129,7 @@ export fn swigluMlp(stream: &Stream, name: Str, hidden: Int, intermediate: Int) 
  */
 
 @since("0.1.0")
-export fn create(stream: &Stream, name: Str, config: ModelConfig) -> Result[(Stream, Module), KitError] {
+export fn create(stream: &Stream, name: Str, config: ModelConfig) -> Drawn[Module] {
   let cfg = ModelSchemas.enforceConfig(config)?
   let (s0, embed) = Embedding.create(stream, "embed", cfg.vocabSize, cfg.hiddenSize, Dtypes.Float64)?
   var curStream = s0
@@ -175,7 +175,7 @@ export fn create(stream: &Stream, name: Str, config: ModelConfig) -> Result[(Str
  */
 
 @since("0.1.0")
-export fn exportToInferenceStore(name: Str, config: &ModelConfig, trainedStore: &Store) -> Result[Store, KitError] {
+export fn exportToInferenceStore(name: Str, config: &ModelConfig, trainedStore: &Store) -> Fallible[Store] {
   let cfg = ModelSchemas.enforceConfig(*config)?
 
   if cfg.numKvHeads != cfg.numHeads {
@@ -223,7 +223,7 @@ fn causalAttnForward(
   oProj: &Module,
   hidden: Int,
   heads: Int
-) -> Result[(Pass, Var), KitError] {
+) -> Passed[Var] {
   let shape = input.value.shape
 
   if shape.length() != 3 || shape[2] != hidden {
@@ -255,7 +255,7 @@ fn causalAttnForward(
   Modules.run(oProj, &nextPass, &flat)
 }
 
-fn swigluForward(pass: &Pass, input: &Var, gateProj: &Module, upProj: &Module, downProj: &Module) -> Result[(Pass, Var), KitError] {
+fn swigluForward(pass: &Pass, input: &Var, gateProj: &Module, upProj: &Module, downProj: &Module) -> Passed[Var] {
   let (p1, gate) = Modules.run(gateProj, pass, input)?
   let (p2, up) = Modules.run(upProj, &p1, input)?
   let (t1, activated) = Functions.silu(&p2.tape, &gate)?
@@ -265,7 +265,7 @@ fn swigluForward(pass: &Pass, input: &Var, gateProj: &Module, upProj: &Module, d
   Modules.run(downProj, &nextPass, &gated)
 }
 
-fn splitHeads(tape: &Tape, input: &Var, batch: Int, time: Int, heads: Int, headDim: Int) -> Result[(Tape, Var), KitError] {
+fn splitHeads(tape: &Tape, input: &Var, batch: Int, time: Int, heads: Int, headDim: Int) -> Taped[Var] {
   let (t1, grouped) = Structure.reshape(tape, input, &[batch, time, heads, headDim])?
 
   Structure.permute(&t1, &grouped, &[0, 2, 1, 3])

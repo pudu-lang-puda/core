@@ -22,15 +22,15 @@ Exposes tensor-returning contiguous copy accessors for sparse index and value bu
 ### Signatures
 
 ```pudu
-export fn ccolIndicesCopy(matrix: &CscMatrix) -> Result[Tensor, KitError]
-export fn colIndicesCopy(matrix: &CsrMatrix) -> Result[Tensor, KitError]
-export fn crowIndicesCopy(matrix: &CsrMatrix) -> Result[Tensor, KitError]
-export fn indicesCopy(matrix: &CooMatrix) -> Result[Tensor, KitError]
-export fn rowIndicesCopy(matrix: &CscMatrix) -> Result[Tensor, KitError]
-export fn valuesCopy(matrix: &CooMatrix) -> Result[Tensor, KitError]
-export fn resizeAsSparse(matrix: &CooMatrix, template: &CooMatrix) -> Result[CooMatrix, KitError]
-export fn sparseResize(matrix: &CooMatrix, rows: Int, cols: Int) -> Result[CooMatrix, KitError]
-export fn sparseResizeAndClear(matrix: &CooMatrix, rows: Int, cols: Int) -> Result[CooMatrix, KitError]
+export fn ccolIndicesCopy(matrix: &CscMatrix) -> Fallible[Tensor]
+export fn colIndicesCopy(matrix: &CsrMatrix) -> Fallible[Tensor]
+export fn crowIndicesCopy(matrix: &CsrMatrix) -> Fallible[Tensor]
+export fn indicesCopy(matrix: &CooMatrix) -> Fallible[Tensor]
+export fn rowIndicesCopy(matrix: &CscMatrix) -> Fallible[Tensor]
+export fn valuesCopy(matrix: &CooMatrix) -> Fallible[Tensor]
+export fn resizeAsSparse(matrix: &CooMatrix, template: &CooMatrix) -> Fallible[CooMatrix]
+export fn sparseResize(matrix: &CooMatrix, rows: Int, cols: Int) -> Fallible[CooMatrix]
+export fn sparseResizeAndClear(matrix: &CooMatrix, rows: Int, cols: Int) -> Fallible[CooMatrix]
 ```
 
 ### Governance

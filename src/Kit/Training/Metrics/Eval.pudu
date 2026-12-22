@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /** @Kit.Training.Metrics.Eval.ClassificationMetrics — binary/macro classification evaluation summary */
 @since("0.1.0")
@@ -36,7 +36,7 @@ export fn perplexity(avgLoss: Float64) -> Float64 {
  */
 
 @since("0.1.0")
-export fn classificationReport(preds: &Array[Int], targets: &Array[Int]) -> Result[ClassificationMetrics, KitError] {
+export fn classificationReport(preds: &Array[Int], targets: &Array[Int]) -> Fallible[ClassificationMetrics] {
   let n = preds.length()
 
   if n == 0 || n != targets.length() {
@@ -72,7 +72,7 @@ export fn classificationReport(preds: &Array[Int], targets: &Array[Int]) -> Resu
  */
 
 @since("0.1.0")
-export fn mseMetric(preds: &Array[Float64], targets: &Array[Float64]) -> Result[Float64, KitError] {
+export fn mseMetric(preds: &Array[Float64], targets: &Array[Float64]) -> Fallible[Float64] {
   let n = preds.length()
 
   if n == 0 || n != targets.length() {
@@ -99,7 +99,7 @@ export fn mseMetric(preds: &Array[Float64], targets: &Array[Float64]) -> Result[
  */
 
 @since("0.1.0")
-export fn maeMetric(preds: &Array[Float64], targets: &Array[Float64]) -> Result[Float64, KitError] {
+export fn maeMetric(preds: &Array[Float64], targets: &Array[Float64]) -> Fallible[Float64] {
   let n = preds.length()
 
   if n == 0 || n != targets.length() {

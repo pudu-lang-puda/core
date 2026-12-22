@@ -5,7 +5,7 @@ module Kit.Nn.Layers.BatchNormOps
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -21,7 +21,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 export type BatchNormStats = { mean: Tensor, invstd: Tensor }
 
 /// Extracts `(batch, channels, spatial)` from an `[N, C, *spatial]` tensor.
-fn dimsOf(input: &Tensor, op: Str) -> Result[(Int, Int, Int), KitError] {
+fn dimsOf(input: &Tensor, op: Str) -> Fallible[(Int, Int, Int)] {
   if Tensors.rank(input) < 2 {
     return Error.fail(Error.ShapeMismatch, op + " requires rank >= 2 tensor [N, C, *spatial]")
   }
@@ -38,7 +38,7 @@ fn dimsOf(input: &Tensor, op: Str) -> Result[(Int, Int, Int), KitError] {
 }
 
 /// Validates a finite positive epsilon.
-fn checkEps(eps: Float64, op: Str) -> Result[(), KitError] {
+fn checkEps(eps: Float64, op: Str) -> Fallible[()] {
   if !F.isFinite(eps) || eps <= 0.0 {
     return Error.fail(Error.InvalidArgument, op + " eps must be finite and positive")
   }
@@ -47,7 +47,7 @@ fn checkEps(eps: Float64, op: Str) -> Result[(), KitError] {
 }
 
 /// Validates a finite momentum in `[0, 1]`.
-fn checkMomentum(momentum: Float64, op: Str) -> Result[(), KitError] {
+fn checkMomentum(momentum: Float64, op: Str) -> Fallible[()] {
   if !F.isFinite(momentum) || momentum < 0.0 || momentum > 1.0 {
     return Error.fail(Error.InvalidArgument, op + " momentum must lie in [0, 1]")
   }
@@ -100,7 +100,7 @@ fn channelMoments(input: &Tensor, n: Int, c: Int, spatial: Int) -> (Array[Float6
  */
 
 @since("0.1.0")
-export fn batchNormStats(input: &Tensor, eps: Float64) -> Result[BatchNormStats, KitError] {
+export fn batchNormStats(input: &Tensor, eps: Float64) -> Fallible[BatchNormStats] {
   checkEps(eps, "batchNormStats")?
   let (n, c, spatial) = dimsOf(input, "batchNormStats")?
   let (means, vars) = channelMoments(input, n, c, spatial)
@@ -138,7 +138,7 @@ export fn batchNormGatherStats(
   momentum: Float64,
   eps: Float64,
   count: Int
-) -> Result[BatchNormStats, KitError] {
+) -> Fallible[BatchNormStats] {
   if count < 1 { return Error.fail(Error.InvalidArgument, "batchNormGatherStats count must be >= 1") }
   if Tensors.rank(meanAll) != 2 { return Error.fail(Error.ShapeMismatch, "batchNormGatherStats requires rank-2 meanAll [W, C]") }
 
@@ -176,7 +176,7 @@ export fn batchNormGatherStatsWithCounts(
   momentum: Float64,
   eps: Float64,
   counts: &Tensor
-) -> Result[BatchNormStats, KitError] {
+) -> Fallible[BatchNormStats] {
   checkEps(eps, "batchNormGatherStatsWithCounts")?
   checkMomentum(momentum, "batchNormGatherStatsWithCounts")?
   let (_, c, _) = dimsOf(input, "batchNormGatherStatsWithCounts")?
@@ -257,7 +257,7 @@ export fn batchNormUpdateStats(
   runningMean: &Tensor,
   runningVar: &Tensor,
   momentum: Float64
-) -> Result[(Tensor, Tensor), KitError] {
+) -> Fallible[(Tensor, Tensor)] {
   checkMomentum(momentum, "batchNormUpdateStats")?
   let (n, c, spatial) = dimsOf(input, "batchNormUpdateStats")?
 
@@ -305,7 +305,7 @@ export fn batchNormElemt(
   mean: &Tensor,
   invstd: &Tensor,
   eps: Float64
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   checkEps(eps, "batchNormElemt")?
   let (n, c, spatial) = dimsOf(input, "batchNormElemt")?
 
@@ -371,7 +371,7 @@ export fn batchNormBackwardReduce(
   inputG: Bool,
   weightG: Bool,
   biasG: Bool
-) -> Result[(Tensor, Tensor, Tensor, Tensor), KitError] {
+) -> Fallible[(Tensor, Tensor, Tensor, Tensor)] {
   let (n, c, spatial) = dimsOf(input, "batchNormBackwardReduce")?
 
   if gradOut.shape != input.shape || mean.shape != [c] || invstd.shape != [c] {
@@ -440,7 +440,7 @@ export fn batchNormBackwardElemt(
   sumDy: &Tensor,
   sumDyXmu: &Tensor,
   count: Int
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let (n, c, spatial) = dimsOf(input, "batchNormBackwardElemt")?
 
   if count < 1 { return Error.fail(Error.InvalidArgument, "batchNormBackwardElemt count must be >= 1") }

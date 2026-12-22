@@ -5,7 +5,7 @@ module Kit.Metal.Backend.AccelerateOps
 import Std.Lanes as Lanes
 import Std.Sys.Native as Sys
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Metal.Backend.Bridge as Bridge
 
 foreign "native/metal/libkit_metal.dylib" {
@@ -15,7 +15,7 @@ foreign "native/metal/libkit_metal.dylib" {
 }
 
 /// Bulk-copies `lanes` into the native FP64 input A buffer via `memcpy`.
-fn stageInput(lanes: &Lanes.Lanes) -> Result[(), KitError] {
+fn stageInput(lanes: &Lanes.Lanes) -> Fallible[()] {
   let count = Lanes.count(lanes)
   let byteCount = count * 8
   var copied: Int64 = 0i64
@@ -32,7 +32,7 @@ fn stageInput(lanes: &Lanes.Lanes) -> Result[(), KitError] {
 }
 
 /// Reads `count` FP64 outputs back into packed `Std.Lanes`.
-fn readOutput(count: Int) -> Result[Lanes.Lanes, KitError] {
+fn readOutput(count: Int) -> Fallible[Lanes.Lanes] {
   var ptr: UInt64 = 0u64
 
   unsafe(foreign) { ptr = metalOutputPtrRaw() }
@@ -62,7 +62,7 @@ fn readOutput(count: Int) -> Result[Lanes.Lanes, KitError] {
  */
 
 @since("0.1.0")
-export fn vdspSoftmaxF64(input: &Lanes.Lanes, rows: Int, cols: Int) -> Result[Lanes.Lanes, KitError] {
+export fn vdspSoftmaxF64(input: &Lanes.Lanes, rows: Int, cols: Int) -> Fallible[Lanes.Lanes] {
   if !Bridge.isAccelerateAvailable() {
     return Error.fail(Error.DeviceUnavailable, "Apple Accelerate library is unavailable")
   }

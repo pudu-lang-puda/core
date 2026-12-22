@@ -29,7 +29,7 @@ export type Assignment = { name: Str, hyper: Hyper }
 export const DEFAULT: Hyper
 export fn validateHyper(hyper: &Hyper) -> Validation.ValidationResult
 export fn validateGroups(groups: &Array[Group]) -> Validation.ValidationResult
-export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Result[Array[Assignment], KitError]
+export fn assign(names: &Array[Str], base: Hyper, groups: &Array[Group]) -> Fallible[Array[Assignment]]
 ```
 
 ### Governance

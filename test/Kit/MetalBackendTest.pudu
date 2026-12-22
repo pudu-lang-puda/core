@@ -14,7 +14,7 @@ import Kit.Compute.Contracts.Precision as Precision
 import Kit.Compute.Dispatch.Diagnostics as Diag
 import Kit.Compute.Dispatch.Runtime as Runtimes
 import Kit.Compute.Memory.Residency as Residency
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
@@ -95,7 +95,7 @@ fn contractFacts() -> ContractFacts {
   }
 }
 
-fn runResidencyScenario() -> Result[ResidencyFacts, KitError] {
+fn runResidencyScenario() -> Fallible[ResidencyFacts] {
   let l0 = Residency.empty(4096)?
   let ref1 = Residency.makeRef(1, 1, Metal.METAL_DEVICE, Residency.SharedUnified, Dtypes.Float16, [32, 32], 2048)?
   let ref2 = Residency.makeRef(2, 1, Metal.METAL_DEVICE, Residency.SharedUnified, Dtypes.Float16, [32, 32], 2048)?
@@ -115,7 +115,7 @@ fn runResidencyScenario() -> Result[ResidencyFacts, KitError] {
     })
 }
 
-fn runRuntimeScenario() -> Result[RuntimeFacts, KitError] {
+fn runRuntimeScenario() -> Fallible[RuntimeFacts] {
   let cpuDev = Cpu.host()
   let metalDev = Metal.defaultDevice()
   let strictMetal = Metal.withStrictGpu()
@@ -192,7 +192,7 @@ fn runtimeSchema() -> Validator.Validator[RuntimeFacts] {
     ])
 }
 
-fn runPhysicalScenario() -> Result[PhysicalFacts, KitError] {
+fn runPhysicalScenario() -> Fallible[PhysicalFacts] {
   let f32T = Tensors.fromValues(&[1.5, -2.25, 0.0, 3.75], &[2, 2], Dtypes.Float32)?
   let bf16T = Tensors.fromValues(&[1.5, -2.0, 0.5, 4.0], &[2, 2], Dtypes.BFloat16)?
   let f16T = Tensors.fromValues(&[1.5, -2.0, 0.5, 4.0], &[2, 2], Dtypes.Float16)?

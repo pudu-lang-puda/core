@@ -27,9 +27,9 @@ export type BertOutput = { embeddings: Tensor, layerHiddenStates: Array[Tensor],
 
 export type BertEncoded = { inputIds: Array[Int], tokenTypeIds: Array[Int], attentionMask: Array[Int] }
 
-export fn loadWordPieceVocab(path: Str) -> Result[Map[Str, Int], KitError]
-export fn encodeSentencePair(vocab: &Map[Str, Int], textA: Str, textB: Str, padToLen: Int) -> Result[BertEncoded, KitError]
-export fn forward(config: &BertConfig, weights: &Store, inputIds: &Array[Int], tokenTypeIds: &Array[Int], attentionMask: &Array[Int]) -> Result[BertOutput, KitError]
+export fn loadWordPieceVocab(path: Str) -> Fallible[Map[Str, Int]]
+export fn encodeSentencePair(vocab: &Map[Str, Int], textA: Str, textB: Str, padToLen: Int) -> Fallible[BertEncoded]
+export fn forward(config: &BertConfig, weights: &Store, inputIds: &Array[Int], tokenTypeIds: &Array[Int], attentionMask: &Array[Int]) -> Fallible[BertOutput]
 ```
 
 ### Governance

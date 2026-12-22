@@ -5,10 +5,10 @@ module Kit.Tensor.Compose.ShapeOps
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Compose.Combine as Combine
 import Kit.Tensor.Compose.Join as Join
@@ -26,7 +26,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn columnStack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
+export fn columnStack(tensors: &Array[Tensor]) -> Fallible[Tensor] {
   if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "columnStack requires at least one tensor") }
 
   var cols: Array[Tensor] = []
@@ -48,7 +48,7 @@ export fn columnStack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn rowStack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] { Combine.vstack(tensors) }
+export fn rowStack(tensors: &Array[Tensor]) -> Fallible[Tensor] { Combine.vstack(tensors) }
 
 /**
  * Splits `tensor` into `sections` equal-sized (or nearly equal) pieces along `dim`.
@@ -60,7 +60,7 @@ export fn rowStack(tensors: &Array[Tensor]) -> Result[Tensor, KitError] { Combin
  */
 
 @since("0.1.0")
-export fn tensorSplit(tensor: &Tensor, sections: Int, dim: Int) -> Result[Array[Tensor], KitError] {
+export fn tensorSplit(tensor: &Tensor, sections: Int, dim: Int) -> Fallible[Array[Tensor]] {
   if sections < 1 { return Error.fail(Error.InvalidArgument, "tensorSplit sections must be >= 1") }
 
   let d = Shape.normalizeAxis(dim, Tensors.rank(tensor))?
@@ -89,7 +89,7 @@ export fn tensorSplit(tensor: &Tensor, sections: Int, dim: Int) -> Result[Array[
  */
 
 @since("0.1.0")
-export fn hsplit(tensor: &Tensor, sections: Int) -> Result[Array[Tensor], KitError] {
+export fn hsplit(tensor: &Tensor, sections: Int) -> Fallible[Array[Tensor]] {
   let axis = if Tensors.rank(tensor) == 1 { 0 } else { 1 }
 
   tensorSplit(tensor, sections, axis)
@@ -104,7 +104,7 @@ export fn hsplit(tensor: &Tensor, sections: Int) -> Result[Array[Tensor], KitErr
  */
 
 @since("0.1.0")
-export fn vsplit(tensor: &Tensor, sections: Int) -> Result[Array[Tensor], KitError] {
+export fn vsplit(tensor: &Tensor, sections: Int) -> Fallible[Array[Tensor]] {
   if Tensors.rank(tensor) < 2 { return Error.fail(Error.ShapeMismatch, "vsplit requires rank >= 2") }
 
   tensorSplit(tensor, sections, 0)
@@ -119,7 +119,7 @@ export fn vsplit(tensor: &Tensor, sections: Int) -> Result[Array[Tensor], KitErr
  */
 
 @since("0.1.0")
-export fn dsplit(tensor: &Tensor, sections: Int) -> Result[Array[Tensor], KitError] {
+export fn dsplit(tensor: &Tensor, sections: Int) -> Fallible[Array[Tensor]] {
   if Tensors.rank(tensor) < 3 { return Error.fail(Error.ShapeMismatch, "dsplit requires rank >= 3") }
 
   tensorSplit(tensor, sections, 2)
@@ -133,7 +133,7 @@ export fn dsplit(tensor: &Tensor, sections: Int) -> Result[Array[Tensor], KitErr
  */
 
 @since("0.1.0")
-export fn broadcastTensors(tensors: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+export fn broadcastTensors(tensors: &Array[Tensor]) -> Fallible[Array[Tensor]] {
   if tensors.isEmpty() { return Error.fail(Error.InvalidArgument, "broadcastTensors requires at least one tensor") }
 
   var target = tensors[0].shape
@@ -156,7 +156,7 @@ export fn broadcastTensors(tensors: &Array[Tensor]) -> Result[Array[Tensor], Kit
  */
 
 @since("0.1.0")
-export fn diagflat(tensor: &Tensor, offset: Int) -> Result[Tensor, KitError] {
+export fn diagflat(tensor: &Tensor, offset: Int) -> Fallible[Tensor] {
   let flat = View.flatten(tensor)?
 
   Factories.diag(&flat, offset)
@@ -171,7 +171,7 @@ export fn diagflat(tensor: &Tensor, offset: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn tile(tensor: &Tensor, reps: &Array[Int]) -> Result[Tensor, KitError] {
+export fn tile(tensor: &Tensor, reps: &Array[Int]) -> Fallible[Tensor] {
   var cur = *tensor
 
   while Tensors.rank(&cur) < reps.length() { cur = View.unsqueeze(&cur, 0)? }
@@ -193,7 +193,7 @@ export fn tile(tensor: &Tensor, reps: &Array[Int]) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn ravel(tensor: &Tensor) -> Result[Tensor, KitError] { View.flatten(tensor) }
+export fn ravel(tensor: &Tensor) -> Fallible[Tensor] { View.flatten(tensor) }
 
 /**
  * Returns a random permutation of integers `0 .. n - 1` using Fisher-Yates shuffle.
@@ -204,7 +204,7 @@ export fn ravel(tensor: &Tensor) -> Result[Tensor, KitError] { View.flatten(tens
  */
 
 @since("0.1.0")
-export fn randperm(stream: &Stream, n: Int) -> Result[(Stream, Tensor), KitError] {
+export fn randperm(stream: &Stream, n: Int) -> Drawn[Tensor] {
   if n < 0 { return Error.fail(Error.InvalidArgument, "randperm n must be >= 0") }
 
   var arr: Array[Int] = []
@@ -248,7 +248,7 @@ export fn randperm(stream: &Stream, n: Int) -> Result[(Stream, Tensor), KitError
  */
 
 @since("0.1.0")
-export fn randint(stream: &Stream, low: Int, high: Int, shape: &Array[Int]) -> Result[(Stream, Tensor), KitError] {
+export fn randint(stream: &Stream, low: Int, high: Int, shape: &Array[Int]) -> Drawn[Tensor] {
   if low >= high { return Error.fail(Error.InvalidArgument, "randint requires low < high") }
 
   let total = Shape.validate(shape)?
@@ -279,7 +279,7 @@ export fn randint(stream: &Stream, low: Int, high: Int, shape: &Array[Int]) -> R
  */
 
 @since("0.1.0")
-export fn multinomial(stream: &Stream, weights: &Tensor, numSamples: Int, replacement: Bool) -> Result[(Stream, Tensor), KitError] {
+export fn multinomial(stream: &Stream, weights: &Tensor, numSamples: Int, replacement: Bool) -> Drawn[Tensor] {
   if Tensors.rank(weights) != 1 || weights.shape[0] < 1 { return Error.fail(Error.ShapeMismatch, "multinomial requires non-empty rank-1 weights") }
   if numSamples < 1 { return Error.fail(Error.InvalidArgument, "multinomial numSamples must be >= 1") }
   if !replacement && numSamples > weights.shape[0] {

@@ -6,7 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Distributed.Collectives.Comm as Comm
@@ -47,7 +47,7 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
   worst
 }
 
-fn runPeftScenario() -> Result[PeftFacts, KitError] {
+fn runPeftScenario() -> Fallible[PeftFacts] {
   let w = tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0], [4, 4])
   let store0 = Stores.insert(&Stores.empty(), "attn.wq", w)?
   let cfg = LoraConfig{rank: 2, alpha: 4.0, targetSuffixes: ["wq"], freezeBase: true, seed: 5}
@@ -74,7 +74,7 @@ fn runPeftScenario() -> Result[PeftFacts, KitError] {
     })
 }
 
-fn runDistScenario() -> Result[DistFacts, KitError] {
+fn runDistScenario() -> Fallible[DistFacts] {
   let grid = TopoSchemas.enforceGrid(ProcessGrid{dataParallel: 2, tensorParallel: 2, pipelineParallel: 2})?
   let x = tensor([1.0, 2.0, 3.0, 4.0], [2, 2])
   let w1 = tensor([1.0, 0.5, -0.5, 2.0, 0.25, -1.0, 1.5, 0.75], [2, 4])

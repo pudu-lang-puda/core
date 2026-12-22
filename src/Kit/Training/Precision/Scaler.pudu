@@ -6,8 +6,8 @@ import Std.Json {Decode, Encode}
 import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
-import Kit.Nn.State.Store {Store}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -47,7 +47,7 @@ export fn create(enabled: Bool) -> GradScaler {
  */
 
 @since("0.1.0")
-export fn unscaleGrads(scaler: &GradScaler, grads: &Store) -> Result[(Store, Bool), KitError] {
+export fn unscaleGrads(scaler: &GradScaler, grads: &Store) -> Stored[Bool] {
   if !scaler.enabled { return Ok((*grads, hasNonFinite(grads)?)) }
 
   let invScale = 1.0 / scaler.scale
@@ -99,7 +99,7 @@ export fn update(scaler: &GradScaler, foundOverflow: Bool) -> GradScaler {
   GradScaler{..*scaler, cleanSteps: nextClean}
 }
 
-fn hasNonFinite(grads: &Store) -> Result[Bool, KitError] {
+fn hasNonFinite(grads: &Store) -> Fallible[Bool] {
   for name in grads.order {
     let g = Stores.get(grads, name)?
 

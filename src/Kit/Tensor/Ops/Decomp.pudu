@@ -9,7 +9,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Projection}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -63,7 +63,7 @@ const PIVOT_EPS: Float64 = 1e-12
  */
 
 @since("0.1.0")
-export fn trace(matrix: &Tensor) -> Result[Float64, KitError] {
+export fn trace(matrix: &Tensor) -> Fallible[Float64] {
   let n = requireSquare(matrix, "trace")?
   let vals = Tensors.values(matrix)
   var sum = 0.0
@@ -82,7 +82,7 @@ export fn trace(matrix: &Tensor) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn norm(tensor: &Tensor, kind: NormKind) -> Result[Float64, KitError] {
+export fn norm(tensor: &Tensor, kind: NormKind) -> Fallible[Float64] {
   let Some(evaluator) = NORM_RULES.get(kind) else {
     return Error.fail(Error.UnsupportedOperation, "norm kind has no evaluator")
   }
@@ -100,7 +100,7 @@ export fn norm(tensor: &Tensor, kind: NormKind) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn outer(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn outer(left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(left) != 1 || Tensors.rank(right) != 1 {
     return Error.fail(Error.ShapeMismatch, "outer requires two rank-1 tensors, got " + Shape.render(&left.shape) + " and " + Shape.render(&right.shape))
   }
@@ -128,7 +128,7 @@ export fn outer(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn cholesky(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn cholesky(matrix: &Tensor) -> Fallible[Tensor] {
   let n = requireSquare(matrix, "cholesky")?
   let a = Tensors.values(matrix)
   var l = filledArray(n * n, 0.0)
@@ -164,7 +164,7 @@ export fn cholesky(matrix: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn lu(matrix: &Tensor) -> Result[LuFactor, KitError] {
+export fn lu(matrix: &Tensor) -> Fallible[LuFactor] {
   let n = requireSquare(matrix, "lu")?
   var u = Tensors.values(matrix)
   var l = filledArray(n * n, 0.0)
@@ -242,7 +242,7 @@ export fn lu(matrix: &Tensor) -> Result[LuFactor, KitError] {
  */
 
 @since("0.1.0")
-export fn qr(matrix: &Tensor) -> Result[QrFactor, KitError] {
+export fn qr(matrix: &Tensor) -> Fallible[QrFactor] {
   if Tensors.rank(matrix) != 2 {
     return Error.fail(Error.ShapeMismatch, "qr requires a rank-2 matrix, got " + Shape.render(&matrix.shape))
   }
@@ -301,7 +301,7 @@ export fn qr(matrix: &Tensor) -> Result[QrFactor, KitError] {
  */
 
 @since("0.1.0")
-export fn solve(matrix: &Tensor, rhs: &Tensor) -> Result[Tensor, KitError] {
+export fn solve(matrix: &Tensor, rhs: &Tensor) -> Fallible[Tensor] {
   let n = requireSquare(matrix, "solve")?
   let rhsRank = Tensors.rank(rhs)
 
@@ -359,7 +359,7 @@ export fn solve(matrix: &Tensor, rhs: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn det(matrix: &Tensor) -> Result[Float64, KitError] {
+export fn det(matrix: &Tensor) -> Fallible[Float64] {
   let n = requireSquare(matrix, "det")?
   let factor = lu(matrix)?
   let u = Tensors.values(&factor.u)
@@ -378,7 +378,7 @@ export fn det(matrix: &Tensor) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn inv(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn inv(matrix: &Tensor) -> Fallible[Tensor] {
   let n = requireSquare(matrix, "inv")?
   var eye = filledArray(n * n, 0.0)
 
@@ -390,7 +390,7 @@ export fn inv(matrix: &Tensor) -> Result[Tensor, KitError] {
 }
 
 /// Validates that `matrix` is rank-2 square with positive extent and returns `n`.
-fn requireSquare(matrix: &Tensor, opName: Str) -> Result[Int, KitError] {
+fn requireSquare(matrix: &Tensor, opName: Str) -> Fallible[Int] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] == 0 {
     return Error.fail(Error.ShapeMismatch, opName + " requires a non-empty square matrix, got " + Shape.render(&matrix.shape))
   }

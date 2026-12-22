@@ -5,7 +5,7 @@ module Kit.Research.Probabilistic.Transforms
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Transform}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -95,7 +95,7 @@ fn softplusLadj(x: Float64) -> Float64 { -softplusFn(-x) }
  */
 
 @since("0.1.0")
-export fn bijectTo(constraint: ConstraintKind) -> Result[TransformKind, KitError] {
+export fn bijectTo(constraint: ConstraintKind) -> Fallible[TransformKind] {
   match BIJECT_TABLE.get(constraint) {
     case Some(t) => Ok(t)
     case None => Error.fail(Error.UnsupportedOperation, "unknown constraint")
@@ -111,7 +111,7 @@ export fn bijectTo(constraint: ConstraintKind) -> Result[TransformKind, KitError
  */
 
 @since("0.1.0")
-export fn forwardTransform(kind: TransformKind, x: &Tensor) -> Result[Tensor, KitError] {
+export fn forwardTransform(kind: TransformKind, x: &Tensor) -> Fallible[Tensor] {
   let Some(op) = FWD_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown transform") }
   var out: Array[Float64] = []
 
@@ -129,7 +129,7 @@ export fn forwardTransform(kind: TransformKind, x: &Tensor) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn inverseTransform(kind: TransformKind, y: &Tensor) -> Result[Tensor, KitError] {
+export fn inverseTransform(kind: TransformKind, y: &Tensor) -> Fallible[Tensor] {
   let Some(op) = INV_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown transform") }
   var out: Array[Float64] = []
 
@@ -147,7 +147,7 @@ export fn inverseTransform(kind: TransformKind, y: &Tensor) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn logAbsDetJacobian(kind: TransformKind, x: &Tensor) -> Result[Tensor, KitError] {
+export fn logAbsDetJacobian(kind: TransformKind, x: &Tensor) -> Fallible[Tensor] {
   let Some(op) = LADJ_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown transform") }
   var out: Array[Float64] = []
 

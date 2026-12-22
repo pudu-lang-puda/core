@@ -14,6 +14,7 @@ import Kit.Autograd.Graph.NodeMeta as NodeMeta
 import Kit.Autograd.Graph.Tape as Tape
 import Kit.Autograd.Ops.Arith as AutoArith
 import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Platform.RuntimeConfig as RtCfg
 import Kit.Core.Types.DType as Dtypes
@@ -89,7 +90,7 @@ fn t(vals: Array[Float64], shape: Array[Int]) -> Tensor {
 
 fn near(a: Float64, b: Float64, tol: Float64) -> Bool { F.abs(a - b) <= tol }
 
-fn valsOf(res: Result[Tensor, Error.KitError]) -> Array[Float64] {
+fn valsOf(res: Fallible[Tensor]) -> Array[Float64] {
   match res {
     case Ok(x) => Tensors.values(&x)
     case Err(_) => []

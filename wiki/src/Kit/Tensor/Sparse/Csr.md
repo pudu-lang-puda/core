@@ -24,12 +24,12 @@ Provides memory-efficient 2D sparse matrix storage in CSR format (`values`, `col
 ```pudu
 export type CsrMatrix = { rows: Int, cols: Int, values: Array[Float64], colIndices: Array[Int], rowPtrs: Array[Int], dtype: DType } derives Show, Ord, Encode, Decode
 
-export fn fromDense(tensor: &Tensor, tolerance: Float64) -> Result[CsrMatrix, KitError]
-export fn toDense(matrix: &CsrMatrix) -> Result[Tensor, KitError]
+export fn fromDense(tensor: &Tensor, tolerance: Float64) -> Fallible[CsrMatrix]
+export fn toDense(matrix: &CsrMatrix) -> Fallible[Tensor]
 export fn nnz(matrix: &CsrMatrix) -> Int
 export fn density(matrix: &CsrMatrix) -> Float64
-export fn spmv(matrix: &CsrMatrix, vector: &Tensor) -> Result[Tensor, KitError]
-export fn spmm(matrix: &CsrMatrix, dense: &Tensor) -> Result[Tensor, KitError]
+export fn spmv(matrix: &CsrMatrix, vector: &Tensor) -> Fallible[Tensor]
+export fn spmm(matrix: &CsrMatrix, dense: &Tensor) -> Fallible[Tensor]
 ```
 
 ### Governance

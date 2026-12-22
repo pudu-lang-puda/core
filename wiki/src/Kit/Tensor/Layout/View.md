@@ -22,16 +22,16 @@ Re-reads a tensor's storage under new shape, stride, or offset. Every operation 
 ### Signatures
 
 ```pudu
-export fn reshape(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError]
-export fn flatten(tensor: &Tensor) -> Result[Tensor, KitError]
-export fn permute(tensor: &Tensor, order: &Array[Int]) -> Result[Tensor, KitError]
-export fn transpose(tensor: &Tensor, first: Int, second: Int) -> Result[Tensor, KitError]
-export fn slice(tensor: &Tensor, axis: Int, start: Int, stop: Int, step: Int) -> Result[Tensor, KitError]
-export fn select(tensor: &Tensor, axis: Int, index: Int) -> Result[Tensor, KitError]
-export fn unsqueeze(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
+export fn reshape(tensor: &Tensor, target: &Array[Int]) -> Fallible[Tensor]
+export fn flatten(tensor: &Tensor) -> Fallible[Tensor]
+export fn permute(tensor: &Tensor, order: &Array[Int]) -> Fallible[Tensor]
+export fn transpose(tensor: &Tensor, first: Int, second: Int) -> Fallible[Tensor]
+export fn slice(tensor: &Tensor, axis: Int, start: Int, stop: Int, step: Int) -> Fallible[Tensor]
+export fn select(tensor: &Tensor, axis: Int, index: Int) -> Fallible[Tensor]
+export fn unsqueeze(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
 export fn squeeze(tensor: &Tensor) -> Tensor
-export fn expand(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError]
-export fn t(tensor: &Tensor) -> Result[Tensor, KitError]
+export fn expand(tensor: &Tensor, target: &Array[Int]) -> Fallible[Tensor]
+export fn t(tensor: &Tensor) -> Fallible[Tensor]
 export fn clampIndex(index: Int, size: Int) -> Int
 ```
 

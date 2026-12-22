@@ -8,7 +8,7 @@ import Std.Json as JsonMod
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 
@@ -45,7 +45,7 @@ export type ShardIndex = { totalSize: Int, weightMap: Array[MetaPair] } derives 
  */
 
 @since("0.1.0")
-export fn validateTiling(entries: &Array[TensorEntry], dataBytes: Int) -> Result[(), KitError] {
+export fn validateTiling(entries: &Array[TensorEntry], dataBytes: Int) -> Fallible[()] {
   if dataBytes < 0 { return Error.fail(Error.CorruptArtifact, "safetensors payload size cannot be negative") }
 
   var seen: Set[Str] = #{}
@@ -129,7 +129,7 @@ export fn renderHeader(meta: &HeaderMeta) -> Str {
  */
 
 @since("0.1.0")
-export fn parseHeader(text: Str) -> Result[HeaderMeta, KitError] {
+export fn parseHeader(text: Str) -> Fallible[HeaderMeta] {
   let Ok(value) = JsonMod.decode(text) else {
     return Error.fail(Error.CorruptArtifact, "failed to decode safetensors JSON header")
   }
@@ -165,7 +165,7 @@ export fn parseHeader(text: Str) -> Result[HeaderMeta, KitError] {
   Ok(HeaderMeta{entries: entries, metadata: metadata, dataBytes: dataBytes})
 }
 
-fn readMetadata(body: &Json) -> Result[Array[MetaPair], KitError] {
+fn readMetadata(body: &Json) -> Fallible[Array[MetaPair]] {
   let Some(pairs) = JsonMod.asObject(body) else {
     return Error.fail(Error.CorruptArtifact, "safetensors metadata must be a JSON object")
   }
@@ -182,7 +182,7 @@ fn readMetadata(body: &Json) -> Result[Array[MetaPair], KitError] {
   Ok(out)
 }
 
-fn readEntry(name: Str, body: &Json) -> Result[TensorEntry, KitError] {
+fn readEntry(name: Str, body: &Json) -> Fallible[TensorEntry] {
   let dtypeField = readField(name, body, "dtype")?
   let Some(dtype) = JsonMod.asText(&dtypeField) else {
     return Error.fail(Error.CorruptArtifact, "`dtype` of tensor `" + name + "` must be a string")
@@ -197,14 +197,14 @@ fn readEntry(name: Str, body: &Json) -> Result[TensorEntry, KitError] {
   Ok(TensorEntry{name: name, dtype: dtype, shape: shape, beginOffset: offsets[0], endOffset: offsets[1]})
 }
 
-fn readField(name: Str, body: &Json, key: Str) -> Result[Json, KitError] {
+fn readField(name: Str, body: &Json, key: Str) -> Fallible[Json] {
   match JsonMod.field(body, key) {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.CorruptArtifact, "missing `" + key + "` for tensor `" + name + "`")
   }
 }
 
-fn readInts(name: Str, body: &Json, key: Str) -> Result[Array[Int], KitError] {
+fn readInts(name: Str, body: &Json, key: Str) -> Fallible[Array[Int]] {
   let held = readField(name, body, key)?
   let Some(items) = JsonMod.asList(&held) else {
     return Error.fail(Error.CorruptArtifact, "`" + key + "` of tensor `" + name + "` must be an array")

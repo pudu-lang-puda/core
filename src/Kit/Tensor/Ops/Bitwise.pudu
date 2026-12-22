@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.Bitwise
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Combine}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -54,7 +54,7 @@ fn rightShift(a: Int, b: Int) -> Int { if b < 0 || b >= 63 { 0 } else { a >> b }
  */
 
 @since("0.1.0")
-export fn bitwise(op: BitwiseOp, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn bitwise(op: BitwiseOp, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let Some(kernel) = BITWISE_TABLE.get(op) else { return Error.fail(Error.UnsupportedOperation, "unknown bitwise op") }
   let target = Shape.broadcast(&left.shape, &right.shape)?
   let av = Tensors.values(&View.expand(left, &target)?)
@@ -79,7 +79,7 @@ export fn bitwise(op: BitwiseOp, left: &Tensor, right: &Tensor) -> Result[Tensor
  */
 
 @since("0.1.0")
-export fn bitwiseNot(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn bitwiseNot(tensor: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) {
@@ -100,7 +100,7 @@ export fn bitwiseNot(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn ldexp(input: &Tensor, other: &Tensor) -> Result[Tensor, KitError] {
+export fn ldexp(input: &Tensor, other: &Tensor) -> Fallible[Tensor] {
   let target = Shape.broadcast(&input.shape, &other.shape)?
   let iv = Tensors.values(&View.expand(input, &target)?)
   let ov = Tensors.values(&View.expand(other, &target)?)
@@ -119,7 +119,7 @@ export fn ldexp(input: &Tensor, other: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn frexp(input: &Tensor) -> Result[FrexpResult, KitError] {
+export fn frexp(input: &Tensor) -> Fallible[FrexpResult] {
   let ln2 = 0.6931471805599453
   var mants: Array[Float64] = []
   var exps: Array[Float64] = []
@@ -163,7 +163,7 @@ export fn frexp(input: &Tensor) -> Result[FrexpResult, KitError] {
  */
 
 @since("0.1.0")
-export fn rsub(input: &Tensor, other: &Tensor, alpha: Float64) -> Result[Tensor, KitError] {
+export fn rsub(input: &Tensor, other: &Tensor, alpha: Float64) -> Fallible[Tensor] {
   let target = Shape.broadcast(&input.shape, &other.shape)?
   let iv = Tensors.values(&View.expand(input, &target)?)
   let ov = Tensors.values(&View.expand(other, &target)?)
@@ -183,7 +183,7 @@ export fn rsub(input: &Tensor, other: &Tensor, alpha: Float64) -> Result[Tensor,
  */
 
 @since("0.1.0")
-export fn trueDivide(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn trueDivide(left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let target = Shape.broadcast(&left.shape, &right.shape)?
   let av = Tensors.values(&View.expand(left, &target)?)
   let bv = Tensors.values(&View.expand(right, &target)?)
@@ -203,7 +203,7 @@ export fn trueDivide(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] 
  */
 
 @since("0.1.0")
-export fn floatPower(base: &Tensor, exponent: &Tensor) -> Result[Tensor, KitError] {
+export fn floatPower(base: &Tensor, exponent: &Tensor) -> Fallible[Tensor] {
   let target = Shape.broadcast(&base.shape, &exponent.shape)?
   let av = Tensors.values(&View.expand(base, &target)?)
   let bv = Tensors.values(&View.expand(exponent, &target)?)
@@ -224,7 +224,7 @@ export fn floatPower(base: &Tensor, exponent: &Tensor) -> Result[Tensor, KitErro
  */
 
 @since("0.1.0")
-export fn renorm(matrix: &Tensor, p: Float64, maxNorm: Float64) -> Result[Tensor, KitError] {
+export fn renorm(matrix: &Tensor, p: Float64, maxNorm: Float64) -> Fallible[Tensor] {
   if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "renorm requires a rank-2 matrix") }
   if p < 1.0 || maxNorm <= 0.0 { return Error.fail(Error.InvalidArgument, "renorm requires p >= 1.0 and maxNorm > 0") }
 

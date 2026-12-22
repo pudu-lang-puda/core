@@ -15,7 +15,7 @@ import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Compute.Memory.Pool as Pool
 import Kit.Compute.Memory.Pool {PoolConfig}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Data.Schemas.Loader {LoaderConfig}
@@ -74,7 +74,7 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
   worst
 }
 
-fn runLongContextAndResume() -> Result[LongContextFacts, KitError] {
+fn runLongContextAndResume() -> Fallible[LongContextFacts] {
   let cfg = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 128, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
   let weights = Transformer.initWeights(cfg, 101)?
   var seq64: Array[Int] = []
@@ -139,7 +139,7 @@ fn runLongContextAndResume() -> Result[LongContextFacts, KitError] {
   Ok(LongContextFacts{parity64Err: parity64Err, lmResumedLossDrop: F.isFinite(loss0) && F.isFinite(lossEnd) && lossEnd < loss0})
 }
 
-fn runServingAndPoolStress() -> Result[ServingPoolFacts, KitError] {
+fn runServingAndPoolStress() -> Fallible[ServingPoolFacts] {
   var sched = Scheduler.create(SchedulerConfig{maxBatchSize: 4, maxBatchTokens: 24})?
 
   for i in 0..16 {
@@ -182,7 +182,7 @@ fn runServingAndPoolStress() -> Result[ServingPoolFacts, KitError] {
     })
 }
 
-fn runParallelAndApiSurface() -> Result[ParallelApiFacts, KitError] {
+fn runParallelAndApiSurface() -> Fallible[ParallelApiFacts] {
   let x = tensor([1.0, 2.0, 3.0, 4.0, 0.5, -1.0, 2.0, 1.5], [2, 4])
   var wVals: Array[Float64] = []
 

@@ -6,7 +6,7 @@ import Std.Bytes as Bytes
 import Std.Io as Io
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Safetensors.Codec.Binary as Binary
 import Kit.Safetensors.Format.Header {HeaderMeta, MetaPair, TensorEntry}
@@ -42,7 +42,7 @@ export type Archive = { headerBytes: Int, headerJson: Str, entries: Array[Tensor
  */
 
 @since("0.1.0")
-export fn writeArchive(tensors: &Array[NamedTensor], metadata: &Array[MetaPair]) -> Result[Archive, KitError] {
+export fn writeArchive(tensors: &Array[NamedTensor], metadata: &Array[MetaPair]) -> Fallible[Archive] {
   var entries: Array[TensorEntry] = []
   var sections: Array[Bytes] = []
   var cursor = 0
@@ -78,7 +78,7 @@ export fn writeArchive(tensors: &Array[NamedTensor], metadata: &Array[MetaPair])
  */
 
 @since("0.1.0")
-export fn readArchive(archive: &Archive) -> Result[Array[NamedTensor], KitError] {
+export fn readArchive(archive: &Archive) -> Fallible[Array[NamedTensor]] {
   let meta = validated(archive)?
   var out: Array[NamedTensor] = []
 
@@ -112,7 +112,7 @@ export fn toBytes(archive: &Archive) -> Bytes {
  */
 
 @since("0.1.0")
-export fn fromBytes(source: &Bytes) -> Result[Archive, KitError] {
+export fn fromBytes(source: &Bytes) -> Fallible[Archive] {
   let frame = Binary.openFrame(source)?
   let meta = Headers.parseHeader(frame.headerJson)?
   let archive = Archive{headerBytes: frame.headerBytes, headerJson: frame.headerJson, entries: meta.entries, metadata: meta.metadata, dataBytes: Bytes.length(&frame.payload), payload: frame.payload}
@@ -121,7 +121,7 @@ export fn fromBytes(source: &Bytes) -> Result[Archive, KitError] {
   Ok(archive)
 }
 
-fn validated(archive: &Archive) -> Result[HeaderMeta, KitError] {
+fn validated(archive: &Archive) -> Fallible[HeaderMeta] {
   if archive.headerBytes < 2 || archive.headerBytes > Headers.MAX_HEADER_BYTES {
     return Error.fail(Error.CorruptArtifact, "safetensors headerBytes " + archive.headerBytes.toText() + " out of allowed bounds")
   }
@@ -147,7 +147,7 @@ fn validated(archive: &Archive) -> Result[HeaderMeta, KitError] {
  */
 
 @since("0.1.0")
-export fn encodeWireHeader(archive: &Archive) -> Result[Array[Int], KitError] {
+export fn encodeWireHeader(archive: &Archive) -> Fallible[Array[Int]] {
   let header = Bytes.fromText(archive.headerJson)
   let size = Bytes.length(&header)
 
@@ -170,7 +170,7 @@ export fn encodeWireHeader(archive: &Archive) -> Result[Array[Int], KitError] {
  */
 
 @since("0.1.0")
-export fn decodeWireHeader(bytes: &Array[Int]) -> Result[(Int, Str), KitError] {
+export fn decodeWireHeader(bytes: &Array[Int]) -> Fallible[(Int, Str)] {
   if bytes.length() < 10 { return Error.fail(Error.CorruptArtifact, "wire header shorter than 10 bytes") }
 
   let headerLen = readU64Le(bytes, 0)
@@ -213,7 +213,7 @@ export fn decodeWireHeader(bytes: &Array[Int]) -> Result[(Int, Str), KitError] {
  */
 
 @since("0.1.0")
-export fn saveFile(path: Str, archive: &Archive) -> Result[Int, KitError] {
+export fn saveFile(path: Str, archive: &Archive) -> Fallible[Int] {
   if path.isEmpty() { return Error.fail(Error.InvalidArgument, "saveFile requires a non-empty path") }
 
   let contents = toBytes(archive)
@@ -232,7 +232,7 @@ export fn saveFile(path: Str, archive: &Archive) -> Result[Int, KitError] {
  */
 
 @since("0.1.0")
-export fn loadFile(path: Str) -> Result[Archive, KitError] {
+export fn loadFile(path: Str) -> Fallible[Archive] {
   fromBytes(&Binary.loadBinaryFile(path)?)
 }
 

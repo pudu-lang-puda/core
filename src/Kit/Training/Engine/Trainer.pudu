@@ -8,8 +8,7 @@ import Kit.Autograd.Engine.Control as Control
 import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryMapper}
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Data.Loader.Dataset {Batch}
 import Kit.Nn.Modules.Module {Module}
 import Kit.Nn.Modules.Module as Modules
@@ -36,7 +35,7 @@ export type LossInput = { tape: Tape, prediction: Var, target: Var }
 
 /** @Kit.Training.Engine.Trainer.LossFn — maps `(tape, prediction, target)` to `(tape, scalarLoss)` */
 @since("0.1.0")
-export type LossFn = TryMapper[LossInput, (Tape, Var), KitError]
+export type LossFn = Attempt[LossInput, (Tape, Var)]
 
 /** @Kit.Training.Engine.Trainer.TrainResult — final trained weights, optimizer state, scaler, and epoch history */
 @since("0.1.0")
@@ -75,7 +74,7 @@ export fn fit(
   lrPlan: &Plan,
   clipCfg: &Clip,
   config: TrainerConfig
-) -> Result[TrainResult, KitError] {
+) -> Fallible[TrainResult] {
   let emptyOpt = Optimizers.emptyState()
   let initScaler = Scalers.create(config.mixedPrecision)
 
@@ -117,7 +116,7 @@ export fn resumeFit(
   lrPlan: &Plan,
   clipCfg: &Clip,
   config: TrainerConfig
-) -> Result[TrainResult, KitError] {
+) -> Fallible[TrainResult] {
   let cfg = TrainerSchemas.enforceConfig(config)?
   var params = *initialParams
   var bestParams = *initialParams
@@ -221,7 +220,7 @@ export fn resumeFit(
  */
 
 @since("0.1.0")
-export fn evaluate(model: &Module, params: &Store, batches: &Array[Batch], lossFn: LossFn) -> Result[Float64, KitError] {
+export fn evaluate(model: &Module, params: &Store, batches: &Array[Batch], lossFn: LossFn) -> Fallible[Float64] {
   if batches.isEmpty() { return Ok(0.0) }
 
   var total = 0.0
@@ -252,7 +251,7 @@ fn batchSampleCount(batch: &Batch) -> Int {
   if batch.features.shape.isEmpty() { 1 } else if batch.features.shape[0] > 0 { batch.features.shape[0] } else { 1 }
 }
 
-fn mergeGrads(existing: &Option[Store], incoming: &Store) -> Result[Store, KitError] {
+fn mergeGrads(existing: &Option[Store], incoming: &Store) -> Fallible[Store] {
   let Some(acc) = existing else { return Ok(*incoming) }
   var out = Stores.empty()
 

@@ -5,7 +5,7 @@ module Kit.Metal.Backend.Session
 import Kit.Compute.Memory.Residency as Residency
 import Kit.Compute.Memory.Residency {ResidencyLedger}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Metal.Backend.Context {DeviceBuffer, MetalContext}
 import Kit.Metal.Backend.Context as MtlCtx
@@ -34,7 +34,7 @@ export type ModelSession = {
  */
 
 @since("0.1.0")
-export fn create(modelId: Str, budgetBytes: Int, fp16: Bool) -> Result[ModelSession, KitError] {
+export fn create(modelId: Str, budgetBytes: Int, fp16: Bool) -> Fallible[ModelSession] {
   let ctx = MtlCtx.create(budgetBytes)?
   let ledger = Residency.empty(budgetBytes)?
 
@@ -51,7 +51,7 @@ export fn create(modelId: Str, budgetBytes: Int, fp16: Bool) -> Result[ModelSess
  */
 
 @since("0.1.0")
-export fn uploadWeight(session: &ModelSession, name: Str, weight: &Tensor) -> Result[ModelSession, KitError] {
+export fn uploadWeight(session: &ModelSession, name: Str, weight: &Tensor) -> Fallible[ModelSession] {
   let buf = MtlCtx.uploadTensor(&session.ctx, weight, session.fp16)?
   let elemBytes = if session.fp16 { 2 } else { 4 }
   let rowBytes = ((buf.cols * elemBytes + 3) / 4) * 4
@@ -87,7 +87,7 @@ export fn uploadWeight(session: &ModelSession, name: Str, weight: &Tensor) -> Re
  */
 
 @since("0.1.0")
-export fn matmulWeight(session: &ModelSession, weightName: Str, input: &Tensor, transposeB: Bool) -> Result[Tensor, KitError] {
+export fn matmulWeight(session: &ModelSession, weightName: Str, input: &Tensor, transposeB: Bool) -> Fallible[Tensor] {
   let Some(wBuf) = session.weights.get(weightName) else {
     return Error.fail(Error.InvalidArgument, "ModelSession " + session.modelId + " has no resident weight " + weightName)
   }
@@ -118,7 +118,7 @@ export fn matmulWeight(session: &ModelSession, weightName: Str, input: &Tensor, 
  */
 
 @since("0.1.0")
-export fn unload(session: &ModelSession) -> Result[(), KitError] {
+export fn unload(session: &ModelSession) -> Fallible[()] {
   for name in session.weightNames {
     if let Some(buf) = session.weights.get(name) {
       let _r = MtlCtx.releaseBuffer(&session.ctx, &buf)

@@ -13,7 +13,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper, OptMapper}
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType {DType}
@@ -78,7 +78,7 @@ const CELLS: Map[DType, Cell] = mapOf([
  */
 
 @since("0.1.0")
-export fn encode(lanes: &Lanes.Lanes, dtype: DType) -> Result[Bytes, KitError] {
+export fn encode(lanes: &Lanes.Lanes, dtype: DType) -> Fallible[Bytes] {
   if dtype == Dtypes.Float64 { return Ok(Lanes.toBytes(lanes)) }
 
   let cell = cellOf(dtype)?
@@ -108,7 +108,7 @@ export fn encode(lanes: &Lanes.Lanes, dtype: DType) -> Result[Bytes, KitError] {
  */
 
 @since("0.1.0")
-export fn decode(bytes: &Bytes, dtype: DType) -> Result[Lanes.Lanes, KitError] {
+export fn decode(bytes: &Bytes, dtype: DType) -> Fallible[Lanes.Lanes] {
   let cell = cellOf(dtype)?
   let width = Dtypes.bytes(dtype)
   let size = Bytes.length(bytes)
@@ -145,7 +145,7 @@ export fn decode(bytes: &Bytes, dtype: DType) -> Result[Lanes.Lanes, KitError] {
   Ok(Lanes.fromArray(&elements))
 }
 
-fn cellOf(dtype: DType) -> Result[Cell, KitError] {
+fn cellOf(dtype: DType) -> Fallible[Cell] {
   match CELLS.get(dtype) {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.UnsupportedDType, "dtype " + Dtypes.name(dtype) + " has no byte layout over real lanes")

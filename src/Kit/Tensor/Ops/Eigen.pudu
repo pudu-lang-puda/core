@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.Eigen
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Order as Order
 import Kit.Tensor.Ops.Scale as Scale
@@ -43,7 +43,7 @@ const SYMMETRY_TOL: Float64 = 1e-9
  */
 
 @since("0.1.0")
-export fn eigh(matrix: &Tensor) -> Result[EigenFactor, KitError] {
+export fn eigh(matrix: &Tensor) -> Fallible[EigenFactor] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
     return Error.fail(Error.ShapeMismatch, "eigh requires a non-empty square matrix, got " + Shape.render(&matrix.shape))
   }
@@ -174,7 +174,7 @@ export fn eigh(matrix: &Tensor) -> Result[EigenFactor, KitError] {
  */
 
 @since("0.1.0")
-export fn svd(matrix: &Tensor) -> Result[SvdFactor, KitError] {
+export fn svd(matrix: &Tensor) -> Fallible[SvdFactor] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] < matrix.shape[1] || matrix.shape[1] < 1 {
     return Error.fail(Error.ShapeMismatch, "svd requires rank-2 [m, n] with m >= n > 0, got " + Shape.render(&matrix.shape))
   }
@@ -220,7 +220,7 @@ export fn svd(matrix: &Tensor) -> Result[SvdFactor, KitError] {
 }
 
 /// Rotates the columns of an `[m, n]` matrix until they are mutually orthogonal; answers them with the rotation.
-fn orthogonalized(values: Array[Float64], m: Int, n: Int) -> Result[(Array[Float64], Array[Float64]), KitError] {
+fn orthogonalized(values: Array[Float64], m: Int, n: Int) -> Fallible[(Array[Float64], Array[Float64])] {
   var a = values
   var v = identityFlat(n)
   let least = NEGLIGIBLE * F.fromInt(m) * lengthOf(&a)

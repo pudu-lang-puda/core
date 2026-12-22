@@ -9,7 +9,7 @@ import Kit.Arch.Language.Trainable as Trainable
 import Kit.Autograd.Engine.Backward as Backward
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Structure as Structure
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Inference.Config.Generation as GenCfg
 import Kit.Inference.Config.Generation {GenerationConfig}
@@ -35,7 +35,7 @@ fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
 }
 
-fn runShowcase() -> Result[Str, KitError] {
+fn runShowcase() -> Fallible[Str] {
   // 1. Train a byte-level BPE tokenizer from a raw corpus.
   let corpus = [
     "pudu trains native transformers",

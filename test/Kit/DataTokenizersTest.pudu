@@ -6,7 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Data.Formats.Parse as Parse
@@ -31,7 +31,7 @@ fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
 }
 
-fn runTokenizerScenario() -> Result[TokenizerFacts, KitError] {
+fn runTokenizerScenario() -> Fallible[TokenizerFacts] {
   let bpeSpec = VocabSpec {
     kind: Subword.Bpe,
     tokens: ["<pad>", "<unk>", "<bos>", "<eos>", "l", "o", "w", "e", "r", "lo", "low", "er", "Ġ", "Ġl", "Ġlo", "Ġlow"],
@@ -104,7 +104,7 @@ fn runTokenizerScenario() -> Result[TokenizerFacts, KitError] {
   Ok(TokenizerFacts{bpeIds: bpeEnc.ids, bpeDecoded: bpeDecoded, wpIds: wpEnc.ids, wpDecoded: wpDecoded, uniIds: uniEnc.ids, batchUniform: batchUniform, badSpecRefused: badSpecRefused, trainedBpeOk: trainedBpeOk, byteCodecExact: byteCodecExact})
 }
 
-fn runDataScenario() -> Result[DataFacts, KitError] {
+fn runDataScenario() -> Fallible[DataFacts] {
   let csv = Parse.parseCsv("a,b\n1,2\n3,4\n", true)
   let jsonl = Parse.parseJsonl("\{\"x\":1\}\n\{\"x\":2\}\n")?
   let parquetBytes = [80, 65, 82, 49, 1, 2, 2, 0, 0, 0, 80, 65, 82, 49]

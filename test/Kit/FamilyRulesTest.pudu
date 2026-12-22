@@ -10,7 +10,7 @@ import Kit.Arch.Language.Transformer as Transformer
 import Kit.Compute.Dispatch.Runtime {Runtime}
 import Kit.Compute.Dispatch.Runtime as Runtimes
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Validation.Rules as Rules
 import Kit.Cpu.Backend.Cpu as Cpu
@@ -43,7 +43,7 @@ fn configOf(family: ArchFamily, maxSeqLen: Int) -> ModelConfig {
 }
 
 /// Empty when `outcome` is refused as `expected`, else a line naming what happened.
-fn refusal[T](label: Str, outcome: Result[T, KitError], expected: Error.ErrorKind) -> Array[Str] {
+fn refusal[T](label: Str, outcome: Fallible[T], expected: Error.ErrorKind) -> Array[Str] {
   match outcome {
     case Ok(_) => [label + " was accepted"]
     case Err(problem) => if problem.kind == expected { [] } else { [label + " answered " + show(problem.kind)] }
@@ -51,7 +51,7 @@ fn refusal[T](label: Str, outcome: Result[T, KitError], expected: Error.ErrorKin
 }
 
 /// Last-token logits of `ids` on the processor runtime.
-fn onRuntime(runtime: &Runtime, config: &ModelConfig, ids: &Array[Int]) -> Result[Tensor, KitError] {
+fn onRuntime(runtime: &Runtime, config: &ModelConfig, ids: &Array[Int]) -> Fallible[Tensor] {
   let weights = Transformer.initWeights(*config, 5)?
   let (out, _) = RuntimeForward.forwardLastLogitsWithRuntime(runtime, Devices.CPU, config, &weights, ids, &[])?
 
@@ -70,7 +70,7 @@ fn difference(left: &Tensor, right: &Tensor) -> Float64 {
   worst
 }
 
-fn runFamilies() -> Result[FamilyFacts, KitError] {
+fn runFamilies() -> Fallible[FamilyFacts] {
   let runtime = Runtimes.register(&Runtimes.empty(Runtimes.Refuse), Cpu.host())
   let llama = configOf(Spec.Llama, 4)
   let vision = configOf(Spec.ViT, 4)

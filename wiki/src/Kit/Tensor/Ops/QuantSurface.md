@@ -32,13 +32,13 @@ export type QuantizedTensor = {
   zeroPoints: Array[Int]
 }
 
-export fn quantizePerTensor(x: &Tensor, scale: Float64, zeroPoint: Int, dtype: DType) -> Result[QuantizedTensor, KitError]
-export fn quantizePerTensorDynamic(x: &Tensor, dtype: DType, reduceRange: Bool) -> Result[QuantizedTensor, KitError]
-export fn quantizePerChannel(x: &Tensor, scales: &Array[Float64], zeroPoints: &Array[Int], axis: Int, dtype: DType) -> Result[QuantizedTensor, KitError]
-export fn fakeQuantizePerTensorAffine(x: &Tensor, scale: Float64, zeroPoint: Int, quantMin: Int, quantMax: Int) -> Result[Tensor, KitError]
-export fn fakeQuantizePerChannelAffine(x: &Tensor, scales: &Array[Float64], zeroPoints: &Array[Int], axis: Int, quantMin: Int, quantMax: Int) -> Result[Tensor, KitError]
-export fn fusedMovingAvgObsFakeQuant(x: &Tensor, runningMin: Float64, runningMax: Float64, averagingConst: Float64, quantMin: Int, quantMax: Int) -> Result[(Tensor, Float64, Float64), KitError]
-export fn chooseQparamsOptimized(x: &Tensor, numel: Int, nBins: Int, ratio: Float64, bitWidth: Int) -> Result[(Float64, Int), KitError]
+export fn quantizePerTensor(x: &Tensor, scale: Float64, zeroPoint: Int, dtype: DType) -> Fallible[QuantizedTensor]
+export fn quantizePerTensorDynamic(x: &Tensor, dtype: DType, reduceRange: Bool) -> Fallible[QuantizedTensor]
+export fn quantizePerChannel(x: &Tensor, scales: &Array[Float64], zeroPoints: &Array[Int], axis: Int, dtype: DType) -> Fallible[QuantizedTensor]
+export fn fakeQuantizePerTensorAffine(x: &Tensor, scale: Float64, zeroPoint: Int, quantMin: Int, quantMax: Int) -> Fallible[Tensor]
+export fn fakeQuantizePerChannelAffine(x: &Tensor, scales: &Array[Float64], zeroPoints: &Array[Int], axis: Int, quantMin: Int, quantMax: Int) -> Fallible[Tensor]
+export fn fusedMovingAvgObsFakeQuant(x: &Tensor, runningMin: Float64, runningMax: Float64, averagingConst: Float64, quantMin: Int, quantMax: Int) -> Fallible[(Tensor, Float64, Float64)]
+export fn chooseQparamsOptimized(x: &Tensor, numel: Int, nBins: Int, ratio: Float64, bitWidth: Int) -> Fallible[(Float64, Int)]
 
 export fn intRepr(q: &QuantizedTensor) -> Tensor
 export fn qScale(q: &QuantizedTensor) -> Float64
@@ -46,12 +46,12 @@ export fn qZeroPoint(q: &QuantizedTensor) -> Int
 export fn qPerChannelAxis(q: &QuantizedTensor) -> Int
 export fn qPerChannelScales(q: &QuantizedTensor) -> Array[Float64]
 export fn qPerChannelZeroPoints(q: &QuantizedTensor) -> Array[Int]
-export fn emptyQuantized(shape: &Array[Int], scale: Float64, zeroPoint: Int, dtype: DType) -> Result[QuantizedTensor, KitError]
+export fn emptyQuantized(shape: &Array[Int], scale: Float64, zeroPoint: Int, dtype: DType) -> Fallible[QuantizedTensor]
 
-export fn quantizedBatchNorm(qx: &QuantizedTensor, weight: &Tensor, bias: &Tensor, mean: &Tensor, variance: &Tensor, eps: Float64, outScale: Float64, outZeroPoint: Int) -> Result[QuantizedTensor, KitError]
-export fn quantizedMaxPool1d(qx: &QuantizedTensor, kernelSize: Int, stride: Int, padding: Int) -> Result[QuantizedTensor, KitError]
-export fn quantizedMaxPool2d(qx: &QuantizedTensor, kernelH: Int, kernelW: Int, strideH: Int, strideW: Int, padH: Int, padW: Int) -> Result[QuantizedTensor, KitError]
-export fn quantizedMaxPool3d(qx: &QuantizedTensor, kernelD: Int, kernelH: Int, kernelW: Int, strideD: Int, strideH: Int, strideW: Int, padD: Int, padH: Int, padW: Int) -> Result[QuantizedTensor, KitError]
+export fn quantizedBatchNorm(qx: &QuantizedTensor, weight: &Tensor, bias: &Tensor, mean: &Tensor, variance: &Tensor, eps: Float64, outScale: Float64, outZeroPoint: Int) -> Fallible[QuantizedTensor]
+export fn quantizedMaxPool1d(qx: &QuantizedTensor, kernelSize: Int, stride: Int, padding: Int) -> Fallible[QuantizedTensor]
+export fn quantizedMaxPool2d(qx: &QuantizedTensor, kernelH: Int, kernelW: Int, strideH: Int, strideW: Int, padH: Int, padW: Int) -> Fallible[QuantizedTensor]
+export fn quantizedMaxPool3d(qx: &QuantizedTensor, kernelD: Int, kernelH: Int, kernelW: Int, strideD: Int, strideH: Int, strideW: Int, padD: Int, padH: Int, padW: Int) -> Fallible[QuantizedTensor]
 ```
 
 ### Governance

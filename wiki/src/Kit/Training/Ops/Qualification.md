@@ -31,8 +31,8 @@ export type CapabilityMatrix = { configParsing: Bool, safetensorsLoad: Bool, sha
 export type QualificationReport = { modelId: Str, status: QualificationStatus, statusText: Str, stages: Array[StageParity], memory: MemoryAccounting, limitations: Array[Str], notes: Str }
 
 export fn statusLabel(status: QualificationStatus) -> Str
-export fn compareTensors(actual: &Tensor, reference: &Tensor) -> Result[ParityMetrics, KitError]
-export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> Result[ParityMetrics, KitError]
+export fn compareTensors(actual: &Tensor, reference: &Tensor) -> Fallible[ParityMetrics]
+export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> Fallible[ParityMetrics]
 export fn withinTolerance(metrics: &ParityMetrics, tol: &ToleranceSpec) -> Bool
 export fn reportToJson(report: &QualificationReport) -> Str
 ```

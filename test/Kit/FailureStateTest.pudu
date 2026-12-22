@@ -8,7 +8,7 @@ import Std.Test as Test
 import Kit.Apps.Agents.Orchestrator as Orchestrator
 import Kit.Apps.Agents.Orchestrator {PlanStep, WorkflowState}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Random.Sources.Stream as Streams
@@ -21,23 +21,23 @@ const LN_TWO: Float64 = 0.6931471805599453
 
 type FailureFacts = { failedStays: Bool, completedStays: Bool, nanRefusals: Array[Str], validAccepted: Bool }
 
-fn succeed(agent: Str, instruction: Str) -> Result[Str, KitError] { Ok(agent + ":" + instruction) }
+fn succeed(agent: Str, instruction: Str) -> Fallible[Str] { Ok(agent + ":" + instruction) }
 
-fn fail(agent: Str, instruction: Str) -> Result[Str, KitError] { Error.fail(Error.UnsupportedOperation, agent + " cannot " + instruction) }
+fn fail(agent: Str, instruction: Str) -> Fallible[Str] { Error.fail(Error.UnsupportedOperation, agent + " cannot " + instruction) }
 
-fn oneStep() -> Result[WorkflowState, KitError] {
+fn oneStep() -> Fallible[WorkflowState] {
   Orchestrator.createWorkflow("wf", [PlanStep{id: "a", ownerAgent: "ops", instruction: "deploy", requiresApproval: false, done: false, result: ""}])
 }
 
 /// Empty when `outcome` is refused as an invalid argument, else a line naming what happened.
-fn refusal[T](label: Str, outcome: Result[T, KitError]) -> Array[Str] {
+fn refusal[T](label: Str, outcome: Fallible[T]) -> Array[Str] {
   match outcome {
     case Ok(_) => [label + " accepted NaN"]
     case Err(problem) => if problem.kind == Error.InvalidArgument { [] } else { [label + " answered " + show(problem.kind)] }
   }
 }
 
-fn runFailures() -> Result[FailureFacts, KitError] {
+fn runFailures() -> Fallible[FailureFacts] {
   let start = oneStep()?
   let failed = Orchestrator.stepWorkflow(&start, true, fail)
   let failedAgain = Orchestrator.stepWorkflow(&failed, true, succeed)

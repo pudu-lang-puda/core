@@ -55,6 +55,7 @@ export type Opener = Thunk[Callback]
 - Aliases are generic over the value types they carry; they add no behaviour and no runtime cost beyond the arrow type they name.
 - Units import aliases with `import Kit.Core.Functions.Callback {Name}`. No unit restates an arrow type that an alias already covers.
 - The module imports nothing. It is the lowest tier of the core unit, so every module in the package may import it.
+- A callback that fails with the package error uses the `Attempt`, `AttemptOn`, and `AttemptWith` templates of [[Error]]. This module never names `KitError`; the templates supply it.
 
 ### Linkage
 
@@ -99,7 +100,7 @@ DEPTH SHALLOW in the metric sense, by design. Twelve aliases with no logic. Dele
   **A:** Its aliases depend on nothing, and every module may need one. _Rationale:_ placing it at the bottom lets validation, numeric, and tensor modules import it without breaking the tier gate. _Rejected:_ placing it beside the validation rules, which would prevent the numeric tier from importing it. **Status:** RESOLVED
 
 - **Q:** Why add `TryMapper`, `TryBiMapper`, `TryTransform`, `Gate`, and `Reducer` aliases here?
-  **A:** Over a dozen modules repeated `Mapper[X, Result[Y, KitError]]` and `Orchestrator` spelled `fn(Str, Str) -> Result[Str, KitError]` inline. Naming fallible, two-argument, gate, and reducer roles in `Callback` eliminates every repeated arrow/Result signature across the package. _Rejected:_ keeping repeated `Mapper[I, Result[O, KitError]]` boilerplate in every unit. **Status:** RESOLVED
+  **A:** Over a dozen modules repeated `Mapper[X, Fallible[Y]]` and `Orchestrator` spelled `fn(Str, Str) -> Fallible[Str]` inline. Naming fallible, two-argument, gate, and reducer roles in `Callback` eliminates every repeated arrow/Result signature across the package. _Rejected:_ keeping repeated `Mapper[I, Fallible[O]]` boilerplate in every unit. **Status:** RESOLVED
 
 ## Variants
 

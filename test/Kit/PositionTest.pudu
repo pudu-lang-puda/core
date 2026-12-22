@@ -6,7 +6,7 @@ import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
 import Kit.Arch.Language.Transformer as Transformer
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Models.Config.Spec {ArchFamily, ModelConfig}
 import Kit.Models.Config.Spec as Spec
@@ -50,7 +50,7 @@ fn difference(left: Array[Float64], right: Array[Float64]) -> Float64 {
   worst
 }
 
-fn runPositions() -> Result[PositionFacts, KitError] {
+fn runPositions() -> Fallible[PositionFacts] {
   var blind: Array[Str] = []
 
   // Swapping two earlier tokens must change the last row, which a model without positions cannot do.

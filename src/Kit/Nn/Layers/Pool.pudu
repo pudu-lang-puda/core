@@ -14,11 +14,11 @@ import Kit.Autograd.Graph.Tape {Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Layers.Patches as Patches
 import Kit.Nn.Layers.Patches {Window}
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store as Stores
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -82,7 +82,7 @@ export fn avgPool3d(name: Str, kernel: Int, stride: Int, padding: Int) -> Module
 }
 
 /// Selects the first largest valid input element of each window through recorded gather.
-fn maxStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Result[(Pass, Var), KitError] {
+fn maxStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Passed[Var] {
   let pass = call.pass
   let shape = call.input.value.shape
   let dilation = unitDilation(shape.length())
@@ -99,7 +99,7 @@ fn maxStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array
 }
 
 /// Averages each window over its valid positions with a constant weight mask and recorded sum.
-fn avgStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Result[(Pass, Var), KitError] {
+fn avgStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int]) -> Passed[Var] {
   let pass = call.pass
   let shape = call.input.value.shape
   let dilation = unitDilation(shape.length())
@@ -122,7 +122,7 @@ fn avgStep(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array
 }
 
 /// The first valid maximum of every channel plane and window position.
-fn maxIndices(window: &Window, values: &Array[Float64]) -> Result[Array[Int], KitError] {
+fn maxIndices(window: &Window, values: &Array[Float64]) -> Fallible[Array[Int]] {
   let planes = window.indices.length() / (window.positions * window.span)
   var chosen: Array[Int] = []
 
@@ -160,7 +160,7 @@ fn maxIndices(window: &Window, values: &Array[Float64]) -> Result[Array[Int], Ki
 }
 
 /// One over each position's valid count at valid mask entries, zero elsewhere.
-fn averageWeights(window: &Window) -> Result[Array[Float64], KitError] {
+fn averageWeights(window: &Window) -> Fallible[Array[Float64]] {
   var weights: Array[Float64] = []
 
   for position in 0..window.positions {

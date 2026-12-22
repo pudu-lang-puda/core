@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.NumericExt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -21,7 +21,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn deg2rad(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn deg2rad(tensor: &Tensor) -> Fallible[Tensor] {
   let factor = F.pi() / 180.0
   var out: Array[Float64] = []
 
@@ -38,7 +38,7 @@ export fn deg2rad(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn rad2deg(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn rad2deg(tensor: &Tensor) -> Fallible[Tensor] {
   let factor = 180.0 / F.pi()
   var out: Array[Float64] = []
 
@@ -56,7 +56,7 @@ export fn rad2deg(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn clampMin(tensor: &Tensor, minVal: Float64) -> Result[Tensor, KitError] {
+export fn clampMin(tensor: &Tensor, minVal: Float64) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) { out = out.push(if v < minVal { minVal } else { v }) }
@@ -73,7 +73,7 @@ export fn clampMin(tensor: &Tensor, minVal: Float64) -> Result[Tensor, KitError]
  */
 
 @since("0.1.0")
-export fn clampMax(tensor: &Tensor, maxVal: Float64) -> Result[Tensor, KitError] {
+export fn clampMax(tensor: &Tensor, maxVal: Float64) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) { out = out.push(if v > maxVal { maxVal } else { v }) }
@@ -90,7 +90,7 @@ export fn clampMax(tensor: &Tensor, maxVal: Float64) -> Result[Tensor, KitError]
  */
 
 @since("0.1.0")
-export fn floorDivide(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn floorDivide(left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let target = Shape.broadcast(&left.shape, &right.shape)?
   let a = Tensors.values(&View.expand(left, &target)?)
   let b = Tensors.values(&View.expand(right, &target)?)
@@ -109,7 +109,7 @@ export fn floorDivide(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
  */
 
 @since("0.1.0")
-export fn logcumsumexp(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn logcumsumexp(tensor: &Tensor) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "logcumsumexp requires rank 1 or 2") }
@@ -151,7 +151,7 @@ export fn logcumsumexp(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn trapezoid(y: &Tensor, dx: Float64) -> Result[Float64, KitError] {
+export fn trapezoid(y: &Tensor, dx: Float64) -> Fallible[Float64] {
   if Tensors.rank(y) != 1 { return Error.fail(Error.ShapeMismatch, "trapezoid requires a rank-1 tensor") }
 
   let vals = Tensors.values(y)
@@ -174,7 +174,7 @@ export fn trapezoid(y: &Tensor, dx: Float64) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn cumulativeTrapezoid(y: &Tensor, dx: Float64) -> Result[Tensor, KitError] {
+export fn cumulativeTrapezoid(y: &Tensor, dx: Float64) -> Fallible[Tensor] {
   if Tensors.rank(y) != 1 || y.shape[0] < 2 { return Error.fail(Error.ShapeMismatch, "cumulativeTrapezoid requires rank-1 tensor of length >= 2") }
 
   let vals = Tensors.values(y)
@@ -198,7 +198,7 @@ export fn cumulativeTrapezoid(y: &Tensor, dx: Float64) -> Result[Tensor, KitErro
  */
 
 @since("0.1.0")
-export fn gradient1d(y: &Tensor, dx: Float64) -> Result[Tensor, KitError] {
+export fn gradient1d(y: &Tensor, dx: Float64) -> Fallible[Tensor] {
   if Tensors.rank(y) != 1 || y.shape[0] < 2 { return Error.fail(Error.ShapeMismatch, "gradient1d requires rank-1 tensor of length >= 2") }
   if dx == 0.0 { return Error.fail(Error.InvalidArgument, "gradient1d spacing dx must be non-zero") }
 
@@ -238,7 +238,7 @@ fn gcdInt(aIn: Int, bIn: Int) -> Int {
  */
 
 @since("0.1.0")
-export fn gcd(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn gcd(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   let target = Shape.broadcast(&a.shape, &b.shape)?
   let av = Tensors.values(&View.expand(a, &target)?)
   let bv = Tensors.values(&View.expand(b, &target)?)
@@ -263,7 +263,7 @@ export fn gcd(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn lcm(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn lcm(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   let target = Shape.broadcast(&a.shape, &b.shape)?
   let av = Tensors.values(&View.expand(a, &target)?)
   let bv = Tensors.values(&View.expand(b, &target)?)
@@ -290,7 +290,7 @@ export fn lcm(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn isposinf(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn isposinf(tensor: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) { out = out.push(if F.isInfinite(v) && v > 0.0 { 1.0 } else { 0.0 }) }
@@ -306,7 +306,7 @@ export fn isposinf(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn isneginf(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn isneginf(tensor: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(tensor) { out = out.push(if F.isInfinite(v) && v < 0.0 { 1.0 } else { 0.0 }) }
@@ -324,7 +324,7 @@ export fn isneginf(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn bucketize(values: &Tensor, boundaries: &Tensor, right: Bool) -> Result[Tensor, KitError] {
+export fn bucketize(values: &Tensor, boundaries: &Tensor, right: Bool) -> Fallible[Tensor] {
   Indexing.searchsorted(boundaries, values, right)
 }
 
@@ -336,7 +336,7 @@ export fn bucketize(values: &Tensor, boundaries: &Tensor, right: Bool) -> Result
  */
 
 @since("0.1.0")
-export fn combinations2(vec: &Tensor) -> Result[Tensor, KitError] {
+export fn combinations2(vec: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "combinations2 requires a rank-1 tensor") }
 
   let vals = Tensors.values(vec)

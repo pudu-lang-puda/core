@@ -15,13 +15,12 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryMapper}
 import Kit.Core.Types.Shape as Shape
 import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
-import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
 import Kit.Optim.Groups.Parameters {Group, Hyper}
 import Kit.Optim.Groups.Parameters as Parameters
@@ -72,7 +71,7 @@ export type Outcome = { param: Tensor, first: Tensor, second: Tensor }
 
 /** @Kit.Optim.Engine.Optimizers.Update — maps one request to the updated parameter and slots */
 @since("0.1.0")
-export type Update = TryMapper[Request, Outcome, KitError]
+export type Update = Attempt[Request, Outcome]
 
 /// Every algorithm in declaration order.
 @since("0.1.0")
@@ -172,7 +171,7 @@ export fn validateConfig(config: &Config) -> Validation.ValidationResult { valid
  */
 
 @since("0.1.0")
-export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> Result[Config, KitError] {
+export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> Fallible[Config] {
   let config = Config{algorithm: algorithm, hyper: hyper, groups: *groups}
 
   enforce(&config)
@@ -189,7 +188,7 @@ export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> R
  */
 
 @since("0.1.0")
-export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -> Result[(Store, State), KitError] {
+export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -> Stored[State] {
   let accepted = enforce(config)?
   let Some(rule) = RULES.get(accepted.algorithm) else {
     return Error.fail(Error.UnsupportedOperation, "optimizer algorithm has no update rule")
@@ -221,7 +220,7 @@ export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -
 }
 
 /// The existing slot of `name`, or zero tensors shaped like `param` on first use.
-fn slotFor(state: &State, name: Str, param: &Tensor) -> Result[Slot, KitError] {
+fn slotFor(state: &State, name: Str, param: &Tensor) -> Fallible[Slot] {
   match state.slots.get(name) {
     case Some(found) => Ok(found)
     case None => {
@@ -234,7 +233,7 @@ fn slotFor(state: &State, name: Str, param: &Tensor) -> Result[Slot, KitError] {
 }
 
 /// Packed lanes of param, grad, first slot, and second slot after verifying equal shapes.
-fn laneParts(request: &Request) -> Result[(Lanes.Lanes, Lanes.Lanes, Lanes.Lanes, Lanes.Lanes), KitError] {
+fn laneParts(request: &Request) -> Fallible[(Lanes.Lanes, Lanes.Lanes, Lanes.Lanes, Lanes.Lanes)] {
   if request.param.shape != request.grad.shape || request.param.shape != request.first.shape || request.param.shape != request.second.shape {
     return Error.fail(Error.ShapeMismatch, "optimizer tensors must share the parameter shape " + Shape.render(&request.param.shape))
   }
@@ -246,7 +245,7 @@ fn laneParts(request: &Request) -> Result[(Lanes.Lanes, Lanes.Lanes, Lanes.Lanes
 fn wrapLike(data: Lanes.Lanes, like: &Tensor) -> Tensor { Tensors.wrapRounded(data, like.shape, like.dtype) }
 
 /// Unwraps a binary lane kernel result or returns a shape mismatch.
-fn requireLanes(result: Option[Lanes.Lanes]) -> Result[Lanes.Lanes, KitError] {
+fn requireLanes(result: Option[Lanes.Lanes]) -> Fallible[Lanes.Lanes] {
   match result {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.ShapeMismatch, "optimizer lane length mismatch")
@@ -260,14 +259,14 @@ fn power(base: Float64, exponent: Int) -> Float64 { Option.unwrapOr(F.powf(base,
 fn root(value: Float64) -> Float64 { Option.unwrapOr(F.sqrt(value), 0.0) }
 
 /// Coupled weight-decay gradient `g + wd * w`.
-fn coupledGrad(g: &Lanes.Lanes, w: &Lanes.Lanes, wd: Float64) -> Result[Lanes.Lanes, KitError] {
+fn coupledGrad(g: &Lanes.Lanes, w: &Lanes.Lanes, wd: Float64) -> Fallible[Lanes.Lanes] {
   if wd == 0.0 { return Ok(*g) }
 
   requireLanes(Lanes.axpy(g, wd, w))
 }
 
 /// `g' = g + wd * w`; `w' = w - lr * g'`.
-fn sgdRule(request: Request) -> Result[Outcome, KitError] {
+fn sgdRule(request: Request) -> Fallible[Outcome] {
   let (w, g, _, _) = laneParts(&request)?
   let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
   let nextW = requireLanes(Lanes.axpy(&w, -request.hyper.learningRate, &adjusted))?
@@ -276,7 +275,7 @@ fn sgdRule(request: Request) -> Result[Outcome, KitError] {
 }
 
 /// `g' = g + wd * w`; `m' = momentum * m + g'`; `w' = w - lr * m'`.
-fn momentumRule(request: Request) -> Result[Outcome, KitError] {
+fn momentumRule(request: Request) -> Fallible[Outcome] {
   let (w, g, m, _) = laneParts(&request)?
   let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
   let scaledM = Lanes.scale(&m, request.hyper.momentum)
@@ -287,7 +286,7 @@ fn momentumRule(request: Request) -> Result[Outcome, KitError] {
 }
 
 /// `g' = g + wd * w`; `v' = v + g'^2`; `w' = w - lr * g' / (sqrt(v') + eps)`.
-fn adagradRule(request: Request) -> Result[Outcome, KitError] {
+fn adagradRule(request: Request) -> Fallible[Outcome] {
   let (w, g, _, v) = laneParts(&request)?
   let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
   let gSq = requireLanes(Lanes.multiply(&adjusted, &adjusted))?
@@ -300,7 +299,7 @@ fn adagradRule(request: Request) -> Result[Outcome, KitError] {
 }
 
 /// `g' = g + wd * w`; `v' = b2 * v + (1 - b2) * g'^2`; `w' = w - lr * g' / (sqrt(v') + eps)`.
-fn rmsPropRule(request: Request) -> Result[Outcome, KitError] {
+fn rmsPropRule(request: Request) -> Fallible[Outcome] {
   let (w, g, _, v) = laneParts(&request)?
   let b2 = request.hyper.beta2
   let adjusted = coupledGrad(&g, &w, request.hyper.weightDecay)?
@@ -315,7 +314,7 @@ fn rmsPropRule(request: Request) -> Result[Outcome, KitError] {
 }
 
 /// Coupled Adam with bias-corrected moments and coupled weight decay.
-fn adamRule(request: Request) -> Result[Outcome, KitError] {
+fn adamRule(request: Request) -> Fallible[Outcome] {
   let (w, g, m, v) = laneParts(&request)?
   let b1 = request.hyper.beta1
   let b2 = request.hyper.beta2
@@ -335,7 +334,7 @@ fn adamRule(request: Request) -> Result[Outcome, KitError] {
 }
 
 /// Decoupled Adam: moments on raw gradients, decay added to the update.
-fn adamWRule(request: Request) -> Result[Outcome, KitError] {
+fn adamWRule(request: Request) -> Fallible[Outcome] {
   let (w, g, m, v) = laneParts(&request)?
   let b1 = request.hyper.beta1
   let b2 = request.hyper.beta2
@@ -355,7 +354,7 @@ fn adamWRule(request: Request) -> Result[Outcome, KitError] {
 }
 
 /// Adamax: infinite-norm second slot and first-moment bias correction.
-fn adamaxRule(request: Request) -> Result[Outcome, KitError] {
+fn adamaxRule(request: Request) -> Fallible[Outcome] {
   let (w, g, m, v) = laneParts(&request)?
   let b1 = request.hyper.beta1
   let b2 = request.hyper.beta2
@@ -374,7 +373,7 @@ fn adamaxRule(request: Request) -> Result[Outcome, KitError] {
 }
 
 /// Rectified Adam: decoupled decay with variance rectification when `rho_t > 4`.
-fn radamRule(request: Request) -> Result[Outcome, KitError] {
+fn radamRule(request: Request) -> Fallible[Outcome] {
   let (w, g, m, v) = laneParts(&request)?
   let b1 = request.hyper.beta1
   let b2 = request.hyper.beta2
@@ -405,7 +404,7 @@ fn radamRule(request: Request) -> Result[Outcome, KitError] {
 }
 
 /// Lion: sign of interpolated momentum with decoupled decay, second slot unchanged.
-fn lionRule(request: Request) -> Result[Outcome, KitError] {
+fn lionRule(request: Request) -> Fallible[Outcome] {
   let (w, g, m, _) = laneParts(&request)?
   let b1 = request.hyper.beta1
   let b2 = request.hyper.beta2
@@ -421,7 +420,7 @@ fn lionRule(request: Request) -> Result[Outcome, KitError] {
 }
 
 /// LAMB: Adam moments with layer-wise trust ratio and decoupled decay.
-fn lambRule(request: Request) -> Result[Outcome, KitError] {
+fn lambRule(request: Request) -> Fallible[Outcome] {
   let (w, g, m, v) = laneParts(&request)?
   let b1 = request.hyper.beta1
   let b2 = request.hyper.beta2

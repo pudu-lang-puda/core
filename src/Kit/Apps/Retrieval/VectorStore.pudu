@@ -8,7 +8,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
 
 /** @Kit.Apps.Retrieval.VectorStore.MetricKind — closed set of vector similarity metrics */
@@ -48,7 +48,7 @@ const SCORERS: Map[MetricKind, Mapper[ScorePair, Float64]] = mapOf([
  */
 
 @since("0.1.0")
-export fn empty(dim: Int) -> Result[VectorIndex, KitError] {
+export fn empty(dim: Int) -> Fallible[VectorIndex] {
   if dim <= 0 { return Error.fail(Error.InvalidArgument, "VectorIndex requires positive dimension") }
 
   Ok(VectorIndex{dim: dim, docs: []})
@@ -63,7 +63,7 @@ export fn empty(dim: Int) -> Result[VectorIndex, KitError] {
  */
 
 @since("0.1.0")
-export fn add(index: &VectorIndex, doc: Document) -> Result[VectorIndex, KitError] {
+export fn add(index: &VectorIndex, doc: Document) -> Fallible[VectorIndex] {
   if doc.embedding.length() != index.dim {
     return Error.fail(Error.ShapeMismatch, "document embedding dim " + doc.embedding.length().toText() + " does not match index dim " + index.dim.toText())
   }
@@ -82,7 +82,7 @@ export fn add(index: &VectorIndex, doc: Document) -> Result[VectorIndex, KitErro
  */
 
 @since("0.1.0")
-export fn search(index: &VectorIndex, query: &Array[Float64], topK: Int, metric: MetricKind) -> Result[Array[SearchHit], KitError] {
+export fn search(index: &VectorIndex, query: &Array[Float64], topK: Int, metric: MetricKind) -> Fallible[Array[SearchHit]] {
   if query.length() != index.dim {
     return Error.fail(Error.ShapeMismatch, "query dim " + query.length().toText() + " does not match index dim " + index.dim.toText())
   }

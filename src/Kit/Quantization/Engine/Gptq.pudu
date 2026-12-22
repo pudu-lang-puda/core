@@ -4,7 +4,7 @@ module Kit.Quantization.Engine.Gptq
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Decomp as Decomp
@@ -33,7 +33,7 @@ export fn quantizeGptq(
   calibrationInputs: &Tensor,
   bits: Int,
   dampPercent: Float64
-) -> Result[GptqResult, KitError] {
+) -> Fallible[GptqResult] {
   if Tensors.rank(weights) != 2 || Tensors.rank(calibrationInputs) != 2 {
     return Error.fail(Error.ShapeMismatch, "quantizeGptq requires rank-2 weights and calibrationInputs")
   }

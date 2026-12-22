@@ -24,7 +24,7 @@ Keeps `MetalOptions` validation rules isolated in the `Schemas` tier for `Kit.Me
 ```pudu
 export fn optionsSchema() -> Validator.Validator[MetalOptions]
 export fn validateOptions(options: &MetalOptions) -> Validation.ValidationResult
-export fn checked(options: MetalOptions) -> Result[MetalOptions, KitError]
+export fn checked(options: MetalOptions) -> Fallible[MetalOptions]
 ```
 
 ## Grill Log

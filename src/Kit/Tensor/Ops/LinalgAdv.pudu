@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.LinalgAdv
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Decomp as Decomp
@@ -39,7 +39,7 @@ export type PolarFactor = { u: Tensor, p: Tensor }
  */
 
 @since("0.1.0")
-export fn luSolve(b: &Tensor, lu: &LuFactor) -> Result[Tensor, KitError] {
+export fn luSolve(b: &Tensor, lu: &LuFactor) -> Fallible[Tensor] {
   if Tensors.rank(b) != 2 || b.shape[0] != lu.pivot.length() {
     return Error.fail(Error.ShapeMismatch, "luSolve requires B [n, k] matching LU pivot length")
   }
@@ -69,7 +69,7 @@ export fn luSolve(b: &Tensor, lu: &LuFactor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn polar(matrix: &Tensor) -> Result[PolarFactor, KitError] {
+export fn polar(matrix: &Tensor) -> Fallible[PolarFactor] {
   let svd = Eigen.svd(matrix)?
   let u = Linalg.matmul(&svd.u, &svd.vt)?
   let v = View.t(&svd.vt)?
@@ -103,7 +103,7 @@ export fn polar(matrix: &Tensor) -> Result[PolarFactor, KitError] {
  */
 
 @since("0.1.0")
-export fn matrixSqrth(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn matrixSqrth(matrix: &Tensor) -> Fallible[Tensor] {
   let eig = Eigen.eigh(matrix)?
   let ev = Tensors.values(&eig.values)
   let q = Tensors.values(&eig.vectors)
@@ -136,7 +136,7 @@ export fn matrixSqrth(matrix: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn vecdot(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn vecdot(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(a) != 2 || a.shape != b.shape { return Error.fail(Error.ShapeMismatch, "vecdot requires matching rank-2 tensors") }
 
   let n = a.shape[0]
@@ -165,7 +165,7 @@ export fn vecdot(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn svdLowrank(matrix: &Tensor, q: Int) -> Result[SvdFactor, KitError] {
+export fn svdLowrank(matrix: &Tensor, q: Int) -> Fallible[SvdFactor] {
   let full = Eigen.svd(matrix)?
   let k = full.s.shape[0]
 
@@ -187,7 +187,7 @@ export fn svdLowrank(matrix: &Tensor, q: Int) -> Result[SvdFactor, KitError] {
  */
 
 @since("0.1.0")
-export fn pcaLowrank(matrix: &Tensor, q: Int) -> Result[SvdFactor, KitError] {
+export fn pcaLowrank(matrix: &Tensor, q: Int) -> Fallible[SvdFactor] {
   if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "pcaLowrank requires a rank-2 matrix") }
 
   let rows = matrix.shape[0]
@@ -223,7 +223,7 @@ export fn pcaLowrank(matrix: &Tensor, q: Int) -> Result[SvdFactor, KitError] {
  */
 
 @since("0.1.0")
-export fn matrixNorm(matrix: &Tensor, kind: MatrixNormKind) -> Result[Float64, KitError] {
+export fn matrixNorm(matrix: &Tensor, kind: MatrixNormKind) -> Fallible[Float64] {
   if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "matrixNorm requires a rank-2 matrix") }
 
   let rows = matrix.shape[0]
@@ -283,7 +283,7 @@ export fn matrixNorm(matrix: &Tensor, kind: MatrixNormKind) -> Result[Float64, K
  */
 
 @since("0.1.0")
-export fn einsum2(equation: Str, a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+export fn einsum2(equation: Str, a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   if equation == "ij,jk->ik" || equation == "bij,bjk->bik" { return Linalg.matmul(a, b) }
   if equation == "ij,kj->ik" { return Linalg.matmul(a, &View.t(b)?) }
   if equation == "ji,jk->ik" { return Linalg.matmul(&View.t(a)?, b) }

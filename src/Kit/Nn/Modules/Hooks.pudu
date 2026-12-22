@@ -7,8 +7,8 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Autograd.Graph.Tape {Var}
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {BiMapper, TryBiMapper, TryMapper}
+import Kit.Core.Errors.Error {Attempt, AttemptWith, Fallible}
+import Kit.Core.Functions.Callback {BiMapper}
 import Kit.Nn.Modules.Module {Module}
 import Kit.Nn.State.Parametrize {ParametrizationList}
 import Kit.Nn.State.Parametrize as Parametrize
@@ -50,35 +50,35 @@ export type BackwardHookContext = { target: Module, gradInputs: Array[Tensor], g
 
 /** Forward pre-hook mapping `(target, input)` to a possibly transformed input variable. */
 @since("0.1.0")
-export type ForwardPreHook = TryBiMapper[Module, Var, Var, KitError]
+export type ForwardPreHook = AttemptWith[Module, Var]
 
 /** Forward hook mapping `ForwardHookContext` to a possibly transformed output variable. */
 @since("0.1.0")
-export type ForwardHook = TryMapper[ForwardHookContext, Var, KitError]
+export type ForwardHook = Attempt[ForwardHookContext, Var]
 
 /** Backward hook mapping `(target, gradOutput)` to a possibly transformed gradient tensor. */
 @since("0.1.0")
-export type BackwardHook = TryBiMapper[Module, Tensor, Tensor, KitError]
+export type BackwardHook = AttemptWith[Module, Tensor]
 
 /** Full backward pre-hook mapping `(target, gradOutputs)` to possibly transformed output gradients. */
 @since("0.1.0")
-export type FullBackwardPreHook = TryBiMapper[Module, Array[Tensor], Array[Tensor], KitError]
+export type FullBackwardPreHook = AttemptWith[Module, Array[Tensor]]
 
 /** Full backward hook mapping `BackwardHookContext` to possibly transformed input gradients. */
 @since("0.1.0")
-export type FullBackwardHook = TryMapper[BackwardHookContext, Array[Tensor], KitError]
+export type FullBackwardHook = Attempt[BackwardHookContext, Array[Tensor]]
 
 /** Buffer-registration hook intercepting `(name, buffer)` before insertion into a module store. */
 @since("0.1.0")
-export type BufferRegistrationHook = TryBiMapper[Str, Tensor, Tensor, KitError]
+export type BufferRegistrationHook = AttemptWith[Str, Tensor]
 
 /** Parameter-registration hook intercepting `(name, parameter)` before insertion into a module store. */
 @since("0.1.0")
-export type ParameterRegistrationHook = TryBiMapper[Str, Tensor, Tensor, KitError]
+export type ParameterRegistrationHook = AttemptWith[Str, Tensor]
 
 /** Submodule-registration hook intercepting `(name, submodule)` before attachment to a parent module. */
 @since("0.1.0")
-export type ModuleRegistrationHook = TryBiMapper[Str, Module, Module, KitError]
+export type ModuleRegistrationHook = AttemptWith[Str, Module]
 
 /** Immutable registry of module lifecycle hooks partitioned by `HookKind`. */
 @since("0.1.0")
@@ -193,7 +193,7 @@ fn removeModuleRegistration(registry: ModuleHookRegistry, targetId: Int) -> Modu
 fn noopRemover(registry: ModuleHookRegistry, _targetId: Int) -> ModuleHookRegistry { registry }
 
 /// Evaluates every transform in `list` sequentially starting from `list.original`.
-fn evaluateParametrization(list: &ParametrizationList) -> Result[Tensor, KitError] {
+fn evaluateParametrization(list: &ParametrizationList) -> Fallible[Tensor] {
   var current = list.original
 
   for step in list.transforms { current = step(current)? }
@@ -333,7 +333,7 @@ export fn emptyCache() -> ParametrizationCache { ParametrizationCache{active: tr
  */
 
 @since("0.1.0")
-export fn cached(cache: &ParametrizationCache, name: Str, list: &ParametrizationList) -> Result[(ParametrizationCache, Tensor), KitError] {
+export fn cached(cache: &ParametrizationCache, name: Str, list: &ParametrizationList) -> Fallible[(ParametrizationCache, Tensor)] {
   if !cache.active {
     let computed = evaluateParametrization(list)?
 
@@ -382,6 +382,6 @@ export fn typeBeforeParametrizations(target: &Module) -> Str {
  */
 
 @since("0.1.0")
-export fn remove(store: &Store, name: Str) -> Result[Store, KitError] {
+export fn remove(store: &Store, name: Str) -> Fallible[Store] {
   Parametrize.removePruning(store, name)
 }

@@ -5,7 +5,7 @@ module Kit.Optim.Engine.SecondOrder
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Projection}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -56,7 +56,7 @@ export fn lbfgsStep(
   state: &LbfgsState,
   lr: Float64,
   historySize: Int
-) -> Result[(Tensor, LbfgsState), KitError] {
+) -> Fallible[(Tensor, LbfgsState)] {
   if param.shape != grad.shape || lr <= 0.0 || historySize < 1 {
     return Error.fail(Error.InvalidArgument, "invalid lbfgsStep arguments")
   }
@@ -168,7 +168,7 @@ export fn asgdStep(
   lambd: Float64,
   alpha: Float64,
   t0: Float64
-) -> Result[(Tensor, AsgdState), KitError] {
+) -> Fallible[(Tensor, AsgdState)] {
   if param.shape != grad.shape || param.shape != state.ax.shape || lr <= 0.0 {
     return Error.fail(Error.InvalidArgument, "invalid asgdStep arguments")
   }

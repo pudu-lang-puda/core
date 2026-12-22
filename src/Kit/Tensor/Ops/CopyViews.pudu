@@ -8,13 +8,13 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {BiMapper}
 import Kit.Core.Functions.Combinators as Combinators
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Layout.Transform as Transform
@@ -38,7 +38,7 @@ export fn aliasCopy(tensor: &Tensor) -> Tensor { materialize(tensor) }
 
 /** Materializes a bounds-checked strided view over `tensor` into fresh contiguous storage. */
 @since("0.1.0")
-export fn asStridedCopy(tensor: &Tensor, size: &Array[Int], stride: &Array[Int], storageOffset: Int) -> Result[Tensor, KitError] {
+export fn asStridedCopy(tensor: &Tensor, size: &Array[Int], stride: &Array[Int], storageOffset: Int) -> Fallible[Tensor] {
   let view = CastsAndMeta.asStrided(tensor, size, stride, storageOffset)?
 
   Ok(materialize(&view))
@@ -50,7 +50,7 @@ export fn detachCopy(tensor: &Tensor) -> Tensor { materialize(tensor) }
 
 /** Extracts the `offset`-th diagonal across axes `dim1` and `dim2` into fresh contiguous storage. */
 @since("0.1.0")
-export fn diagonalCopy(tensor: &Tensor, offset: Int, dim1: Int, dim2: Int) -> Result[Tensor, KitError] {
+export fn diagonalCopy(tensor: &Tensor, offset: Int, dim1: Int, dim2: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r < 2 { return Error.fail(Error.ShapeMismatch, "diagonalCopy requires rank >= 2") }
@@ -99,7 +99,7 @@ export fn diagonalCopy(tensor: &Tensor, offset: Int, dim1: Int, dim2: Int) -> Re
 
 /** Expands `tensor` to broadcast shape `target` and materializes a contiguous copy. */
 @since("0.1.0")
-export fn expandCopy(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError] {
+export fn expandCopy(tensor: &Tensor, target: &Array[Int]) -> Fallible[Tensor] {
   let view = View.expand(tensor, target)?
 
   Ok(materialize(&view))
@@ -107,7 +107,7 @@ export fn expandCopy(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, Kit
 
 /** Narrows `tensor` along `dim` to `[start, start + length)` and materializes a contiguous copy. */
 @since("0.1.0")
-export fn narrowCopy(tensor: &Tensor, dim: Int, start: Int, length: Int) -> Result[Tensor, KitError] {
+export fn narrowCopy(tensor: &Tensor, dim: Int, start: Int, length: Int) -> Fallible[Tensor] {
   let view = Transform.narrow(tensor, dim, start, length)?
 
   Ok(materialize(&view))
@@ -115,7 +115,7 @@ export fn narrowCopy(tensor: &Tensor, dim: Int, start: Int, length: Int) -> Resu
 
 /** Permutes `tensor` axes according to `order` and materializes a contiguous copy. */
 @since("0.1.0")
-export fn permuteCopy(tensor: &Tensor, order: &Array[Int]) -> Result[Tensor, KitError] {
+export fn permuteCopy(tensor: &Tensor, order: &Array[Int]) -> Fallible[Tensor] {
   let view = View.permute(tensor, order)?
 
   Ok(materialize(&view))
@@ -123,7 +123,7 @@ export fn permuteCopy(tensor: &Tensor, order: &Array[Int]) -> Result[Tensor, Kit
 
 /** Selects slice `index` along `axis` and materializes a contiguous copy. */
 @since("0.1.0")
-export fn selectCopy(tensor: &Tensor, axis: Int, index: Int) -> Result[Tensor, KitError] {
+export fn selectCopy(tensor: &Tensor, axis: Int, index: Int) -> Fallible[Tensor] {
   let view = View.select(tensor, axis, index)?
 
   Ok(materialize(&view))
@@ -131,7 +131,7 @@ export fn selectCopy(tensor: &Tensor, axis: Int, index: Int) -> Result[Tensor, K
 
 /** Slices `tensor` along `axis` over `[start, stop)` by `step` and materializes a contiguous copy. */
 @since("0.1.0")
-export fn sliceCopy(tensor: &Tensor, axis: Int, start: Int, stop: Int, step: Int) -> Result[Tensor, KitError] {
+export fn sliceCopy(tensor: &Tensor, axis: Int, start: Int, stop: Int, step: Int) -> Fallible[Tensor] {
   let view = View.slice(tensor, axis, start, stop, step)?
 
   Ok(materialize(&view))
@@ -139,7 +139,7 @@ export fn sliceCopy(tensor: &Tensor, axis: Int, start: Int, stop: Int, step: Int
 
 /** Splits `tensor` along `dim` into contiguous chunks of at most `splitSize` elements. */
 @since("0.1.0")
-export fn splitCopy(tensor: &Tensor, splitSize: Int, dim: Int) -> Result[Array[Tensor], KitError] {
+export fn splitCopy(tensor: &Tensor, splitSize: Int, dim: Int) -> Fallible[Array[Tensor]] {
   if splitSize <= 0 { return Error.fail(Error.InvalidArgument, "splitCopy splitSize must be positive") }
 
   let d = Shape.normalizeAxis(dim, Tensors.rank(tensor))?
@@ -160,7 +160,7 @@ export fn splitCopy(tensor: &Tensor, splitSize: Int, dim: Int) -> Result[Array[T
 
 /** Splits `tensor` along `dim` into contiguous chunks with exact extents `sizes`. */
 @since("0.1.0")
-export fn splitWithSizesCopy(tensor: &Tensor, sizes: &Array[Int], dim: Int) -> Result[Array[Tensor], KitError] {
+export fn splitWithSizesCopy(tensor: &Tensor, sizes: &Array[Int], dim: Int) -> Fallible[Array[Tensor]] {
   let d = Shape.normalizeAxis(dim, Tensors.rank(tensor))?
   var pos = 0
   var parts: Array[Tensor] = []
@@ -191,7 +191,7 @@ export fn squeezeCopy(tensor: &Tensor) -> Tensor {
 
 /** Transposes the last two axes of `tensor` and materializes a contiguous copy. */
 @since("0.1.0")
-export fn tCopy(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn tCopy(tensor: &Tensor) -> Fallible[Tensor] {
   let view = View.t(tensor)?
 
   Ok(materialize(&view))
@@ -199,7 +199,7 @@ export fn tCopy(tensor: &Tensor) -> Result[Tensor, KitError] {
 
 /** Swaps axes `first` and `second` of `tensor` and materializes a contiguous copy. */
 @since("0.1.0")
-export fn transposeCopy(tensor: &Tensor, first: Int, second: Int) -> Result[Tensor, KitError] {
+export fn transposeCopy(tensor: &Tensor, first: Int, second: Int) -> Fallible[Tensor] {
   let view = View.transpose(tensor, first, second)?
 
   Ok(materialize(&view))
@@ -207,7 +207,7 @@ export fn transposeCopy(tensor: &Tensor, first: Int, second: Int) -> Result[Tens
 
 /** Unbinds `tensor` along `dim`, returning an array of contiguous copies. */
 @since("0.1.0")
-export fn unbindCopy(tensor: &Tensor, dim: Int) -> Result[Array[Tensor], KitError] {
+export fn unbindCopy(tensor: &Tensor, dim: Int) -> Fallible[Array[Tensor]] {
   let views = Transform.unbind(tensor, dim)?
 
   Ok(views.map(|v: Tensor| materialize(&v)))
@@ -215,7 +215,7 @@ export fn unbindCopy(tensor: &Tensor, dim: Int) -> Result[Array[Tensor], KitErro
 
 /** Extracts sliding windows of length `size` with stride `step` along `dim` into a contiguous copy. */
 @since("0.1.0")
-export fn unfoldCopy(tensor: &Tensor, dim: Int, size: Int, step: Int) -> Result[Tensor, KitError] {
+export fn unfoldCopy(tensor: &Tensor, dim: Int, size: Int, step: Int) -> Fallible[Tensor] {
   if size < 0 { return Error.fail(Error.InvalidArgument, "unfoldCopy size must be non-negative") }
   if step <= 0 { return Error.fail(Error.InvalidArgument, "unfoldCopy step must be positive") }
 
@@ -242,7 +242,7 @@ export fn unfoldCopy(tensor: &Tensor, dim: Int, size: Int, step: Int) -> Result[
 
 /** Inserts a unit-extent axis at `axis` and materializes a contiguous copy. */
 @since("0.1.0")
-export fn unsqueezeCopy(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+export fn unsqueezeCopy(tensor: &Tensor, axis: Int) -> Fallible[Tensor] {
   let view = View.unsqueeze(tensor, axis)?
 
   Ok(materialize(&view))
@@ -250,15 +250,15 @@ export fn unsqueezeCopy(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] 
 
 /** Materializes a real `[..., 2]` tensor into a contiguous `ComplexPair`. */
 @since("0.1.0")
-export fn viewAsComplexCopy(tensor: &Tensor) -> Result[ComplexPair, KitError] { FinalCompat.viewAsComplex(tensor) }
+export fn viewAsComplexCopy(tensor: &Tensor) -> Fallible[ComplexPair] { FinalCompat.viewAsComplex(tensor) }
 
 /** Materializes a `ComplexPair` into a contiguous interleaved real `[..., 2]` tensor. */
 @since("0.1.0")
-export fn viewAsRealCopy(pair: &ComplexPair) -> Result[Tensor, KitError] { FinalCompat.viewAsReal(pair) }
+export fn viewAsRealCopy(pair: &ComplexPair) -> Fallible[Tensor] { FinalCompat.viewAsReal(pair) }
 
 /** Reshapes `tensor` to `shape` (supporting one `-1` inferred extent) and materializes a contiguous copy. */
 @since("0.1.0")
-export fn viewCopy(tensor: &Tensor, shape: &Array[Int]) -> Result[Tensor, KitError] {
+export fn viewCopy(tensor: &Tensor, shape: &Array[Int]) -> Fallible[Tensor] {
   let view = View.reshape(tensor, shape)?
 
   Ok(materialize(&view))
@@ -266,7 +266,7 @@ export fn viewCopy(tensor: &Tensor, shape: &Array[Int]) -> Result[Tensor, KitErr
 
 /** Broadcasts `src` to `target.shape`, rounds onto `target.dtype`, and returns a contiguous tensor. */
 @since("0.1.0")
-export fn copy(target: &Tensor, src: &Tensor) -> Result[Tensor, KitError] {
+export fn copy(target: &Tensor, src: &Tensor) -> Fallible[Tensor] {
   let expanded = View.expand(src, &target.shape)?
 
   Tensors.fromValues(&Tensors.values(&expanded), &target.shape, target.dtype)
@@ -274,11 +274,11 @@ export fn copy(target: &Tensor, src: &Tensor) -> Result[Tensor, KitError] {
 
 /** Returns a zero-filled contiguous tensor matching `tensor.shape` and `tensor.dtype`. */
 @since("0.1.0")
-export fn zero(tensor: &Tensor) -> Result[Tensor, KitError] { Create.zeros(&tensor.shape, tensor.dtype) }
+export fn zero(tensor: &Tensor) -> Fallible[Tensor] { Create.zeros(&tensor.shape, tensor.dtype) }
 
 /** Fills a tensor shaped like `tensor` with discrete uniform integers in `[low, high)` drawn from `stream`. */
 @since("0.1.0")
-export fn random(stream: &Stream, tensor: &Tensor, low: Int, high: Int) -> Result[(Stream, Tensor), KitError] {
+export fn random(stream: &Stream, tensor: &Tensor, low: Int, high: Int) -> Drawn[Tensor] {
   if low >= high { return Error.fail(Error.InvalidArgument, "random requires low < high") }
 
   let span = F.fromInt(high - low)
@@ -302,7 +302,7 @@ export fn random(stream: &Stream, tensor: &Tensor, low: Int, high: Int) -> Resul
 
 /** Applies elementwise binary function `f` over `tensor` and broadcast `other`, rounded onto `tensor.dtype`. */
 @since("0.1.0")
-export fn map(tensor: &Tensor, other: &Tensor, f: BiMapper[Float64, Float64, Float64]) -> Result[Tensor, KitError] {
+export fn map(tensor: &Tensor, other: &Tensor, f: BiMapper[Float64, Float64, Float64]) -> Fallible[Tensor] {
   let rhs = View.expand(other, &tensor.shape)?
   let a = Tensors.values(tensor)
   let b = Tensors.values(&rhs)
@@ -313,7 +313,7 @@ export fn map(tensor: &Tensor, other: &Tensor, f: BiMapper[Float64, Float64, Flo
 
 /** Resizes `tensor` to `shape`, preserving existing flat elements in row-major order and zero-padding any growth. */
 @since("0.1.0")
-export fn resize(tensor: &Tensor, shape: &Array[Int]) -> Result[Tensor, KitError] {
+export fn resize(tensor: &Tensor, shape: &Array[Int]) -> Fallible[Tensor] {
   let targetCount = Shape.validate(shape)?
   let src = Tensors.values(tensor)
   let copyCount = if src.length() < targetCount { src.length() } else { targetCount }
@@ -327,11 +327,11 @@ export fn resize(tensor: &Tensor, shape: &Array[Int]) -> Result[Tensor, KitError
 
 /** Resizes `tensor` to match `template.shape`, preserving flat elements and zero-padding any growth. */
 @since("0.1.0")
-export fn resizeAs(tensor: &Tensor, template: &Tensor) -> Result[Tensor, KitError] { resize(tensor, &template.shape) }
+export fn resizeAs(tensor: &Tensor, template: &Tensor) -> Fallible[Tensor] { resize(tensor, &template.shape) }
 
 /** Replaces `target`'s shape and storage with a contiguous copy of `source` cast to `target.dtype`. */
 @since("0.1.0")
-export fn set(target: &Tensor, source: &Tensor) -> Result[Tensor, KitError] {
+export fn set(target: &Tensor, source: &Tensor) -> Fallible[Tensor] {
   Ok(Tensors.cast(&materialize(source), target.dtype))
 }
 
@@ -341,7 +341,7 @@ export fn shareMemory(tensor: &Tensor) -> Tensor { Tensors.contiguous(tensor) }
 
 /** Renormalizes rows of rank-2 `weights` selected by `indices` whose `Lp` norm exceeds `maxNorm`. */
 @since("0.1.0")
-export fn embeddingRenorm(weights: &Tensor, indices: &Array[Int], maxNorm: Float64, normType: Float64) -> Result[Tensor, KitError] {
+export fn embeddingRenorm(weights: &Tensor, indices: &Array[Int], maxNorm: Float64, normType: Float64) -> Fallible[Tensor] {
   if Tensors.rank(weights) != 2 { return Error.fail(Error.ShapeMismatch, "embeddingRenorm requires a rank-2 weights table") }
   if !F.isFinite(maxNorm) || maxNorm <= 0.0 {
     return Error.fail(Error.InvalidArgument, "embeddingRenorm maxNorm must be finite and positive")
@@ -386,7 +386,7 @@ export fn embeddingRenorm(weights: &Tensor, indices: &Array[Int], maxNorm: Float
 
 /** Decodes a rank-1 tensor of `dtype` from little-endian `buffer` at byte `offset` (`count == -1` decodes all remaining elements). */
 @since("0.1.0")
-export fn fromBuffer(buffer: &Bytes, dtype: DType, count: Int, offset: Int) -> Result[Tensor, KitError] {
+export fn fromBuffer(buffer: &Bytes, dtype: DType, count: Int, offset: Int) -> Fallible[Tensor] {
   let totalBytes = Bytes.length(buffer)
 
   if offset < 0 || offset > totalBytes {
@@ -414,7 +414,7 @@ export fn fromBuffer(buffer: &Bytes, dtype: DType, count: Int, offset: Int) -> R
 
 /** Reads raw little-endian bytes from `path` and decodes a rank-1 tensor of `dtype` (`size == -1` decodes the whole file). */
 @since("0.1.0")
-export fn fromFile(path: Str, dtype: DType, size: Int) -> Result[Tensor, KitError] {
+export fn fromFile(path: Str, dtype: DType, size: Int) -> Fallible[Tensor] {
   if path.isEmpty() { return Error.fail(Error.InvalidArgument, "fromFile requires a non-empty path") }
 
   let Ok(buf) = Io.readAllBytes(path) else {

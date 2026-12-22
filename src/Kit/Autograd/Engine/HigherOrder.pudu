@@ -3,22 +3,21 @@
 module Kit.Autograd.Engine.HigherOrder
 
 import Std.Math.Float as F
+import Kit.Core.Errors.Error {AttemptOn, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryProjection}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /** @Kit.Autograd.Engine.HigherOrder.VectorFn — fallible function mapping a rank-1 tensor to a rank-1 tensor */
 @since("0.1.0")
-export type VectorFn = TryProjection[Tensor, Tensor, KitError]
+export type VectorFn = AttemptOn[Tensor]
 
 /** @Kit.Autograd.Engine.HigherOrder.ScalarFn — fallible function mapping a rank-1 tensor to a scalar */
 @since("0.1.0")
-export type ScalarFn = TryProjection[Tensor, Float64, KitError]
+export type ScalarFn = AttemptOn[Tensor, Float64]
 
-fn perturb(vals: &Array[Float64], idx: Int, delta: Float64, dtype: Dtypes.DType) -> Result[Tensor, KitError] {
+fn perturb(vals: &Array[Float64], idx: Int, delta: Float64, dtype: Dtypes.DType) -> Fallible[Tensor] {
   var copy = *vals
 
   copy[idx] = copy[idx] + delta
@@ -36,7 +35,7 @@ fn perturb(vals: &Array[Float64], idx: Int, delta: Float64, dtype: Dtypes.DType)
  */
 
 @since("0.1.0")
-export fn jacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn jacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 1 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "jacobian requires rank-1 x and eps > 0") }
 
   let n = x.shape[0]
@@ -71,7 +70,7 @@ export fn jacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Result[Tensor, KitE
  */
 
 @since("0.1.0")
-export fn hessian(f: ScalarFn, x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn hessian(f: ScalarFn, x: &Tensor, eps: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 1 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "hessian requires rank-1 x and eps > 0") }
 
   let n = x.shape[0]
@@ -129,7 +128,7 @@ export fn hessian(f: ScalarFn, x: &Tensor, eps: Float64) -> Result[Tensor, KitEr
  */
 
 @since("0.1.0")
-export fn hvp(f: ScalarFn, x: &Tensor, v: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn hvp(f: ScalarFn, x: &Tensor, v: &Tensor, eps: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 1 || x.shape != v.shape || eps <= 0.0 {
     return Error.fail(Error.InvalidArgument, "hvp requires matching rank-1 x and v and eps > 0")
   }
@@ -162,7 +161,7 @@ export fn hvp(f: ScalarFn, x: &Tensor, v: &Tensor, eps: Float64) -> Result[Tenso
  */
 
 @since("0.1.0")
-export fn vhp(f: ScalarFn, x: &Tensor, v: &Tensor, eps: Float64) -> Result[Tensor, KitError] { hvp(f, x, v, eps) }
+export fn vhp(f: ScalarFn, x: &Tensor, v: &Tensor, eps: Float64) -> Fallible[Tensor] { hvp(f, x, v, eps) }
 
 /**
  * Computes the vector-Jacobian product `v^T @ J(x)` for `f: R^n -> R^m`.
@@ -175,7 +174,7 @@ export fn vhp(f: ScalarFn, x: &Tensor, v: &Tensor, eps: Float64) -> Result[Tenso
  */
 
 @since("0.1.0")
-export fn vjp(f: VectorFn, x: &Tensor, v: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn vjp(f: VectorFn, x: &Tensor, v: &Tensor, eps: Float64) -> Fallible[Tensor] {
   let jMat = jacobian(f, x, eps)?
   let m = jMat.shape[0]
   let n = jMat.shape[1]
@@ -209,7 +208,7 @@ export fn vjp(f: VectorFn, x: &Tensor, v: &Tensor, eps: Float64) -> Result[Tenso
  */
 
 @since("0.1.0")
-export fn gradgradcheck(f: ScalarFn, x: &Tensor, analyticalHessian: &Tensor, eps: Float64, tol: Float64) -> Result[Bool, KitError] {
+export fn gradgradcheck(f: ScalarFn, x: &Tensor, analyticalHessian: &Tensor, eps: Float64, tol: Float64) -> Fallible[Bool] {
   let numH = hessian(f, x, eps)?
 
   if numH.shape != analyticalHessian.shape { return Ok(false) }

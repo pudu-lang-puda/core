@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Tensor.Ops.Decomp as Decomp
 import Kit.Tensor.Sparse.Csr as Csr
@@ -28,7 +28,7 @@ export type CooMatrix = { rows: Int, cols: Int, rowIndices: Array[Int], colIndic
  */
 
 @since("0.1.0")
-export fn cooFromDense(tensor: &Tensor, tolerance: Float64) -> Result[CooMatrix, KitError] {
+export fn cooFromDense(tensor: &Tensor, tolerance: Float64) -> Fallible[CooMatrix] {
   if Tensors.rank(tensor) != 2 { return Error.fail(Error.ShapeMismatch, "cooFromDense requires a rank-2 tensor") }
 
   let rows = tensor.shape[0]
@@ -61,7 +61,7 @@ export fn cooFromDense(tensor: &Tensor, tolerance: Float64) -> Result[CooMatrix,
  */
 
 @since("0.1.0")
-export fn cooToDense(coo: &CooMatrix) -> Result[Tensor, KitError] {
+export fn cooToDense(coo: &CooMatrix) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for _ in 0..(coo.rows * coo.cols) { out = out.push(0.0) }
@@ -88,7 +88,7 @@ export fn cooToDense(coo: &CooMatrix) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn coalesce(coo: &CooMatrix) -> Result[CooMatrix, KitError] {
+export fn coalesce(coo: &CooMatrix) -> Fallible[CooMatrix] {
   let dense = cooToDense(coo)?
 
   cooFromDense(&dense, 0.0)
@@ -102,7 +102,7 @@ export fn coalesce(coo: &CooMatrix) -> Result[CooMatrix, KitError] {
  */
 
 @since("0.1.0")
-export fn cooToCsr(coo: &CooMatrix) -> Result[CsrMatrix, KitError] {
+export fn cooToCsr(coo: &CooMatrix) -> Fallible[CsrMatrix] {
   let dense = cooToDense(coo)?
 
   Csr.fromDense(&dense, 0.0)
@@ -119,7 +119,7 @@ export fn cooToCsr(coo: &CooMatrix) -> Result[CsrMatrix, KitError] {
  */
 
 @since("0.1.0")
-export fn spdiags(diagonal: &Tensor, offset: Int, rows: Int, cols: Int) -> Result[CsrMatrix, KitError] {
+export fn spdiags(diagonal: &Tensor, offset: Int, rows: Int, cols: Int) -> Fallible[CsrMatrix] {
   if Tensors.rank(diagonal) != 1 || rows < 1 || cols < 1 { return Error.fail(Error.InvalidArgument, "invalid spdiags arguments") }
 
   let dv = Tensors.values(diagonal)
@@ -147,7 +147,7 @@ export fn spdiags(diagonal: &Tensor, offset: Int, rows: Int, cols: Int) -> Resul
  */
 
 @since("0.1.0")
-export fn sparseMask(tensor: &Tensor, mask: &CsrMatrix) -> Result[CsrMatrix, KitError] {
+export fn sparseMask(tensor: &Tensor, mask: &CsrMatrix) -> Fallible[CsrMatrix] {
   if Tensors.rank(tensor) != 2 || tensor.shape[0] != mask.rows || tensor.shape[1] != mask.cols {
     return Error.fail(Error.ShapeMismatch, "sparseMask requires dense tensor matching CSR dimensions")
   }
@@ -179,7 +179,7 @@ export fn sparseMask(tensor: &Tensor, mask: &CsrMatrix) -> Result[CsrMatrix, Kit
  */
 
 @since("0.1.0")
-export fn sampledAddmm(mat1: &Tensor, mat2: &Tensor, mask: &CsrMatrix) -> Result[CsrMatrix, KitError] {
+export fn sampledAddmm(mat1: &Tensor, mat2: &Tensor, mask: &CsrMatrix) -> Fallible[CsrMatrix] {
   if Tensors.rank(mat1) != 2 || Tensors.rank(mat2) != 2 || mat1.shape[1] != mat2.shape[0] {
     return Error.fail(Error.ShapeMismatch, "sampledAddmm requires compatible rank-2 matrices")
   }
@@ -219,7 +219,7 @@ export fn sampledAddmm(mat1: &Tensor, mat2: &Tensor, mask: &CsrMatrix) -> Result
  */
 
 @since("0.1.0")
-export fn spsolve(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError] {
+export fn spsolve(a: &CsrMatrix, b: &Tensor) -> Fallible[Tensor] {
   let dense = Csr.toDense(a)?
 
   Decomp.solve(&dense, b)

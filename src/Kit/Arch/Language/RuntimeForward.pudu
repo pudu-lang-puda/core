@@ -13,7 +13,7 @@ import Kit.Compute.Dispatch.Diagnostics {DispatchRecord, DispatchReport}
 import Kit.Compute.Dispatch.Runtime {Runtime}
 import Kit.Compute.Dispatch.Runtime as Runtimes
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device {Device}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType as Dtypes
@@ -38,7 +38,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn uploadStoreToDevice(runtime: &Runtime, weights: &Store, target: Device) -> Result[Store, KitError] {
+export fn uploadStoreToDevice(runtime: &Runtime, weights: &Store, target: Device) -> Fallible[Store] {
   var out = Stores.empty()
 
   for name in Stores.names(weights) {
@@ -72,7 +72,7 @@ export fn forwardLastLogitsWithRuntime(
   weights: &Store,
   tokenIds: &Array[Int],
   pastCaches: &Array[LayerCache]
-) -> Result[(ForwardOutput, DispatchReport), KitError] {
+) -> Fallible[(ForwardOutput, DispatchReport)] {
   let (finalHidden, nextCaches, rep0) = forwardHiddenWithRuntime(runtime, device, config, weights, tokenIds, pastCaches)?
   let seqLen = finalHidden.shape[0]
   let d = finalHidden.shape[1]
@@ -110,7 +110,7 @@ export fn forwardHiddenWithRuntime(
   weights: &Store,
   tokenIds: &Array[Int],
   pastCaches: &Array[LayerCache]
-) -> Result[(Tensor, Array[LayerCache], DispatchReport), KitError] {
+) -> Fallible[(Tensor, Array[LayerCache], DispatchReport)] {
   let cfg = ModelSchemas.enforceConfig(*config)?
   let fSpec = Transformer.familySpec(cfg.family)?
   let seqLen = tokenIds.length()
@@ -222,7 +222,7 @@ export fn forwardHiddenWithRuntime(
 
 /// Refuses a family whose rules the runtime operations do not implement. A sliding window changes
 /// nothing until the context is longer than the window.
-fn enforceRuntimeRules(config: &ModelConfig, spec: &FamilySpec, totalLen: Int) -> Result[(), KitError] {
+fn enforceRuntimeRules(config: &ModelConfig, spec: &FamilySpec, totalLen: Int) -> Fallible[()] {
   let implemented = spec.useRope && spec.useRmsNorm && !spec.gemmaNormShift && spec.gatedMlp && !spec.useGeluGate && !spec.parallelResidual
 
   if !implemented {
@@ -235,7 +235,7 @@ fn enforceRuntimeRules(config: &ModelConfig, spec: &FamilySpec, totalLen: Int) -
   Ok(())
 }
 
-fn addBias(runtime: &Runtime, x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitError] {
+fn addBias(runtime: &Runtime, x: &Tensor, weights: &Store, key: Str) -> Fallible[Tensor] {
   Runtimes.binary(runtime, Elementwise.Add, x, &Stores.get(weights, key)?)
 }
 
@@ -245,7 +245,7 @@ fn logOp(rep: &DispatchReport, op: Str, device: &Device, out: &Tensor) -> Dispat
   Diag.record(rep, DispatchRecord{operation: op, path: path, device: Devices.render(device), dtype: Dtypes.name(out.dtype), fallback: false, reason: "runtime dispatch"})
 }
 
-fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Fallible[Tensor] {
   let vocab = table.shape[0]
   let dim = table.shape[1]
   let tLanes = Tensors.lanes(table)
@@ -264,7 +264,7 @@ fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
   Ok(Tensors.wrap(Linalg.concatAll(&pieces), [ids.length(), dim], Dtypes.Float32))
 }
 
-fn concatSeq(prev: &Tensor, cur: &Tensor) -> Result[Tensor, KitError] {
+fn concatSeq(prev: &Tensor, cur: &Tensor) -> Fallible[Tensor] {
   let combined = Tensors.values(prev).concat(Tensors.values(cur))
 
   Tensors.fromValues(&combined, &[prev.shape[0] + cur.shape[0], prev.shape[1], prev.shape[2]], Dtypes.Float64)

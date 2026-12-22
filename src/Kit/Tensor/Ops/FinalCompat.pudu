@@ -4,13 +4,13 @@ module Kit.Tensor.Ops.FinalCompat
 
 import Std.Math.Float as F
 import Std.Option as Option
+import Kit.Core.Errors.Error {AttemptOn, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {Projection, TryProjection}
+import Kit.Core.Functions.Callback {Projection}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Layout.View as View
@@ -24,11 +24,11 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 /** Returns a tensor matching `tensor`'s shape and dtype filled with `value`. */
 @since("0.1.0")
-export fn fill(tensor: &Tensor, value: Float64) -> Result[Tensor, KitError] { Create.fullLike(tensor, value) }
+export fn fill(tensor: &Tensor, value: Float64) -> Fallible[Tensor] { Create.fullLike(tensor, value) }
 
 /** Returns a copy of rank-2 `matrix` with its main diagonal set to `value`. */
 @since("0.1.0")
-export fn fillDiagonal(matrix: &Tensor, value: Float64) -> Result[Tensor, KitError] {
+export fn fillDiagonal(matrix: &Tensor, value: Float64) -> Fallible[Tensor] {
   if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "fillDiagonal requires a rank-2 matrix") }
 
   let cols = matrix.shape[1]
@@ -48,7 +48,7 @@ export fn fillDiagonal(matrix: &Tensor, value: Float64) -> Result[Tensor, KitErr
  * @returns reduced tensor */
 
 @since("0.1.0")
-export fn indexReduce(target: &Tensor, indices: &Array[Int], src: &Tensor, mode: ReduceMode) -> Result[Tensor, KitError] {
+export fn indexReduce(target: &Tensor, indices: &Array[Int], src: &Tensor, mode: ReduceMode) -> Fallible[Tensor] {
   if Tensors.rank(target) == 1 && Tensors.rank(src) == 1 {
     let t2 = View.reshape(target, &[target.shape[0], 1])?
     let s2 = View.reshape(src, &[src.shape[0], 1])?
@@ -66,7 +66,7 @@ export fn indexReduce(target: &Tensor, indices: &Array[Int], src: &Tensor, mode:
  * @returns rank-1 tensor `[tensor.shape[dim]]` */
 
 @since("0.1.0")
-export fn normExceptDim(tensor: &Tensor, dim: Int) -> Result[Tensor, KitError] {
+export fn normExceptDim(tensor: &Tensor, dim: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r < 1 { return Error.fail(Error.ShapeMismatch, "normExceptDim requires rank >= 1") }
@@ -104,7 +104,7 @@ export fn normExceptDim(tensor: &Tensor, dim: Int) -> Result[Tensor, KitError] {
  * @returns rank-1 range tensor */
 
 @since("0.1.0")
-export fn range(start: Float64, end: Float64, step: Float64, dtype: DType) -> Result[Tensor, KitError] {
+export fn range(start: Float64, end: Float64, step: Float64, dtype: DType) -> Fallible[Tensor] {
   if step == 0.0 { return Error.fail(Error.InvalidArgument, "range step must not be zero") }
   if (step > 0.0 && start > end) || (step < 0.0 && start < end) {
     let none: Array[Float64] = []
@@ -126,7 +126,7 @@ export fn range(start: Float64, end: Float64, step: Float64, dtype: DType) -> Re
  * @returns rank-2 tensor `[C(n, r), r]` */
 
 @since("0.1.0")
-export fn combinations(vec: &Tensor, r: Int) -> Result[Tensor, KitError] {
+export fn combinations(vec: &Tensor, r: Int) -> Fallible[Tensor] {
   if Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "combinations requires a rank-1 tensor") }
   if r != 2 && r != 3 { return Error.fail(Error.InvalidArgument, "combinations supports r = 2 or r = 3") }
 
@@ -162,7 +162,7 @@ export fn combinations(vec: &Tensor, r: Int) -> Result[Tensor, KitError] {
  * @returns updated stream and sampled tensor */
 
 @since("0.1.0")
-export fn bernoulli(stream: &Stream, probs: &Tensor) -> Result[(Stream, Tensor), KitError] {
+export fn bernoulli(stream: &Stream, probs: &Tensor) -> Drawn[Tensor] {
   var cur = *stream
   var out: Array[Float64] = []
 
@@ -185,7 +185,7 @@ export fn bernoulli(stream: &Stream, probs: &Tensor) -> Result[(Stream, Tensor),
  * @returns updated stream and sampled count tensor */
 
 @since("0.1.0")
-export fn binomial(stream: &Stream, count: Int, probs: &Tensor) -> Result[(Stream, Tensor), KitError] {
+export fn binomial(stream: &Stream, count: Int, probs: &Tensor) -> Drawn[Tensor] {
   if count < 0 { return Error.fail(Error.InvalidArgument, "binomial count must be >= 0") }
 
   var cur = *stream
@@ -216,7 +216,7 @@ export fn binomial(stream: &Stream, count: Int, probs: &Tensor) -> Result[(Strea
  * @returns updated stream and sampled count tensor */
 
 @since("0.1.0")
-export fn poisson(stream: &Stream, rates: &Tensor) -> Result[(Stream, Tensor), KitError] {
+export fn poisson(stream: &Stream, rates: &Tensor) -> Drawn[Tensor] {
   var cur = *stream
   var out: Array[Float64] = []
 
@@ -257,7 +257,7 @@ fn drawPoisson(stream: &Stream, lam: Float64) -> (Stream, Float64) {
   (cur, F.fromInt(k - 1))
 }
 
-fn drawShape(stream: &Stream, shape: &Array[Int], draw: Projection[Stream, (Stream, Float64)]) -> Result[(Stream, Tensor), KitError] {
+fn drawShape(stream: &Stream, shape: &Array[Int], draw: Projection[Stream, (Stream, Float64)]) -> Drawn[Tensor] {
   let total = Shape.validate(shape)?
   let (next, vals) = Streams.many(stream, total, draw)
 
@@ -271,7 +271,7 @@ fn drawShape(stream: &Stream, shape: &Array[Int], draw: Projection[Stream, (Stre
  * @returns updated stream and sample tensor */
 
 @since("0.1.0")
-export fn geometric(stream: &Stream, shape: &Array[Int], p: Float64) -> Result[(Stream, Tensor), KitError] {
+export fn geometric(stream: &Stream, shape: &Array[Int], p: Float64) -> Drawn[Tensor] {
   if p <= 0.0 || p > 1.0 { return Error.fail(Error.InvalidArgument, "geometric probability must be in (0, 1]") }
   if p == 1.0 { return drawShape(stream, shape, |s: &Stream| (*s, 1.0)) }
 
@@ -293,7 +293,7 @@ export fn geometric(stream: &Stream, shape: &Array[Int], p: Float64) -> Result[(
  * @returns updated stream and sample tensor */
 
 @since("0.1.0")
-export fn cauchy(stream: &Stream, shape: &Array[Int], median: Float64, sigma: Float64) -> Result[(Stream, Tensor), KitError] {
+export fn cauchy(stream: &Stream, shape: &Array[Int], median: Float64, sigma: Float64) -> Drawn[Tensor] {
   if sigma <= 0.0 { return Error.fail(Error.InvalidArgument, "cauchy sigma must be > 0") }
 
   drawShape(stream, shape, |s: &Stream| {
@@ -313,7 +313,7 @@ export fn cauchy(stream: &Stream, shape: &Array[Int], median: Float64, sigma: Fl
  * @returns updated stream and sample tensor */
 
 @since("0.1.0")
-export fn logNormal(stream: &Stream, shape: &Array[Int], mean: Float64, std: Float64) -> Result[(Stream, Tensor), KitError] {
+export fn logNormal(stream: &Stream, shape: &Array[Int], mean: Float64, std: Float64) -> Drawn[Tensor] {
   if std <= 0.0 { return Error.fail(Error.InvalidArgument, "logNormal std must be > 0") }
 
   drawShape(stream, shape, |s: &Stream| {
@@ -325,7 +325,7 @@ export fn logNormal(stream: &Stream, shape: &Array[Int], mean: Float64, std: Flo
 
 /** Interprets a real tensor `[..., 2]` as a `ComplexPair` of shape `[...]`. */
 @since("0.1.0")
-export fn viewAsComplex(tensor: &Tensor) -> Result[ComplexPair, KitError] {
+export fn viewAsComplex(tensor: &Tensor) -> Fallible[ComplexPair] {
   let r = Tensors.rank(tensor)
 
   if r < 1 || tensor.shape[r - 1] != 2 {
@@ -350,7 +350,7 @@ export fn viewAsComplex(tensor: &Tensor) -> Result[ComplexPair, KitError] {
 
 /** Packs a `ComplexPair` of shape `[...]` into an interleaved real tensor `[..., 2]`. */
 @since("0.1.0")
-export fn viewAsReal(pair: &ComplexPair) -> Result[Tensor, KitError] {
+export fn viewAsReal(pair: &ComplexPair) -> Fallible[Tensor] {
   if pair.real.shape != pair.imag.shape {
     return Error.fail(Error.ShapeMismatch, "viewAsReal requires matching real and imag shapes")
   }
@@ -368,7 +368,7 @@ export fn viewAsReal(pair: &ComplexPair) -> Result[Tensor, KitError] {
 
 /** Returns the adjoint (last-two-axis transpose) of a real matrix or batched matrix tensor. */
 @since("0.1.0")
-export fn adjoint(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn adjoint(matrix: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(matrix) < 2 { return Error.fail(Error.ShapeMismatch, "adjoint requires rank >= 2") }
 
   View.transpose(matrix, -2, -1)
@@ -376,7 +376,7 @@ export fn adjoint(matrix: &Tensor) -> Result[Tensor, KitError] {
 
 /** Complex conjugate `(real, -imag)` of a `ComplexPair`. */
 @since("0.1.0")
-export fn conj(pair: &ComplexPair) -> Result[ComplexPair, KitError] { FinalExt.complexConj(pair) }
+export fn conj(pair: &ComplexPair) -> Fallible[ComplexPair] { FinalExt.complexConj(pair) }
 
 /** Extracts the real component tensor from a `ComplexPair`. */
 @since("0.1.0")
@@ -388,11 +388,11 @@ export fn imag(pair: &ComplexPair) -> Tensor { pair.imag }
 
 /** Elementwise phase angle `atan2(imag, real)` of a `ComplexPair`. */
 @since("0.1.0")
-export fn angle(pair: &ComplexPair) -> Result[Tensor, KitError] { FinalExt.complexAngle(pair) }
+export fn angle(pair: &ComplexPair) -> Fallible[Tensor] { FinalExt.complexAngle(pair) }
 
 /** Evaluates a two-operand Einstein summation contraction via `LinalgAdv.einsum2`. */
 @since("0.1.0")
-export fn einsum(equation: Str, a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { LinalgAdv.einsum2(equation, a, b) }
+export fn einsum(equation: Str, a: &Tensor, b: &Tensor) -> Fallible[Tensor] { LinalgAdv.einsum2(equation, a, b) }
 
 /** Maps fallible projection `f` over every row of rank-2 `batch` and stacks results along axis 0.
  * @param f fallible per-row projection
@@ -400,7 +400,7 @@ export fn einsum(equation: Str, a: &Tensor, b: &Tensor) -> Result[Tensor, KitErr
  * @returns stacked result tensor */
 
 @since("0.1.0")
-export fn vmap(f: TryProjection[Tensor, Tensor, KitError], batch: &Tensor) -> Result[Tensor, KitError] {
+export fn vmap(f: AttemptOn[Tensor], batch: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(batch) != 2 { return Error.fail(Error.ShapeMismatch, "vmap requires a rank-2 batch tensor") }
 
   let rows = batch.shape[0]
@@ -439,7 +439,7 @@ export fn vmap(f: TryProjection[Tensor, Tensor, KitError], batch: &Tensor) -> Re
 
 /** Inverse of `View.slice`: writes `src` into a copy of `target` along `dim` at `start..stop` by `step`. */
 @since("0.1.0")
-export fn sliceInverse(target: &Tensor, src: &Tensor, dim: Int, start: Int, stop: Int, step: Int) -> Result[Tensor, KitError] {
+export fn sliceInverse(target: &Tensor, src: &Tensor, dim: Int, start: Int, stop: Int, step: Int) -> Fallible[Tensor] {
   if step <= 0 { return Error.fail(Error.InvalidArgument, "sliceInverse step must be positive") }
 
   let r = Tensors.rank(target)

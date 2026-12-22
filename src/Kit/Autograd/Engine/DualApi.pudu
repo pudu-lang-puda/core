@@ -8,7 +8,7 @@ import Kit.Autograd.Engine.Forward as Forward
 import Kit.Autograd.Engine.HigherOrder as HigherOrder
 import Kit.Autograd.Engine.HigherOrder {VectorFn}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -25,7 +25,7 @@ export type UnpackedDual = { primal: Tensor, tangent: Tensor }
 
 /** @Kit.Autograd.Engine.DualApi.DualFn — fallible differentiable function over dual tensors */
 @since("0.1.0")
-export type DualFn = Mapper[Dual, Result[Dual, KitError]]
+export type DualFn = Mapper[Dual, Fallible[Dual]]
 
 /**
  * Constructs a validated `Forward.Dual` tensor from `primal` and `tangent` tensors of identical shape.
@@ -36,7 +36,7 @@ export type DualFn = Mapper[Dual, Result[Dual, KitError]]
  */
 
 @since("0.1.0")
-export fn makeDual(primal: Tensor, tangent: Tensor) -> Result[Dual, KitError] { Forward.dual(primal, tangent) }
+export fn makeDual(primal: Tensor, tangent: Tensor) -> Fallible[Dual] { Forward.dual(primal, tangent) }
 
 /**
  * Unpacks a `Forward.Dual` tensor into its `primal` and `tangent` components.
@@ -58,7 +58,7 @@ export fn unpackDual(dual: &Dual) -> UnpackedDual { UnpackedDual{primal: dual.pr
  */
 
 @since("0.1.0")
-export fn getNumericalJacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn getNumericalJacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Fallible[Tensor] {
   HigherOrder.jacobian(f, x, eps)
 }
 
@@ -71,7 +71,7 @@ export fn getNumericalJacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Result[
  */
 
 @since("0.1.0")
-export fn getAnalyticalJacobian(f: DualFn, x: &Tensor) -> Result[Tensor, KitError] {
+export fn getAnalyticalJacobian(f: DualFn, x: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(x) != 1 || x.shape[0] < 1 {
     return Error.fail(Error.InvalidArgument, "getAnalyticalJacobian requires a non-empty rank-1 tensor")
   }
@@ -123,7 +123,7 @@ export fn gradcheck(
   eps: Float64,
   atol: Float64,
   rtol: Float64
-) -> Result[Bool, KitError] {
+) -> Fallible[Bool] {
   if eps <= 0.0 || atol < 0.0 || rtol < 0.0 {
     return Error.fail(Error.InvalidArgument, "gradcheck requires eps > 0, atol >= 0, and rtol >= 0")
   }

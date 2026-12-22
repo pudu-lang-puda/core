@@ -13,22 +13,22 @@ import Kit.Autograd.Graph.Tape {Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Init.Schemes as Schemes
 import Kit.Nn.Layers.Patches as Patches
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store as Stores
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// A one-dimensional convolution over `[N, inChannels, L]` inputs.
 @since("0.1.0")
-export fn create1d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: Int, stride: Int, padding: Int, dilation: Int, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+export fn create1d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: Int, stride: Int, padding: Int, dilation: Int, useBias: Bool, dtype: DType) -> Drawn[Module] {
   let kernels = [kernel]
   let strides = [stride]
   let paddings = [padding]
@@ -39,18 +39,18 @@ export fn create1d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int
 
 /// A two-dimensional convolution over `[N, inChannels, H, W]` inputs.
 @since("0.1.0")
-export fn create2d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+export fn create2d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Drawn[Module] {
   build(stream, name, inChannels, outChannels, kernel, stride, padding, dilation, useBias, dtype)
 }
 
 /// A three-dimensional convolution over `[N, inChannels, D, H, W]` inputs.
 @since("0.1.0")
-export fn create3d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+export fn create3d(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Drawn[Module] {
   build(stream, name, inChannels, outChannels, kernel, stride, padding, dilation, useBias, dtype)
 }
 
 /// Shared constructor over the spatial parameter arrays.
-fn build(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+fn build(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], useBias: Bool, dtype: DType) -> Drawn[Module] {
   if inChannels < 1 || outChannels < 1 {
     return Error.fail(Error.InvalidArgument, "convolution channel counts must be positive, got " + inChannels.toText() + " and " + outChannels.toText())
   }
@@ -87,7 +87,7 @@ fn build(stream: &Stream, name: Str, inChannels: Int, outChannels: Int, kernel: 
 }
 
 /// Runs the recorded patch expansion, contraction, ordering, and bias addition.
-fn forward(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], inChannels: Int, outChannels: Int, useBias: Bool) -> Result[(Pass, Var), KitError] {
+fn forward(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], inChannels: Int, outChannels: Int, useBias: Bool) -> Passed[Var] {
   let pass = call.pass
   let inputShape = call.input.value.shape
   let wantedRank = 2 + kernel.length()
@@ -136,7 +136,7 @@ fn forward(call: Call, kernel: &Array[Int], stride: &Array[Int], padding: &Array
 }
 
 /// Validates a spatial extent list has exactly `wanted` entries each at least `minimum`.
-fn safeExtents(name: Str, values: &Array[Int], wanted: Int, minimum: Int) -> Result[(), KitError] {
+fn safeExtents(name: Str, values: &Array[Int], wanted: Int, minimum: Int) -> Fallible[()] {
   if values.length() != wanted {
     return Error.fail(Error.InvalidArgument, name + " needs " + wanted.toText() + " extents, got " + values.length().toText())
   }

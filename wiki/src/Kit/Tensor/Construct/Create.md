@@ -22,15 +22,15 @@ Builds fresh tensors from a fill rule: a constant, a numeric range, an identity 
 ### Signatures
 
 ```pudu
-export fn full(shape: &Array[Int], value: Float64, dtype: DType) -> Result[Tensor, KitError]
-export fn zeros(shape: &Array[Int], dtype: DType) -> Result[Tensor, KitError]
-export fn ones(shape: &Array[Int], dtype: DType) -> Result[Tensor, KitError]
+export fn full(shape: &Array[Int], value: Float64, dtype: DType) -> Fallible[Tensor]
+export fn zeros(shape: &Array[Int], dtype: DType) -> Fallible[Tensor]
+export fn ones(shape: &Array[Int], dtype: DType) -> Fallible[Tensor]
 export fn scalar(value: Float64, dtype: DType) -> Tensor
-export fn arange(start: Float64, stop: Float64, step: Float64, dtype: DType) -> Result[Tensor, KitError]
-export fn eye(n: Int, dtype: DType) -> Result[Tensor, KitError]
-export fn uniform(stream: &Stream, shape: &Array[Int], low: Float64, high: Float64, dtype: DType) -> Result[(Stream, Tensor), KitError]
-export fn normal(stream: &Stream, shape: &Array[Int], mean: Float64, deviation: Float64, dtype: DType) -> Result[(Stream, Tensor), KitError]
-export fn fullLike(like: &Tensor, value: Float64) -> Result[Tensor, KitError]
+export fn arange(start: Float64, stop: Float64, step: Float64, dtype: DType) -> Fallible[Tensor]
+export fn eye(n: Int, dtype: DType) -> Fallible[Tensor]
+export fn uniform(stream: &Stream, shape: &Array[Int], low: Float64, high: Float64, dtype: DType) -> Drawn[Tensor]
+export fn normal(stream: &Stream, shape: &Array[Int], mean: Float64, deviation: Float64, dtype: DType) -> Drawn[Tensor]
+export fn fullLike(like: &Tensor, value: Float64) -> Fallible[Tensor]
 ```
 
 ### Governance

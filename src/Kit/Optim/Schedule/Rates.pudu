@@ -13,7 +13,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
@@ -115,13 +115,13 @@ export fn validatePlan(plan: &Plan) -> Validation.ValidationResult {
  */
 
 @since("0.1.0")
-export fn checked(plan: Plan) -> Result[Plan, KitError] {
+export fn checked(plan: Plan) -> Fallible[Plan] {
   enforce(&plan)
 }
 
 /// The learning rate of `plan` at `step`, with negative steps clamped to zero.
 @since("0.1.0")
-export fn rate(plan: &Plan, index: Int) -> Result[Float64, KitError] {
+export fn rate(plan: &Plan, index: Int) -> Fallible[Float64] {
   let accepted = checked(*plan)?
   let at = if index < 0 { 0 } else { index }
   let Some(curve) = CURVES.get(accepted.kind) else {

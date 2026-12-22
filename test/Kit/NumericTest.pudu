@@ -6,7 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Tensor.Ops.Decomp as Decomp
@@ -42,7 +42,7 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
   worst
 }
 
-fn choleskyReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+fn choleskyReconErr(spd: &Tensor) -> Fallible[Float64] {
   let l = Decomp.cholesky(spd)?
   let lv = Tensors.values(&l)
   let lt = tensor([lv[0], lv[2], lv[1], lv[3]], [2, 2])
@@ -51,21 +51,21 @@ fn choleskyReconErr(spd: &Tensor) -> Result[Float64, KitError] {
   Ok(maxDiff(&Tensors.values(&prod), &Tensors.values(spd)))
 }
 
-fn solveReconErr(spd: &Tensor, rhs: &Tensor) -> Result[Float64, KitError] {
+fn solveReconErr(spd: &Tensor, rhs: &Tensor) -> Fallible[Float64] {
   let x = Decomp.solve(spd, rhs)?
   let ax = Linalg.matmul(spd, &x)?
 
   Ok(maxDiff(&Tensors.values(&ax), &Tensors.values(rhs)))
 }
 
-fn qrReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+fn qrReconErr(spd: &Tensor) -> Fallible[Float64] {
   let factor = Decomp.qr(spd)?
   let prod = Linalg.matmul(&factor.q, &factor.r)?
 
   Ok(maxDiff(&Tensors.values(&prod), &Tensors.values(spd)))
 }
 
-fn eighReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+fn eighReconErr(spd: &Tensor) -> Fallible[Float64] {
   let eig = Eigen.eigh(spd)?
   let ev = Tensors.values(&eig.values)
   let diag = tensor([ev[0], 0.0, 0.0, ev[1]], [2, 2])
@@ -77,7 +77,7 @@ fn eighReconErr(spd: &Tensor) -> Result[Float64, KitError] {
   Ok(maxDiff(&Tensors.values(&rec), &Tensors.values(spd)))
 }
 
-fn svdReconErr() -> Result[Float64, KitError] {
+fn svdReconErr() -> Fallible[Float64] {
   let rect = tensor([3.0, 1.0, 1.0, 3.0, 2.0, -1.0], [3, 2])
   let fac = Eigen.svd(&rect)?
   let sv = Tensors.values(&fac.s)
@@ -88,7 +88,7 @@ fn svdReconErr() -> Result[Float64, KitError] {
   Ok(maxDiff(&Tensors.values(&rec), &Tensors.values(&rect)))
 }
 
-fn invReconErr(spd: &Tensor) -> Result[Float64, KitError] {
+fn invReconErr(spd: &Tensor) -> Fallible[Float64] {
   let inverse = Decomp.inv(spd)?
   let prod = Linalg.matmul(spd, &inverse)?
 
@@ -178,7 +178,7 @@ fn statsSchema() -> Validator.Validator[StatsFacts] {
     ])
 }
 
-fn fftRoundTripErr(sig: &Tensor) -> Result[Float64, KitError] {
+fn fftRoundTripErr(sig: &Tensor) -> Fallible[Float64] {
   let spec = Signal.rfft(sig)?
   let rec = Signal.ifft(&spec.real, &spec.imag)?
 
@@ -240,7 +240,7 @@ fn signalSchema() -> Validator.Validator[SignalFacts] {
     ])
 }
 
-fn runSparseFacts() -> Result[SparseFacts, KitError] {
+fn runSparseFacts() -> Fallible[SparseFacts] {
   let dense = tensor([1.0, 0.0, 2.0, 0.0, 0.0, 3.0], [2, 3])
   let vec = tensor([4.0, 5.0, 6.0], [3])
   let rhs = tensor([1.0, 0.0, 0.0, 1.0, 2.0, 3.0], [3, 2])

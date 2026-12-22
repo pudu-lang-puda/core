@@ -5,7 +5,7 @@ import Std.Env as Env
 import Std.Io as Io
 import Std.Result as Result
 import Kit.Arch.Language.Trainable as Trainable
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Host as Host
 import Kit.Inference.Config.Generation as GenCfg
 import Kit.Inference.Config.Generation {GenerationConfig}
@@ -24,7 +24,7 @@ import Kit.Safetensors.Format.Header {MetaPair}
 /// `name` inside the platform's temporary directory.
 fn scratch(name: Str) -> Str { Host.joinPath(Env.temporaryDirectory(), name) }
 
-fn runDiskWorkflow() -> Result[Str, KitError] {
+fn runDiskWorkflow() -> Fallible[Str] {
   let cfg = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 2, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
   let (_, model) = Trainable.create(&Streams.seeded(21), "disk_lm", cfg)?
   let store = Modules.assemble(&model)

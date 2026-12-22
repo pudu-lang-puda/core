@@ -12,7 +12,7 @@ import Kit.Arch.Language.Bert as Bert
 import Kit.Arch.Language.Transformer as Transformer
 import Kit.Arch.Modalities.MobileNet as MobileNet
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Config.Spec as Spec
 import Kit.Nn.State.Store as Stores
@@ -89,7 +89,7 @@ type SmolMeta = {
   weights: Array[BinWeightEntry]
 } derives Decode
 
-fn loadBinaryStore(binPath: Str, entries: &Array[BinWeightEntry]) -> Result[(Stores.Store, Int, Int), KitError] {
+fn loadBinaryStore(binPath: Str, entries: &Array[BinWeightEntry]) -> Fallible[(Stores.Store, Int, Int)] {
   let blob = BinSt.loadBinaryFile(binPath)?
   var store = Stores.empty()
   var logicalBytes = 0
@@ -128,7 +128,7 @@ fn argmaxRow(vals: &Array[Float64], offset: Int, width: Int) -> Int {
   bestIdx
 }
 
-fn qualifyBert(metaPath: Str) -> Result[(Qual.QualificationReport, Float64, Float64), KitError] {
+fn qualifyBert(metaPath: Str) -> Fallible[(Qual.QualificationReport, Float64, Float64)] {
   let tLoad = Time.monotonicNanos()
   let Ok(raw) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }
   let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
@@ -196,7 +196,7 @@ fn qualifyBert(metaPath: Str) -> Result[(Qual.QualificationReport, Float64, Floa
   Ok((rep, loadMs, inferMs))
 }
 
-fn qualifyMobileNet(metaPath: Str) -> Result[(Qual.QualificationReport, Float64, Float64), KitError] {
+fn qualifyMobileNet(metaPath: Str) -> Fallible[(Qual.QualificationReport, Float64, Float64)] {
   let tLoad = Time.monotonicNanos()
   let Ok(raw) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }
   let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }
@@ -241,7 +241,7 @@ fn qualifyMobileNet(metaPath: Str) -> Result[(Qual.QualificationReport, Float64,
   Ok((rep, loadMs, inferMs))
 }
 
-fn qualifySmol(metaPath: Str) -> Result[(Qual.QualificationReport, Float64, Float64), KitError] {
+fn qualifySmol(metaPath: Str) -> Fallible[(Qual.QualificationReport, Float64, Float64)] {
   let tLoad = Time.monotonicNanos()
   let Ok(raw) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }
   let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON in " + metaPath) }

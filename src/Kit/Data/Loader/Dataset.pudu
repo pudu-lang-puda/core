@@ -4,7 +4,7 @@ module Kit.Data.Loader.Dataset
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Predicate}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Data.Schemas.Loader {LoaderConfig}
@@ -46,7 +46,7 @@ export type StreamingDataset = {
  */
 
 @since("0.1.0")
-export fn streamFrom(samples: Array[Sample], bufferSize: Int, seed: Int) -> Result[StreamingDataset, KitError] {
+export fn streamFrom(samples: Array[Sample], bufferSize: Int, seed: Int) -> Fallible[StreamingDataset] {
   if bufferSize < 1 { return Error.fail(Error.InvalidArgument, "StreamingDataset bufferSize must be positive") }
 
   let initial = if bufferSize < samples.length() { bufferSize } else { samples.length() }
@@ -124,7 +124,7 @@ export fn length(dataset: &Dataset) -> Int { dataset.indices.length() }
  */
 
 @since("0.1.0")
-export fn get(dataset: &Dataset, index: Int) -> Result[Sample, KitError] {
+export fn get(dataset: &Dataset, index: Int) -> Fallible[Sample] {
   if index < 0 || index >= dataset.indices.length() {
     return Error.fail(Error.OutOfBounds, "dataset index " + index.toText() + " out of bounds")
   }
@@ -195,7 +195,7 @@ export fn filter(dataset: &Dataset, keep: Predicate[Sample]) -> Dataset {
  */
 
 @since("0.1.0")
-export fn split(dataset: &Dataset, trainRatio: Float64, seed: Int) -> Result[(Dataset, Dataset), KitError] {
+export fn split(dataset: &Dataset, trainRatio: Float64, seed: Int) -> Fallible[(Dataset, Dataset)] {
   if !F.isFinite(trainRatio) || trainRatio <= 0.0 || trainRatio >= 1.0 {
     return Error.fail(Error.InvalidArgument, "split trainRatio must lie strictly in (0, 1)")
   }
@@ -239,7 +239,7 @@ export fn take(dataset: &Dataset, count: Int) -> Dataset {
  */
 
 @since("0.1.0")
-export fn batches(dataset: &Dataset, config: LoaderConfig) -> Result[Array[Batch], KitError] {
+export fn batches(dataset: &Dataset, config: LoaderConfig) -> Fallible[Array[Batch]] {
   batchesForEpoch(dataset, config, 0)
 }
 
@@ -254,7 +254,7 @@ export fn batches(dataset: &Dataset, config: LoaderConfig) -> Result[Array[Batch
  */
 
 @since("0.1.0")
-export fn batchesForEpoch(dataset: &Dataset, config: LoaderConfig, epoch: Int) -> Result[Array[Batch], KitError] {
+export fn batchesForEpoch(dataset: &Dataset, config: LoaderConfig, epoch: Int) -> Fallible[Array[Batch]] {
   let cfg = LoaderSchemas.enforceLoaderConfig(config)?
   let epochSeed = cfg.seed + epoch * 1000003
   let ordered = if cfg.shuffle { shuffle(dataset, epochSeed) } else { *dataset }
@@ -298,7 +298,7 @@ export fn batchesForEpoch(dataset: &Dataset, config: LoaderConfig, epoch: Int) -
  */
 
 @since("0.1.0")
-export fn normalizeImage(image: &Tensor, mean: &Array[Float64], std: &Array[Float64]) -> Result[Tensor, KitError] {
+export fn normalizeImage(image: &Tensor, mean: &Array[Float64], std: &Array[Float64]) -> Fallible[Tensor] {
   if Tensors.rank(image) != 3 { return Error.fail(Error.ShapeMismatch, "normalizeImage requires rank-3 [C, H, W] tensor") }
 
   let c = image.shape[0]
@@ -333,7 +333,7 @@ export fn normalizeImage(image: &Tensor, mean: &Array[Float64], std: &Array[Floa
  */
 
 @since("0.1.0")
-export fn horizontalFlip(image: &Tensor) -> Result[Tensor, KitError] {
+export fn horizontalFlip(image: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(image) != 3 { return Error.fail(Error.ShapeMismatch, "horizontalFlip requires rank-3 [C, H, W] tensor") }
 
   let c = image.shape[0]

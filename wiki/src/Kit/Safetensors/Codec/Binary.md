@@ -24,18 +24,18 @@ Provides high-throughput native binary I/O for pretrained model checkpoints usin
 ```pudu
 export type BinarySafetensors = { headerBytes: Int, headerJson: Str, payload: Bytes, totalBytes: Int }
 
-export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError]
-export fn parseHeaderEntries(headerJson: Str) -> Result[Array[TensorEntry], KitError]
-export fn openFrame(source: &Bytes) -> Result[BinarySafetensors, KitError]
-export fn decodeTensor(payload: &Bytes, entry: &TensorEntry) -> Result[Tensor, KitError]
-export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) -> Result[Tensor, KitError]
-export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Result[Array[(Str, Tensor)], KitError]
-export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
-export fn decodeF16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
-export fn decodeF32Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError]
-export fn loadLanesSlice(blob: &Bytes, byteOffset: Int, byteLength: Int) -> Result[Lanes.Lanes, KitError]
-export fn loadBinaryFile(path: Str) -> Result[Bytes, KitError]
-export fn sha256FileHex(path: Str) -> Result[Str, KitError]
+export fn openSafetensorsFile(path: Str) -> Fallible[BinarySafetensors]
+export fn parseHeaderEntries(headerJson: Str) -> Fallible[Array[TensorEntry]]
+export fn openFrame(source: &Bytes) -> Fallible[BinarySafetensors]
+export fn decodeTensor(payload: &Bytes, entry: &TensorEntry) -> Fallible[Tensor]
+export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) -> Fallible[Tensor]
+export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Fallible[Array[(Str, Tensor)]]
+export fn decodeBf16Bytes(raw: &Bytes) -> Fallible[Lanes.Lanes]
+export fn decodeF16Bytes(raw: &Bytes) -> Fallible[Lanes.Lanes]
+export fn decodeF32Bytes(raw: &Bytes) -> Fallible[Lanes.Lanes]
+export fn loadLanesSlice(blob: &Bytes, byteOffset: Int, byteLength: Int) -> Fallible[Lanes.Lanes]
+export fn loadBinaryFile(path: Str) -> Fallible[Bytes]
+export fn sha256FileHex(path: Str) -> Fallible[Str]
 ```
 
 ### Governance

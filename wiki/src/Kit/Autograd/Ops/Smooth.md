@@ -22,11 +22,11 @@ Records the smooth pointwise functions that the arithmetic module does not cover
 ### Signatures
 
 ```pudu
-export fn sqrt(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn sin(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn cos(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn erf(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn softplus(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
+export fn sqrt(tape: &Tape, input: &Var) -> Taped[Var]
+export fn sin(tape: &Tape, input: &Var) -> Taped[Var]
+export fn cos(tape: &Tape, input: &Var) -> Taped[Var]
+export fn erf(tape: &Tape, input: &Var) -> Taped[Var]
+export fn softplus(tape: &Tape, input: &Var) -> Taped[Var]
 ```
 
 ### Governance

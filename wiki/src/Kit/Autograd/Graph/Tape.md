@@ -25,8 +25,8 @@ Holds the dynamic computational graph as a value. Every differentiated operation
 export type Var = { id: Int, value: Tensor, tracked: Bool }
 export type Params = { scalar: Float64, axis: Int, keep: Bool, shape: Array[Int], order: Array[Int] }
 export const NO_PARAMS: Params
-export type Node = { op: Op, inputs: Array[Var], output: Var, params: Params }
 export type Tape = { nodes: Array[Node], next: Int, recording: Bool }
+export type Taped[T] = Threaded[Tape, T]
 
 export fn empty() -> Tape
 export fn leaf(tape: &Tape, value: Tensor) -> (Tape, Var)
@@ -47,8 +47,7 @@ export fn length(tape: &Tape) -> Int
 
 ### Linkage
 
-- **Requires:** [[Op]], [[Tensor]].
-- **Consumed by:** [[Arith]], [[Structure]], [[Backward]], [[Backward engine]], [[Composite functions]], [[Gradcheck]], and every differentiable module in `Kit.Nn`.
+- **Requires:** [[Op]], [[Tensor]], [[Callback]] (`TryMapper`), `Kit.Core.Errors.Error` (`KitError`, `Threaded`).
 
 ## Algorithm
 
@@ -86,4 +85,4 @@ DEPTH DEEP. The module owns identities, pruning, and the recording switch. Delet
 
 ## Referenced by
 
-[[Arith]] · [[Structure]] · [[Backward]] · [[Backward engine]] · [[Composite functions]] · [[Gradcheck]]
+[[Arith]] · [[Structure]] · [[Backward]] · [[Backward engine]] · [[Control]] · [[Composite functions]] · [[Gradcheck]] · [[test/Kit/GradientControlTest]]

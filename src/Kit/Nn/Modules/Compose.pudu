@@ -10,16 +10,16 @@ module Kit.Nn.Modules.Compose
 import Kit.Autograd.Graph.Tape {Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
 
 /// A module running `children` in order; every child name must be unique.
 @since("0.1.0")
-export fn sequential(name: Str, children: &Array[Module]) -> Result[Module, KitError] {
+export fn sequential(name: Str, children: &Array[Module]) -> Fallible[Module] {
   if children.isEmpty() { return Error.fail(Error.InvalidArgument, "sequential needs at least one child") }
 
   var combined = Stores.empty()
@@ -44,7 +44,7 @@ export fn sequential(name: Str, children: &Array[Module]) -> Result[Module, KitE
 
 /// A residual module `x + child(x)` with the child's parameters under the child's name.
 @since("0.1.0")
-export fn residual(name: Str, child: Module) -> Result[Module, KitError] {
+export fn residual(name: Str, child: Module) -> Fallible[Module] {
   let params = prefixed(child.name + ".", &child.params)?
   let step = |call: Call| residualStep(&child, call)
 
@@ -53,7 +53,7 @@ export fn residual(name: Str, child: Module) -> Result[Module, KitError] {
 
 /// `store` with every parameter placed under `prefix + name`, preserving frozen flags and order.
 @since("0.1.0")
-export fn prefixed(prefix: Str, store: &Store) -> Result[Store, KitError] {
+export fn prefixed(prefix: Str, store: &Store) -> Fallible[Store] {
   var result = Stores.empty()
 
   for name in store.order {
@@ -73,7 +73,7 @@ export fn prefixed(prefix: Str, store: &Store) -> Result[Store, KitError] {
 }
 
 /// Threads one pass and variable through every child in order.
-fn sequentialStep(children: &Array[Module], call: Call) -> Result[(Pass, Var), KitError] {
+fn sequentialStep(children: &Array[Module], call: Call) -> Passed[Var] {
   var pass = call.pass
   var output = call.input
 
@@ -88,7 +88,7 @@ fn sequentialStep(children: &Array[Module], call: Call) -> Result[(Pass, Var), K
 }
 
 /// Runs `child`, requires an output shape equal to the input, and records `input + child(input)`.
-fn residualStep(child: &Module, call: Call) -> Result[(Pass, Var), KitError] {
+fn residualStep(child: &Module, call: Call) -> Passed[Var] {
   let (pass, output) = Modules.run(child, &call.pass, &call.input)?
 
   if output.value.shape != call.input.value.shape {

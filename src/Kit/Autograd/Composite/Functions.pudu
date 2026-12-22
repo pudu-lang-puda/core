@@ -8,11 +8,10 @@
 @since("0.1.0")
 module Kit.Autograd.Composite.Functions
 
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
-import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Reduce as Reduce
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -25,7 +24,7 @@ const GELU_CUBIC: Float64 = 0.044715
 
 /// `log(sum(exp(x)))` along `axis`, shifted by the constant row maximum for stability.
 @since("0.1.0")
-export fn logSumExp(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Result[(Tape, Var), KitError] {
+export fn logSumExp(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Taped[Var] {
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(&input.value))?
   let (first, peak) = Tapes.constant(tape, Reduce.along(Reduce.Max, &input.value, resolved, true)?)
   let (second, shifted) = Arith.subtract(&first, input, &peak)?
@@ -41,7 +40,7 @@ export fn logSumExp(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Result[(
 
 /// `x - logSumExp(x)` along `axis`.
 @since("0.1.0")
-export fn logSoftmax(tape: &Tape, input: &Var, axis: Int) -> Result[(Tape, Var), KitError] {
+export fn logSoftmax(tape: &Tape, input: &Var, axis: Int) -> Taped[Var] {
   let (first, normalizer) = logSumExp(tape, input, axis, true)?
 
   Arith.subtract(&first, input, &normalizer)
@@ -49,7 +48,7 @@ export fn logSoftmax(tape: &Tape, input: &Var, axis: Int) -> Result[(Tape, Var),
 
 /// The normalized exponential along `axis`.
 @since("0.1.0")
-export fn softmax(tape: &Tape, input: &Var, axis: Int) -> Result[(Tape, Var), KitError] {
+export fn softmax(tape: &Tape, input: &Var, axis: Int) -> Taped[Var] {
   let (first, logged) = logSoftmax(tape, input, axis)?
 
   Arith.exp(&first, &logged)
@@ -57,7 +56,7 @@ export fn softmax(tape: &Tape, input: &Var, axis: Int) -> Result[(Tape, Var), Ki
 
 /// `x * sigmoid(x)`.
 @since("0.1.0")
-export fn silu(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+export fn silu(tape: &Tape, input: &Var) -> Taped[Var] {
   let (first, gate) = Arith.sigmoid(tape, input)?
 
   Arith.multiply(&first, input, &gate)
@@ -65,7 +64,7 @@ export fn silu(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
 
 /// The gaussian error linear unit in its tanh form: `0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))`.
 @since("0.1.0")
-export fn gelu(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+export fn gelu(tape: &Tape, input: &Var) -> Taped[Var] {
   let (first, cubed) = Arith.power(tape, input, 3.0)?
   let (second, weighted) = Arith.scale(&first, &cubed, GELU_CUBIC)?
   let (third, inner) = Arith.add(&second, input, &weighted)?

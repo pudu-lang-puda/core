@@ -9,13 +9,13 @@ import Kit.Autograd.Check.Gradcheck as Gradcheck
 import Kit.Autograd.Check.Gradcheck {Inputs, Subject}
 import Kit.Autograd.Composite.Activations as Activations
 import Kit.Autograd.Engine.Backward as Engine
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Select as Select
 import Kit.Autograd.Ops.Smooth as Smooth
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -30,42 +30,42 @@ type Closed = { name: Str, subject: Subject, at: Float64, first: Float64, second
 
 type PointwiseFacts = { differences: Array[Str], closed: Array[Str], kinks: Array[Str], extremes: Array[Str], refusals: Array[Str] }
 
-fn sqrtOf(on: Inputs) -> Result[(Tape, Var), KitError] { Smooth.sqrt(&on.tape, &on.vars[0]) }
+fn sqrtOf(on: Inputs) -> Taped[Var] { Smooth.sqrt(&on.tape, &on.vars[0]) }
 
-fn sinOf(on: Inputs) -> Result[(Tape, Var), KitError] { Smooth.sin(&on.tape, &on.vars[0]) }
+fn sinOf(on: Inputs) -> Taped[Var] { Smooth.sin(&on.tape, &on.vars[0]) }
 
-fn cosOf(on: Inputs) -> Result[(Tape, Var), KitError] { Smooth.cos(&on.tape, &on.vars[0]) }
+fn cosOf(on: Inputs) -> Taped[Var] { Smooth.cos(&on.tape, &on.vars[0]) }
 
-fn erfOf(on: Inputs) -> Result[(Tape, Var), KitError] { Smooth.erf(&on.tape, &on.vars[0]) }
+fn erfOf(on: Inputs) -> Taped[Var] { Smooth.erf(&on.tape, &on.vars[0]) }
 
-fn softplusOf(on: Inputs) -> Result[(Tape, Var), KitError] { Smooth.softplus(&on.tape, &on.vars[0]) }
+fn softplusOf(on: Inputs) -> Taped[Var] { Smooth.softplus(&on.tape, &on.vars[0]) }
 
-fn absOf(on: Inputs) -> Result[(Tape, Var), KitError] { Select.abs(&on.tape, &on.vars[0]) }
+fn absOf(on: Inputs) -> Taped[Var] { Select.abs(&on.tape, &on.vars[0]) }
 
-fn maximumOf(on: Inputs) -> Result[(Tape, Var), KitError] { Select.maximum(&on.tape, &on.vars[0], &on.vars[1]) }
+fn maximumOf(on: Inputs) -> Taped[Var] { Select.maximum(&on.tape, &on.vars[0], &on.vars[1]) }
 
-fn minimumOf(on: Inputs) -> Result[(Tape, Var), KitError] { Select.minimum(&on.tape, &on.vars[0], &on.vars[1]) }
+fn minimumOf(on: Inputs) -> Taped[Var] { Select.minimum(&on.tape, &on.vars[0], &on.vars[1]) }
 
-fn clampOf(on: Inputs) -> Result[(Tape, Var), KitError] { Select.clamp(&on.tape, &on.vars[0], -1.0, 1.0) }
+fn clampOf(on: Inputs) -> Taped[Var] { Select.clamp(&on.tape, &on.vars[0], -1.0, 1.0) }
 
-fn chooseOf(on: Inputs) -> Result[(Tape, Var), KitError] {
+fn chooseOf(on: Inputs) -> Taped[Var] {
   let (next, mask) = Tapes.constant(&on.tape, Tensors.fromValues(&[1.0, 0.0, 1.0], &[3], Dtypes.Bool)?)
 
   Select.choose(&next, &mask, &on.vars[0], &on.vars[1])
 }
 
-fn leakyOf(on: Inputs) -> Result[(Tape, Var), KitError] { Activations.leakyRelu(&on.tape, &on.vars[0], 0.1) }
+fn leakyOf(on: Inputs) -> Taped[Var] { Activations.leakyRelu(&on.tape, &on.vars[0], 0.1) }
 
-fn eluOf(on: Inputs) -> Result[(Tape, Var), KitError] { Activations.elu(&on.tape, &on.vars[0], 1.5) }
+fn eluOf(on: Inputs) -> Taped[Var] { Activations.elu(&on.tape, &on.vars[0], 1.5) }
 
-fn hardtanhOf(on: Inputs) -> Result[(Tape, Var), KitError] { Activations.hardtanh(&on.tape, &on.vars[0], -1.0, 1.0) }
+fn hardtanhOf(on: Inputs) -> Taped[Var] { Activations.hardtanh(&on.tape, &on.vars[0], -1.0, 1.0) }
 
-fn mishOf(on: Inputs) -> Result[(Tape, Var), KitError] { Activations.mish(&on.tape, &on.vars[0]) }
+fn mishOf(on: Inputs) -> Taped[Var] { Activations.mish(&on.tape, &on.vars[0]) }
 
-fn row(values: Array[Float64]) -> Result[Tensor, KitError] { Tensors.fromValues(&values, &[values.length()], Dtypes.Float64) }
+fn row(values: Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(&values, &[values.length()], Dtypes.Float64) }
 
 /// The gradients of the summed output with respect to every point.
-fn gradients(subject: Subject, points: Array[Tensor]) -> Result[Array[Tensor], KitError] {
+fn gradients(subject: Subject, points: Array[Tensor]) -> Fallible[Array[Tensor]] {
   var tape = Tapes.empty()
   var vars: Array[Var] = []
 
@@ -84,7 +84,7 @@ fn gradients(subject: Subject, points: Array[Tensor]) -> Result[Array[Tensor], K
 }
 
 /// The value of `subject` at `x` and its first and second derivative.
-fn expansion(subject: Subject, x: Float64) -> Result[Array[Float64], KitError] {
+fn expansion(subject: Subject, x: Float64) -> Fallible[Array[Float64]] {
   let (start, at) = Tapes.leaf(&Tapes.empty(), row([x])?)
   var (tape, current) = subject(Inputs{tape: start, vars: [at]})?
   var found = Tensors.values(&current.value)
@@ -102,7 +102,7 @@ fn expansion(subject: Subject, x: Float64) -> Result[Array[Float64], KitError] {
 }
 
 /// Every operation against central differences, away from kinks and with broadcast operands.
-fn differenceFailures() -> Result[Array[Str], KitError] {
+fn differenceFailures() -> Fallible[Array[Str]] {
   let generic = [row([-2.3, -0.4, 0.3, 1.7])?]
   let positive = [row([0.2, 1.3, 4.0])?]
   let wide = Tensors.fromValues(&[0.1, 2.0, -1.0, 0.7, -0.3, 3.0], &[2, 3], Dtypes.Float64)?
@@ -135,7 +135,7 @@ fn differenceFailures() -> Result[Array[Str], KitError] {
 }
 
 /// First and second derivatives against closed forms.
-fn closedFailures() -> Result[Array[Str], KitError] {
+fn closedFailures() -> Fallible[Array[Str]] {
   let bell = 1.1283791670955126 * F.exp(-0.25)
   let gate = 1.0 / (1.0 + F.exp(-0.3))
   let cases = [
@@ -165,7 +165,7 @@ fn closedFailures() -> Result[Array[Str], KitError] {
 }
 
 /// The stated convention at every tie and kink.
-fn kinkFailures() -> Result[Array[Str], KitError] {
+fn kinkFailures() -> Fallible[Array[Str]] {
   let zero = [row([0.0])?]
   let tie = [row([2.0])?, row([2.0])?]
   var failed: Array[Str] = []
@@ -184,7 +184,7 @@ fn kinkFailures() -> Result[Array[Str], KitError] {
 }
 
 /// Values at which a careless rule overflows or lets NaN leak.
-fn extremeFailures() -> Result[Array[Str], KitError] {
+fn extremeFailures() -> Fallible[Array[Str]] {
   let nan = 0.0 / 0.0
   let large = expansion(softplusOf, 800.0)?
   let small = expansion(softplusOf, -800.0)?
@@ -209,21 +209,21 @@ fn extremeFailures() -> Result[Array[Str], KitError] {
 }
 
 /// `sqrt` of the chosen side, so the chosen side's gradient at zero is infinite.
-fn seededChoose(on: Inputs) -> Result[(Tape, Var), KitError] {
+fn seededChoose(on: Inputs) -> Taped[Var] {
   let (next, chosen) = chooseOf(on)?
 
   Smooth.sqrt(&next, &chosen)
 }
 
 /// Empty when `outcome` is refused as `expected`, else a line naming what happened.
-fn refusal(label: Str, outcome: Result[(Tape, Var), KitError], expected: Error.ErrorKind) -> Array[Str] {
+fn refusal(label: Str, outcome: Taped[Var], expected: Error.ErrorKind) -> Array[Str] {
   match outcome {
     case Ok(_) => [label + " was accepted"]
     case Err(problem) => if problem.kind == expected { [] } else { [label + " answered " + show(problem.kind)] }
   }
 }
 
-fn refusalFailures() -> Result[Array[Str], KitError] {
+fn refusalFailures() -> Fallible[Array[Str]] {
   let nan = 0.0 / 0.0
   let (first, two) = Tapes.leaf(&Tapes.empty(), row([1.0, 2.0])?)
   let (tape, three) = Tapes.leaf(&first, row([1.0, 2.0, 3.0])?)
@@ -235,7 +235,7 @@ fn refusalFailures() -> Result[Array[Str], KitError] {
 }
 
 /// The failures of one part, or the reason that it could not run.
-fn linesOf(part: Result[Array[Str], KitError]) -> Array[Str] {
+fn linesOf(part: Fallible[Array[Str]]) -> Array[Str] {
   match part {
     case Ok(lines) => lines
     case Err(problem) => ["scenario failed: " + problem.message]

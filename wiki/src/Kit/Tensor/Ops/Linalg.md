@@ -22,11 +22,11 @@ Provides the batched matrix product and the two normalized exponentials (softmax
 ### Signatures
 
 ```pudu
-export fn matmul(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-export fn matmulT(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
+export fn matmul(left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+export fn matmulT(left: &Tensor, right: &Tensor) -> Fallible[Tensor]
 export fn concatAll(pieces: &Array[Lanes.Lanes]) -> Lanes.Lanes
-export fn softmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
-export fn logSoftmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
+export fn softmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
+export fn logSoftmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
 ```
 
 ### Governance

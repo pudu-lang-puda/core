@@ -10,12 +10,11 @@
 @since("0.1.0")
 module Kit.Autograd.Engine.Backward
 
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Rules.Backward as Rules
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -25,7 +24,7 @@ export type Gradients = { byId: Map[Int, Var] }
 
 /// Gradients of the single-element `output` with respect to everything it depends on.
 @since("0.1.0")
-export fn backward(tape: &Tape, output: &Var) -> Result[(Tape, Gradients), KitError] {
+export fn backward(tape: &Tape, output: &Var) -> Taped[Gradients] {
   if Tensors.count(&output.value) != 1 {
     return Error.fail(Error.InvalidArgument, "backward without a seed needs a single-element output, got " + Tensors.describe(&output.value))
   }
@@ -37,7 +36,7 @@ export fn backward(tape: &Tape, output: &Var) -> Result[(Tape, Gradients), KitEr
 
 /// Gradients of `output` weighted by `seed`, a gradient of the same shape.
 @since("0.1.0")
-export fn backwardFrom(tape: &Tape, output: &Var, seed: &Var) -> Result[(Tape, Gradients), KitError] {
+export fn backwardFrom(tape: &Tape, output: &Var, seed: &Var) -> Taped[Gradients] {
   if seed.value.shape != output.value.shape {
     return Error.fail(Error.ShapeMismatch, "seed " + Tensors.describe(&seed.value) + " does not match output " + Tensors.describe(&output.value))
   }
@@ -73,7 +72,7 @@ export fn backwardFrom(tape: &Tape, output: &Var, seed: &Var) -> Result[(Tape, G
 }
 
 /// `contribution` added to whatever gradient `input` already holds.
-fn accumulate(tape: &Tape, grads: &Map[Int, Var], input: &Var, contribution: &Var) -> Result[(Tape, Var), KitError] {
+fn accumulate(tape: &Tape, grads: &Map[Int, Var], input: &Var, contribution: &Var) -> Taped[Var] {
   match grads.get(input.id) {
     case Some(existing) => Arith.add(tape, &existing, contribution)
     case None => Ok((*tape, *contribution))
@@ -86,7 +85,7 @@ export fn gradOf(grads: &Gradients, variable: &Var) -> Option[Var] { grads.byId.
 
 /// The gradient of `output` with respect to each of `inputs`, zero for inputs it does not reach.
 @since("0.1.0")
-export fn grad(tape: &Tape, output: &Var, inputs: &Array[Var]) -> Result[(Tape, Array[Var]), KitError] {
+export fn grad(tape: &Tape, output: &Var, inputs: &Array[Var]) -> Taped[Array[Var]] {
   let (walked, grads) = backward(tape, output)?
   var current = walked
   var found: Array[Var] = []

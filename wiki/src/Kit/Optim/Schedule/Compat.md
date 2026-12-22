@@ -32,7 +32,7 @@ Unified record-configured learning-rate schedule surface delegating to `Kit.Opti
 - **Q**: Why represent each schedule as a typed configuration record paired with a pure evaluation function instead of duplicating schedule formulas?
   **A**: Keeps schedule parameters serializable (`Show`, `Ord`, `Encode`, `Decode`) while delegating numerical evaluation directly to `Rates` and `Advanced` with zero duplicated math.
 - **Q**: How do `ChainedScheduler` and `SequentialLR` compose arbitrary schedules without inline function types?
-  **A**: Both store `Array[StepSchedule]`, where `StepSchedule` is an alias of `Kit.Core.Functions.Callback.TryBiMapper[Float64, Int, Float64, KitError]`, passing the current base learning rate and step index through each stage.
+  **A**: Both store `Array[StepSchedule]`, where `StepSchedule` is an alias of `AttemptWith[Float64, Int, Float64]`, passing the current base learning rate and step index through each stage.
 
 ## Referenced by
 

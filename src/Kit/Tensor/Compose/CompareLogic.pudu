@@ -5,7 +5,7 @@ module Kit.Tensor.Compose.CompareLogic
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Compose.Join as Join
@@ -21,61 +21,61 @@ const CANONICAL_NAN_BITS: UInt64 = 0x7ff8000000000000u64
 
 /** Elementwise equality `a == b` returning a `Bool` tensor with broadcasting. */
 @since("0.1.0")
-export fn equal(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.Equal, a, b) }
+export fn equal(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.Equal, a, b) }
 
 /** Elementwise greater-than `a > b` returning a `Bool` tensor with broadcasting. */
 @since("0.1.0")
-export fn greater(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.Greater, a, b) }
+export fn greater(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.Greater, a, b) }
 
 /** Elementwise greater-or-equal `a >= b` returning a `Bool` tensor with broadcasting. */
 @since("0.1.0")
-export fn greaterEqual(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.GreaterEqual, a, b) }
+export fn greaterEqual(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.GreaterEqual, a, b) }
 
 /** Elementwise less-than `a < b` returning a `Bool` tensor with broadcasting. */
 @since("0.1.0")
-export fn less(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.Less, a, b) }
+export fn less(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.Less, a, b) }
 
 /** Elementwise less-or-equal `a <= b` returning a `Bool` tensor with broadcasting. */
 @since("0.1.0")
-export fn lessEqual(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.LessEqual, a, b) }
+export fn lessEqual(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.LessEqual, a, b) }
 
 /** Elementwise inequality `a != b` returning a `Bool` tensor with broadcasting. */
 @since("0.1.0")
-export fn notEqual(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.NotEqual, a, b) }
+export fn notEqual(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.NotEqual, a, b) }
 
 /** Elementwise logical AND with broadcasting. */
 @since("0.1.0")
-export fn logicalAnd(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.LogicalAnd, a, b) }
+export fn logicalAnd(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Math.binaryMath(Math.LogicalAnd, a, b) }
 
 /** Elementwise logical OR with broadcasting. */
 @since("0.1.0")
-export fn logicalOr(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.LogicalOr, a, b) }
+export fn logicalOr(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Math.binaryMath(Math.LogicalOr, a, b) }
 
 /** Elementwise logical XOR with broadcasting. */
 @since("0.1.0")
-export fn logicalXor(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.LogicalXor, a, b) }
+export fn logicalXor(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Math.binaryMath(Math.LogicalXor, a, b) }
 
 /** Elementwise conditional selection: picks `whenTrue` where `condition` is non-zero, else `whenFalse`. */
 @since("0.1.0")
-export fn selectWhere(condition: &Tensor, whenTrue: &Tensor, whenFalse: &Tensor) -> Result[Tensor, KitError] {
+export fn selectWhere(condition: &Tensor, whenTrue: &Tensor, whenFalse: &Tensor) -> Fallible[Tensor] {
   Elementwise.choose(condition, whenTrue, whenFalse)
 }
 
 /** Global maximum over all elements of `tensor`, returning a rank-0 tensor. */
 @since("0.1.0")
-export fn max(tensor: &Tensor) -> Result[Tensor, KitError] { Reduce.all(Reduce.Max, tensor) }
+export fn max(tensor: &Tensor) -> Fallible[Tensor] { Reduce.all(Reduce.Max, tensor) }
 
 /** Global minimum over all elements of `tensor`, returning a rank-0 tensor. */
 @since("0.1.0")
-export fn min(tensor: &Tensor) -> Result[Tensor, KitError] { Reduce.all(Reduce.Min, tensor) }
+export fn min(tensor: &Tensor) -> Fallible[Tensor] { Reduce.all(Reduce.Min, tensor) }
 
 /** Concatenates `parts` end-to-end along `axis`. */
 @since("0.1.0")
-export fn cat(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitError] { Join.concat(parts, axis) }
+export fn cat(parts: &Array[Tensor], axis: Int) -> Fallible[Tensor] { Join.concat(parts, axis) }
 
 /** Concatenates `parts` end-to-end along `axis`. */
 @since("0.1.0")
-export fn concatenate(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitError] { Join.concat(parts, axis) }
+export fn concatenate(parts: &Array[Tensor], axis: Int) -> Fallible[Tensor] { Join.concat(parts, axis) }
 
 /**
  * Computes central finite-difference gradients along every axis of a 1D or ND tensor with uniform `spacing`.
@@ -87,7 +87,7 @@ export fn concatenate(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitErr
  */
 
 @since("0.1.0")
-export fn gradient(tensor: &Tensor, spacing: Float64) -> Result[Array[Tensor], KitError] {
+export fn gradient(tensor: &Tensor, spacing: Float64) -> Fallible[Array[Tensor]] {
   if !(spacing > 0.0) || F.isInfinite(spacing) {
     return Error.fail(Error.InvalidArgument, "gradient requires finite positive spacing")
   }
@@ -137,7 +137,7 @@ export fn gradient(tensor: &Tensor, spacing: Float64) -> Result[Array[Tensor], K
  */
 
 @since("0.1.0")
-export fn histogramdd(sample: &Tensor, bins: &Array[Int]) -> Result[Tensor, KitError] {
+export fn histogramdd(sample: &Tensor, bins: &Array[Int]) -> Fallible[Tensor] {
   if Tensors.rank(sample) != 2 { return Error.fail(Error.ShapeMismatch, "histogramdd requires a rank-2 [n, d] sample") }
 
   let n = sample.shape[0]
@@ -212,7 +212,7 @@ export fn histogramdd(sample: &Tensor, bins: &Array[Int]) -> Result[Tensor, KitE
  */
 
 @since("0.1.0")
-export fn nonzeroStatic(tensor: &Tensor, size: Int, fillValue: Int) -> Result[Tensor, KitError] {
+export fn nonzeroStatic(tensor: &Tensor, size: Int, fillValue: Int) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r < 1 { return Error.fail(Error.ShapeMismatch, "nonzeroStatic requires rank >= 1") }
@@ -253,7 +253,7 @@ export fn nonzeroStatic(tensor: &Tensor, size: Int, fillValue: Int) -> Result[Te
  */
 
 @since("0.1.0")
-export fn asStridedScatter(target: &Tensor, src: &Tensor, size: &Array[Int], stride: &Array[Int], storageOffset: Int) -> Result[Tensor, KitError] {
+export fn asStridedScatter(target: &Tensor, src: &Tensor, size: &Array[Int], stride: &Array[Int], storageOffset: Int) -> Fallible[Tensor] {
   if size.length() != stride.length() || storageOffset < 0 {
     return Error.fail(Error.InvalidArgument, "asStridedScatter requires matching size/stride rank and storageOffset >= 0")
   }
@@ -330,7 +330,7 @@ export fn hashTensor(tensor: &Tensor) -> UInt64 {
  */
 
 @since("0.1.0")
-export fn nativeNorm(tensor: &Tensor, p: Float64) -> Result[Float64, KitError] {
+export fn nativeNorm(tensor: &Tensor, p: Float64) -> Fallible[Float64] {
   if F.isNan(p) { return Error.fail(Error.InvalidArgument, "nativeNorm requires non-NaN order p") }
 
   let vals = Tensors.values(tensor)

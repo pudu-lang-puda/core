@@ -26,19 +26,19 @@ export type Generator = { stream: Stream, seed: Int }
 export type Event = { id: Int, recorded: Bool, elapsedMs: Float64 } derives Show, Ord, Encode, Decode
 export type SobolEngine = { dimension: Int, drawn: Int, scramble: Bool, seed: Int } derives Show, Ord, Encode, Decode
 
-export fn asTensor(values: &Array[Float64], dims: &Array[Int], dtype: DType) -> Result[Tensor, KitError]
-export fn asarray(values: &Array[Float64], dims: &Array[Int], dtype: DType) -> Result[Tensor, KitError]
-export fn emptyPermuted(dims: &Array[Int], physicalLayout: &Array[Int], dtype: DType) -> Result[Tensor, KitError]
-export fn emptyStrided(dims: &Array[Int], strides: &Array[Int], dtype: DType) -> Result[Tensor, KitError]
-export fn newEmpty(like: &Tensor, dims: &Array[Int]) -> Result[Tensor, KitError]
+export fn asTensor(values: &Array[Float64], dims: &Array[Int], dtype: DType) -> Fallible[Tensor]
+export fn asarray(values: &Array[Float64], dims: &Array[Int], dtype: DType) -> Fallible[Tensor]
+export fn emptyPermuted(dims: &Array[Int], physicalLayout: &Array[Int], dtype: DType) -> Fallible[Tensor]
+export fn emptyStrided(dims: &Array[Int], strides: &Array[Int], dtype: DType) -> Fallible[Tensor]
+export fn newEmpty(like: &Tensor, dims: &Array[Int]) -> Fallible[Tensor]
 export fn bfloat16(x: &Tensor) -> Tensor
 export fn toBool(x: &Tensor) -> Tensor
 export fn toFloat(x: &Tensor) -> Tensor
 export fn toInt(x: &Tensor) -> Tensor
 
-export fn complex(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError]
-export fn conjPhysical(pair: &ComplexPair) -> Result[ComplexPair, KitError]
-export fn resolveConj(pair: &ComplexPair) -> Result[ComplexPair, KitError]
+export fn complex(real: &Tensor, imag: &Tensor) -> Fallible[ComplexPair]
+export fn conjPhysical(pair: &ComplexPair) -> Fallible[ComplexPair]
+export fn resolveConj(pair: &ComplexPair) -> Fallible[ComplexPair]
 export fn resolveNeg(x: &Tensor) -> Tensor
 export fn isConj(x: &Tensor) -> Bool
 export fn isNeg(x: &Tensor) -> Bool
@@ -54,20 +54,20 @@ export fn isInference(x: &Tensor) -> Bool
 export fn getDevice(x: &Tensor) -> Int
 export fn dimOrder(x: &Tensor) -> Array[Int]
 export fn shape(x: &Tensor) -> Array[Int]
-export fn size(x: &Tensor, dim: Int) -> Result[Int, KitError]
-export fn stride(x: &Tensor, dim: Int) -> Result[Int, KitError]
+export fn size(x: &Tensor, dim: Int) -> Fallible[Int]
+export fn stride(x: &Tensor, dim: Int) -> Fallible[Int]
 export fn storageOffset(x: &Tensor) -> Int
-export fn view(x: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError]
+export fn view(x: &Tensor, target: &Array[Int]) -> Fallible[Tensor]
 export fn pinMemory(x: &Tensor) -> Tensor
-export fn indices(x: &Tensor) -> Result[Tensor, KitError]
+export fn indices(x: &Tensor) -> Fallible[Tensor]
 
 export fn manualSeed(seedValue: Int) -> Generator
 export fn initialSeed(gen: &Generator) -> Int
 export fn seed(gen: &Generator) -> (Generator, Int)
 export fn getRngState(gen: &Generator) -> UInt64
 export fn setRngState(gen: &Generator, state: UInt64) -> Generator
-export fn sobolEngine(dimension: Int, scramble: Bool, seedValue: Int) -> Result[SobolEngine, KitError]
-export fn sobolDraw(engine: &SobolEngine, n: Int) -> Result[(SobolEngine, Tensor), KitError]
+export fn sobolEngine(dimension: Int, scramble: Bool, seedValue: Int) -> Fallible[SobolEngine]
+export fn sobolDraw(engine: &SobolEngine, n: Int) -> Fallible[(SobolEngine, Tensor)]
 ```
 
 ### Governance

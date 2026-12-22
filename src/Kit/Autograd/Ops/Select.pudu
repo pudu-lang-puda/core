@@ -9,17 +9,16 @@
 module Kit.Autograd.Ops.Select
 
 import Kit.Autograd.Graph.Op as Ops
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Elementwise as Elementwise
 
 /// Elements of `whenTrue` where the bool `mask` holds and of `whenFalse` elsewhere, broadcast together.
 @since("0.1.0")
-export fn choose(tape: &Tape, mask: &Var, whenTrue: &Var, whenFalse: &Var) -> Result[(Tape, Var), KitError] {
+export fn choose(tape: &Tape, mask: &Var, whenTrue: &Var, whenFalse: &Var) -> Taped[Var] {
   if mask.value.dtype != Dtypes.Bool {
     return Error.fail(Error.InvalidArgument, "choose requires a bool mask, got " + Dtypes.name(mask.value.dtype))
   }
@@ -31,7 +30,7 @@ export fn choose(tape: &Tape, mask: &Var, whenTrue: &Var, whenFalse: &Var) -> Re
 
 /// The magnitude of every element.
 @since("0.1.0")
-export fn abs(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+export fn abs(tape: &Tape, input: &Var) -> Taped[Var] {
   let value = Elementwise.unary(Elementwise.Absolute, &input.value)?
 
   Ok(Tapes.record(tape, Ops.Absolute, [*input], value, Tapes.NO_PARAMS))
@@ -39,7 +38,7 @@ export fn abs(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
 
 /// The larger element of each broadcast pair.
 @since("0.1.0")
-export fn maximum(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError] {
+export fn maximum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] {
   let value = Elementwise.binary(Elementwise.Maximum, &left.value, &right.value)?
 
   Ok(Tapes.record(tape, Ops.Maximum, [*left, *right], value, Tapes.NO_PARAMS))
@@ -47,7 +46,7 @@ export fn maximum(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), K
 
 /// The smaller element of each broadcast pair.
 @since("0.1.0")
-export fn minimum(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), KitError] {
+export fn minimum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] {
   let value = Elementwise.binary(Elementwise.Minimum, &left.value, &right.value)?
 
   Ok(Tapes.record(tape, Ops.Minimum, [*left, *right], value, Tapes.NO_PARAMS))
@@ -55,7 +54,7 @@ export fn minimum(tape: &Tape, left: &Var, right: &Var) -> Result[(Tape, Var), K
 
 /// Every element limited to `low..=high`; refused when `low` exceeds `high` or a bound is NaN.
 @since("0.1.0")
-export fn clamp(tape: &Tape, input: &Var, low: Float64, high: Float64) -> Result[(Tape, Var), KitError] {
+export fn clamp(tape: &Tape, input: &Var, low: Float64, high: Float64) -> Taped[Var] {
   if !(low <= high) { return Error.fail(Error.InvalidArgument, "clamp requires low <= high") }
 
   let (first, floor) = Tapes.constant(tape, Create.scalar(low, input.value.dtype))
@@ -69,6 +68,6 @@ export fn clamp(tape: &Tape, input: &Var, low: Float64, high: Float64) -> Result
 
 /// Where `op` holds between `input` and `bound`, as a constant bool mask.
 @since("0.1.0")
-export fn holds(tape: &Tape, op: Elementwise.Compare, input: &Var, bound: Float64) -> Result[(Tape, Var), KitError] {
+export fn holds(tape: &Tape, op: Elementwise.Compare, input: &Var, bound: Float64) -> Taped[Var] {
   Ok(Tapes.constant(tape, Elementwise.compare(op, &input.value, &Create.scalar(bound, input.value.dtype))?))
 }

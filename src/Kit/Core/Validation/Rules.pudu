@@ -9,7 +9,7 @@
 module Kit.Core.Validation.Rules
 
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Validation.Provider as Provider
 import PuduLangValidator.Result as Validation
@@ -51,7 +51,7 @@ export fn failures[T](validator: &Validator.Validator[T], subject: T) -> Array[S
 
 /// `subject` when it satisfies `validator`, else an invalid-argument error naming every broken rule.
 @since("0.1.0")
-export fn enforce[T](validator: &Validator.Validator[T], subject: T) -> Result[T, KitError] {
+export fn enforce[T](validator: &Validator.Validator[T], subject: T) -> Fallible[T] {
   let broken = failures(validator, subject)
 
   if broken.isEmpty() { return Ok(subject) }

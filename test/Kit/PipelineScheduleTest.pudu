@@ -4,7 +4,7 @@ module PipelineScheduleTest
 import Std.Io as Io
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Distributed.Parallel.Sharding {PipelineStep}
 import Kit.Distributed.Parallel.Sharding as Sharding
@@ -25,7 +25,7 @@ fn needs(item: &PipelineStep, stages: Int) -> Array[PipelineStep] {
   if item.stage == stages - 1 { own } else { own.push(step(item.stage + 1, item.microBatch, true)) }
 }
 
-fn runSchedules() -> Result[ScheduleFacts, KitError] {
+fn runSchedules() -> Fallible[ScheduleFacts] {
   var repeated: Array[Str] = []
   var early: Array[Str] = []
   var overfull: Array[Str] = []

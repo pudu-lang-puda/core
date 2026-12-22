@@ -4,7 +4,7 @@ module Kit.Quantization.Engine.Codec
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Quantization.Schemas.Config as ConfigSchemas
@@ -39,7 +39,7 @@ const DEQUANTIZERS: Map[QuantKind, Mapper[QuantizedTensor, Array[Float64]]] = ma
  */
 
 @since("0.1.0")
-export fn quantize(tensor: &Tensor, config: QuantConfig) -> Result[QuantizedTensor, KitError] {
+export fn quantize(tensor: &Tensor, config: QuantConfig) -> Fallible[QuantizedTensor] {
   let cfg = ConfigSchemas.enforceConfig(config)?
   let Some(fnQuant) = QUANTIZERS.get(cfg.kind) else {
     return Error.fail(Error.UnsupportedOperation, "quantization kind has no encoder")
@@ -59,7 +59,7 @@ export fn quantize(tensor: &Tensor, config: QuantConfig) -> Result[QuantizedTens
  */
 
 @since("0.1.0")
-export fn dequantize(qt: &QuantizedTensor) -> Result[Tensor, KitError] {
+export fn dequantize(qt: &QuantizedTensor) -> Fallible[Tensor] {
   let Some(fnDequant) = DEQUANTIZERS.get(qt.kind) else {
     return Error.fail(Error.UnsupportedOperation, "quantization kind has no decoder")
   }
@@ -78,7 +78,7 @@ export fn dequantize(qt: &QuantizedTensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn quantizedMatmul(input: &Tensor, weightQt: &QuantizedTensor) -> Result[Tensor, KitError] {
+export fn quantizedMatmul(input: &Tensor, weightQt: &QuantizedTensor) -> Fallible[Tensor] {
   let weight = dequantize(weightQt)?
 
   Linalg.matmul(input, &weight)

@@ -5,11 +5,11 @@ import Std.Io as Io
 import Std.Result as Result
 import Kit.Apps.Agents.Orchestrator as Orch
 import Kit.Apps.Agents.Orchestrator {PlanStep}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Inference.Serving.Production as Prod
 import Kit.Inference.Serving.Production {RolloutConfig}
 
-fn runProject3() -> Result[Str, KitError] {
+fn runProject3() -> Fallible[Str] {
   // 1. Initialize short-term + long-term semantic AgentMemory.
   var mem = Orch.createMemory(2, 3)?
 

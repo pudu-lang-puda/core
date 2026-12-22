@@ -6,7 +6,7 @@ import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Models.Config.Spec {ArchFamily}
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
@@ -48,7 +48,7 @@ export fn empty() -> Catalog { Catalog{entries: []} }
  */
 
 @since("0.1.0")
-export fn register(catalog: &Catalog, entry: ArtifactEntry) -> Result[Catalog, KitError] {
+export fn register(catalog: &Catalog, entry: ArtifactEntry) -> Fallible[Catalog] {
   if entry.id.isEmpty() || entry.revision.isEmpty() {
     return Error.fail(Error.InvalidArgument, "artifact entry requires non-empty id and revision")
   }
@@ -90,7 +90,7 @@ export fn find(catalog: &Catalog, id: Str) -> Option[ArtifactEntry] {
  */
 
 @since("0.1.0")
-export fn remapStore(store: &Store, renames: &Array[WeightRename], tiedPairs: &Array[WeightRename]) -> Result[Store, KitError] {
+export fn remapStore(store: &Store, renames: &Array[WeightRename], tiedPairs: &Array[WeightRename]) -> Fallible[Store] {
   var out = Stores.empty()
 
   for name in store.order {

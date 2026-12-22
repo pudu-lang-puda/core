@@ -10,12 +10,11 @@ module Kit.Nn.Losses.Classification
 
 import Std.Math.Float as F
 import Kit.Autograd.Composite.Functions as Functions
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Elementwise as Elementwise
@@ -23,7 +22,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 /// Cross-entropy against soft targets of the same shape as the logits.
 @since("0.1.0")
-export fn crossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result[(Tape, Var), KitError] {
+export fn crossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Taped[Var] {
   if logits.value.shape.isEmpty() { return Error.fail(Error.InvalidArgument, "cross entropy needs at least one axis") }
   if logits.value.shape != targets.value.shape {
     return Error.fail(Error.ShapeMismatch, "cross entropy logits " + Shape.render(&logits.value.shape) + " and targets " + Shape.render(&targets.value.shape) + " differ")
@@ -39,7 +38,7 @@ export fn crossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result[(Tape
 
 /// Cross-entropy against integer class indices shaped like the logits without their last axis.
 @since("0.1.0")
-export fn crossEntropyIndices(tape: &Tape, logits: &Var, indices: &Var) -> Result[(Tape, Var), KitError] {
+export fn crossEntropyIndices(tape: &Tape, logits: &Var, indices: &Var) -> Taped[Var] {
   let shape = logits.value.shape
   let rank = shape.length()
 
@@ -90,7 +89,7 @@ export fn crossEntropyIndices(tape: &Tape, logits: &Var, indices: &Var) -> Resul
 
 /// Binary cross-entropy from logits in the stable softplus form.
 @since("0.1.0")
-export fn binaryCrossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result[(Tape, Var), KitError] {
+export fn binaryCrossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Taped[Var] {
   if logits.value.shape != targets.value.shape {
     return Error.fail(Error.ShapeMismatch, "binary cross entropy logits " + Shape.render(&logits.value.shape) + " and targets " + Shape.render(&targets.value.shape) + " differ")
   }
@@ -119,7 +118,7 @@ export fn binaryCrossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result
 
 /// KL divergence between target probabilities and log-probabilities of the same shape.
 @since("0.1.0")
-export fn klDivergence(tape: &Tape, logProbabilities: &Var, targets: &Var) -> Result[(Tape, Var), KitError] {
+export fn klDivergence(tape: &Tape, logProbabilities: &Var, targets: &Var) -> Taped[Var] {
   if logProbabilities.value.shape != targets.value.shape {
     return Error.fail(Error.ShapeMismatch, "KL divergence inputs " + Shape.render(&logProbabilities.value.shape) + " and " + Shape.render(&targets.value.shape) + " differ")
   }

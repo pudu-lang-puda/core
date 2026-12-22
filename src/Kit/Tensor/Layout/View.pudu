@@ -3,14 +3,14 @@
 module Kit.Tensor.Layout.View
 
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// The elements read with `target` extents; one extent may be `-1` and is inferred. A view when the source is contiguous, a copy otherwise.
 @since("0.1.0")
-export fn reshape(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError] {
+export fn reshape(tensor: &Tensor, target: &Array[Int]) -> Fallible[Tensor] {
   let resolved = inferExtent(Tensors.count(tensor), target)?
   let source = if Tensors.isContiguous(tensor) { *tensor } else { Tensors.contiguous(tensor) }
 
@@ -18,7 +18,7 @@ export fn reshape(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitErr
 }
 
 /// `target` with its one `-1` replaced so the element count is `total`.
-fn inferExtent(total: Int, target: &Array[Int]) -> Result[Array[Int], KitError] {
+fn inferExtent(total: Int, target: &Array[Int]) -> Fallible[Array[Int]] {
   var known = 1
   var hole = -1
 
@@ -51,11 +51,11 @@ fn inferExtent(total: Int, target: &Array[Int]) -> Result[Array[Int], KitError] 
 
 /// All axes collapsed into one.
 @since("0.1.0")
-export fn flatten(tensor: &Tensor) -> Result[Tensor, KitError] { reshape(tensor, &[-1]) }
+export fn flatten(tensor: &Tensor) -> Fallible[Tensor] { reshape(tensor, &[-1]) }
 
 /// The axes reordered so that result axis `i` is source axis `order[i]`.
 @since("0.1.0")
-export fn permute(tensor: &Tensor, order: &Array[Int]) -> Result[Tensor, KitError] {
+export fn permute(tensor: &Tensor, order: &Array[Int]) -> Fallible[Tensor] {
   let axes = Tensors.rank(tensor)
 
   if order.length() != axes {
@@ -80,7 +80,7 @@ export fn permute(tensor: &Tensor, order: &Array[Int]) -> Result[Tensor, KitErro
 
 /// Axes `first` and `second` exchanged.
 @since("0.1.0")
-export fn transpose(tensor: &Tensor, first: Int, second: Int) -> Result[Tensor, KitError] {
+export fn transpose(tensor: &Tensor, first: Int, second: Int) -> Fallible[Tensor] {
   let axes = Tensors.rank(tensor)
   let a = Shape.normalizeAxis(first, axes)?
   let b = Shape.normalizeAxis(second, axes)?
@@ -94,7 +94,7 @@ export fn transpose(tensor: &Tensor, first: Int, second: Int) -> Result[Tensor, 
 
 /// The elements `start`, `start + step`, … before `stop` along `axis`; bounds are clamped like a range over the extent.
 @since("0.1.0")
-export fn slice(tensor: &Tensor, axis: Int, start: Int, stop: Int, step: Int) -> Result[Tensor, KitError] {
+export fn slice(tensor: &Tensor, axis: Int, start: Int, stop: Int, step: Int) -> Fallible[Tensor] {
   if step <= 0 { return Error.fail(Error.InvalidArgument, "slice step must be positive") }
 
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor))?
@@ -121,7 +121,7 @@ export fn clampIndex(index: Int, size: Int) -> Int {
 
 /// The sub-tensor at `index` along `axis`, with that axis removed.
 @since("0.1.0")
-export fn select(tensor: &Tensor, axis: Int, index: Int) -> Result[Tensor, KitError] {
+export fn select(tensor: &Tensor, axis: Int, index: Int) -> Fallible[Tensor] {
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor))?
   let size = tensor.shape[resolved]
   let position = if index < 0 { index + size } else { index }
@@ -140,7 +140,7 @@ export fn select(tensor: &Tensor, axis: Int, index: Int) -> Result[Tensor, KitEr
 
 /// A new axis of extent one inserted before `axis`; `axis` may equal the rank to append.
 @since("0.1.0")
-export fn unsqueeze(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+export fn unsqueeze(tensor: &Tensor, axis: Int) -> Fallible[Tensor] {
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor) + 1)?
   let inner = if resolved < Tensors.rank(tensor) { tensor.strides[resolved] * tensor.shape[resolved] } else { 1 }
 
@@ -165,7 +165,7 @@ export fn squeeze(tensor: &Tensor) -> Tensor {
 
 /// The tensor read as `target` by stretching axes of extent one; no element is copied.
 @since("0.1.0")
-export fn expand(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError] {
+export fn expand(tensor: &Tensor, target: &Array[Int]) -> Fallible[Tensor] {
   let _ = Shape.validate(target)?
   let strides = Shape.broadcastStrides(&tensor.shape, &tensor.strides, target)?
 
@@ -174,7 +174,7 @@ export fn expand(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitErro
 
 /// The last two axes exchanged; the matrix transpose of a batch.
 @since("0.1.0")
-export fn t(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn t(tensor: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) < 2 { return Error.fail(Error.InvalidArgument, "transpose needs rank two or more") }
 
   transpose(tensor, -2, -1)

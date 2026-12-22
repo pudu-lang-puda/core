@@ -9,7 +9,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper, Transform}
 
 /** @Kit.Tokenizers.Text.Preprocess.NormalizerKind — closed set of text normalization stages */
@@ -186,7 +186,7 @@ const BYTE_UNICODE: Array[Str] = [
  */
 
 @since("0.1.0")
-export fn bytesToUnicode(bytes: &Array[Int]) -> Result[Str, KitError] {
+export fn bytesToUnicode(bytes: &Array[Int]) -> Fallible[Str] {
   var out = ""
 
   for b in *bytes {
@@ -208,7 +208,7 @@ export fn bytesToUnicode(bytes: &Array[Int]) -> Result[Str, KitError] {
  */
 
 @since("0.1.0")
-export fn unicodeToBytes(text: Str) -> Result[Array[Int], KitError] {
+export fn unicodeToBytes(text: Str) -> Fallible[Array[Int]] {
   var rev: Map[Str, Int] = Map.empty()
 
   for i in 0..BYTE_UNICODE.length() { rev = Map.insert(&rev, BYTE_UNICODE[i], i) }

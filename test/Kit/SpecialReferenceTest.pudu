@@ -5,7 +5,7 @@ import Std.Io as Io
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Tensor.Ops.Special as Special
@@ -29,11 +29,11 @@ const REFERENCES: Array[Reference] = [
 
 type SpecialFacts = { compared: Int, disagreements: Array[Str], limitsHold: Bool, nanKept: Bool }
 
-fn apply(kind: Special.SpecialUnary, inputs: &Array[Float64]) -> Result[Array[Float64], KitError] {
+fn apply(kind: Special.SpecialUnary, inputs: &Array[Float64]) -> Fallible[Array[Float64]] {
   Ok(Tensors.values(&Special.specialUnary(kind, &Tensors.fromValues(inputs, &[inputs.length()], Dtypes.Float64)?)?))
 }
 
-fn runSpecial() -> Result[SpecialFacts, KitError] {
+fn runSpecial() -> Fallible[SpecialFacts] {
   var disagreements: Array[Str] = []
   var compared = 0
 

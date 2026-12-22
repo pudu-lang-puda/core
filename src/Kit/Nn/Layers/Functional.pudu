@@ -5,7 +5,7 @@ module Kit.Nn.Layers.Functional
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -37,7 +37,7 @@ fn softplusScalar(x: Float64, beta: Float64, threshold: Float64) -> Float64 {
  */
 
 @since("0.1.0")
-export fn elu(x: &Tensor, alpha: Float64) -> Result[Tensor, KitError] {
+export fn elu(x: &Tensor, alpha: Float64) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) { out = out.push(if v > 0.0 { v } else { alpha * (F.exp(v) - 1.0) }) }
@@ -54,7 +54,7 @@ export fn elu(x: &Tensor, alpha: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn celu(x: &Tensor, alpha: Float64) -> Result[Tensor, KitError] {
+export fn celu(x: &Tensor, alpha: Float64) -> Fallible[Tensor] {
   if alpha <= 0.0 { return Error.fail(Error.InvalidArgument, "celu alpha must be > 0") }
 
   var out: Array[Float64] = []
@@ -72,7 +72,7 @@ export fn celu(x: &Tensor, alpha: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn selu(x: &Tensor) -> Result[Tensor, KitError] {
+export fn selu(x: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) { out = out.push(SELU_SCALE * (if v > 0.0 { v } else { SELU_ALPHA * (F.exp(v) - 1.0) })) }
@@ -89,7 +89,7 @@ export fn selu(x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn leakyRelu(x: &Tensor, negativeSlope: Float64) -> Result[Tensor, KitError] {
+export fn leakyRelu(x: &Tensor, negativeSlope: Float64) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) { out = out.push(if v >= 0.0 { v } else { negativeSlope * v }) }
@@ -105,7 +105,7 @@ export fn leakyRelu(x: &Tensor, negativeSlope: Float64) -> Result[Tensor, KitErr
  */
 
 @since("0.1.0")
-export fn relu6(x: &Tensor) -> Result[Tensor, KitError] { hardtanh(x, 0.0, 6.0) }
+export fn relu6(x: &Tensor) -> Fallible[Tensor] { hardtanh(x, 0.0, 6.0) }
 
 /**
  * Hardtanh: clamps `x` into `[minVal, maxVal]`.
@@ -117,7 +117,7 @@ export fn relu6(x: &Tensor) -> Result[Tensor, KitError] { hardtanh(x, 0.0, 6.0) 
  */
 
 @since("0.1.0")
-export fn hardtanh(x: &Tensor, minVal: Float64, maxVal: Float64) -> Result[Tensor, KitError] {
+export fn hardtanh(x: &Tensor, minVal: Float64, maxVal: Float64) -> Fallible[Tensor] {
   if minVal > maxVal { return Error.fail(Error.InvalidArgument, "hardtanh requires minVal <= maxVal") }
 
   var out: Array[Float64] = []
@@ -135,7 +135,7 @@ export fn hardtanh(x: &Tensor, minVal: Float64, maxVal: Float64) -> Result[Tenso
  */
 
 @since("0.1.0")
-export fn hardsigmoid(x: &Tensor) -> Result[Tensor, KitError] {
+export fn hardsigmoid(x: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) {
@@ -155,7 +155,7 @@ export fn hardsigmoid(x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn hardswish(x: &Tensor) -> Result[Tensor, KitError] {
+export fn hardswish(x: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) {
@@ -177,7 +177,7 @@ export fn hardswish(x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn softplus(x: &Tensor, beta: Float64, threshold: Float64) -> Result[Tensor, KitError] {
+export fn softplus(x: &Tensor, beta: Float64, threshold: Float64) -> Fallible[Tensor] {
   if beta <= 0.0 { return Error.fail(Error.InvalidArgument, "softplus beta must be > 0") }
 
   var out: Array[Float64] = []
@@ -195,7 +195,7 @@ export fn softplus(x: &Tensor, beta: Float64, threshold: Float64) -> Result[Tens
  */
 
 @since("0.1.0")
-export fn mish(x: &Tensor) -> Result[Tensor, KitError] {
+export fn mish(x: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) { out = out.push(v * F.tanh(softplusScalar(v, 1.0, 20.0))) }
@@ -211,7 +211,7 @@ export fn mish(x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn logsigmoid(x: &Tensor) -> Result[Tensor, KitError] {
+export fn logsigmoid(x: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) { out = out.push(-softplusScalar(-v, 1.0, 20.0)) }
@@ -227,7 +227,7 @@ export fn logsigmoid(x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn softsign(x: &Tensor) -> Result[Tensor, KitError] {
+export fn softsign(x: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) { out = out.push(v / (1.0 + F.abs(v))) }
@@ -244,7 +244,7 @@ export fn softsign(x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn hardshrink(x: &Tensor, lambd: Float64) -> Result[Tensor, KitError] {
+export fn hardshrink(x: &Tensor, lambd: Float64) -> Fallible[Tensor] {
   if lambd < 0.0 { return Error.fail(Error.InvalidArgument, "hardshrink lambd must be >= 0") }
 
   var out: Array[Float64] = []
@@ -263,7 +263,7 @@ export fn hardshrink(x: &Tensor, lambd: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn softshrink(x: &Tensor, lambd: Float64) -> Result[Tensor, KitError] {
+export fn softshrink(x: &Tensor, lambd: Float64) -> Fallible[Tensor] {
   if lambd < 0.0 { return Error.fail(Error.InvalidArgument, "softshrink lambd must be >= 0") }
 
   var out: Array[Float64] = []
@@ -285,7 +285,7 @@ export fn softshrink(x: &Tensor, lambd: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn tanhshrink(x: &Tensor) -> Result[Tensor, KitError] {
+export fn tanhshrink(x: &Tensor) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) { out = out.push(v - F.tanh(v)) }
@@ -301,7 +301,7 @@ export fn tanhshrink(x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn glu(x: &Tensor) -> Result[Tensor, KitError] {
+export fn glu(x: &Tensor) -> Fallible[Tensor] {
   let r = Tensors.rank(x)
 
   if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "glu requires rank 1 or 2") }
@@ -335,7 +335,7 @@ export fn glu(x: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn softmin(x: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+export fn softmin(x: &Tensor, axis: Int) -> Fallible[Tensor] {
   var neg: Array[Float64] = []
 
   for v in Tensors.values(x) { neg = neg.push(-v) }
@@ -354,7 +354,7 @@ export fn softmin(x: &Tensor, axis: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn oneHot(indices: &Tensor, numClasses: Int) -> Result[Tensor, KitError] {
+export fn oneHot(indices: &Tensor, numClasses: Int) -> Fallible[Tensor] {
   if Tensors.rank(indices) != 1 { return Error.fail(Error.ShapeMismatch, "oneHot requires a rank-1 index tensor") }
   if numClasses < 1 { return Error.fail(Error.InvalidArgument, "oneHot numClasses must be >= 1") }
 
@@ -383,7 +383,7 @@ export fn oneHot(indices: &Tensor, numClasses: Int) -> Result[Tensor, KitError] 
  */
 
 @since("0.1.0")
-export fn cosineSimilarity(x1: &Tensor, x2: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn cosineSimilarity(x1: &Tensor, x2: &Tensor, eps: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x1) != 2 || x1.shape != x2.shape {
     return Error.fail(Error.ShapeMismatch, "cosineSimilarity requires matching rank-2 tensors")
   }

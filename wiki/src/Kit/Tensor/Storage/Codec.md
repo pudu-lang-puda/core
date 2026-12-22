@@ -12,8 +12,8 @@ One table of exact little-endian bit layouts for every storage dtype. Physical s
 
 ## Contract
 
-- `encode(lanes, dtype) -> Result[Bytes, KitError]`: writes every lane little-endian at the native width of `dtype`, exactly. The output holds `count * width` bytes.
-- `decode(bytes, dtype) -> Result[Lanes, KitError]`: the exact inverse of `encode`. A byte length that is not a multiple of the width is refused with `CorruptArtifact`.
+- `encode(lanes, dtype) -> Fallible[Bytes]`: writes every lane little-endian at the native width of `dtype`, exactly. The output holds `count * width` bytes.
+- `decode(bytes, dtype) -> Fallible[Lanes]`: the exact inverse of `encode`. A byte length that is not a multiple of the width is refused with `CorruptArtifact`.
 - `codecs`: a `const` factory table keyed by `DType`, holding one prebuilt codec per dtype. Each codec pairs a bit writer with a bit reader, and its width is fixed when the table is built. No call re-derives a dtype's width.
 - Supported dtypes: `Bool` (1 B), `Int8` to `Int64` (1, 2, 4, 8 B), `UInt8` to `UInt64` (1, 2, 4, 8 B), `Float16` and `BFloat16` (2 B), `Float32` (4 B), `Float64` (8 B).
 - `Complex64` and `Complex128` are refused with `UnsupportedDType`.

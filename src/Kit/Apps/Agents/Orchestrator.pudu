@@ -7,13 +7,12 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Apps.Retrieval.VectorStore {Document, SearchHit, VectorIndex}
 import Kit.Apps.Retrieval.VectorStore as VectorStore
+import Kit.Core.Errors.Error {AttemptWith, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryBiMapper}
 
 /** @Kit.Apps.Agents.Orchestrator.StepExecutor — fallible step callback taking `(ownerAgent, instruction)` */
 @since("0.1.0")
-export type StepExecutor = TryBiMapper[Str, Str, Str, KitError]
+export type StepExecutor = AttemptWith[Str, Str]
 
 /** @Kit.Apps.Agents.Orchestrator.MemoryItem — one episodic short-term memory turn */
 @since("0.1.0")
@@ -72,7 +71,7 @@ export type WorkflowState = {
  */
 
 @since("0.1.0")
-export fn createMemory(shortTermLimit: Int, embedDim: Int) -> Result[AgentMemory, KitError] {
+export fn createMemory(shortTermLimit: Int, embedDim: Int) -> Fallible[AgentMemory] {
   if shortTermLimit < 1 { return Error.fail(Error.InvalidArgument, "shortTermLimit must be positive") }
 
   let idx = VectorStore.empty(embedDim)?
@@ -92,7 +91,7 @@ export fn createMemory(shortTermLimit: Int, embedDim: Int) -> Result[AgentMemory
  */
 
 @since("0.1.0")
-export fn remember(mem: &AgentMemory, role: Str, content: Str, embedding: Array[Float64]) -> Result[AgentMemory, KitError] {
+export fn remember(mem: &AgentMemory, role: Str, content: Str, embedding: Array[Float64]) -> Fallible[AgentMemory] {
   let turn = mem.longTerm.docs.length() + 1
   var nextShort = mem.shortTerm.push(MemoryItem{role: role, content: content, turn: turn})
 
@@ -116,7 +115,7 @@ export fn remember(mem: &AgentMemory, role: Str, content: Str, embedding: Array[
  */
 
 @since("0.1.0")
-export fn recall(mem: &AgentMemory, queryEmbedding: &Array[Float64], topK: Int) -> Result[Array[SearchHit], KitError] {
+export fn recall(mem: &AgentMemory, queryEmbedding: &Array[Float64], topK: Int) -> Fallible[Array[SearchHit]] {
   VectorStore.search(&mem.longTerm, queryEmbedding, topK, VectorStore.Cosine)
 }
 
@@ -129,7 +128,7 @@ export fn recall(mem: &AgentMemory, queryEmbedding: &Array[Float64], topK: Int) 
  */
 
 @since("0.1.0")
-export fn createWorkflow(workflowId: Str, steps: Array[PlanStep]) -> Result[WorkflowState, KitError] {
+export fn createWorkflow(workflowId: Str, steps: Array[PlanStep]) -> Fallible[WorkflowState] {
   if workflowId.isEmpty() || steps.isEmpty() {
     return Error.fail(Error.InvalidArgument, "createWorkflow requires non-empty workflowId and at least one PlanStep")
   }

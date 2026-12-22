@@ -3,7 +3,7 @@
 module Kit.Research.Operators.Fno
 
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Signal as Signal
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -29,7 +29,7 @@ export fn fno1dLayer(
   wReal: &Tensor,
   wImag: &Tensor,
   skipWeight: Float64
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   if Tensors.rank(x) != 1 || Tensors.rank(wReal) != 1 || wReal.shape != wImag.shape {
     return Error.fail(Error.ShapeMismatch, "fno1dLayer requires rank-1 x and matching rank-1 wReal/wImag")
   }

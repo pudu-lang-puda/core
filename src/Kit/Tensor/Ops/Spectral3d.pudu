@@ -4,7 +4,7 @@ module Kit.Tensor.Ops.Spectral3d
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Signal {ComplexPair}
 import Kit.Tensor.Ops.Signal as Signal
@@ -21,7 +21,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn fftn3d(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] { transform3d(real, imag, false) }
+export fn fftn3d(real: &Tensor, imag: &Tensor) -> Fallible[ComplexPair] { transform3d(real, imag, false) }
 
 /**
  * Separable 3D Inverse Discrete Fourier Transform over rank-3 `[D, H, W]` complex tensors.
@@ -32,9 +32,9 @@ export fn fftn3d(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] 
  */
 
 @since("0.1.0")
-export fn ifftn3d(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] { transform3d(real, imag, true) }
+export fn ifftn3d(real: &Tensor, imag: &Tensor) -> Fallible[ComplexPair] { transform3d(real, imag, true) }
 
-fn transform3d(real: &Tensor, imag: &Tensor, inverse: Bool) -> Result[ComplexPair, KitError] {
+fn transform3d(real: &Tensor, imag: &Tensor, inverse: Bool) -> Fallible[ComplexPair] {
   if Tensors.rank(real) != 3 || real.shape != imag.shape {
     return Error.fail(Error.ShapeMismatch, "fftn3d/ifftn3d requires matching rank-3 [D, H, W] tensors")
   }
@@ -109,7 +109,7 @@ fn transform3d(real: &Tensor, imag: &Tensor, inverse: Bool) -> Result[ComplexPai
  */
 
 @since("0.1.0")
-export fn sobolSequence(n: Int, dim: Int) -> Result[Tensor, KitError] {
+export fn sobolSequence(n: Int, dim: Int) -> Fallible[Tensor] {
   if n < 1 || dim < 1 || dim > 8 { return Error.fail(Error.InvalidArgument, "sobolSequence requires n >= 1 and 1 <= dim <= 8") }
 
   let bases: Array[Int] = [2, 3, 5, 7, 11, 13, 17, 19]

@@ -6,11 +6,11 @@ module Kit.Nn.Recurrent.TransformerModules
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Autograd.Composite.Functions as Functions
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -21,12 +21,12 @@ import Kit.Nn.Layers.Dropout as Dropout
 import Kit.Nn.Layers.Linear as Linear
 import Kit.Nn.Layers.Norm as Norm
 import Kit.Nn.Modules.Compose as Compose
-import Kit.Nn.Modules.Module {Module, Pass}
+import Kit.Nn.Modules.Module {Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.Recurrent.RnnSurface as RnnSurface
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -98,7 +98,7 @@ export fn createMultiheadAttention(
   dropout: Float64,
   useBias: Bool,
   dtype: DType
-) -> Result[(Stream, MultiheadAttention), KitError] {
+) -> Drawn[MultiheadAttention] {
   let (nextStream, built) = Attention.create(stream, name, embedDim, numHeads, dropout, useBias, dtype)?
 
   Ok((nextStream, MultiheadAttention{name: name, embedDim: embedDim, numHeads: numHeads, dropout: dropout, useBias: useBias, dtype: dtype, inner: built}))
@@ -106,7 +106,7 @@ export fn createMultiheadAttention(
 
 /** Runs `mha` over `[batch, time, embedDim]` input via `Modules.run`. */
 @since("0.1.0")
-export fn multiheadAttentionForward(mha: &MultiheadAttention, pass: &Pass, input: &Var) -> Result[(Pass, Var), KitError] {
+export fn multiheadAttentionForward(mha: &MultiheadAttention, pass: &Pass, input: &Var) -> Passed[Var] {
   Modules.run(&mha.inner, pass, input)
 }
 
@@ -121,7 +121,7 @@ export fn createTransformerEncoderLayer(
   dropout: Float64,
   useBias: Bool,
   dtype: DType
-) -> Result[(Stream, TransformerEncoderLayer), KitError] {
+) -> Drawn[TransformerEncoderLayer] {
   let (nextStream, built) = Attention.block(stream, name, dModel, nhead, dimFeedforward, dropout, useBias, dtype)?
 
   Ok((nextStream, TransformerEncoderLayer {
@@ -138,7 +138,7 @@ export fn createTransformerEncoderLayer(
 
 /** Runs a `TransformerEncoderLayer` over `[batch, srcLen, dModel]`. */
 @since("0.1.0")
-export fn transformerEncoderLayerForward(layer: &TransformerEncoderLayer, pass: &Pass, src: &Var) -> Result[(Pass, Var), KitError] {
+export fn transformerEncoderLayerForward(layer: &TransformerEncoderLayer, pass: &Pass, src: &Var) -> Passed[Var] {
   Modules.run(&layer.inner, pass, src)
 }
 
@@ -154,7 +154,7 @@ export fn createTransformerEncoder(
   dropout: Float64,
   useBias: Bool,
   dtype: DType
-) -> Result[(Stream, TransformerEncoder), KitError] {
+) -> Drawn[TransformerEncoder] {
   if numLayers < 1 { return Error.fail(Error.InvalidArgument, "TransformerEncoder numLayers must be >= 1") }
 
   var current = *stream
@@ -176,7 +176,7 @@ export fn createTransformerEncoder(
 
 /** Runs `encoder` over `[batch, srcLen, dModel]` returning encoded memory. */
 @since("0.1.0")
-export fn transformerEncoderForward(encoder: &TransformerEncoder, pass: &Pass, src: &Var) -> Result[(Pass, Var), KitError] {
+export fn transformerEncoderForward(encoder: &TransformerEncoder, pass: &Pass, src: &Var) -> Passed[Var] {
   Modules.run(&encoder.inner, pass, src)
 }
 
@@ -191,7 +191,7 @@ export fn createTransformerDecoderLayer(
   dropout: Float64,
   useBias: Bool,
   dtype: DType
-) -> Result[(Stream, TransformerDecoderLayer), KitError] {
+) -> Drawn[TransformerDecoderLayer] {
   if dimFeedforward < 1 {
     return Error.fail(Error.InvalidArgument, "TransformerDecoderLayer dimFeedforward must be >= 1")
   }
@@ -228,14 +228,14 @@ export fn createTransformerDecoderLayer(
 }
 
 /// Reshapes `[B, T, H * Dh]` into `[B, H, T, Dh]`.
-fn splitHeads(tape: &Tape, input: &Var, batch: Int, time: Int, heads: Int, headDim: Int) -> Result[(Tape, Var), KitError] {
+fn splitHeads(tape: &Tape, input: &Var, batch: Int, time: Int, heads: Int, headDim: Int) -> Taped[Var] {
   let (t1, grouped) = Structure.reshape(tape, input, &[batch, time, heads, headDim])?
 
   Structure.permute(&t1, &grouped, &[0, 2, 1, 3])
 }
 
 /// Runs scaled multi-head cross-attention where queries come from normalized `tgt` and keys/values come from `memory`.
-fn crossAttentionResidual(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Var, memory: &Var) -> Result[(Pass, Var), KitError] {
+fn crossAttentionResidual(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Var, memory: &Var) -> Passed[Var] {
   let tShape = tgt.value.shape
   let mShape = memory.value.shape
 
@@ -271,7 +271,7 @@ fn crossAttentionResidual(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Va
 
 /** Runs `layer` over `(tgt, memory)` under `pass`, scoping parameters by `layer.name`. */
 @since("0.1.0")
-export fn transformerDecoderLayerForward(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Var, memory: &Var) -> Result[(Pass, Var), KitError] {
+export fn transformerDecoderLayerForward(layer: &TransformerDecoderLayer, pass: &Pass, tgt: &Var, memory: &Var) -> Passed[Var] {
   let scopedPass = Pass{..*pass, prefix: Modules.scoped(&pass.prefix, layer.name)}
   let (pSelf, afterSelf) = Modules.run(&layer.selfAttnStage, &scopedPass, tgt)?
   let (pCross, afterCross) = crossAttentionResidual(layer, &pSelf, &afterSelf, memory)?
@@ -282,7 +282,7 @@ export fn transformerDecoderLayerForward(layer: &TransformerDecoderLayer, pass: 
 
 /** Assembles all parameters owned by `layer` under its scoped prefix. */
 @since("0.1.0")
-export fn decoderLayerParams(layer: &TransformerDecoderLayer) -> Result[Store, KitError] {
+export fn decoderLayerParams(layer: &TransformerDecoderLayer) -> Fallible[Store] {
   let children = [layer.selfAttnStage, layer.crossNorm, layer.crossQuery, layer.crossKey, layer.crossValue, layer.crossOutput, layer.ffnStage]
   var local = Stores.empty()
 
@@ -307,7 +307,7 @@ export fn createTransformerDecoder(
   dropout: Float64,
   useBias: Bool,
   dtype: DType
-) -> Result[(Stream, TransformerDecoder), KitError] {
+) -> Drawn[TransformerDecoder] {
   if numLayers < 1 { return Error.fail(Error.InvalidArgument, "TransformerDecoder numLayers must be >= 1") }
 
   var current = *stream
@@ -327,7 +327,7 @@ export fn createTransformerDecoder(
 
 /** Runs `decoder` over `(tgt, memory)` and finishes with `decoder.norm`. */
 @since("0.1.0")
-export fn transformerDecoderForward(decoder: &TransformerDecoder, pass: &Pass, tgt: &Var, memory: &Var) -> Result[(Pass, Var), KitError] {
+export fn transformerDecoderForward(decoder: &TransformerDecoder, pass: &Pass, tgt: &Var, memory: &Var) -> Passed[Var] {
   var currentPass = Pass{..*pass, prefix: Modules.scoped(&pass.prefix, decoder.name)}
   var currentTgt = *tgt
 
@@ -345,7 +345,7 @@ export fn transformerDecoderForward(decoder: &TransformerDecoder, pass: &Pass, t
 
 /** Assembles all parameters owned by `decoder` under its scoped prefix. */
 @since("0.1.0")
-export fn decoderParams(decoder: &TransformerDecoder) -> Result[Store, KitError] {
+export fn decoderParams(decoder: &TransformerDecoder) -> Fallible[Store] {
   var local = Stores.empty()
 
   for layer in decoder.layers {
@@ -373,7 +373,7 @@ export fn createTransformer(
   dropout: Float64,
   useBias: Bool,
   dtype: DType
-) -> Result[(Stream, Transformer), KitError] {
+) -> Drawn[Transformer] {
   let (s1, encoder) = createTransformerEncoder(stream, "encoder", numEncoderLayers, dModel, nhead, dimFeedforward, dropout, useBias, dtype)?
   let (s2, decoder) = createTransformerDecoder(&s1, "decoder", numDecoderLayers, dModel, nhead, dimFeedforward, dropout, useBias, dtype)?
 
@@ -382,7 +382,7 @@ export fn createTransformer(
 
 /** Runs `model` by encoding `src` into memory and decoding `tgt` against that memory. */
 @since("0.1.0")
-export fn transformerForward(model: &Transformer, pass: &Pass, src: &Var, tgt: &Var) -> Result[(Pass, Var), KitError] {
+export fn transformerForward(model: &Transformer, pass: &Pass, src: &Var, tgt: &Var) -> Passed[Var] {
   let scopedPass = Pass{..*pass, prefix: Modules.scoped(&pass.prefix, model.name)}
   let (pEnc, memory) = transformerEncoderForward(&model.encoder, &scopedPass, src)?
   let (pDec, out) = transformerDecoderForward(&model.decoder, &pEnc, tgt, &memory)?
@@ -392,7 +392,7 @@ export fn transformerForward(model: &Transformer, pass: &Pass, src: &Var, tgt: &
 
 /** Assembles all encoder and decoder parameters of `model` under `model.name`. */
 @since("0.1.0")
-export fn transformerParams(model: &Transformer) -> Result[Store, KitError] {
+export fn transformerParams(model: &Transformer) -> Fallible[Store] {
   let encParams = Modules.assemble(&model.encoder.inner)
   let decParams = decoderParams(&model.decoder)?
   let combined = Stores.merge(&encParams, &decParams)?
@@ -402,7 +402,7 @@ export fn transformerParams(model: &Transformer) -> Result[Store, KitError] {
 
 /** Initializes a multi-layer Elman `RNN` from `base` configuration. */
 @since("0.1.0")
-export fn createRnn(stream: &Stream, base: &RNNBase) -> Result[(Stream, RNN), KitError] {
+export fn createRnn(stream: &Stream, base: &RNNBase) -> Drawn[RNN] {
   if base.inputSize < 1 || base.hiddenSize < 1 || base.numLayers < 1 {
     return Error.fail(Error.InvalidArgument, "RNN inputSize, hiddenSize, and numLayers must be >= 1")
   }
@@ -435,7 +435,7 @@ export fn createRnn(stream: &Stream, base: &RNNBase) -> Result[(Stream, RNN), Ki
 
 /** Runs `rnn` over `input [seqLen, batch, inputSize]` with optional `h0 [numLayers, batch, hiddenSize]`, delegating to `RnnSurface`. */
 @since("0.1.0")
-export fn rnnForward(rnn: &RNN, input: &Tensor, h0: &Option[Tensor]) -> Result[(Tensor, Tensor), KitError] {
+export fn rnnForward(rnn: &RNN, input: &Tensor, h0: &Option[Tensor]) -> Fallible[(Tensor, Tensor)] {
   if Tensors.rank(input) != 3 || input.shape[2] != rnn.base.inputSize {
     return Error.fail(Error.ShapeMismatch, "RNN forward expects input [seqLen, batch, inputSize]")
   }

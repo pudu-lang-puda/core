@@ -10,6 +10,7 @@
 module Kit.Autograd.Graph.Tape
 
 import Kit.Autograd.Graph.Op {Op}
+import Kit.Core.Errors.Error {Threaded}
 import Kit.Tensor.Storage.Tensor {Tensor}
 
 /** @Kit.Autograd.Graph.Tape.Var — a tensor value with its identity on the tape and whether gradients flow to it */
@@ -39,6 +40,10 @@ export type Node = { op: Op, inputs: Array[Var], output: Var, params: Params }
 /** @Kit.Autograd.Graph.Tape.Tape — recorded nodes in execution order, the next free identity, and the recording switch */
 @since("0.1.0")
 export type Tape = { nodes: Array[Node], next: Int, recording: Bool }
+
+/** @Kit.Autograd.Graph.Tape.Taped — the next tape beside a value */
+@since("0.1.0")
+export type Taped[T] = Threaded[Tape, T]
 
 /// A tape with nothing recorded that records from now on.
 @since("0.1.0")

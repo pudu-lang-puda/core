@@ -9,7 +9,7 @@
 module Kit.Nn.Layers.Patches
 
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
 
 /** @Kit.Nn.Layers.Patches.Window — flat input indices and validity mask for every patch position
@@ -36,7 +36,7 @@ export type Window = {
 
 /// The output extent of one spatial axis under a sliding window.
 @since("0.1.0")
-export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Result[Int, KitError] {
+export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Fallible[Int] {
   if kernel < 1 || stride < 1 || padding < 0 || dilation < 0 || input < 0 {
     return Error.fail(Error.InvalidArgument, "window parameters must be valid: input " + input.toText() + ", kernel " + kernel.toText() + ", stride " + stride.toText() + ", padding " + padding.toText() + ", dilation " + dilation.toText())
   }
@@ -59,7 +59,7 @@ export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilat
 
 /// Window geometry for a spatial input of `shape` and matching parameter lists.
 @since("0.1.0")
-export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Result[Window, KitError] {
+export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Fallible[Window] {
   if shape.length() < 3 { return Error.fail(Error.InvalidArgument, "spatial tensors need shape [N, C, *spatial]") }
 
   let spatialRank = shape.length() - 2
@@ -133,7 +133,7 @@ export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], 
 }
 
 /// Checks every extent of `values` meets `minimum` and the list length matches `wanted`.
-fn validateList(name: Str, values: &Array[Int], wanted: Int, minimum: Int) -> Result[(), KitError] {
+fn validateList(name: Str, values: &Array[Int], wanted: Int, minimum: Int) -> Fallible[()] {
   if values.length() != wanted {
     return Error.fail(Error.InvalidArgument, name + " needs " + wanted.toText() + " extents, got " + values.length().toText())
   }

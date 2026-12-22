@@ -8,7 +8,7 @@ import Std.Json as Json
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Config.Spec {ModelConfig}
 import Kit.Models.Schemas.Config as ConfigSchemas
@@ -52,7 +52,7 @@ export type Checkpoint = {
  */
 
 @since("0.1.0")
-export fn save(step: Int, epoch: Int, loss: Float64, config: ModelConfig, params: &Store, optState: &Optimizers.State) -> Result[Checkpoint, KitError] {
+export fn save(step: Int, epoch: Int, loss: Float64, config: ModelConfig, params: &Store, optState: &Optimizers.State) -> Fallible[Checkpoint] {
   let validCfg = ConfigSchemas.enforceConfig(config)?
   var records: Array[ParamRecord] = []
 
@@ -75,7 +75,7 @@ export fn save(step: Int, epoch: Int, loss: Float64, config: ModelConfig, params
  */
 
 @since("0.1.0")
-export fn restoreStore(checkpoint: &Checkpoint) -> Result[Store, KitError] {
+export fn restoreStore(checkpoint: &Checkpoint) -> Fallible[Store] {
   let _ = ConfigSchemas.enforceConfig(checkpoint.config)?
   var store = Stores.empty()
 
@@ -96,7 +96,7 @@ export fn restoreStore(checkpoint: &Checkpoint) -> Result[Store, KitError] {
  */
 
 @since("0.1.0")
-export fn restoreOptimizer(checkpoint: &Checkpoint) -> Result[Optimizers.State, KitError] {
+export fn restoreOptimizer(checkpoint: &Checkpoint) -> Fallible[Optimizers.State] {
   var slots: Map[Str, Slot] = mapOf([])
 
   for moment in checkpoint.moments {
@@ -110,7 +110,7 @@ fn recordOf(name: Str, tensor: &Tensor, frozen: Bool) -> ParamRecord {
   ParamRecord{name: name, dtype: Dtypes.info(tensor.dtype).interchange, shape: tensor.shape, values: Tensors.values(tensor), frozen: frozen}
 }
 
-fn tensorOf(record: &ParamRecord) -> Result[Tensor, KitError] {
+fn tensorOf(record: &ParamRecord) -> Fallible[Tensor] {
   let Some(dtype) = Dtypes.fromInterchange(record.dtype) else {
     return Error.fail(Error.UnsupportedDType, "checkpoint tensor `" + record.name + "` has unknown dtype `" + record.dtype + "`")
   }
@@ -140,7 +140,7 @@ export fn toJson(checkpoint: &Checkpoint) -> Str {
  */
 
 @since("0.1.0")
-export fn fromJson(text: Str) -> Result[Checkpoint, KitError] {
+export fn fromJson(text: Str) -> Fallible[Checkpoint] {
   let Ok(parsed) = Json.decode(text) else {
     return Error.fail(Error.CorruptArtifact, "failed to parse Checkpoint JSON")
   }
@@ -161,7 +161,7 @@ export fn fromJson(text: Str) -> Result[Checkpoint, KitError] {
  */
 
 @since("0.1.0")
-export fn saveFile(path: Str, checkpoint: &Checkpoint) -> Result[Int, KitError] {
+export fn saveFile(path: Str, checkpoint: &Checkpoint) -> Fallible[Int] {
   if path.isEmpty() { return Error.fail(Error.InvalidArgument, "saveFile requires a non-empty path") }
 
   let payload = toJson(checkpoint)
@@ -180,7 +180,7 @@ export fn saveFile(path: Str, checkpoint: &Checkpoint) -> Result[Int, KitError] 
  */
 
 @since("0.1.0")
-export fn loadFile(path: Str) -> Result[Checkpoint, KitError] {
+export fn loadFile(path: Str) -> Fallible[Checkpoint] {
   let Ok(payload) = Io.read(path) else {
     return Error.fail(Error.CorruptArtifact, "failed to read checkpoint file `" + path + "`")
   }

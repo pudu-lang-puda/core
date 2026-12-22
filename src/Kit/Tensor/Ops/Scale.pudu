@@ -4,7 +4,7 @@ module Kit.Tensor.Ops.Scale
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -19,7 +19,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn binaryScale(tensor: &Tensor, name: Str) -> Result[Float64, KitError] {
+export fn binaryScale(tensor: &Tensor, name: Str) -> Fallible[Float64] {
   var peak = 0.0
 
   for value in Tensors.values(tensor) {

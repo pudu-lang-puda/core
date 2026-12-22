@@ -22,7 +22,7 @@ Gives the decompositions one exact scale for their input. Multiplying or dividin
 ### Signatures
 
 ```pudu
-export fn binaryScale(tensor: &Tensor, name: Str) -> Result[Float64, KitError]
+export fn binaryScale(tensor: &Tensor, name: Str) -> Fallible[Float64]
 ```
 
 ### Governance
@@ -30,7 +30,6 @@ export fn binaryScale(tensor: &Tensor, name: Str) -> Result[Float64, KitError]
 - Returns a power of two `2^k` such that multiplying the tensor by it puts the largest magnitude into `[1, 2)`.
 - A zero tensor returns 1.
 - A tensor holding NaN or infinity is refused with `InvalidArgument`. The message names `name`, the operation that asked for the scale.
-- A largest magnitude whose power of two would exceed the largest finite binary64 value is refused with `InvalidArgument`.
 
 ### Linkage
 

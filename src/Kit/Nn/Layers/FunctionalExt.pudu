@@ -5,8 +5,8 @@ module Kit.Nn.Layers.FunctionalExt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -23,7 +23,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn bilinear(x1: &Tensor, x2: &Tensor, weight: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
+export fn bilinear(x1: &Tensor, x2: &Tensor, weight: &Tensor, bias: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(x1) != 2 || Tensors.rank(x2) != 2 || Tensors.rank(weight) != 3 || Tensors.rank(bias) != 1 {
     return Error.fail(Error.ShapeMismatch, "bilinear requires x1 [b,d1], x2 [b,d2], weight [o,d1,d2], bias [o]")
   }
@@ -70,7 +70,7 @@ export fn bilinear(x1: &Tensor, x2: &Tensor, weight: &Tensor, bias: &Tensor) -> 
  */
 
 @since("0.1.0")
-export fn channelShuffle(x: &Tensor, groups: Int) -> Result[Tensor, KitError] {
+export fn channelShuffle(x: &Tensor, groups: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "channelShuffle requires a 4D NCHW tensor") }
   if groups < 1 || x.shape[1] % groups != 0 { return Error.fail(Error.InvalidArgument, "groups must divide channel count") }
 
@@ -106,7 +106,7 @@ export fn channelShuffle(x: &Tensor, groups: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn instanceNorm2d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn instanceNorm2d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "instanceNorm2d requires a 4D NCHW tensor") }
   if eps <= 0.0 { return Error.fail(Error.InvalidArgument, "instanceNorm2d eps must be > 0") }
 
@@ -153,7 +153,7 @@ export fn instanceNorm2d(x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn localResponseNorm(x: &Tensor, size: Int, alpha: Float64, beta: Float64, k: Float64) -> Result[Tensor, KitError] {
+export fn localResponseNorm(x: &Tensor, size: Int, alpha: Float64, beta: Float64, k: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "localResponseNorm requires a 4D NCHW tensor") }
   if size < 1 { return Error.fail(Error.InvalidArgument, "localResponseNorm size must be >= 1") }
 
@@ -199,7 +199,7 @@ export fn localResponseNorm(x: &Tensor, size: Int, alpha: Float64, beta: Float64
  */
 
 @since("0.1.0")
-export fn gumbelSoftmax(stream: &Stream, logits: &Tensor, tau: Float64, hard: Bool) -> Result[(Stream, Tensor), KitError] {
+export fn gumbelSoftmax(stream: &Stream, logits: &Tensor, tau: Float64, hard: Bool) -> Drawn[Tensor] {
   if Tensors.rank(logits) != 2 { return Error.fail(Error.ShapeMismatch, "gumbelSoftmax requires rank-2 logits") }
   if tau <= 0.0 { return Error.fail(Error.InvalidArgument, "gumbelSoftmax tau must be > 0") }
 
@@ -251,7 +251,7 @@ export fn gumbelSoftmax(stream: &Stream, logits: &Tensor, tau: Float64, hard: Bo
  */
 
 @since("0.1.0")
-export fn prelu(x: &Tensor, weight: Float64) -> Result[Tensor, KitError] {
+export fn prelu(x: &Tensor, weight: Float64) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) { out = out.push(if v >= 0.0 { v } else { weight * v }) }
@@ -269,7 +269,7 @@ export fn prelu(x: &Tensor, weight: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn threshold(x: &Tensor, thresh: Float64, value: Float64) -> Result[Tensor, KitError] {
+export fn threshold(x: &Tensor, thresh: Float64, value: Float64) -> Fallible[Tensor] {
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) { out = out.push(if v > thresh { v } else { value }) }
@@ -288,7 +288,7 @@ export fn threshold(x: &Tensor, thresh: Float64, value: Float64) -> Result[Tenso
  */
 
 @since("0.1.0")
-export fn pairwiseDistance(x1: &Tensor, x2: &Tensor, p: Float64, eps: Float64) -> Result[Tensor, KitError] {
+export fn pairwiseDistance(x1: &Tensor, x2: &Tensor, p: Float64, eps: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x1) != 2 || x1.shape != x2.shape { return Error.fail(Error.ShapeMismatch, "pairwiseDistance requires matching rank-2 tensors") }
   if p < 1.0 { return Error.fail(Error.InvalidArgument, "pairwiseDistance p must be >= 1.0") }
 
@@ -327,7 +327,7 @@ export fn pairwiseDistance(x1: &Tensor, x2: &Tensor, p: Float64, eps: Float64) -
  */
 
 @since("0.1.0")
-export fn unfold2d(x: &Tensor, kH: Int, kW: Int, sH: Int, sW: Int) -> Result[Tensor, KitError] {
+export fn unfold2d(x: &Tensor, kH: Int, kW: Int, sH: Int, sW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "unfold2d requires a 4D NCHW tensor") }
   if kH < 1 || kW < 1 || sH < 1 || sW < 1 { return Error.fail(Error.InvalidArgument, "unfold2d kernel and stride must be >= 1") }
 
@@ -370,7 +370,7 @@ export fn unfold2d(x: &Tensor, kH: Int, kW: Int, sH: Int, sW: Int) -> Result[Ten
  */
 
 @since("0.1.0")
-export fn adaptiveAvgPool1d(x: &Tensor, outLen: Int) -> Result[Tensor, KitError] {
+export fn adaptiveAvgPool1d(x: &Tensor, outLen: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 3 { return Error.fail(Error.ShapeMismatch, "adaptiveAvgPool1d requires a 3D NCL tensor") }
   if outLen < 1 { return Error.fail(Error.InvalidArgument, "adaptiveAvgPool1d outLen must be >= 1") }
 

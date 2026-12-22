@@ -3,7 +3,7 @@
 module Kit.Models.Schemas.Config
 
 import Std.Math.Float as F
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
 import Kit.Models.Config.Spec {ModelConfig}
@@ -51,7 +51,7 @@ export fn validateConfig(config: &ModelConfig) -> Validation.ValidationResult {
  */
 
 @since("0.1.0")
-export fn enforceConfig(config: ModelConfig) -> Result[ModelConfig, KitError] {
+export fn enforceConfig(config: ModelConfig) -> Fallible[ModelConfig] {
   let schema = modelConfigSchema()
 
   Rules.enforce(&schema, config)

@@ -9,16 +9,15 @@
 module Kit.Autograd.Ops.Smooth
 
 import Kit.Autograd.Graph.Op as Ops
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
-import Kit.Core.Errors.Error {KitError}
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Ops.Math as Math
 import Kit.Tensor.Ops.Special as Special
 
 /// The square root of every element.
 @since("0.1.0")
-export fn sqrt(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+export fn sqrt(tape: &Tape, input: &Var) -> Taped[Var] {
   let value = Elementwise.unary(Elementwise.SquareRoot, &input.value)?
 
   Ok(Tapes.record(tape, Ops.SquareRoot, [*input], value, Tapes.NO_PARAMS))
@@ -26,7 +25,7 @@ export fn sqrt(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
 
 /// The sine of every element, in radians.
 @since("0.1.0")
-export fn sin(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+export fn sin(tape: &Tape, input: &Var) -> Taped[Var] {
   let value = Elementwise.unary(Elementwise.Sine, &input.value)?
 
   Ok(Tapes.record(tape, Ops.Sine, [*input], value, Tapes.NO_PARAMS))
@@ -34,7 +33,7 @@ export fn sin(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
 
 /// The cosine of every element, in radians.
 @since("0.1.0")
-export fn cos(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+export fn cos(tape: &Tape, input: &Var) -> Taped[Var] {
   let value = Elementwise.unary(Elementwise.Cosine, &input.value)?
 
   Ok(Tapes.record(tape, Ops.Cosine, [*input], value, Tapes.NO_PARAMS))
@@ -42,7 +41,7 @@ export fn cos(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
 
 /// The error function of every element.
 @since("0.1.0")
-export fn erf(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+export fn erf(tape: &Tape, input: &Var) -> Taped[Var] {
   let value = Special.specialUnary(Special.Erf, &input.value)?
 
   Ok(Tapes.record(tape, Ops.ErrorFunction, [*input], value, Tapes.NO_PARAMS))
@@ -50,7 +49,7 @@ export fn erf(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
 
 /// `log(1 + exp(x))` in the form `max(x, 0) + log1p(exp(-|x|))`, finite for every finite `x`.
 @since("0.1.0")
-export fn softplus(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError] {
+export fn softplus(tape: &Tape, input: &Var) -> Taped[Var] {
   let distance = Elementwise.unary(Elementwise.Absolute, &input.value)?
   let decay = Elementwise.unary(Elementwise.Exp, &Elementwise.unary(Elementwise.Negate, &distance)?)?
   let value = Elementwise.binary(Elementwise.Add, &Elementwise.unary(Elementwise.Relu, &input.value)?, &Math.unaryMath(Math.Log1p, &decay)?)?

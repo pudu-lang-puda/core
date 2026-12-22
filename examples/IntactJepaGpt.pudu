@@ -12,7 +12,7 @@ import Kit.Autograd.Engine.Backward as Backward
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Config.Spec {ModelConfig}
 import Kit.Models.Config.Spec as Spec
@@ -92,7 +92,7 @@ const ALPHABET: Array[Str] = [
   "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "-", ":", ".", "?"
 ]
 
-fn initJepa(d: Int, seed: Int) -> Result[JepaWeights, KitError] {
+fn initJepa(d: Int, seed: Int) -> Fallible[JepaWeights] {
   let s0 = Streams.seeded(seed)
   let (s1, intentProj) = Schemes.draw(Schemes.FanInUniform, Schemes.Draw{stream: s0, shape: [4 * d, d], fanIn: 4 * d, fanOut: d, dtype: Dtypes.Float64})?
   let (s2, predictorProj) = Schemes.draw(Schemes.FanInUniform, Schemes.Draw{stream: s1, shape: [2 * d, d], fanIn: 2 * d, fanOut: d, dtype: Dtypes.Float64})?
@@ -101,7 +101,7 @@ fn initJepa(d: Int, seed: Int) -> Result[JepaWeights, KitError] {
   Ok(JepaWeights{intentProj: intentProj, predictorProj: predictorProj, visionProj: visionProj})
 }
 
-fn intentAndPredict(w: &JepaWeights, zCtx: &Tensor, zGoal: &Tensor, zPrev: &Tensor) -> Result[(Tensor, Tensor), KitError] {
+fn intentAndPredict(w: &JepaWeights, zCtx: &Tensor, zGoal: &Tensor, zPrev: &Tensor) -> Fallible[(Tensor, Tensor)] {
   let cL = Tensors.lanes(zCtx)
   let gL = Tensors.lanes(zGoal)
   let pL = Tensors.lanes(zPrev)
@@ -116,7 +116,7 @@ fn intentAndPredict(w: &JepaWeights, zCtx: &Tensor, zGoal: &Tensor, zPrev: &Tens
   Ok((zPlan, zNextHat))
 }
 
-fn latentEnergy(pred: &Tensor, cand: &Tensor) -> Result[Float64, KitError] {
+fn latentEnergy(pred: &Tensor, cand: &Tensor) -> Fallible[Float64] {
   let pL = Tensors.lanes(pred)
   let cL = Tensors.lanes(cand)
   let Some(diff) = Lanes.subtract(&pL, &cL) else { return Error.fail(Error.ShapeMismatch, "energy mismatch") }
@@ -124,7 +124,7 @@ fn latentEnergy(pred: &Tensor, cand: &Tensor) -> Result[Float64, KitError] {
   Ok(Option.unwrapOr(Lanes.dot(&diff, &diff), 0.0) / F.fromInt(Lanes.count(&pL)))
 }
 
-fn renderTextImage(text: Str) -> Result[Tensor, KitError] {
+fn renderTextImage(text: Str) -> Fallible[Tensor] {
   let upper = text.toUpper()
   let nChars = upper.length()
   var pixels: Array[Float64] = []
@@ -158,7 +158,7 @@ fn addNoise(image: &Tensor, amplitude: Float64, seed: Int) -> Tensor {
   Tensors.wrap(Lanes.fromArray(&noisy), image.shape, Dtypes.Float64)
 }
 
-fn scanTextImage(w: &JepaWeights, image: &Tensor) -> Result[ScanResult, KitError] {
+fn scanTextImage(w: &JepaWeights, image: &Tensor) -> Fallible[ScanResult] {
   let width = image.shape[1]
   let nChars = width / 3
   let pix = Tensors.values(image)
@@ -216,13 +216,13 @@ fn scanTextImage(w: &JepaWeights, image: &Tensor) -> Result[ScanResult, KitError
   Ok(ScanResult{text: decoded, confidence: confSum / F.fromInt(nChars), latent: Tensors.wrap(Lanes.scale(&acc, 1.0 / F.fromInt(nChars)), [1, d], Dtypes.Float64)})
 }
 
-fn embedRow(embedLanes: &Lanes.Lanes, tokId: Int, d: Int) -> Result[Tensor, KitError] {
+fn embedRow(embedLanes: &Lanes.Lanes, tokId: Int, d: Int) -> Fallible[Tensor] {
   let Some(s) = Lanes.slice(embedLanes, tokId * d, d) else { return Error.fail(Error.OutOfBounds, "embed slice") }
 
   Ok(Tensors.wrap(s, [1, d], Dtypes.Float64))
 }
 
-fn adaptedLogits(hidden: &Tensor, embedW: &Tensor, adapter: &LoraAdapter) -> Result[Tensor, KitError] {
+fn adaptedLogits(hidden: &Tensor, embedW: &Tensor, adapter: &LoraAdapter) -> Fallible[Tensor] {
   let base = Linalg.matmulT(hidden, embedW)?
   let delta = Linalg.matmul(&Linalg.matmul(hidden, &adapter.a)?, &adapter.b)?
   let scaled = Elementwise.withScalar(Elementwise.Multiply, &delta, adapter.alpha / F.fromInt(adapter.rank))?
@@ -266,7 +266,7 @@ fn trainJepaBridge(
   d: Int,
   epochs: Int,
   lr: Float64
-) -> Result[(JepaWeights, Float64, Float64), KitError] {
+) -> Fallible[(JepaWeights, Float64, Float64)] {
   var w = *weights
   var firstLoss = 0.0
   var lastLoss = 0.0
@@ -358,7 +358,7 @@ fn generateJepaGpt(
   eosTokenId: Int,
   repetitionPenalty: Float64,
   maxNewTokens: Int
-) -> Result[GenReport, KitError] {
+) -> Fallible[GenReport] {
   let d = cfg.hiddenSize
   let vocab = cfg.vocabSize
   let embedW = Stores.get(lmStore, "embed.weight")?
@@ -422,7 +422,7 @@ fn generateJepaGpt(
 }
 
 /** Trains the backbone on the corpus with AdamW and returns the weights in inference layout. */
-fn trainBackbone(cfg: &ModelConfig, name: Str, seqs: &Array[Array[Int]], steps: Int, lr: Float64) -> Result[(Store, Float64, Float64), KitError] {
+fn trainBackbone(cfg: &ModelConfig, name: Str, seqs: &Array[Array[Int]], steps: Int, lr: Float64) -> Fallible[(Store, Float64, Float64)] {
   let (_, model) = Trainable.create(&Streams.seeded(2026), name, *cfg)?
   var store = Modules.assemble(&model)
   let optCfg = Optimizers.create(Optimizers.AdamW, Parameters.Hyper{..Parameters.DEFAULT, learningRate: lr}, &[])?
@@ -467,7 +467,7 @@ fn trainBackbone(cfg: &ModelConfig, name: Str, seqs: &Array[Array[Int]], steps: 
   Ok((Trainable.exportToInferenceStore(name, cfg, &store)?, firstLoss, lastLoss))
 }
 
-fn runExample() -> Result[Array[Str], KitError] {
+fn runExample() -> Fallible[Array[Str]] {
   var lines: Array[Str] = []
   let qaPairs = [
     "q: what is intact jepa gpt? a: 4-slot world model guiding gpt.",

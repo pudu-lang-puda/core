@@ -8,7 +8,7 @@ import Kit.Arch.Blocks.Moe as Moe
 import Kit.Arch.Modalities.ImagePreprocess as ImagePreprocess
 import Kit.Arch.Modalities.MobileNet as MobileNet
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Tensor.Construct.Create as Create
@@ -20,7 +20,7 @@ import PuduLangValidator.Validator as Validator
 type BoundaryFacts = { balanceMoves: Bool, normAccepted: Bool, cropAccepted: Bool, metricsOverFinite: Bool, refusals: Array[Str] }
 
 /// Empty when `outcome` is refused as `expected`, else a line naming what happened.
-fn refusal[T](label: Str, outcome: Result[T, KitError], expected: Error.ErrorKind) -> Array[Str] {
+fn refusal[T](label: Str, outcome: Fallible[T], expected: Error.ErrorKind) -> Array[Str] {
   match outcome {
     case Ok(_) => [label + " was accepted"]
     case Err(problem) => if problem.kind == expected { [] } else { [label + " answered " + show(problem.kind)] }
@@ -28,7 +28,7 @@ fn refusal[T](label: Str, outcome: Result[T, KitError], expected: Error.ErrorKin
 }
 
 /// Evaluation normalization of ones shaped `shape`, with `channels` parameters per kind.
-fn normalized(shape: &Array[Int], channels: Int) -> Result[Tensor, KitError] {
+fn normalized(shape: &Array[Int], channels: Int) -> Fallible[Tensor] {
   let one = Create.ones(&[channels], Dtypes.Float64)?
   let zero = Create.zeros(&[channels], Dtypes.Float64)?
 
@@ -36,7 +36,7 @@ fn normalized(shape: &Array[Int], channels: Int) -> Result[Tensor, KitError] {
 }
 
 /// A crop to 2 by 2 of a black `height` by `width` image.
-fn cropped(height: Int, width: Int, edge: Int) -> Result[Tensor, KitError] {
+fn cropped(height: Int, width: Int, edge: Int) -> Fallible[Tensor] {
   var pixels: Array[Float64] = []
 
   for _ in 0..height * width * 3 { pixels = pixels.push(0.0) }
@@ -44,7 +44,7 @@ fn cropped(height: Int, width: Int, edge: Int) -> Result[Tensor, KitError] {
   ImagePreprocess.preprocessShortestEdgeCrop(&pixels, height, width, edge, 2, 2, 1.0, &[0.0, 0.0, 0.0], &[1.0, 1.0, 1.0])
 }
 
-fn runBoundaries() -> Result[BoundaryFacts, KitError] {
+fn runBoundaries() -> Fallible[BoundaryFacts] {
   let nan = 0.0 / 0.0
   let metrics = Qualification.compareArrays(&[1.0, nan], &[0.0, 0.0])?
   var refusals = refusal("short loads", Moe.updateBalanceBias(&[0.0, 0.0, 0.0], &[1, 2], 0.1), Error.ShapeMismatch)

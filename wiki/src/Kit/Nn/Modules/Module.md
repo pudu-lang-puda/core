@@ -25,8 +25,9 @@ Owns the shape every neural module shares. A module is a record with a local nam
 export type Settings = { training: Bool, dtype: DType }
 export type Update = { name: Str, tensor: Tensor }
 export type Pass = { tape: Tape, bound: Bound, prefix: Str, settings: Settings, stream: Stream, updates: Array[Update] }
+export type Passed[T] = Threaded[Pass, T]
 export type Call = { pass: Pass, input: Var }
-export type Step = Mapper[Call, Result[(Pass, Var), KitError]]
+export type Step = Mapper[Call, Passed[Var]]
 export type Module = { name: Str, params: Store, step: Step }
 
 export const TRAINING: Settings
@@ -35,14 +36,14 @@ export fn empty(name: Str) -> Module
 export fn build(name: Str, params: Store, step: Step) -> Module
 export fn scoped(prefix: &Str, name: Str) -> Str
 export fn begin(tape: &Tape, bound: &Bound, settings: Settings, stream: Stream) -> Pass
-export fn run(target: &Module, pass: &Pass, input: &Var) -> Result[(Pass, Var), KitError]
-export fn forward(target: &Module, tape: &Tape, bound: &Bound, settings: Settings, seed: Int, input: &Var) -> Result[(Pass, Var), KitError]
-export fn evaluate(target: &Module, tape: &Tape, bound: &Bound, input: &Var) -> Result[(Pass, Var), KitError]
-export fn commit(pass: &Pass, store: &Store) -> Result[Store, KitError]
+export fn run(target: &Module, pass: &Pass, input: &Var) -> Passed[Var]
+export fn forward(target: &Module, tape: &Tape, bound: &Bound, settings: Settings, seed: Int, input: &Var) -> Passed[Var]
+export fn evaluate(target: &Module, tape: &Tape, bound: &Bound, input: &Var) -> Passed[Var]
+export fn commit(pass: &Pass, store: &Store) -> Fallible[Store]
 export fn assemble(target: &Module) -> Store
 export fn parameters(target: &Module) -> Int
-export fn freeze(target: &Module, store: &Store) -> Result[Store, KitError]
-export fn unfreeze(target: &Module, store: &Store) -> Result[Store, KitError]
+export fn freeze(target: &Module, store: &Store) -> Fallible[Store]
+export fn unfreeze(target: &Module, store: &Store) -> Fallible[Store]
 ```
 
 ### Governance

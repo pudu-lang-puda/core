@@ -31,9 +31,9 @@ export fn validate[T: HasValidator](value: &T) -> Validation.ValidationResult
 export fn validateOk[T: HasValidator](value: &T) -> Result[T, Validation.ValidationResult]
 export fn isValid[T: HasValidator](value: &T) -> Bool
 export fn failures[T: HasValidator](value: &T) -> Array[Str]
-export fn enforce[T: HasValidator](value: &T) -> Result[T, KitError]
+export fn enforce[T: HasValidator](value: &T) -> Fallible[T]
 export fn validateAll[T: HasValidator](values: &Array[T]) -> Array[Validation.ValidationResult]
-export fn enforceAll[T: HasValidator](values: &Array[T]) -> Result[Array[T], KitError]
+export fn enforceAll[T: HasValidator](values: &Array[T]) -> Fallible[Array[T]]
 export fn run[T](validator: &Validator.Validator[T], value: T) -> Validation.ValidationResult
 ```
 

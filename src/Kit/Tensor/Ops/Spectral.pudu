@@ -5,7 +5,7 @@ module Kit.Tensor.Ops.Spectral
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Signal {ComplexPair}
 import Kit.Tensor.Ops.Signal as Signal
@@ -22,7 +22,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn fftfreq(n: Int, d: Float64) -> Result[Tensor, KitError] {
+export fn fftfreq(n: Int, d: Float64) -> Fallible[Tensor] {
   if n < 1 { return Error.fail(Error.InvalidArgument, "fftfreq n must be >= 1") }
   if d <= 0.0 { return Error.fail(Error.InvalidArgument, "fftfreq spacing d must be > 0") }
 
@@ -45,7 +45,7 @@ export fn fftfreq(n: Int, d: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn rfftfreq(n: Int, d: Float64) -> Result[Tensor, KitError] {
+export fn rfftfreq(n: Int, d: Float64) -> Fallible[Tensor] {
   if n < 1 { return Error.fail(Error.InvalidArgument, "rfftfreq n must be >= 1") }
   if d <= 0.0 { return Error.fail(Error.InvalidArgument, "rfftfreq spacing d must be > 0") }
 
@@ -66,7 +66,7 @@ export fn rfftfreq(n: Int, d: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn fftshift(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn fftshift(tensor: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 1 { return Error.fail(Error.ShapeMismatch, "fftshift requires a rank-1 tensor") }
 
   let vals = Tensors.values(tensor)
@@ -88,7 +88,7 @@ export fn fftshift(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn ifftshift(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn ifftshift(tensor: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 1 { return Error.fail(Error.ShapeMismatch, "ifftshift requires a rank-1 tensor") }
 
   let vals = Tensors.values(tensor)
@@ -111,7 +111,7 @@ export fn ifftshift(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn fft2(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] { transform2d(real, imag, false) }
+export fn fft2(real: &Tensor, imag: &Tensor) -> Fallible[ComplexPair] { transform2d(real, imag, false) }
 
 /**
  * Computes the separable 2D Inverse Discrete Fourier Transform of rank-2 `(real, imag)` matrices.
@@ -122,9 +122,9 @@ export fn fft2(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] { 
  */
 
 @since("0.1.0")
-export fn ifft2(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] { transform2d(real, imag, true) }
+export fn ifft2(real: &Tensor, imag: &Tensor) -> Fallible[ComplexPair] { transform2d(real, imag, true) }
 
-fn transform2d(real: &Tensor, imag: &Tensor, inverse: Bool) -> Result[ComplexPair, KitError] {
+fn transform2d(real: &Tensor, imag: &Tensor, inverse: Bool) -> Fallible[ComplexPair] {
   if Tensors.rank(real) != 2 || real.shape != imag.shape {
     return Error.fail(Error.ShapeMismatch, "fft2/ifft2 requires matching rank-2 real and imag tensors")
   }
@@ -196,7 +196,7 @@ fn transform2d(real: &Tensor, imag: &Tensor, inverse: Bool) -> Result[ComplexPai
  */
 
 @since("0.1.0")
-export fn blackmanWindow(n: Int) -> Result[Tensor, KitError] {
+export fn blackmanWindow(n: Int) -> Fallible[Tensor] {
   if n < 1 { return Error.fail(Error.InvalidArgument, "window length must be >= 1") }
   if n == 1 { return Tensors.fromValues(&[1.0], &[1], Dtypes.Float64) }
 
@@ -220,7 +220,7 @@ export fn blackmanWindow(n: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn bartlettWindow(n: Int) -> Result[Tensor, KitError] {
+export fn bartlettWindow(n: Int) -> Fallible[Tensor] {
   if n < 1 { return Error.fail(Error.InvalidArgument, "window length must be >= 1") }
   if n == 1 { return Tensors.fromValues(&[1.0], &[1], Dtypes.Float64) }
 
@@ -241,7 +241,7 @@ export fn bartlettWindow(n: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn kaiserWindow(n: Int, beta: Float64) -> Result[Tensor, KitError] {
+export fn kaiserWindow(n: Int, beta: Float64) -> Fallible[Tensor] {
   if n < 1 { return Error.fail(Error.InvalidArgument, "window length must be >= 1") }
   if beta < 0.0 { return Error.fail(Error.InvalidArgument, "kaiserWindow beta must be >= 0") }
   if n == 1 { return Tensors.fromValues(&[1.0], &[1], Dtypes.Float64) }

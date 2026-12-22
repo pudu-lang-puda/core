@@ -24,12 +24,12 @@ Implements the complete 4D `[N, C, H, W]` MobileNetV2 convolutional image classi
 ```pudu
 export type MobileNetOutput = { stemOut: Tensor, stageFeatures: Array[Tensor], pooled: Tensor, logits: Tensor, top1Class: Int, top5Classes: Array[Int] }
 
-export fn preprocessRgb(rgbU8: &Array[Float64], height: Int, width: Int, rescaleFactor: Float64, mean: &Array[Float64], std: &Array[Float64]) -> Result[Tensor, KitError]
-export fn conv2dNchw(input: &Tensor, weight: &Tensor, stride: Int, groups: Int, tfPadding: Bool) -> Result[Tensor, KitError]
-export fn batchNorm2dEval(input: &Tensor, weight: &Tensor, bias: &Tensor, runningMean: &Tensor, runningVar: &Tensor, eps: Float64) -> Result[Tensor, KitError]
-export fn relu6Tensor(input: &Tensor) -> Result[Tensor, KitError]
-export fn globalAvgPool2d(input: &Tensor) -> Result[Tensor, KitError]
-export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Result[MobileNetOutput, KitError]
+export fn preprocessRgb(rgbU8: &Array[Float64], height: Int, width: Int, rescaleFactor: Float64, mean: &Array[Float64], std: &Array[Float64]) -> Fallible[Tensor]
+export fn conv2dNchw(input: &Tensor, weight: &Tensor, stride: Int, groups: Int, tfPadding: Bool) -> Fallible[Tensor]
+export fn batchNorm2dEval(input: &Tensor, weight: &Tensor, bias: &Tensor, runningMean: &Tensor, runningVar: &Tensor, eps: Float64) -> Fallible[Tensor]
+export fn relu6Tensor(input: &Tensor) -> Fallible[Tensor]
+export fn globalAvgPool2d(input: &Tensor) -> Fallible[Tensor]
+export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Fallible[MobileNetOutput]
 ```
 
 ### Governance

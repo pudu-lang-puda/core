@@ -5,11 +5,11 @@ module Kit.Nn.State.Utils
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Pruning {FusedWeights, PrunedResult}
 import Kit.Nn.State.Pruning as Pruning
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Ops.Decomp as Decomp
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -23,7 +23,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn parametersToVector(params: &Array[Tensor]) -> Result[Tensor, KitError] {
+export fn parametersToVector(params: &Array[Tensor]) -> Fallible[Tensor] {
   if params.isEmpty() { return Error.fail(Error.InvalidArgument, "parametersToVector requires at least one tensor") }
 
   var out: Array[Float64] = []
@@ -44,7 +44,7 @@ export fn parametersToVector(params: &Array[Tensor]) -> Result[Tensor, KitError]
  */
 
 @since("0.1.0")
-export fn vectorToParameters(vec: &Tensor, templates: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+export fn vectorToParameters(vec: &Tensor, templates: &Array[Tensor]) -> Fallible[Array[Tensor]] {
   if Tensors.rank(vec) != 1 { return Error.fail(Error.ShapeMismatch, "vectorToParameters requires a rank-1 vector") }
 
   let vv = Tensors.values(vec)
@@ -78,7 +78,7 @@ export fn vectorToParameters(vec: &Tensor, templates: &Array[Tensor]) -> Result[
  */
 
 @since("0.1.0")
-export fn padSequence(sequences: &Array[Tensor], padValue: Float64) -> Result[Tensor, KitError] {
+export fn padSequence(sequences: &Array[Tensor], padValue: Float64) -> Fallible[Tensor] {
   if sequences.isEmpty() { return Error.fail(Error.InvalidArgument, "padSequence requires at least one sequence") }
 
   var maxLen = 0
@@ -108,7 +108,7 @@ export fn padSequence(sequences: &Array[Tensor], padValue: Float64) -> Result[Te
  */
 
 @since("0.1.0")
-export fn unpadSequence(padded: &Tensor, lengths: &Array[Int]) -> Result[Array[Tensor], KitError] {
+export fn unpadSequence(padded: &Tensor, lengths: &Array[Int]) -> Fallible[Array[Tensor]] {
   if Tensors.rank(padded) != 2 || padded.shape[0] != lengths.length() {
     return Error.fail(Error.ShapeMismatch, "unpadSequence requires [batch, maxLen] and matching lengths")
   }
@@ -141,7 +141,7 @@ export fn unpadSequence(padded: &Tensor, lengths: &Array[Int]) -> Result[Array[T
  */
 
 @since("0.1.0")
-export fn weightNorm(v: &Tensor, g: &Tensor) -> Result[Tensor, KitError] {
+export fn weightNorm(v: &Tensor, g: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(v) != 2 || Tensors.rank(g) != 1 || v.shape[0] != g.shape[0] {
     return Error.fail(Error.ShapeMismatch, "weightNorm requires v [out, in] and g [out]")
   }
@@ -175,7 +175,7 @@ export fn weightNorm(v: &Tensor, g: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn getTotalNorm(tensors: &Array[Tensor], p: Float64) -> Result[Float64, KitError] {
+export fn getTotalNorm(tensors: &Array[Tensor], p: Float64) -> Fallible[Float64] {
   if p < 1.0 { return Error.fail(Error.InvalidArgument, "getTotalNorm p must be >= 1.0") }
 
   var acc = 0.0
@@ -203,7 +203,7 @@ export fn getTotalNorm(tensors: &Array[Tensor], p: Float64) -> Result[Float64, K
  */
 
 @since("0.1.0")
-export fn clipGradNorm(grads: &Array[Tensor], maxNorm: Float64) -> Result[(Array[Tensor], Float64), KitError] {
+export fn clipGradNorm(grads: &Array[Tensor], maxNorm: Float64) -> Fallible[(Array[Tensor], Float64)] {
   if maxNorm <= 0.0 { return Error.fail(Error.InvalidArgument, "clipGradNorm maxNorm must be > 0") }
 
   let total = getTotalNorm(grads, 2.0)?
@@ -229,7 +229,7 @@ export fn clipGradNorm(grads: &Array[Tensor], maxNorm: Float64) -> Result[(Array
  */
 
 @since("0.1.0")
-export fn orthogonal(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn orthogonal(matrix: &Tensor) -> Fallible[Tensor] {
   let factor = Decomp.qr(matrix)?
 
   Ok(factor.q)
@@ -245,7 +245,7 @@ export fn orthogonal(matrix: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn randomStructured(stream: &Stream, matrix: &Tensor, amount: Float64) -> Result[(Stream, PrunedResult), KitError] {
+export fn randomStructured(stream: &Stream, matrix: &Tensor, amount: Float64) -> Drawn[PrunedResult] {
   if Tensors.rank(matrix) != 2 || amount < 0.0 || amount > 1.0 {
     return Error.fail(Error.InvalidArgument, "randomStructured requires rank-2 matrix and amount in [0, 1]")
   }
@@ -289,7 +289,7 @@ export fn fuseConvBnWeights(
   bnWeight: &Tensor,
   bnBias: &Tensor,
   eps: Float64
-) -> Result[FusedWeights, KitError] {
+) -> Fallible[FusedWeights] {
   if Tensors.rank(w) != 4 || Tensors.rank(b) != 1 || w.shape[0] != b.shape[0] || eps <= 0.0 {
     return Error.fail(Error.InvalidArgument, "invalid fuseConvBnWeights shapes or eps")
   }

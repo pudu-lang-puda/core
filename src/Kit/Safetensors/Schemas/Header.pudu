@@ -2,7 +2,7 @@
 @since("0.1.0")
 module Kit.Safetensors.Schemas.Header
 
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
@@ -47,7 +47,7 @@ export fn validateHeader(meta: &HeaderMeta) -> Validation.ValidationResult {
  */
 
 @since("0.1.0")
-export fn enforceHeader(meta: HeaderMeta) -> Result[HeaderMeta, KitError] {
+export fn enforceHeader(meta: HeaderMeta) -> Fallible[HeaderMeta] {
   let schema = headerMetaSchema()
 
   Rules.enforce(&schema, meta)

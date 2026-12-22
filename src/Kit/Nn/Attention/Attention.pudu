@@ -12,11 +12,11 @@ module Kit.Nn.Attention.Attention
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Autograd.Composite.Functions as Functions
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -25,17 +25,17 @@ import Kit.Nn.Layers.Dropout as Dropout
 import Kit.Nn.Layers.Linear as Linear
 import Kit.Nn.Layers.Norm as Norm
 import Kit.Nn.Modules.Compose as Compose
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store as Stores
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 
 /// The epsilon inside block layer norms.
 const LAYER_NORM_EPSILON: Float64 = 1e-5
 
 /// Multi-head self-attention over `[batch, time, embed]` inputs.
 @since("0.1.0")
-export fn create(stream: &Stream, name: Str, embed: Int, heads: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+export fn create(stream: &Stream, name: Str, embed: Int, heads: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Drawn[Module] {
   validateHeads(embed, heads, dropout, dtype)?
 
   let (afterQuery, query) = Linear.create(stream, "query", embed, embed, useBias, dtype)?
@@ -60,7 +60,7 @@ export fn create(stream: &Stream, name: Str, embed: Int, heads: Int, dropout: Fl
 
 /// A pre-norm transformer block: attention residual followed by a feed-forward residual.
 @since("0.1.0")
-export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int, dropout: Float64, useBias: Bool, dtype: DType) -> Drawn[Module] {
   validateHeads(embed, heads, dropout, dtype)?
 
   if hidden < 1 {
@@ -84,7 +84,7 @@ export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int,
 }
 
 /// The attention forward pass over already scoped projections and head geometry.
-fn forward(pass: &Pass, input: &Var, query: &Module, key: &Module, value: &Module, output: &Module, embed: Int, heads: Int, dropout: Float64) -> Result[(Pass, Var), KitError] {
+fn forward(pass: &Pass, input: &Var, query: &Module, key: &Module, value: &Module, output: &Module, embed: Int, heads: Int, dropout: Float64) -> Passed[Var] {
   let shape = input.value.shape
 
   if shape.length() != 3 || shape[2] != embed {
@@ -116,14 +116,14 @@ fn forward(pass: &Pass, input: &Var, query: &Module, key: &Module, value: &Modul
 }
 
 /// Reshapes `[B, T, H * D]` into `[B, H, T, D]`.
-fn splitHeads(tape: &Tape, input: &Var, batch: Int, time: Int, heads: Int, dimension: Int) -> Result[(Tape, Var), KitError] {
+fn splitHeads(tape: &Tape, input: &Var, batch: Int, time: Int, heads: Int, dimension: Int) -> Taped[Var] {
   let (tape1, grouped) = Structure.reshape(tape, input, &[batch, time, heads, dimension])?
 
   Structure.permute(&tape1, &grouped, &[0, 2, 1, 3])
 }
 
 /// Shared validation of head geometry, dropout rate, and dtype.
-fn validateHeads(embed: Int, heads: Int, dropout: Float64, dtype: DType) -> Result[(), KitError] {
+fn validateHeads(embed: Int, heads: Int, dropout: Float64, dtype: DType) -> Fallible[()] {
   if embed < 1 || heads < 1 {
     return Error.fail(Error.InvalidArgument, "attention embed and head counts must be positive, got " + embed.toText() + " and " + heads.toText())
   }

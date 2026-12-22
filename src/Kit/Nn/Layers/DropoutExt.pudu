@@ -5,15 +5,15 @@ module Kit.Nn.Layers.DropoutExt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 const ALPHA_PRIME: Float64 = -1.7580993408473768
 
-fn channelDrop(stream: &Stream, x: &Tensor, p: Float64, training: Bool, expectedRank: Int) -> Result[(Stream, Tensor), KitError] {
+fn channelDrop(stream: &Stream, x: &Tensor, p: Float64, training: Bool, expectedRank: Int) -> Drawn[Tensor] {
   if Tensors.rank(x) != expectedRank { return Error.fail(Error.ShapeMismatch, "channel dropout rank mismatch") }
   if p < 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "dropout p must be in [0, 1)") }
   if !training || p == 0.0 { return Ok((*stream, *x)) }
@@ -50,7 +50,7 @@ fn channelDrop(stream: &Stream, x: &Tensor, p: Float64, training: Bool, expected
  */
 
 @since("0.1.0")
-export fn dropout1d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+export fn dropout1d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Drawn[Tensor] {
   channelDrop(stream, x, p, training, 3)
 }
 
@@ -65,7 +65,7 @@ export fn dropout1d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> 
  */
 
 @since("0.1.0")
-export fn dropout2d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+export fn dropout2d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Drawn[Tensor] {
   channelDrop(stream, x, p, training, 4)
 }
 
@@ -80,7 +80,7 @@ export fn dropout2d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> 
  */
 
 @since("0.1.0")
-export fn dropout3d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+export fn dropout3d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Drawn[Tensor] {
   channelDrop(stream, x, p, training, 5)
 }
 
@@ -95,7 +95,7 @@ export fn dropout3d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> 
  */
 
 @since("0.1.0")
-export fn alphaDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Result[(Stream, Tensor), KitError] {
+export fn alphaDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Drawn[Tensor] {
   if p < 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "alphaDropout p must be in [0, 1)") }
   if !training || p == 0.0 { return Ok((*stream, *x)) }
 
@@ -129,7 +129,7 @@ export fn alphaDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) 
  */
 
 @since("0.1.0")
-export fn lpPool3d(x: &Tensor, p: Float64, kD: Int, kH: Int, kW: Int, stride: Int) -> Result[Tensor, KitError] {
+export fn lpPool3d(x: &Tensor, p: Float64, kD: Int, kH: Int, kW: Int, stride: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 5 || p <= 0.0 || kD < 1 || kH < 1 || kW < 1 || stride < 1 || kD > x.shape[2] || kH > x.shape[3] || kW > x.shape[4] {
     return Error.fail(Error.InvalidArgument, "invalid lpPool3d arguments")
   }
@@ -186,7 +186,7 @@ export fn lpPool3d(x: &Tensor, p: Float64, kD: Int, kH: Int, kW: Int, stride: In
  */
 
 @since("0.1.0")
-export fn maxUnpool3d(x: &Tensor, indices: &Tensor, outD: Int, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn maxUnpool3d(x: &Tensor, indices: &Tensor, outD: Int, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 5 || x.shape != indices.shape || outD < 1 || outH < 1 || outW < 1 {
     return Error.fail(Error.InvalidArgument, "maxUnpool3d requires matching 5D x and indices and positive output dims")
   }
