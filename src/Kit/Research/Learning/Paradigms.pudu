@@ -3,9 +3,9 @@
 module Kit.Research.Learning.Paradigms
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
@@ -23,8 +23,8 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn infoNceLoss(anchor: &Tensor, positive: &Tensor, temperature: Float64) -> Result[Float64, KitError] {
-  if Tensors.rank(anchor) != 2 || anchor.shape != positive.shape || temperature <= 0.0 {
+export fn infoNceLoss(anchor: &Tensor, positive: &Tensor, temperature: Float64) -> Fallible[Float64] {
+  if Tensors.rank(anchor) != 2 || anchor.shape != positive.shape || !(temperature > 0.0) {
     return Error.fail(Error.InvalidArgument, "infoNceLoss requires matching rank-2 [batch, dim] tensors and temperature > 0")
   }
 
@@ -54,7 +54,7 @@ export fn infoNceLoss(anchor: &Tensor, positive: &Tensor, temperature: Float64) 
 
     for s in logits { expSum = expSum + F.exp(s - maxL) }
 
-    let logDenom = maxL + Option.unwrapOr(F.ln(expSum), 0.0)
+    let logDenom = maxL + Elementary.log(expSum)
 
     total = total + (logDenom - logits[i])
   }
@@ -72,7 +72,7 @@ export fn infoNceLoss(anchor: &Tensor, positive: &Tensor, temperature: Float64) 
  */
 
 @since("0.1.0")
-export fn maskedPredictionLoss(prediction: &Tensor, target: &Tensor, mask: &Tensor) -> Result[Float64, KitError] {
+export fn maskedPredictionLoss(prediction: &Tensor, target: &Tensor, mask: &Tensor) -> Fallible[Float64] {
   if prediction.shape != target.shape || prediction.shape != mask.shape {
     return Error.fail(Error.ShapeMismatch, "maskedPredictionLoss requires identical shapes")
   }
@@ -115,7 +115,7 @@ export fn dqnBellmanLoss(
   nextMaxQ: &Array[Float64],
   dones: &Array[Float64],
   gamma: Float64
-) -> Result[Float64, KitError] {
+) -> Fallible[Float64] {
   let n = qPred.length()
 
   if n == 0 || rewards.length() != n || nextMaxQ.length() != n || dones.length() != n {
@@ -157,7 +157,7 @@ export fn sacSoftTarget(
   dones: &Array[Float64],
   gamma: Float64,
   alpha: Float64
-) -> Result[Array[Float64], KitError] {
+) -> Fallible[Array[Float64]] {
   let n = rewards.length()
 
   if n == 0 || nextQ1.length() != n || nextQ2.length() != n || nextLogPi.length() != n || dones.length() != n {
@@ -187,7 +187,7 @@ export fn sacSoftTarget(
  */
 
 @since("0.1.0")
-export fn mamlInnerStep(params: &Store, grads: &Store, innerLr: Float64) -> Result[Store, KitError] {
+export fn mamlInnerStep(params: &Store, grads: &Store, innerLr: Float64) -> Fallible[Store] {
   if innerLr <= 0.0 || !F.isFinite(innerLr) {
     return Error.fail(Error.InvalidArgument, "mamlInnerStep requires positive finite innerLr")
   }
@@ -225,7 +225,7 @@ export fn mamlInnerStep(params: &Store, grads: &Store, innerLr: Float64) -> Resu
  */
 
 @since("0.1.0")
-export fn ewcPenalty(current: &Store, anchor: &Store, fisher: &Store, lambda: Float64) -> Result[Float64, KitError] {
+export fn ewcPenalty(current: &Store, anchor: &Store, fisher: &Store, lambda: Float64) -> Fallible[Float64] {
   if lambda < 0.0 || !F.isFinite(lambda) {
     return Error.fail(Error.InvalidArgument, "ewcPenalty requires non-negative finite lambda")
   }
@@ -259,7 +259,7 @@ export fn ewcPenalty(current: &Store, anchor: &Store, fisher: &Store, lambda: Fl
  */
 
 @since("0.1.0")
-export fn scmDoAte(treatmentEffect: Float64, confounderEffect: Float64, confounders: &Array[Float64]) -> Result[Float64, KitError] {
+export fn scmDoAte(treatmentEffect: Float64, confounderEffect: Float64, confounders: &Array[Float64]) -> Fallible[Float64] {
   if confounders.isEmpty() { return Error.fail(Error.InvalidArgument, "scmDoAte requires non-empty confounders") }
 
   var sum1 = 0.0
@@ -282,7 +282,7 @@ fn normalizeRows(vals: Array[Float64], rows: Int, cols: Int) -> Array[Float64] {
 
     for c in 0..cols { sq = sq + out[base + c] * out[base + c] }
 
-    let inv = 1.0 / (Option.unwrapOr(F.sqrt(sq), 1.0) + 1e-12)
+    let inv = 1.0 / (Elementary.sqrt(sq) + 1e-12)
 
     for c in 0..cols { out[base + c] = out[base + c] * inv }
   }

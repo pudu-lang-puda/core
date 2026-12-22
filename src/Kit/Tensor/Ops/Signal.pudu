@@ -8,7 +8,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Linalg as Linalg
@@ -44,7 +44,8 @@ const WINDOWS: Map[WindowKind, Mapper[Int, Array[Float64]]] = mapOf([
   ])
 
 /**
- * Generates a 1D spectral analysis window of `length` samples.
+ * Generates a 1D spectral analysis window of `length` samples. The window is periodic: it is one period of its cosine,
+ * so shifted copies add up to a constant.
  *
  * @param kind window shape (`Hann` or `Hamming`)
  * @param length positive number of samples
@@ -52,7 +53,7 @@ const WINDOWS: Map[WindowKind, Mapper[Int, Array[Float64]]] = mapOf([
  */
 
 @since("0.1.0")
-export fn window(kind: WindowKind, length: Int) -> Result[Tensor, KitError] {
+export fn window(kind: WindowKind, length: Int) -> Fallible[Tensor] {
   if length <= 0 { return Error.fail(Error.InvalidArgument, "window length must be positive, got " + length.toText()) }
 
   let Some(gen) = WINDOWS.get(kind) else {
@@ -72,7 +73,7 @@ export fn window(kind: WindowKind, length: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn fft(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
+export fn fft(real: &Tensor, imag: &Tensor) -> Fallible[ComplexPair] {
   if Tensors.rank(real) != 1 || Tensors.rank(imag) != 1 || real.shape[0] != imag.shape[0] {
     return Error.fail(Error.ShapeMismatch, "fft requires matching rank-1 real and imag tensors")
   }
@@ -96,7 +97,7 @@ export fn fft(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn rfft(signal: &Tensor) -> Result[ComplexPair, KitError] {
+export fn rfft(signal: &Tensor) -> Fallible[ComplexPair] {
   if Tensors.rank(signal) != 1 { return Error.fail(Error.ShapeMismatch, "rfft requires a rank-1 tensor") }
 
   let n = signal.shape[0]
@@ -118,7 +119,7 @@ export fn rfft(signal: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn ifft(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
+export fn ifft(real: &Tensor, imag: &Tensor) -> Fallible[ComplexPair] {
   if Tensors.rank(real) != 1 || Tensors.rank(imag) != 1 || real.shape[0] != imag.shape[0] {
     return Error.fail(Error.ShapeMismatch, "ifft requires matching rank-1 real and imag tensors")
   }
@@ -142,7 +143,7 @@ export fn ifft(real: &Tensor, imag: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn powerSpectrum(signal: &Tensor) -> Result[Tensor, KitError] {
+export fn powerSpectrum(signal: &Tensor) -> Fallible[Tensor] {
   let spec = rfft(signal)?
   let re = Tensors.values(&spec.real)
   let im = Tensors.values(&spec.imag)
@@ -165,7 +166,7 @@ export fn powerSpectrum(signal: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn stft(signal: &Tensor, nFft: Int, hopLength: Int, winKind: WindowKind) -> Result[Tensor, KitError] {
+export fn stft(signal: &Tensor, nFft: Int, hopLength: Int, winKind: WindowKind) -> Fallible[Tensor] {
   if Tensors.rank(signal) != 1 { return Error.fail(Error.ShapeMismatch, "stft requires a rank-1 signal") }
   if nFft <= 0 || hopLength <= 0 {
     return Error.fail(Error.InvalidArgument, "stft requires positive nFft and hopLength")
@@ -213,8 +214,8 @@ export fn stft(signal: &Tensor, nFft: Int, hopLength: Int, winKind: WindowKind) 
  */
 
 @since("0.1.0")
-export fn melFilterbank(sampleRate: Int, nFft: Int, nMels: Int, fMin: Float64, fMax: Float64) -> Result[Tensor, KitError] {
-  if sampleRate <= 0 || nFft <= 0 || nMels <= 0 || fMin < 0.0 || fMax <= fMin {
+export fn melFilterbank(sampleRate: Int, nFft: Int, nMels: Int, fMin: Float64, fMax: Float64) -> Fallible[Tensor] {
+  if sampleRate <= 0 || nFft <= 0 || nMels <= 0 || !(fMin >= 0.0) || !(fMax > fMin) {
     return Error.fail(Error.InvalidArgument, "invalid melFilterbank parameters")
   }
 
@@ -269,7 +270,7 @@ export fn melFilterbank(sampleRate: Int, nFft: Int, nMels: Int, fMin: Float64, f
  */
 
 @since("0.1.0")
-export fn logMelSpectrogram(signal: &Tensor, sampleRate: Int, nFft: Int, hopLength: Int, nMels: Int) -> Result[Tensor, KitError] {
+export fn logMelSpectrogram(signal: &Tensor, sampleRate: Int, nFft: Int, hopLength: Int, nMels: Int) -> Fallible[Tensor] {
   let power = stft(signal, nFft, hopLength, Hann)?
   let bank = melFilterbank(sampleRate, nFft, nMels, 0.0, F.fromInt(sampleRate) / 2.0)?
   let frames = power.shape[0]
@@ -432,7 +433,7 @@ fn hannValues(length: Int) -> Array[Float64] {
   if length == 1 { return [1.0] }
 
   for i in 0..length {
-    out = out.push(0.5 * (1.0 - F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length - 1))))
+    out = out.push(0.5 * (1.0 - F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length))))
   }
 
   out
@@ -445,7 +446,7 @@ fn hammingValues(length: Int) -> Array[Float64] {
   if length == 1 { return [1.0] }
 
   for i in 0..length {
-    out = out.push(0.54 - 0.46 * F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length - 1)))
+    out = out.push(0.54 - 0.46 * F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length)))
   }
 
   out

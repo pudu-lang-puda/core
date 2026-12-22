@@ -3,10 +3,10 @@
 module Kit.Research.Probabilistic.Transforms
 
 import Std.Math.Float as F
-import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Transform}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -40,14 +40,14 @@ const FWD_TABLE: Map[TransformKind, Transform[Float64]] = mapOf([
     (ExpTransform, F.exp),
     (SigmoidTransform, sigmFn),
     (TanhTransform, F.tanh),
-    (SoftplusTransform, softplusFn)
+    (SoftplusTransform, Elementary.softplus)
   ])
 
 const INV_TABLE: Map[TransformKind, Transform[Float64]] = mapOf([
     (IdentityTransform, idFn),
-    (ExpTransform, lnFn),
-    (SigmoidTransform, logitFn),
-    (TanhTransform, atanhFn),
+    (ExpTransform, Elementary.log),
+    (SigmoidTransform, Elementary.logit),
+    (TanhTransform, Elementary.atanh),
     (SoftplusTransform, invSoftplusFn)
   ])
 
@@ -63,8 +63,6 @@ fn idFn(x: Float64) -> Float64 { x }
 
 fn zeroFn(_x: Float64) -> Float64 { 0.0 }
 
-fn lnFn(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), 0.0 / 0.0) }
-
 fn sigmFn(x: Float64) -> Float64 {
   if x >= 0.0 { 1.0 / (1.0 + F.exp(-x)) } else {
     let e = F.exp(x)
@@ -73,19 +71,14 @@ fn sigmFn(x: Float64) -> Float64 {
   }
 }
 
-fn logitFn(y: Float64) -> Float64 { lnFn(y / (1.0 - y)) }
+/// The input whose softplus is `y`. The exponential is formed from its distance to one, which survives a small `y`.
+fn invSoftplusFn(y: Float64) -> Float64 { y + Elementary.log(-Elementary.expm1(-y)) }
 
-fn atanhFn(y: Float64) -> Float64 { 0.5 * lnFn((1.0 + y) / (1.0 - y)) }
+fn sigmLadj(x: Float64) -> Float64 { -Elementary.softplus(-x) - Elementary.softplus(x) }
 
-fn softplusFn(x: Float64) -> Float64 { if x > 20.0 { x } else { lnFn(1.0 + F.exp(x)) } }
+fn tanhLadj(x: Float64) -> Float64 { 2.0 * (0.6931471805599453 - x - Elementary.softplus(-2.0 * x)) }
 
-fn invSoftplusFn(y: Float64) -> Float64 { if y > 20.0 { y } else { lnFn(F.exp(y) - 1.0) } }
-
-fn sigmLadj(x: Float64) -> Float64 { -softplusFn(-x) - softplusFn(x) }
-
-fn tanhLadj(x: Float64) -> Float64 { 2.0 * (0.6931471805599453 - x - softplusFn(-2.0 * x)) }
-
-fn softplusLadj(x: Float64) -> Float64 { -softplusFn(-x) }
+fn softplusLadj(x: Float64) -> Float64 { -Elementary.softplus(-x) }
 
 /**
  * Returns the canonical bijective `TransformKind` mapping unconstrained reals to `constraint`.
@@ -95,7 +88,7 @@ fn softplusLadj(x: Float64) -> Float64 { -softplusFn(-x) }
  */
 
 @since("0.1.0")
-export fn bijectTo(constraint: ConstraintKind) -> Result[TransformKind, KitError] {
+export fn bijectTo(constraint: ConstraintKind) -> Fallible[TransformKind] {
   match BIJECT_TABLE.get(constraint) {
     case Some(t) => Ok(t)
     case None => Error.fail(Error.UnsupportedOperation, "unknown constraint")
@@ -111,7 +104,7 @@ export fn bijectTo(constraint: ConstraintKind) -> Result[TransformKind, KitError
  */
 
 @since("0.1.0")
-export fn forwardTransform(kind: TransformKind, x: &Tensor) -> Result[Tensor, KitError] {
+export fn forwardTransform(kind: TransformKind, x: &Tensor) -> Fallible[Tensor] {
   let Some(op) = FWD_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown transform") }
   var out: Array[Float64] = []
 
@@ -129,7 +122,7 @@ export fn forwardTransform(kind: TransformKind, x: &Tensor) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn inverseTransform(kind: TransformKind, y: &Tensor) -> Result[Tensor, KitError] {
+export fn inverseTransform(kind: TransformKind, y: &Tensor) -> Fallible[Tensor] {
   let Some(op) = INV_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown transform") }
   var out: Array[Float64] = []
 
@@ -147,7 +140,7 @@ export fn inverseTransform(kind: TransformKind, y: &Tensor) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn logAbsDetJacobian(kind: TransformKind, x: &Tensor) -> Result[Tensor, KitError] {
+export fn logAbsDetJacobian(kind: TransformKind, x: &Tensor) -> Fallible[Tensor] {
   let Some(op) = LADJ_TABLE.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown transform") }
   var out: Array[Float64] = []
 

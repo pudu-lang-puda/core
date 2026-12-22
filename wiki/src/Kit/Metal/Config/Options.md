@@ -25,7 +25,7 @@ Defines and validates Metal runtime parameters: working set budget (`maxWorkingS
 export type MetalOptions = { maxWorkingSetMb: Int, enableFusion: Bool, commandBufferDepth: Int } derives Show, Ord, Encode, Decode
 export const DEFAULT: MetalOptions
 export fn validateOptions(options: &MetalOptions) -> Validation.ValidationResult
-export fn checked(options: MetalOptions) -> Result[MetalOptions, KitError]
+export fn checked(options: MetalOptions) -> Fallible[MetalOptions]
 ```
 
 ### Linkage

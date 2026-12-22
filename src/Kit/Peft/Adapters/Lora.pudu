@@ -7,12 +7,13 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Init.Schemes as Schemes
-import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
+import Kit.Peft.Config.Lora as Configs
 import Kit.Peft.Config.Lora {LoraConfig}
 import Kit.Peft.Schemas.Lora as LoraSchemas
 import Kit.Quantization.Engine.Codec as QuantCodec
@@ -24,7 +25,7 @@ import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
-/** @Kit.Peft.Adapters.Lora.LoraAdapter — one low-rank adapter `(A, B)` attached to a 2D weight matrix */
+/** @Kit.Peft.Adapters.Lora.LoraAdapter — one low-rank adapter `(A, B)` attached to a 2D weight matrix, whose scaling is `alpha / rank` */
 @since("0.1.0")
 export type LoraAdapter = { name: Str, rank: Int, alpha: Float64, a: Tensor, b: Tensor }
 
@@ -56,7 +57,7 @@ export type ParameterStats = {
  */
 
 @since("0.1.0")
-export fn attach(baseStore: &Store, config: LoraConfig) -> Result[(Store, LoraBundle), KitError] {
+export fn attach(baseStore: &Store, config: LoraConfig) -> Stored[LoraBundle] {
   let cfg = LoraSchemas.enforceConfig(config)?
   var store = *baseStore
   var stream = Streams.seeded(cfg.seed)
@@ -77,7 +78,7 @@ export fn attach(baseStore: &Store, config: LoraConfig) -> Result[(Store, LoraBu
 
         let b = Create.zeros(&[cfg.rank, outDim], Dtypes.Float64)?
 
-        adapters = adapters.push(LoraAdapter{name: name, rank: cfg.rank, alpha: cfg.alpha, a: a, b: b})
+        adapters = adapters.push(LoraAdapter{name: name, rank: cfg.rank, alpha: Configs.adapterAlpha(&cfg), a: a, b: b})
       }
     }
   }
@@ -95,7 +96,7 @@ export fn attach(baseStore: &Store, config: LoraConfig) -> Result[(Store, LoraBu
  */
 
 @since("0.1.0")
-export fn forwardLora(x: &Tensor, baseWeight: &Tensor, adapter: &LoraAdapter) -> Result[Tensor, KitError] {
+export fn forwardLora(x: &Tensor, baseWeight: &Tensor, adapter: &LoraAdapter) -> Fallible[Tensor] {
   let baseOut = Linalg.matmul(x, baseWeight)?
   let lowRank = Linalg.matmul(&Linalg.matmul(x, &adapter.a)?, &adapter.b)?
   let scaled = Elementwise.withScalar(Elementwise.Multiply, &lowRank, adapter.alpha / F.fromInt(adapter.rank))?
@@ -114,7 +115,7 @@ export fn forwardLora(x: &Tensor, baseWeight: &Tensor, adapter: &LoraAdapter) ->
  */
 
 @since("0.1.0")
-export fn forwardQlora(x: &Tensor, baseQuantized: &QuantizedTensor, adapter: &LoraAdapter) -> Result[Tensor, KitError] {
+export fn forwardQlora(x: &Tensor, baseQuantized: &QuantizedTensor, adapter: &LoraAdapter) -> Fallible[Tensor] {
   let baseOut = QuantCodec.quantizedMatmul(x, baseQuantized)?
   let lowRank = Linalg.matmul(&Linalg.matmul(x, &adapter.a)?, &adapter.b)?
   let scaled = Elementwise.withScalar(Elementwise.Multiply, &lowRank, adapter.alpha / F.fromInt(adapter.rank))?
@@ -131,7 +132,7 @@ export fn forwardQlora(x: &Tensor, baseQuantized: &QuantizedTensor, adapter: &Lo
  */
 
 @since("0.1.0")
-export fn merge(baseWeight: &Tensor, adapter: &LoraAdapter) -> Result[Tensor, KitError] {
+export fn merge(baseWeight: &Tensor, adapter: &LoraAdapter) -> Fallible[Tensor] {
   let delta = Elementwise.withScalar(Elementwise.Multiply, &Linalg.matmul(&adapter.a, &adapter.b)?, adapter.alpha / F.fromInt(adapter.rank))?
 
   Elementwise.binary(Elementwise.Add, baseWeight, &delta)
@@ -146,7 +147,7 @@ export fn merge(baseWeight: &Tensor, adapter: &LoraAdapter) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn unmerge(mergedWeight: &Tensor, adapter: &LoraAdapter) -> Result[Tensor, KitError] {
+export fn unmerge(mergedWeight: &Tensor, adapter: &LoraAdapter) -> Fallible[Tensor] {
   let delta = Elementwise.withScalar(Elementwise.Multiply, &Linalg.matmul(&adapter.a, &adapter.b)?, adapter.alpha / F.fromInt(adapter.rank))?
 
   Elementwise.binary(Elementwise.Subtract, mergedWeight, &delta)
@@ -180,8 +181,8 @@ export fn saveAdapter(adapter: &LoraAdapter) -> AdapterRecord {
  */
 
 @since("0.1.0")
-export fn loadAdapter(record: &AdapterRecord) -> Result[LoraAdapter, KitError] {
-  if record.rank < 1 || record.alpha <= 0.0 {
+export fn loadAdapter(record: &AdapterRecord) -> Fallible[LoraAdapter] {
+  if record.rank < 1 || !(record.alpha > 0.0) {
     return Error.fail(Error.InvalidArgument, "invalid saved LoRA adapter rank or alpha")
   }
 
@@ -234,7 +235,7 @@ export fn parameterStats(baseStore: &Store, bundle: &LoraBundle) -> ParameterSta
  */
 
 @since("0.1.0")
-export fn bundleToStore(bundle: &LoraBundle) -> Result[Store, KitError] {
+export fn bundleToStore(bundle: &LoraBundle) -> Fallible[Store] {
   var store = Stores.empty()
 
   for ad in bundle.adapters {
@@ -254,7 +255,7 @@ export fn bundleToStore(bundle: &LoraBundle) -> Result[Store, KitError] {
  */
 
 @since("0.1.0")
-export fn storeToBundle(store: &Store, config: LoraConfig) -> Result[LoraBundle, KitError] {
+export fn storeToBundle(store: &Store, config: LoraConfig) -> Fallible[LoraBundle] {
   let cfg = LoraSchemas.enforceConfig(config)?
   var adapters: Array[LoraAdapter] = []
 
@@ -268,7 +269,7 @@ export fn storeToBundle(store: &Store, config: LoraConfig) -> Result[LoraBundle,
         return Error.fail(Error.ShapeMismatch, "saved LoRA tensors do not match configured rank " + cfg.rank.toText())
       }
 
-      adapters = adapters.push(LoraAdapter{name: baseName, rank: cfg.rank, alpha: cfg.alpha, a: a, b: b})
+      adapters = adapters.push(LoraAdapter{name: baseName, rank: cfg.rank, alpha: Configs.adapterAlpha(&cfg), a: a, b: b})
     }
   }
 

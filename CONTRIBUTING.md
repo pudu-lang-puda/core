@@ -31,6 +31,7 @@ Every commit names its issue. A commit that touches several units is split by un
 - Every file and exported type starts with `/** @Kit.<Unit>.<Folder>.<Entity> — intent */`, and every function and constant carries a `///` comment.
 - Every export carries `@since("0.1.0")`.
 - Keep every source file below 500 lines.
+- Never spell out `Result[T, KitError]` or a state and value pair in a signature. Use `Fallible`, `Threaded`, and the state's own alias.
 
 ## Gates
 

@@ -26,7 +26,7 @@ export fn schema[T](rules: Array[Rule.Rule[T]]) -> Validator.Validator[T]
 export fn check[T, V](name: Str, select: Mapper[T, V], predicate: Mapper[V, Bool], code: Str, message: Str) -> Rule.Rule[T]
 export fn holds[T](validator: &Validator.Validator[T], subject: T) -> Bool
 export fn failures[T](validator: &Validator.Validator[T], subject: T) -> Array[Str]
-export fn enforce[T](validator: &Validator.Validator[T], subject: T) -> Result[T, KitError]
+export fn enforce[T](validator: &Validator.Validator[T], subject: T) -> Fallible[T]
 export fn isTrue(fact: Bool) -> Bool
 export fn isFalse(fact: Bool) -> Bool
 ```
@@ -105,3 +105,4 @@ DEPTH DEEP. Five functions cover construction, evaluation, and boundary conversi
 - [[src/Kit/Optim/Engine/Optimizers|Optimizers]]
 - [[architecture/QUALITY|Quality]]
 - [[seams/Validation|Validation seam]]
+- [[src/Kit/Distributed/Schemas/Group]]

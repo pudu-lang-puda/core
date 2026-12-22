@@ -32,7 +32,7 @@ const SINGLE: Options = Options{workers: Limits.MIN_WORKERS}
 
 fn validateOptions(options: &Options) -> Validation.ValidationResult
 
-fn checked(options: Options) -> Result[Options, KitError]
+fn checked(options: Options) -> Fallible[Options]
 ```
 
 `optionsValidator` is private to the unit. It builds one rule on the field `workers`: the value must lie within `MIN_WORKERS` and `MAX_WORKERS` inclusive, with rule code `WORKERS_OUT_OF_RANGE` and a message stating the bounds. `impl HasValidator for Options` returns this builder.

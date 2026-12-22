@@ -1,0 +1,189 @@
+/** @Test.Kit.AttentionMaskTest — a hidden key changes nothing: causal steps equal their prefix, and padded sequences equal shorter ones */
+module AttentionMaskTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Attention.Attention as Attention
+import Kit.Nn.Attention.Masks {MaskKind}
+import Kit.Nn.Attention.Masks as Masks
+import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.Recurrent.TransformerModules as Stacks
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.AttentionMaskTest.Claim — one behaviour, and whether it was seen */
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type MaskFacts = { unseen: Array[Str], accepted: Array[Str] }
+
+const DIM: Int = 4
+
+fn t(values: Array[Float64], shape: Array[Int], dtype: DType) -> Tensor {
+  match Tensors.fromValues(&values, &shape, dtype) {
+    case Ok(tensor) => tensor
+    case Err(problem) => panic(problem.message)
+  }
+}
+
+/// `count` distinct values of alternating sign, starting at `from`.
+fn ramp(from: Int, count: Int) -> Array[Float64] { (from..from + count).toArray().map(|step: Int| F.sin(F.fromInt(3 * step + 1))) }
+
+fn sequence(values: &Array[Float64]) -> Tensor { t(*values, [1, values.length() / DIM, DIM], Dtypes.Float64) }
+
+fn keys(flags: Array[Float64]) -> Option[Tensor] { Some(t(flags, [1, flags.length()], Dtypes.Bool)) }
+
+fn attention(kind: MaskKind) -> Fallible[Module] {
+  let (_, layer) = Attention.createMasked(&Streams.seeded(7), "a", DIM, 2, 0.0, true, Dtypes.Float64, kind)?
+
+  Ok(layer)
+}
+
+/// The answer over `input` under a padding mask, and the gradient of its first `steps` steps on the input.
+fn answer(kind: MaskKind, input: &Tensor, visible: Option[Tensor], steps: Int) -> Fallible[(Array[Float64], Array[Float64])] {
+  let layer = attention(kind)?
+  let (bare, bound) = Stores.bind(&Tapes.empty(), &Modules.assemble(&layer))
+  let (entered, source) = Tapes.leaf(&bare, *input)
+  let pass = Modules.withVisible(&Modules.begin(&entered, &bound, Modules.EVALUATION, Streams.seeded(1)), visible)
+  let (ran, out) = Modules.run(&layer, &pass, &source)?
+  let (cut, front) = Structure.sliceAxis(&ran.tape, &out, 1, 0, steps)?
+  let (summed, loss) = Structure.sum(&cut, &front)?
+  let (_, grads) = Backward.backward(&summed, &loss)?
+  let slope = match Backward.gradOf(&grads, &source) {
+    case Some(found) => Tensors.values(&found.value)
+    case None => []
+  }
+
+  Ok((Tensors.values(&out.value), slope))
+}
+
+fn close(left: &Array[Float64], right: &Array[Float64]) -> Bool {
+  if left.length() != right.length() { return false }
+
+  (0..left.length()).toArray().filter(|at: Int| !(F.abs(left[at] - right[at]) < 1e-12)).isEmpty()
+}
+
+/// Under a causal mask, step `n` answers what full attention answers last over the first `n + 1` steps.
+fn causalIsPrefix() -> Fallible[Bool] {
+  let values = ramp(0, 4 * DIM)
+  let (masked, _) = answer(Masks.Causal, &sequence(&values), None, 4)?
+  var same = true
+
+  for step in 0..4 {
+    let (whole, _) = answer(Masks.Everything, &sequence(&values.slice(0, (step + 1) * DIM)), None, 1)?
+
+    if !close(&masked.slice(step * DIM, (step + 1) * DIM), &whole.slice(step * DIM, (step + 1) * DIM)) { same = false }
+  }
+
+  Ok(same)
+}
+
+/// Padding at the end leaves the visible steps as if the padding were absent, and draws no gradient.
+fn paddingIsAbsence() -> Fallible[Bool] {
+  let values = ramp(0, 4 * DIM)
+  let (padded, slope) = answer(Masks.Everything, &sequence(&values), keys([1.0, 1.0, 0.0, 0.0]), 2)?
+  let (short, shortSlope) = answer(Masks.Everything, &sequence(&values.slice(0, 2 * DIM)), None, 2)?
+
+  Ok(close(&padded.slice(0, 2 * DIM), &short) && close(&slope.slice(0, 2 * DIM), &shortSlope) && slope.slice(2 * DIM, 4 * DIM) == ramp(0, 2 * DIM).map(|_v: Float64| 0.0))
+}
+
+/// A first step that sees no key reads zero, so only the output bias, which starts at zero, answers.
+fn blindStepReadsZero() -> Fallible[Bool] {
+  let (left, _) = answer(Masks.Causal, &sequence(&ramp(0, 3 * DIM)), keys([0.0, 1.0, 1.0]), 1)?
+  let (short, _) = answer(Masks.Causal, &sequence(&ramp(0, 3 * DIM).slice(DIM, 3 * DIM)), None, 1)?
+
+  Ok(left.slice(0, DIM) == [0.0, 0.0, 0.0, 0.0] && close(&left.slice(DIM, 3 * DIM), &short))
+}
+
+/// A two-layer encoder and decoder over `source` and `target` under the given padding.
+fn translate(source: &Array[Float64], target: &Array[Float64], seenSource: Option[Tensor], seenTarget: Option[Tensor]) -> Fallible[Array[Float64]] {
+  let (_, model) = Stacks.createTransformer(&Streams.seeded(3), "m", DIM, 2, 2, 2, 6, 0.0, true, Dtypes.Float64)?
+  let (bare, bound) = Stores.bind(&Tapes.empty(), &Stacks.transformerParams(&model)?)
+  let (first, src) = Tapes.leaf(&bare, sequence(source))
+  let (second, tgt) = Tapes.leaf(&first, sequence(target))
+  let pass = Modules.begin(&second, &bound, Modules.EVALUATION, Streams.seeded(1))
+  let (after, out) = Stacks.transformerForwardMasked(&model, &pass, &src, &tgt, seenSource, seenTarget)?
+
+  Ok(if Option.isNone(&after.visible) { Tensors.values(&out.value) } else { [] })
+}
+
+/// A decoder step never reads a later target, and padding on either side is absence.
+fn translation() -> Fallible[Bool] {
+  let (source, target) = (ramp(0, 3 * DIM), ramp(20, 3 * DIM))
+  let base = translate(&source, &target, None, None)?
+  let later = translate(&source, &target.slice(0, 2 * DIM).concat(ramp(50, DIM)), None, None)?
+  let short = translate(&source.slice(0, 2 * DIM), &target.slice(0, 2 * DIM), None, None)?
+  let padded = translate(&source, &target, keys([1.0, 1.0, 0.0]), keys([1.0, 1.0, 0.0]))?
+
+  Ok(close(&base.slice(0, 2 * DIM), &later.slice(0, 2 * DIM)) && !close(&base, &later) && close(&short, &padded.slice(0, 2 * DIM))
+      && !close(&base.slice(0, 2 * DIM), &short))
+}
+
+fn claims() -> Array[Claim] {
+  [
+    Claim{name: "a causal step equals full attention over its prefix", seen: causalIsPrefix()},
+    Claim{name: "padding equals absence, in value and gradient", seen: paddingIsAbsence()},
+    Claim{name: "a step that sees nothing reads zero", seen: blindStepReadsZero()},
+    Claim{name: "a decoder hides later targets and honours padding", seen: translation()}
+  ]
+}
+
+fn unseen(claim: Claim) -> Array[Str] {
+  match claim.seen {
+    case Err(problem) => [claim.name + " failed: " + problem.message]
+    case Ok(held) => if held { [] } else { [claim.name + ": not so"] }
+  }
+}
+
+fn refusals() -> Array[Str] {
+  let input = sequence(&ramp(0, 2 * DIM))
+  let cases = [
+    ("a mask over another length", answer(Masks.Everything, &input, keys([1.0, 1.0, 1.0]), 1)),
+    ("a mask of numbers", answer(Masks.Everything, &input, Some(t([1.0, 1.0], [1, 2], Dtypes.Float64)), 1))
+  ]
+  var lines: Array[Str] = []
+
+  for entry in cases {
+    match entry[1] {
+      case Ok(_) => { lines = lines.push(entry[0] + " is accepted") }
+      case Err(_) => {}
+    }
+  }
+
+  lines
+}
+
+fn maskSchema() -> Validator.Validator[MaskFacts] {
+  Rules.schema([
+      Rules.check("unseen", |f: MaskFacts| f.unseen.isEmpty(), Rules.isTrue, "Unseen", "A hidden key changes neither value nor gradient."),
+      Rules.check("accepted", |f: MaskFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "A mask that does not fit the keys is refused.")
+    ])
+}
+
+fn main() -> Int {
+  var missing: Array[Str] = []
+
+  for claim in claims() { missing = missing.concat(unseen(claim)) }
+
+  let facts = MaskFacts{unseen: missing, accepted: refusals()}
+
+  for line in facts.unseen.concat(facts.accepted) { let _reported = Io.writeErrorLine(line) }
+
+  let ran = Test.run(&Test.suite("AttentionMask", &[Test.that("hidden keys change nothing", Rules.holds(&maskSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

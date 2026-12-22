@@ -12,9 +12,9 @@ import Std.Json {Decode, Encode}
 import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {BiMapper, Mapper, TryMapper, TryTransform}
-import Kit.Nn.State.Store {Store}
+import Kit.Core.Errors.Error {Attempt, Fallible}
+import Kit.Core.Functions.Callback {BiMapper, Mapper}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Optim.Engine.FunctionalOptim {OptimizerStateDict}
 import Kit.Optim.Engine.Optimizers {Config, State}
 
@@ -55,35 +55,35 @@ export type LoadStateDictPostContext = { config: Config, state: State }
 
 /** @Kit.Optim.Engine.Hooks.StepHook — fallible transform applied to `StepContext` before or after an optimizer step */
 @since("0.1.0")
-export type StepHook = TryTransform[StepContext, KitError]
+export type StepHook = Attempt[StepContext]
 
 /** @Kit.Optim.Engine.Hooks.StepCallback — optimizer step callback executed between pre- and post-step hooks */
 @since("0.1.0")
-export type StepCallback = TryMapper[StepContext, (Store, State), KitError]
+export type StepCallback = Attempt[StepContext, (Store, State)]
 
 /** @Kit.Optim.Engine.Hooks.StateDictPreHook — fallible transform applied to `StateDictPreContext` before state-dictionary export */
 @since("0.1.0")
-export type StateDictPreHook = TryTransform[StateDictPreContext, KitError]
+export type StateDictPreHook = Attempt[StateDictPreContext]
 
 /** @Kit.Optim.Engine.Hooks.StateDictPostHook — fallible transform applied to `OptimizerStateDict` after state-dictionary export */
 @since("0.1.0")
-export type StateDictPostHook = TryTransform[OptimizerStateDict, KitError]
+export type StateDictPostHook = Attempt[OptimizerStateDict]
 
 /** @Kit.Optim.Engine.Hooks.StateDictCallback — state-dictionary export callback executed between pre- and post-export hooks */
 @since("0.1.0")
-export type StateDictCallback = TryMapper[StateDictPreContext, OptimizerStateDict, KitError]
+export type StateDictCallback = Attempt[StateDictPreContext, OptimizerStateDict]
 
 /** @Kit.Optim.Engine.Hooks.LoadStateDictPreHook — fallible transform applied to `LoadStateDictPreContext` before loading a state dictionary */
 @since("0.1.0")
-export type LoadStateDictPreHook = TryTransform[LoadStateDictPreContext, KitError]
+export type LoadStateDictPreHook = Attempt[LoadStateDictPreContext]
 
 /** @Kit.Optim.Engine.Hooks.LoadStateDictPostHook — fallible transform applied to `LoadStateDictPostContext` after loading a state dictionary */
 @since("0.1.0")
-export type LoadStateDictPostHook = TryTransform[LoadStateDictPostContext, KitError]
+export type LoadStateDictPostHook = Attempt[LoadStateDictPostContext]
 
 /** @Kit.Optim.Engine.Hooks.LoadStateDictCallback — state-dictionary load callback executed between pre- and post-load hooks */
 @since("0.1.0")
-export type LoadStateDictCallback = TryMapper[LoadStateDictPreContext, LoadStateDictPostContext, KitError]
+export type LoadStateDictCallback = Attempt[LoadStateDictPreContext, LoadStateDictPostContext]
 
 /// Internal registry entry pairing a handle ID with a step hook.
 type StepHookEntry = { id: Int, hook: StepHook }
@@ -414,7 +414,7 @@ export fn runStepHooks(
   grads: &Store,
   state: &State,
   stepFn: StepCallback
-) -> Result[(Store, State), KitError] {
+) -> Stored[State] {
   var ctx = StepContext{config: *config, params: *params, grads: *grads, state: *state}
 
   for entry in registry.stepPre {
@@ -447,7 +447,7 @@ export fn runStateDictHooks(
   config: &Config,
   state: &State,
   exportFn: StateDictCallback
-) -> Result[OptimizerStateDict, KitError] {
+) -> Fallible[OptimizerStateDict] {
   var preCtx = StateDictPreContext{config: *config, state: *state}
 
   for entry in registry.stateDictPre {
@@ -479,7 +479,7 @@ export fn runLoadStateDictHooks(
   config: &Config,
   dict: &OptimizerStateDict,
   loadFn: LoadStateDictCallback
-) -> Result[(Config, State), KitError] {
+) -> Fallible[(Config, State)] {
   var preCtx = LoadStateDictPreContext{config: *config, dict: *dict}
 
   for entry in registry.loadStateDictPre {

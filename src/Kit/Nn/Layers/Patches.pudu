@@ -8,8 +8,13 @@
 @since("0.1.0")
 module Kit.Nn.Layers.Patches
 
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Functions.Callback {BiMapper}
 import Kit.Core.Types.Shape as Shape
 
 /** @Kit.Nn.Layers.Patches.Window — flat input indices and validity mask for every patch position
@@ -34,9 +39,37 @@ export type Window = {
   inputCount: Int
 }
 
+/** @Kit.Nn.Layers.Patches.Rounding — what happens to the last stride when it does not land on the end of the input */
+@since("0.1.0")
+export type Rounding =
+  | Down
+  | Up
+derives Show, Ord, Encode, Decode
+
+/// The number of whole strides in a travel, for each rounding.
+const STRIDES: Map[Rounding, BiMapper[Int, Int, Int]] = mapOf([
+    (Down, |travel: Int, stride: Int| travel / stride),
+    (Up, |travel: Int, stride: Int| (travel + stride - 1) / stride)
+  ])
+
+/// Whole strides, dropping a partial one.
+fn wholeStrides(travel: Int, stride: Int) -> Int { travel / stride }
+
+/// The output extent of one spatial axis where a partial last stride counts as `rounding` says.
+/// A window rounded up must still start inside the input or its leading padding, or it is dropped.
+@since("0.1.0")
+export fn roundedExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int, rounding: Rounding) -> Fallible[Int] {
+  let whole = outputExtent(input, kernel, stride, padding, dilation)?
+  let travel = input + 2 * padding - dilation * (kernel - 1) - 1
+  let count = Option.unwrapOr(STRIDES.get(rounding), wholeStrides)
+  let extent = count(travel, stride) + 1
+
+  Ok(if (extent - 1) * stride >= input + padding { whole } else { extent })
+}
+
 /// The output extent of one spatial axis under a sliding window.
 @since("0.1.0")
-export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Result[Int, KitError] {
+export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Fallible[Int] {
   if kernel < 1 || stride < 1 || padding < 0 || dilation < 0 || input < 0 {
     return Error.fail(Error.InvalidArgument, "window parameters must be valid: input " + input.toText() + ", kernel " + kernel.toText() + ", stride " + stride.toText() + ", padding " + padding.toText() + ", dilation " + dilation.toText())
   }
@@ -59,7 +92,13 @@ export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilat
 
 /// Window geometry for a spatial input of `shape` and matching parameter lists.
 @since("0.1.0")
-export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Result[Window, KitError] {
+export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Fallible[Window] {
+  roundedWindows(shape, kernel, stride, padding, dilation, Down)
+}
+
+/// Window geometry whose last window may hang over the end of the input, as `rounding` says.
+@since("0.1.0")
+export fn roundedWindows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], rounding: Rounding) -> Fallible[Window] {
   if shape.length() < 3 { return Error.fail(Error.InvalidArgument, "spatial tensors need shape [N, C, *spatial]") }
 
   let spatialRank = shape.length() - 2
@@ -75,7 +114,7 @@ export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], 
   var outSpatial: Array[Int] = []
 
   for axis in 0..spatialRank {
-    let extent = outputExtent(inputSpatial[axis], kernel[axis], stride[axis], padding[axis], dilation[axis])?
+    let extent = roundedExtent(inputSpatial[axis], kernel[axis], stride[axis], padding[axis], dilation[axis], rounding)?
 
     outSpatial = outSpatial.push(extent)
   }
@@ -133,7 +172,7 @@ export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], 
 }
 
 /// Checks every extent of `values` meets `minimum` and the list length matches `wanted`.
-fn validateList(name: Str, values: &Array[Int], wanted: Int, minimum: Int) -> Result[(), KitError] {
+fn validateList(name: Str, values: &Array[Int], wanted: Int, minimum: Int) -> Fallible[()] {
   if values.length() != wanted {
     return Error.fail(Error.InvalidArgument, name + " needs " + wanted.toText() + " extents, got " + values.length().toText())
   }

@@ -9,7 +9,8 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -109,7 +110,7 @@ export fn statusLabel(status: QualificationStatus) -> Str { Option.unwrapOr(STAT
  */
 
 @since("0.1.0")
-export fn compareTensors(actual: &Tensor, reference: &Tensor) -> Result[ParityMetrics, KitError] {
+export fn compareTensors(actual: &Tensor, reference: &Tensor) -> Fallible[ParityMetrics] {
   if actual.shape != reference.shape {
     return Error.fail(Error.ShapeMismatch, "compareTensors requires identical shapes")
   }
@@ -125,11 +126,11 @@ export fn compareTensors(actual: &Tensor, reference: &Tensor) -> Result[ParityMe
  *
  * @param actual native Pudu values
  * @param reference independent reference values
- * @returns `ParityMetrics` or `ShapeMismatch` / `InvalidArgument`
+ * @returns `ParityMetrics` averaged over the finite pairs, or `ShapeMismatch` / `InvalidArgument`
  */
 
 @since("0.1.0")
-export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> Result[ParityMetrics, KitError] {
+export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> Fallible[ParityMetrics] {
   let n = actual.length()
 
   if n == 0 { return Error.fail(Error.InvalidArgument, "compareArrays requires non-empty arrays") }
@@ -172,10 +173,14 @@ export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> 
     }
   }
 
-  let fnCount = F.fromInt(n)
+  let compared = n - nans - infs
+
+  if compared == 0 { return Error.fail(Error.InvalidArgument, "compareArrays found no pair of finite values") }
+
+  let fnCount = F.fromInt(compared)
   let meanAbs = sumAbs / fnCount
-  let rmse = Option.unwrapOr(F.sqrt(sumSq / fnCount), 0.0)
-  let denomCos = Option.unwrapOr(F.sqrt(normA), 0.0) * Option.unwrapOr(F.sqrt(normR), 0.0)
+  let rmse = Elementary.sqrt(sumSq / fnCount)
+  let denomCos = Elementary.sqrt(normA) * Elementary.sqrt(normR)
   let cosSim = if denomCos > 0.0 { dot / denomCos } else if maxAbs == 0.0 { 1.0 } else { 0.0 }
 
   Ok(ParityMetrics {

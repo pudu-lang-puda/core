@@ -2,7 +2,7 @@
 @since("0.1.0")
 module Kit.Tensor.Ops.Direct
 
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Ops.Bitwise as Bitwise
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Ops.Math as Math
@@ -12,115 +12,115 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 /** Elementwise absolute value `|x|`. */
 @since("0.1.0")
-export fn abs(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Absolute, x) }
+export fn abs(x: &Tensor) -> Fallible[Tensor] { Elementwise.unary(Elementwise.Absolute, x) }
 
 /** Elementwise negation `-x`. */
 @since("0.1.0")
-export fn neg(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Negate, x) }
+export fn neg(x: &Tensor) -> Fallible[Tensor] { Elementwise.unary(Elementwise.Negate, x) }
 
 /** Elementwise square root `sqrt(x)`. */
 @since("0.1.0")
-export fn sqrt(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.SquareRoot, x) }
+export fn sqrt(x: &Tensor) -> Fallible[Tensor] { Elementwise.unary(Elementwise.SquareRoot, x) }
 
 /** Elementwise reciprocal square root `1 / sqrt(x)`. */
 @since("0.1.0")
-export fn rsqrt(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.ReciprocalSquareRoot, x) }
+export fn rsqrt(x: &Tensor) -> Fallible[Tensor] { Elementwise.unary(Elementwise.ReciprocalSquareRoot, x) }
 
 /** Elementwise sine `sin(x)`. */
 @since("0.1.0")
-export fn sin(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Sine, x) }
+export fn sin(x: &Tensor) -> Fallible[Tensor] { Elementwise.unary(Elementwise.Sine, x) }
 
 /** Elementwise cosine `cos(x)`. */
 @since("0.1.0")
-export fn cos(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Cosine, x) }
+export fn cos(x: &Tensor) -> Fallible[Tensor] { Elementwise.unary(Elementwise.Cosine, x) }
 
 /** Elementwise exponential `exp(x)`. */
 @since("0.1.0")
-export fn exp(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Exp, x) }
+export fn exp(x: &Tensor) -> Fallible[Tensor] { Elementwise.unary(Elementwise.Exp, x) }
 
 /** Elementwise natural logarithm `ln(x)`. */
 @since("0.1.0")
-export fn log(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Log, x) }
+export fn log(x: &Tensor) -> Fallible[Tensor] { Elementwise.unary(Elementwise.Log, x) }
 
 /** Elementwise hyperbolic tangent `tanh(x)`. */
 @since("0.1.0")
-export fn tanh(x: &Tensor) -> Result[Tensor, KitError] { Elementwise.unary(Elementwise.Tanh, x) }
+export fn tanh(x: &Tensor) -> Fallible[Tensor] { Elementwise.unary(Elementwise.Tanh, x) }
 
 /** Elementwise power `a ** b`. */
 @since("0.1.0")
-export fn pow(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.binary(Elementwise.Power, a, b) }
+export fn pow(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.binary(Elementwise.Power, a, b) }
 
 /** Elementwise equality `a == b`. */
 @since("0.1.0")
-export fn eq(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.Equal, a, b) }
+export fn eq(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.Equal, a, b) }
 
 /** Elementwise inequality `a != b`. */
 @since("0.1.0")
-export fn ne(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.NotEqual, a, b) }
+export fn ne(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.NotEqual, a, b) }
 
 /** Elementwise less-than `a < b`. */
 @since("0.1.0")
-export fn lt(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.Less, a, b) }
+export fn lt(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.Less, a, b) }
 
 /** Elementwise less-or-equal `a <= b`. */
 @since("0.1.0")
-export fn le(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.LessEqual, a, b) }
+export fn le(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.LessEqual, a, b) }
 
 /** Elementwise greater-than `a > b`. */
 @since("0.1.0")
-export fn gt(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.Greater, a, b) }
+export fn gt(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.Greater, a, b) }
 
 /** Elementwise greater-or-equal `a >= b`. */
 @since("0.1.0")
-export fn ge(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.compare(Elementwise.GreaterEqual, a, b) }
+export fn ge(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.compare(Elementwise.GreaterEqual, a, b) }
 
 /** Elementwise conditional select `mask ? a : b`. */
 @since("0.1.0")
-export fn whereSelect(mask: &Tensor, a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Elementwise.choose(mask, a, b) }
+export fn whereSelect(mask: &Tensor, a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Elementwise.choose(mask, a, b) }
 
 /** Elementwise bitwise AND. */
 @since("0.1.0")
-export fn bitwiseAnd(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Bitwise.bitwise(Bitwise.BitAnd, a, b) }
+export fn bitwiseAnd(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Bitwise.bitwise(Bitwise.BitAnd, a, b) }
 
 /** Elementwise bitwise OR. */
 @since("0.1.0")
-export fn bitwiseOr(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Bitwise.bitwise(Bitwise.BitOr, a, b) }
+export fn bitwiseOr(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Bitwise.bitwise(Bitwise.BitOr, a, b) }
 
 /** Elementwise bitwise XOR. */
 @since("0.1.0")
-export fn bitwiseXor(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Bitwise.bitwise(Bitwise.BitXor, a, b) }
+export fn bitwiseXor(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Bitwise.bitwise(Bitwise.BitXor, a, b) }
 
 /** Elementwise bitwise left shift. */
 @since("0.1.0")
-export fn bitwiseLeftShift(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Bitwise.bitwise(Bitwise.LeftShift, a, b) }
+export fn bitwiseLeftShift(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Bitwise.bitwise(Bitwise.LeftShift, a, b) }
 
 /** Elementwise bitwise right shift. */
 @since("0.1.0")
-export fn bitwiseRightShift(a: &Tensor, b: &Tensor) -> Result[Tensor, KitError] { Bitwise.bitwise(Bitwise.RightShift, a, b) }
+export fn bitwiseRightShift(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Bitwise.bitwise(Bitwise.RightShift, a, b) }
 
 /** Minimum along `axis`. */
 @since("0.1.0")
-export fn amin(x: &Tensor, axis: Int, keepDim: Bool) -> Result[Tensor, KitError] { Reduce.along(Reduce.Min, x, axis, keepDim) }
+export fn amin(x: &Tensor, axis: Int, keepDim: Bool) -> Fallible[Tensor] { Reduce.along(Reduce.Min, x, axis, keepDim) }
 
 /** Maximum along `axis`. */
 @since("0.1.0")
-export fn amax(x: &Tensor, axis: Int, keepDim: Bool) -> Result[Tensor, KitError] { Reduce.along(Reduce.Max, x, axis, keepDim) }
+export fn amax(x: &Tensor, axis: Int, keepDim: Bool) -> Fallible[Tensor] { Reduce.along(Reduce.Max, x, axis, keepDim) }
 
 /** Elementwise inverse cosine. */
 @since("0.1.0")
-export fn arccos(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Acos, x) }
+export fn arccos(x: &Tensor) -> Fallible[Tensor] { Math.unaryMath(Math.Acos, x) }
 
 /** Elementwise inverse sine. */
 @since("0.1.0")
-export fn arcsin(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Asin, x) }
+export fn arcsin(x: &Tensor) -> Fallible[Tensor] { Math.unaryMath(Math.Asin, x) }
 
 /** Elementwise inverse tangent. */
 @since("0.1.0")
-export fn arctan(x: &Tensor) -> Result[Tensor, KitError] { Math.unaryMath(Math.Atan, x) }
+export fn arctan(x: &Tensor) -> Fallible[Tensor] { Math.unaryMath(Math.Atan, x) }
 
 /** Elementwise two-argument inverse tangent. */
 @since("0.1.0")
-export fn arctan2(y: &Tensor, x: &Tensor) -> Result[Tensor, KitError] { Math.binaryMath(Math.Atan2, y, x) }
+export fn arctan2(y: &Tensor, x: &Tensor) -> Fallible[Tensor] { Math.binaryMath(Math.Atan2, y, x) }
 
 /** Returns a contiguous independent copy of `tensor`. */
 @since("0.1.0")

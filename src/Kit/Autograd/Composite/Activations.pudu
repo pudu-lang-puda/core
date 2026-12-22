@@ -1,0 +1,56 @@
+/** @Kit.Autograd.Composite.Activations — leaky rectifier, exponential linear unit, hard tanh, and mish
+ *
+ * None of these owns an operation or a rule: each is an expression in recorded operations, so its
+ * gradients come from the rules those operations already have.
+ */
+
+@since("0.1.0")
+module Kit.Autograd.Composite.Activations
+
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Select as Select
+import Kit.Autograd.Ops.Smooth as Smooth
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+
+/// `x` where it is positive and `slope * x` elsewhere.
+@since("0.1.0")
+export fn leakyRelu(tape: &Tape, input: &Var, slope: Float64) -> Taped[Var] {
+  let (first, positive) = Select.holds(tape, Elementwise.Greater, input, 0.0)?
+  let (second, leaked) = Arith.scale(&first, input, slope)?
+
+  Select.choose(&second, &positive, input, &leaked)
+}
+
+/// `x` where it is positive and `alpha * (exp(x) - 1)` elsewhere.
+///
+/// The exponential sees zero where `x` is positive: `exp` of a large input is infinite, and an
+/// infinite value times the zero gradient of an unused branch would be NaN.
+@since("0.1.0")
+export fn elu(tape: &Tape, input: &Var, alpha: Float64) -> Taped[Var] {
+  let (first, positive) = Select.holds(tape, Elementwise.Greater, input, 0.0)?
+  let (second, zero) = Tapes.constant(&first, Create.scalar(0.0, input.value.dtype))
+  let (third, bounded) = Select.choose(&second, &positive, &zero, input)?
+  let (fourth, raised) = Arith.exp(&third, &bounded)?
+  let (fifth, lowered) = Arith.shift(&fourth, &raised, -1.0)?
+  let (sixth, curved) = Arith.scale(&fifth, &lowered, alpha)?
+
+  Select.choose(&sixth, &positive, input, &curved)
+}
+
+/// `x` limited to `low..=high`.
+@since("0.1.0")
+export fn hardtanh(tape: &Tape, input: &Var, low: Float64, high: Float64) -> Taped[Var] {
+  Select.clamp(tape, input, low, high)
+}
+
+/// `x * tanh(softplus(x))`.
+@since("0.1.0")
+export fn mish(tape: &Tape, input: &Var) -> Taped[Var] {
+  let (first, soft) = Smooth.softplus(tape, input)?
+  let (second, gate) = Arith.tanh(&first, &soft)?
+
+  Arith.multiply(&second, input, &gate)
+}

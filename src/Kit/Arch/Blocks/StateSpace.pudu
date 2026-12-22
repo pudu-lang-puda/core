@@ -4,7 +4,7 @@ module Kit.Arch.Blocks.StateSpace
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -37,7 +37,7 @@ export fn ssdForward(
   bProj: &Tensor,
   cProj: &Tensor,
   skipGain: Float64
-) -> Result[SsdOutput, KitError] {
+) -> Fallible[SsdOutput] {
   if Tensors.rank(x) != 2 || Tensors.rank(bProj) != 2 || Tensors.rank(cProj) != 2 {
     return Error.fail(Error.ShapeMismatch, "ssdForward requires rank-2 x, bProj, and cProj")
   }
@@ -113,7 +113,7 @@ export fn gatedDeltaNetForward(
   values: &Tensor,
   alphaGates: &Tensor,
   betaGates: &Tensor
-) -> Result[DeltaNetOutput, KitError] {
+) -> Fallible[DeltaNetOutput] {
   if Tensors.rank(queries) != 2 || Tensors.rank(keys) != 2 || Tensors.rank(values) != 2 {
     return Error.fail(Error.ShapeMismatch, "gatedDeltaNetForward requires rank-2 Q, K, V")
   }

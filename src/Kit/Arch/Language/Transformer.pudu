@@ -1,4 +1,4 @@
-/** @Kit.Arch.Language.Transformer — unified Transformer family (GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5) */
+/** @Kit.Arch.Language.Transformer — unified Transformer family (GPT, Llama, Mistral, Qwen2, Gemma, BERT) */
 @since("0.1.0")
 module Kit.Arch.Language.Transformer
 
@@ -11,7 +11,7 @@ import Std.Show {Show}
 import Kit.Arch.Blocks.Attention as Attn
 import Kit.Arch.Blocks.Rope as Rope
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Config.Spec {ArchFamily, ModelConfig}
 import Kit.Models.Config.Spec as Spec
@@ -19,6 +19,7 @@ import Kit.Models.Schemas.Config as ModelSchemas
 import Kit.Nn.Init.Schemes as Schemes
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream {Drawn}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Elementwise as Elementwise
@@ -26,7 +27,11 @@ import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
-/** @Kit.Arch.Language.Transformer.FamilySpec — architectural switches per language model family */
+/** @Kit.Arch.Language.Transformer.FamilySpec — architectural switches per language model family
+ *
+ * A family without rotary positions adds the learned table `pos_embed.weight` to its embeddings.
+ */
+
 @since("0.1.0")
 export type FamilySpec = {
   causal: Bool,
@@ -38,7 +43,6 @@ export type FamilySpec = {
   useGeluGate: Bool,
   qkvBias: Bool,
   parallelResidual: Bool,
-  relativePosBias: Bool,
   slidingWindow: Int
 } derives Show, Ord, Encode, Decode
 
@@ -52,17 +56,13 @@ export type ForwardOutput = { logits: Tensor, caches: Array[LayerCache] }
 
 /// Const factory table mapping each language `ArchFamily` to its architectural specification.
 const FAMILY_SPECS: Map[ArchFamily, FamilySpec] = mapOf([
-    (Spec.Gpt, FamilySpec{causal: true, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.Llama, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.Mistral, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 4096}),
-    (Spec.Qwen2, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: true, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.Gemma, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: true, scaleEmbeddings: true, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.Bert, FamilySpec{causal: false, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.T5, FamilySpec{causal: true, useRope: false, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, relativePosBias: true, slidingWindow: 0})
+    (Spec.Gpt, FamilySpec{causal: true, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, slidingWindow: 0}),
+    (Spec.Llama, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, slidingWindow: 0}),
+    (Spec.Mistral, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, slidingWindow: 4096}),
+    (Spec.Qwen2, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: true, parallelResidual: false, slidingWindow: 0}),
+    (Spec.Gemma, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: true, scaleEmbeddings: true, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, slidingWindow: 0}),
+    (Spec.Bert, FamilySpec{causal: false, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, slidingWindow: 0})
   ])
-
-/// Fallback spec; defaults to Llama decoder-only.
-const DEFAULT_SPEC: FamilySpec = FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}
 
 /**
  * Computes the T5 logarithmic relative-position bucket index for `relativePos = keyPos - queryPos`.
@@ -111,11 +111,35 @@ export fn t5RelativeBucket(relativePos: Int, bidirectional: Bool, numBuckets: In
  * Looks up the `FamilySpec` for `family`.
  *
  * @param family architecture family
- * @returns architectural specification
+ * @returns architectural specification, or `UnsupportedOperation` for a family that is not a language model
  */
 
 @since("0.1.0")
-export fn familySpec(family: ArchFamily) -> FamilySpec { Option.unwrapOr(FAMILY_SPECS.get(family), DEFAULT_SPEC) }
+export fn familySpec(family: ArchFamily) -> Fallible[FamilySpec] {
+  match FAMILY_SPECS.get(family) {
+    case Some(spec) => Ok(spec)
+    case None => Error.fail(Error.UnsupportedOperation, "family " + show(family) + " has no language model rules")
+  }
+}
+
+/**
+ * Refuses a forward pass over no token, or one whose context would exceed `config.maxSeqLen`.
+ *
+ * @param config model configuration
+ * @param pastLen positions already held in the caches
+ * @param seqLen new positions
+ * @returns `Ok(())`, `InvalidArgument`, or `OutOfBounds`
+ */
+
+@since("0.1.0")
+export fn enforceContext(config: &ModelConfig, pastLen: Int, seqLen: Int) -> Fallible[()] {
+  if seqLen < 1 { return Error.fail(Error.InvalidArgument, "a forward pass requires at least one token") }
+  if pastLen + seqLen > config.maxSeqLen {
+    return Error.fail(Error.OutOfBounds, "context of " + (pastLen + seqLen).toText() + " tokens exceeds maxSeqLen " + config.maxSeqLen.toText())
+  }
+
+  Ok(())
+}
 
 /**
  * Initializes all weights for a Transformer honoring `config` into a `Store`.
@@ -126,8 +150,9 @@ export fn familySpec(family: ArchFamily) -> FamilySpec { Option.unwrapOr(FAMILY_
  */
 
 @since("0.1.0")
-export fn initWeights(config: ModelConfig, seed: Int) -> Result[Store, KitError] {
+export fn initWeights(config: ModelConfig, seed: Int) -> Fallible[Store] {
   let cfg = ModelSchemas.enforceConfig(config)?
+  let fSpec = familySpec(cfg.family)?
   let d = cfg.hiddenSize
   let kvDim = cfg.numKvHeads * Spec.headDim(&cfg)
   let inter = cfg.intermediateSize
@@ -138,6 +163,13 @@ export fn initWeights(config: ModelConfig, seed: Int) -> Result[Store, KitError]
 
   stream = s0
   store = Stores.insert(&store, "embed.weight", embed)?
+
+  if !fSpec.useRope {
+    let (afterPositions, positions) = drawWeight(&stream, &[cfg.maxSeqLen, d], cfg.maxSeqLen, d)?
+
+    stream = afterPositions
+    store = Stores.insert(&store, "pos_embed.weight", positions)?
+  }
 
   for layer in 0..cfg.numLayers {
     let prefix = "layers." + layer.toText() + "."
@@ -157,7 +189,7 @@ export fn initWeights(config: ModelConfig, seed: Int) -> Result[Store, KitError]
     store = Stores.insert(&store, prefix + "attn.wv", wv)?
     store = Stores.insert(&store, prefix + "attn.wo", wo)?
 
-    if familySpec(cfg.family).qkvBias {
+    if fSpec.qkvBias {
       store = Stores.insert(&store, prefix + "attn.bq", zeros1d(d)?)?
       store = Stores.insert(&store, prefix + "attn.bk", zeros1d(kvDim)?)?
       store = Stores.insert(&store, prefix + "attn.bv", zeros1d(kvDim)?)?
@@ -195,7 +227,7 @@ export fn forward(
   weights: &Store,
   tokenIds: &Array[Int],
   pastCaches: &Array[LayerCache]
-) -> Result[ForwardOutput, KitError] {
+) -> Fallible[ForwardOutput] {
   let (finalHidden, nextCaches) = forwardHidden(config, weights, tokenIds, pastCaches)?
   let headW = if config.tieWordEmbeddings { Stores.get(weights, "embed.weight")? } else { Stores.get(weights, "lm_head.weight")? }
   let logits = Linalg.matmulT(&finalHidden, &headW)?
@@ -221,7 +253,7 @@ export fn forwardLastLogits(
   weights: &Store,
   tokenIds: &Array[Int],
   pastCaches: &Array[LayerCache]
-) -> Result[ForwardOutput, KitError] {
+) -> Fallible[ForwardOutput] {
   let (finalHidden, nextCaches) = forwardHidden(config, weights, tokenIds, pastCaches)?
   let seqLen = finalHidden.shape[0]
   let d = finalHidden.shape[1]
@@ -253,14 +285,15 @@ export fn forwardHidden(
   weights: &Store,
   tokenIds: &Array[Int],
   pastCaches: &Array[LayerCache]
-) -> Result[(Tensor, Array[LayerCache]), KitError] {
+) -> Fallible[(Tensor, Array[LayerCache])] {
   let cfg = ModelSchemas.enforceConfig(*config)?
-  let fSpec = familySpec(cfg.family)
+  let fSpec = familySpec(cfg.family)?
   let seqLen = tokenIds.length()
 
-  if seqLen == 0 { return Error.fail(Error.InvalidArgument, "Transformer forward requires at least one token") }
-
   let pastLen = if pastCaches.isEmpty() { 0 } else { pastCaches[0].seqLen }
+
+  enforceContext(&cfg, pastLen, seqLen)?
+
   let totalLen = pastLen + seqLen
   let d = cfg.hiddenSize
   let hDim = Spec.headDim(&cfg)
@@ -271,6 +304,16 @@ export fn forwardHidden(
     let scale = Option.unwrapOr(F.sqrt(F.fromInt(d)), 1.0)
 
     hidden = Elementwise.withScalar(Elementwise.Multiply, &hidden, scale)?
+  }
+
+  if !fSpec.useRope {
+    var positions: Array[Int] = []
+
+    for position in pastLen..totalLen { positions = positions.push(position) }
+
+    let table = Stores.get(weights, "pos_embed.weight")?
+
+    hidden = Elementwise.binary(Elementwise.Add, &hidden, &gatherRows(&table, &positions)?)?
   }
 
   let ropeTable = Rope.buildTable(Rope.RopeConfig{kind: Rope.Default, headDim: hDim, theta: cfg.ropeTheta, factor: 1.0, maxSeqLen: cfg.maxSeqLen}, totalLen)?
@@ -290,9 +333,9 @@ export fn forwardHidden(
     var vFlat = Linalg.matmul(&normed1, &wv)?
 
     if fSpec.qkvBias {
-      qFlat = addOptionalBias(&qFlat, weights, prefix + "attn.bq")?
-      kFlat = addOptionalBias(&kFlat, weights, prefix + "attn.bk")?
-      vFlat = addOptionalBias(&vFlat, weights, prefix + "attn.bv")?
+      qFlat = addBias(&qFlat, weights, prefix + "attn.bq")?
+      kFlat = addBias(&kFlat, weights, prefix + "attn.bk")?
+      vFlat = addBias(&vFlat, weights, prefix + "attn.bv")?
     }
     var q = View.reshape(&qFlat, &[seqLen, cfg.numHeads, hDim])?
     var k = View.reshape(&kFlat, &[seqLen, cfg.numKvHeads, hDim])?
@@ -341,11 +384,11 @@ export fn forwardHidden(
   Ok((finalHidden, nextCaches))
 }
 
-fn drawWeight(stream: &Streams.Stream, shape: &Array[Int], fanIn: Int, fanOut: Int) -> Result[(Streams.Stream, Tensor), KitError] {
+fn drawWeight(stream: &Streams.Stream, shape: &Array[Int], fanIn: Int, fanOut: Int) -> Drawn[Tensor] {
   Schemes.draw(Schemes.GlorotUniform, Schemes.Draw{stream: *stream, shape: *shape, fanIn: fanIn, fanOut: fanOut, dtype: Dtypes.Float64})
 }
 
-fn ones1d(n: Int) -> Result[Tensor, KitError] {
+fn ones1d(n: Int) -> Fallible[Tensor] {
   var vals: Array[Float64] = []
 
   for _ in 0..n { vals = vals.push(1.0) }
@@ -353,7 +396,7 @@ fn ones1d(n: Int) -> Result[Tensor, KitError] {
   Tensors.fromValues(&vals, &[n], Dtypes.Float64)
 }
 
-fn zeros1d(n: Int) -> Result[Tensor, KitError] {
+fn zeros1d(n: Int) -> Fallible[Tensor] {
   var vals: Array[Float64] = []
 
   for _ in 0..n { vals = vals.push(0.0) }
@@ -361,13 +404,11 @@ fn zeros1d(n: Int) -> Result[Tensor, KitError] {
   Tensors.fromValues(&vals, &[n], Dtypes.Float64)
 }
 
-fn addOptionalBias(x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitError] {
-  let Ok(bias) = Stores.get(weights, key) else { return Ok(*x) }
-
-  Elementwise.binary(Elementwise.Add, x, &bias)
+fn addBias(x: &Tensor, weights: &Store, key: Str) -> Fallible[Tensor] {
+  Elementwise.binary(Elementwise.Add, x, &Stores.get(weights, key)?)
 }
 
-fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
+fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Fallible[Tensor] {
   let vocab = table.shape[0]
   let dim = table.shape[1]
   let tLanes = Tensors.lanes(table)
@@ -386,7 +427,7 @@ fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {
   Ok(Tensors.wrap(Linalg.concatAll(&pieces), [ids.length(), dim], Dtypes.Float64))
 }
 
-fn applyNorm(x: &Tensor, weight: &Tensor, eps: Float64, useRms: Bool, gemmaShift: Bool) -> Result[Tensor, KitError] {
+fn applyNorm(x: &Tensor, weight: &Tensor, eps: Float64, useRms: Bool, gemmaShift: Bool) -> Fallible[Tensor] {
   let rows = x.shape[0]
   let cols = x.shape[1]
   let xLanes = Tensors.lanes(x)
@@ -413,7 +454,7 @@ fn applyNorm(x: &Tensor, weight: &Tensor, eps: Float64, useRms: Bool, gemmaShift
   Ok(Tensors.wrap(Linalg.concatAll(&pieces), [rows, cols], Dtypes.Float64))
 }
 
-fn runMlp(x: &Tensor, wGate: &Tensor, wUp: &Tensor, wDown: &Tensor, gated: Bool, useGelu: Bool) -> Result[Tensor, KitError] {
+fn runMlp(x: &Tensor, wGate: &Tensor, wUp: &Tensor, wDown: &Tensor, gated: Bool, useGelu: Bool) -> Fallible[Tensor] {
   let gateLin = Linalg.matmul(x, wGate)?
   let actKind = if useGelu { Elementwise.GeluTanh } else { Elementwise.Silu }
   let activated = Elementwise.unary(actKind, &gateLin)?
@@ -426,7 +467,7 @@ fn runMlp(x: &Tensor, wGate: &Tensor, wUp: &Tensor, wDown: &Tensor, gated: Bool,
   Linalg.matmul(&hidden, wDown)
 }
 
-fn concatSeq(prev: &Tensor, cur: &Tensor) -> Result[Tensor, KitError] {
+fn concatSeq(prev: &Tensor, cur: &Tensor) -> Fallible[Tensor] {
   let combined = Tensors.values(prev).concat(Tensors.values(cur))
 
   Tensors.fromValues(&combined, &[prev.shape[0] + cur.shape[0], prev.shape[1], prev.shape[2]], Dtypes.Float64)

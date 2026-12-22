@@ -6,7 +6,8 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.Init.Schemes as Schemes
 import Kit.Random.Sources.Stream as Streams
@@ -35,7 +36,7 @@ export type TransferStepReport = { loss: Float64, accuracy: Float64, gradNorm: F
  */
 
 @since("0.1.0")
-export fn initHead(inFeatures: Int, numClasses: Int, seed: Int) -> Result[ClassifierHead, KitError] {
+export fn initHead(inFeatures: Int, numClasses: Int, seed: Int) -> Fallible[ClassifierHead] {
   if inFeatures < 1 || numClasses < 2 {
     return Error.fail(Error.InvalidArgument, "initHead requires inFeatures >= 1 and numClasses >= 2")
   }
@@ -58,7 +59,7 @@ export fn initHead(inFeatures: Int, numClasses: Int, seed: Int) -> Result[Classi
  */
 
 @since("0.1.0")
-export fn predictLogits(features: &Tensor, head: &ClassifierHead) -> Result[Tensor, KitError] {
+export fn predictLogits(features: &Tensor, head: &ClassifierHead) -> Fallible[Tensor] {
   FastLinear.linearForward(features, &head.weight, &head.bias)
 }
 
@@ -72,7 +73,7 @@ export fn predictLogits(features: &Tensor, head: &ClassifierHead) -> Result[Tens
  */
 
 @since("0.1.0")
-export fn evaluateAccuracy(features: &Tensor, targets: &Array[Int], head: &ClassifierHead) -> Result[(Float64, Float64), KitError] {
+export fn evaluateAccuracy(features: &Tensor, targets: &Array[Int], head: &ClassifierHead) -> Fallible[(Float64, Float64)] {
   let logits = predictLogits(features, head)?
   let (loss, acc, _) = softmaxCrossEntropy(&logits, targets)?
 
@@ -99,7 +100,7 @@ export fn trainStep(
   lr: Float64,
   weightDecay: Float64,
   maxGradNorm: Float64
-) -> Result[(ClassifierHead, TransferStepReport), KitError] {
+) -> Fallible[(ClassifierHead, TransferStepReport)] {
   if !(lr >= 0.0) || !(weightDecay >= 0.0) {
     return Error.fail(Error.InvalidArgument, "trainStep requires non-negative lr and weightDecay")
   }
@@ -115,7 +116,7 @@ export fn trainStep(
   let gwL = Tensors.lanes(&gradW)
   let gbL = Tensors.lanes(&gradB)
   let sqNorm = Option.unwrapOr(Lanes.dot(&gwL, &gwL), 0.0) + Option.unwrapOr(Lanes.dot(&gbL, &gbL), 0.0)
-  let gradNorm = Option.unwrapOr(F.sqrt(sqNorm), 0.0)
+  let gradNorm = Elementary.sqrt(sqNorm)
   let clip = if maxGradNorm > 0.0 && gradNorm > maxGradNorm { maxGradNorm / gradNorm } else { 1.0 }
   let wBase = if weightDecay > 0.0 { Lanes.scale(&Tensors.lanes(&head.weight), 1.0 - lr * weightDecay) } else { Tensors.lanes(&head.weight) }
   let Some(nextW) = Lanes.axpy(&wBase, -lr * clip, &gwL) else { return Error.fail(Error.ShapeMismatch, "head weight update mismatch") }
@@ -147,7 +148,7 @@ export fn fitHead(
   lr: Float64,
   weightDecay: Float64,
   maxGradNorm: Float64
-) -> Result[(ClassifierHead, Array[TransferStepReport]), KitError] {
+) -> Fallible[(ClassifierHead, Array[TransferStepReport])] {
   if epochs < 0 { return Error.fail(Error.InvalidArgument, "fitHead requires non-negative epochs") }
 
   var head = *initial
@@ -163,7 +164,7 @@ export fn fitHead(
   Ok((head, history))
 }
 
-fn softmaxCrossEntropy(logits: &Tensor, targets: &Array[Int]) -> Result[(Float64, Float64, Tensor), KitError] {
+fn softmaxCrossEntropy(logits: &Tensor, targets: &Array[Int]) -> Fallible[(Float64, Float64, Tensor)] {
   let n = logits.shape[0]
   let c = logits.shape[1]
 
@@ -206,7 +207,7 @@ fn softmaxCrossEntropy(logits: &Tensor, targets: &Array[Int]) -> Result[(Float64
 
     let expL = Lanes.fromArray(&expArr)
     let sumExp = Lanes.sum(&expL)
-    let logSum = Option.unwrapOr(F.ln(sumExp), 0.0)
+    let logSum = Elementary.log(sumExp)
 
     lossSum = lossSum + (logSum - shiftedArr[target])
 

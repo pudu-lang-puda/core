@@ -9,11 +9,16 @@
 module Kit.Random.Sources.Stream
 
 import Std.Math.Float as F
+import Kit.Core.Errors.Error {Threaded}
 import Kit.Core.Functions.Callback {Projection}
 
 /** @Kit.Random.Sources.Stream.Stream — the generator state; copy it to fork an identical stream */
 @since("0.1.0")
 export type Stream = { state: UInt64 }
+
+/** @Kit.Random.Sources.Stream.Drawn — the advanced stream beside what was drawn */
+@since("0.1.0")
+export type Drawn[T] = Threaded[Stream, T]
 
 /// SplitMix64 increment, the golden-ratio constant.
 const GAMMA: UInt64 = 0x9E3779B97F4A7C15u64

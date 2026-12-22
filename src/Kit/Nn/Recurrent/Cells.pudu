@@ -4,7 +4,8 @@ module Kit.Nn.Recurrent.Cells
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -18,7 +19,7 @@ fn sigm(x: Float64) -> Float64 {
   }
 }
 
-fn affine(x: &Tensor, w: &Tensor, b: &Tensor) -> Result[Tensor, KitError] {
+fn affine(x: &Tensor, w: &Tensor, b: &Tensor) -> Fallible[Tensor] {
   let prod = Linalg.matmul(x, &View.t(w)?)?
   let rows = prod.shape[0]
   let cols = prod.shape[1]
@@ -55,7 +56,7 @@ export fn rnnCell(
   bIh: &Tensor,
   bHh: &Tensor,
   useRelu: Bool
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let gx = affine(x, wIh, bIh)?
   let gh = affine(h, wHh, bHh)?
   let vx = Tensors.values(&gx)
@@ -64,7 +65,7 @@ export fn rnnCell(
 
   for i in 0..vx.length() {
     let s = vx[i] + vh[i]
-    let a = if useRelu { if s > 0.0 { s } else { 0.0 } } else { F.tanh(s) }
+    let a = if useRelu { Elementary.larger(0.0, s) } else { F.tanh(s) }
 
     out = out.push(a)
   }
@@ -92,7 +93,7 @@ export fn gruCell(
   wHh: &Tensor,
   bIh: &Tensor,
   bHh: &Tensor
-) -> Result[Tensor, KitError] {
+) -> Fallible[Tensor] {
   let batch = h.shape[0]
   let hid = h.shape[1]
 
@@ -141,7 +142,7 @@ export fn lstmCell(
   wHh: &Tensor,
   bIh: &Tensor,
   bHh: &Tensor
-) -> Result[(Tensor, Tensor), KitError] {
+) -> Fallible[(Tensor, Tensor)] {
   let batch = h.shape[0]
   let hid = h.shape[1]
 

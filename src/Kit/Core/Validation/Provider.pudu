@@ -12,7 +12,7 @@ module Kit.Core.Validation.Provider
 
 import Std.Types.Record {FormErrors, ResultFields}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import PuduLangValidator.Result as Validation
 import PuduLangValidator.Validator as Validator
 
@@ -97,7 +97,7 @@ export fn failures[T: HasValidator](value: &T) -> Array[Str] {
  */
 
 @since("0.1.0")
-export fn enforce[T: HasValidator](value: &T) -> Result[T, KitError] {
+export fn enforce[T: HasValidator](value: &T) -> Fallible[T] {
   let broken = failures(value)
 
   if broken.isEmpty() { return Ok(*value) }
@@ -129,7 +129,7 @@ export fn validateAll[T: HasValidator](values: &Array[T]) -> Array[Validation.Va
  */
 
 @since("0.1.0")
-export fn enforceAll[T: HasValidator](values: &Array[T]) -> Result[Array[T], KitError] {
+export fn enforceAll[T: HasValidator](values: &Array[T]) -> Fallible[Array[T]] {
   var broken: Array[Str] = []
 
   for item in *values { broken = broken.concat(failures(&item)) }

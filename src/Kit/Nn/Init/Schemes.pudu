@@ -10,10 +10,9 @@ module Kit.Nn.Init.Schemes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Types.DType {DType}
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor {Tensor}
 
@@ -31,7 +30,7 @@ export type Scheme =
 export type Draw = { stream: Stream, shape: Array[Int], fanIn: Int, fanOut: Int, dtype: DType }
 
 /// How every scheme draws.
-const DRAWERS: Map[Scheme, Mapper[Draw, Result[(Stream, Tensor), KitError]]] = mapOf([
+const DRAWERS: Map[Scheme, Mapper[Draw, Drawn[Tensor]]] = mapOf([
     (Zeros, zerosOf),
     (Ones, onesOf),
     (FanInUniform, fanInUniform),
@@ -41,34 +40,34 @@ const DRAWERS: Map[Scheme, Mapper[Draw, Result[(Stream, Tensor), KitError]]] = m
 
 /// Starting values drawn by `scheme`.
 @since("0.1.0")
-export fn draw(scheme: Scheme, request: Draw) -> Result[(Stream, Tensor), KitError] {
+export fn draw(scheme: Scheme, request: Draw) -> Drawn[Tensor] {
   let Some(drawer) = DRAWERS.get(scheme) else { return Error.fail(Error.UnsupportedOperation, "unknown initialization scheme") }
 
   drawer(request)
 }
 
 /// All zeros; the stream is untouched.
-fn zerosOf(request: Draw) -> Result[(Stream, Tensor), KitError] { Ok((request.stream, Create.zeros(&request.shape, request.dtype)?)) }
+fn zerosOf(request: Draw) -> Drawn[Tensor] { Ok((request.stream, Create.zeros(&request.shape, request.dtype)?)) }
 
 /// All ones; the stream is untouched.
-fn onesOf(request: Draw) -> Result[(Stream, Tensor), KitError] { Ok((request.stream, Create.ones(&request.shape, request.dtype)?)) }
+fn onesOf(request: Draw) -> Drawn[Tensor] { Ok((request.stream, Create.ones(&request.shape, request.dtype)?)) }
 
 /// Uniform in `±1/sqrt(fanIn)`, the default for affine weights and biases.
-fn fanInUniform(request: Draw) -> Result[(Stream, Tensor), KitError] {
+fn fanInUniform(request: Draw) -> Drawn[Tensor] {
   let bound = 1.0 / root(F.fromInt(positive(request.fanIn)))
 
   Create.uniform(&request.stream, &request.shape, -bound, bound, request.dtype)
 }
 
 /// Uniform in `±sqrt(6 / (fanIn + fanOut))`, which keeps activation variance level in both directions.
-fn glorotUniform(request: Draw) -> Result[(Stream, Tensor), KitError] {
+fn glorotUniform(request: Draw) -> Drawn[Tensor] {
   let bound = root(6.0 / F.fromInt(positive(request.fanIn + request.fanOut)))
 
   Create.uniform(&request.stream, &request.shape, -bound, bound, request.dtype)
 }
 
 /// Mean zero, deviation one.
-fn standardNormal(request: Draw) -> Result[(Stream, Tensor), KitError] {
+fn standardNormal(request: Draw) -> Drawn[Tensor] {
   Create.normal(&request.stream, &request.shape, 0.0, 1.0, request.dtype)
 }
 

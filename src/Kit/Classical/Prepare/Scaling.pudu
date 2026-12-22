@@ -1,0 +1,92 @@
+/** @Kit.Classical.Prepare.Scaling — columns moved and stretched to a common scale */
+@since("0.1.0")
+module Kit.Classical.Prepare.Scaling
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table as Tables
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Classical.Prepare.Scaling.ScalingKind — what every column is brought to
+ *
+ * `Standard` gives mean zero and deviation one; `MinMax` gives the range zero to one.
+ */
+
+@since("0.1.0")
+export type ScalingKind =
+  | Standard
+  | MinMax
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Prepare.Scaling.Scaling — what is taken from every column and what it is then divided by */
+@since("0.1.0")
+export type Scaling = { shift: Array[Float64], spread: Array[Float64] } derives Show, Ord, Encode, Decode
+
+/// The shift and spread of one column under each kind.
+const MEASURES: Map[ScalingKind, fn(Array[Float64]) -> (Float64, Float64)] = mapOf([(Standard, deviationOf), (MinMax, rangeOf)])
+
+/// The scaling that brings the columns of `features` to `kind`. A constant column has spread one, so it becomes zero.
+@since("0.1.0")
+export fn fitScaling(kind: ScalingKind, features: &Tensor) -> Fallible[Scaling] {
+  let rows = Tables.matrixOf(features)?
+  let Some(measure) = MEASURES.get(kind) else { return Error.fail(Error.UnsupportedOperation, kind.show() + " has no implementation") }
+  let measured = (0..features.shape[1]).toArray().map(|column: Int| measure(rows.map(|row: Array[Float64]| row[column])))
+
+  Ok(Scaling{shift: measured.map(|pair: (Float64, Float64)| pair[0]), spread: measured.map(|pair: (Float64, Float64)| if pair[1] > 0.0 { pair[1] } else { 1.0 })})
+}
+
+/// Every column less its shift, over its spread.
+@since("0.1.0")
+export fn applyScaling(scaling: &Scaling, features: &Tensor) -> Fallible[Tensor] {
+  let columns = scaling.shift.length()
+
+  Tables.tensorOf(&Tables.rowsOf(features, columns)?.map(|row: Array[Float64]| {
+        (0..columns).toArray().map(|at: Int| (row[at] - scaling.shift[at]) / scaling.spread[at])
+      }))
+}
+
+/// The features that `applyScaling` came from.
+@since("0.1.0")
+export fn invertScaling(scaling: &Scaling, features: &Tensor) -> Fallible[Tensor] {
+  let columns = scaling.shift.length()
+
+  Tables.tensorOf(&Tables.rowsOf(features, columns)?.map(|row: Array[Float64]| {
+        (0..columns).toArray().map(|at: Int| row[at] * scaling.spread[at] + scaling.shift[at])
+      }))
+}
+
+/// The mean and the population deviation. A constant column answers exactly its value and zero.
+fn deviationOf(column: Array[Float64]) -> (Float64, Float64) {
+  let (low, range) = rangeOf(column)
+
+  if range == 0.0 { return (low, 0.0) }
+
+  let count = F.fromInt(column.length())
+  var sum = 0.0
+
+  for value in column { sum = sum + (value - low) }
+
+  let mean = low + sum / count
+  var squares = 0.0
+
+  for value in column { squares = squares + (value - mean) * (value - mean) }
+
+  (mean, Option.unwrapOr(F.sqrt(squares / count), 0.0))
+}
+
+fn rangeOf(column: Array[Float64]) -> (Float64, Float64) {
+  var low = column[0]
+  var high = column[0]
+
+  for value in column {
+    if value < low { low = value }
+    if value > high { high = value }
+  }
+
+  (low, high - low)
+}

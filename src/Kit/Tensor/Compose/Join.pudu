@@ -4,7 +4,7 @@ module Kit.Tensor.Compose.Join
 
 import Std.Lanes as Lanes
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -16,7 +16,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 /// The tensors joined end to end along `axis`; every other extent must agree.
 @since("0.1.0")
-export fn concat(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitError] {
+export fn concat(parts: &Array[Tensor], axis: Int) -> Fallible[Tensor] {
   if parts.isEmpty() { return Error.fail(Error.InvalidArgument, "concat needs at least one tensor") }
 
   let first = parts[0]
@@ -80,7 +80,7 @@ fn inverse(order: &Array[Int]) -> Array[Int] {
 
 /// The tensors joined along a new axis inserted at `axis`; every shape must be equal.
 @since("0.1.0")
-export fn stack(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitError] {
+export fn stack(parts: &Array[Tensor], axis: Int) -> Fallible[Tensor] {
   if parts.isEmpty() { return Error.fail(Error.InvalidArgument, "stack needs at least one tensor") }
 
   var lifted: Array[Tensor] = []
@@ -97,7 +97,7 @@ export fn stack(parts: &Array[Tensor], axis: Int) -> Result[Tensor, KitError] {
 
 /// Views of consecutive runs of `sizes` along `axis`; the sizes must add up to the extent.
 @since("0.1.0")
-export fn split(tensor: &Tensor, axis: Int, sizes: &Array[Int]) -> Result[Array[Tensor], KitError] {
+export fn split(tensor: &Tensor, axis: Int, sizes: &Array[Int]) -> Fallible[Array[Tensor]] {
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor))?
   var start = 0
   var pieces: Array[Tensor] = []
@@ -117,7 +117,7 @@ export fn split(tensor: &Tensor, axis: Int, sizes: &Array[Int]) -> Result[Array[
 
 /// `tensor` with `before` and `after` elements of `value` added along `axis`.
 @since("0.1.0")
-export fn pad(tensor: &Tensor, axis: Int, before: Int, after: Int, value: Float64) -> Result[Tensor, KitError] {
+export fn pad(tensor: &Tensor, axis: Int, before: Int, after: Int, value: Float64) -> Fallible[Tensor] {
   if before < 0 || after < 0 { return Error.fail(Error.InvalidArgument, "padding must be non-negative") }
 
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor))?
@@ -131,7 +131,7 @@ export fn pad(tensor: &Tensor, axis: Int, before: Int, after: Int, value: Float6
 }
 
 /// A tensor shaped like `like` but with `extent` along `axis`, every element `value`.
-fn filled(like: &Tensor, axis: Int, extent: Int, value: Float64) -> Result[Tensor, KitError] {
+fn filled(like: &Tensor, axis: Int, extent: Int, value: Float64) -> Fallible[Tensor] {
   var shape = like.shape
 
   shape[axis] = extent
@@ -146,7 +146,7 @@ fn filled(like: &Tensor, axis: Int, extent: Int, value: Float64) -> Result[Tenso
 
 /// The slices at `indices` along `axis`, in the order given; an embedding lookup when `axis` is zero.
 @since("0.1.0")
-export fn indexSelect(tensor: &Tensor, axis: Int, indices: &Array[Int]) -> Result[Tensor, KitError] {
+export fn indexSelect(tensor: &Tensor, axis: Int, indices: &Array[Int]) -> Fallible[Tensor] {
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor))?
   let size = tensor.shape[resolved]
   var slices: Array[Tensor] = []
@@ -174,7 +174,7 @@ export fn indexSelect(tensor: &Tensor, axis: Int, indices: &Array[Int]) -> Resul
 
 /// Rows of `source` added into a zero tensor with `extent` leading rows, row `i` landing at `indices[i]`; repeated indices accumulate.
 @since("0.1.0")
-export fn indexAdd(source: &Tensor, indices: &Array[Int], extent: Int) -> Result[Tensor, KitError] {
+export fn indexAdd(source: &Tensor, indices: &Array[Int], extent: Int) -> Fallible[Tensor] {
   if Tensors.rank(source) == 0 || source.shape[0] != indices.length() {
     return Error.fail(Error.ShapeMismatch, "indexAdd needs one leading row per index, got " + Shape.render(&source.shape) + " for " + indices.length().toText() + " indices")
   }
@@ -203,7 +203,7 @@ export fn indexAdd(source: &Tensor, indices: &Array[Int], extent: Int) -> Result
 }
 
 /// Whole leading rows of a contiguous tensor gathered as lane runs.
-fn rowsOf(tensor: &Tensor, indices: &Array[Int]) -> Result[Tensor, KitError] {
+fn rowsOf(tensor: &Tensor, indices: &Array[Int]) -> Fallible[Tensor] {
   let width = if tensor.shape[0] == 0 { 0 } else { Tensors.count(tensor) / tensor.shape[0] }
   var pieces: Array[Lanes.Lanes] = []
 

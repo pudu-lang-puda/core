@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /** @Kit.Compute.Memory.Pool.PoolConfig — alignment and capacity limits for a device buffer pool
  *
@@ -42,7 +42,7 @@ export const APPLE_DEFAULT: PoolConfig = PoolConfig{pageBytes: 16384, limitBytes
  */
 
 @since("0.1.0")
-export fn empty(config: PoolConfig) -> Result[MemoryPool, KitError] {
+export fn empty(config: PoolConfig) -> Fallible[MemoryPool] {
   if config.pageBytes <= 0 || config.limitBytes < config.pageBytes {
     return Error.fail(Error.InvalidArgument, "pool requires positive pageBytes <= limitBytes")
   }
@@ -59,7 +59,7 @@ export fn empty(config: PoolConfig) -> Result[MemoryPool, KitError] {
  */
 
 @since("0.1.0")
-export fn allocate(pool: &MemoryPool, bytes: Int) -> Result[(MemoryPool, Int), KitError] {
+export fn allocate(pool: &MemoryPool, bytes: Int) -> Fallible[(MemoryPool, Int)] {
   if bytes <= 0 { return Error.fail(Error.InvalidArgument, "allocation size must be positive, got " + bytes.toText()) }
 
   let aligned = alignUp(bytes, pool.config.pageBytes)
@@ -94,7 +94,7 @@ export fn allocate(pool: &MemoryPool, bytes: Int) -> Result[(MemoryPool, Int), K
  */
 
 @since("0.1.0")
-export fn release(pool: &MemoryPool, blockId: Int) -> Result[MemoryPool, KitError] {
+export fn release(pool: &MemoryPool, blockId: Int) -> Fallible[MemoryPool] {
   var updated: Array[Block] = []
   var found = false
   var freedBytes = 0

@@ -15,11 +15,19 @@ Extended numeric utilities: angle conversions, half-sided clamps, floor division
 - `logcumsumexp`, `trapezoid`, `cumulativeTrapezoid`, `gradient1d`
 - `gcd`, `lcm`, `isposinf`, `isneginf`, `bucketize`, `combinations2`
 
+## Requires
+
+- `Kit.Core.Numeric.Elementary`: `logAddExp`, which `logcumsumexp` applies to each running term.
+
 ## Grill Log
 
 - **Q**: Why does `gradient1d` use 2nd-order central differences in the interior?
   **A**: Halves truncation error from $O(\Delta x)$ to $O(\Delta x^2)$ for interior samples while remaining exact for linear functions at the boundaries.
+- **Q**: Why does `logcumsumexp` add each value through `logAddExp`?
+  **A**: `logAddExp` shifts by the larger argument and takes `log1p` of the exponential of the difference, so the running sum keeps its digits when the two terms differ by a large amount. _Rationale:_ one log-sum-exp step, shared with the core module. _Rejected:_ the inline form. **RESOLVED**
 
 ## Referenced by
 
 - [[src/Kit/Tensor/README]]
+- [[src/Kit/Core/Numeric/Elementary]]
+- [[test/Kit/PointwiseReferenceTest]]

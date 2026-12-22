@@ -1,225 +1,207 @@
-/** @Kit.Autograd.Engine.HigherOrder — Jacobian, Hessian, HVP, VHP, VJP, and second-order gradgradcheck */
+/** @Kit.Autograd.Engine.HigherOrder — exact Jacobians, Hessians, and their products from the tape, with numerical checks */
 @since("0.1.0")
 module Kit.Autograd.Engine.HigherOrder
 
 import Std.Math.Float as F
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error {Attempt, AttemptOn, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryProjection}
+import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
-/** @Kit.Autograd.Engine.HigherOrder.VectorFn — fallible function mapping a rank-1 tensor to a rank-1 tensor */
+/** @Kit.Autograd.Engine.HigherOrder.TapeFn — a differentiable function of one variable, written in recorded operations */
 @since("0.1.0")
-export type VectorFn = TryProjection[Tensor, Tensor, KitError]
+export type TapeFn = Attempt[(Tape, Var)]
 
-/** @Kit.Autograd.Engine.HigherOrder.ScalarFn — fallible function mapping a rank-1 tensor to a scalar */
+/** @Kit.Autograd.Engine.HigherOrder.VectorFn — a function of plain tensors, for numerical checks */
 @since("0.1.0")
-export type ScalarFn = TryProjection[Tensor, Float64, KitError]
+export type VectorFn = AttemptOn[Tensor]
 
-fn perturb(vals: &Array[Float64], idx: Int, delta: Float64, dtype: Dtypes.DType) -> Result[Tensor, KitError] {
-  var copy = *vals
+/** A recorded output beside the variable that it is a function of. */
+type Traced = { tape: Tape, input: Var, output: Var }
 
-  copy[idx] = copy[idx] + delta
+/**
+ * Computes the exact Jacobian of `f` at `x` with one backward walk per output element.
+ *
+ * @param f function written in recorded operations
+ * @param x evaluation point of any shape
+ * @returns `[outputs, inputs]` matrix over the flattened output and input
+ */
+
+@since("0.1.0")
+export fn jacobian(f: TapeFn, x: &Tensor) -> Fallible[Tensor] { rowsOf(&traced(f, x)?) }
+
+/**
+ * Computes the exact Hessian of single-element `f` at `x` with one walk over the recorded gradient per input element.
+ *
+ * @param f function written in recorded operations that answers one element
+ * @param x evaluation point of any shape
+ * @returns `[inputs, inputs]` matrix over the flattened input
+ */
+
+@since("0.1.0")
+export fn hessian(f: TapeFn, x: &Tensor) -> Fallible[Tensor] { rowsOf(&slopeOf(f, x)?) }
+
+/**
+ * Computes the product of the Hessian of single-element `f` with direction `v` in two walks, without the matrix.
+ *
+ * @param f function written in recorded operations that answers one element
+ * @param x evaluation point
+ * @param v direction shaped like `x`
+ * @returns product shaped like `x`
+ */
+
+@since("0.1.0")
+export fn hvp(f: TapeFn, x: &Tensor, v: &Tensor) -> Fallible[Tensor] { weighted(&slopeOf(f, x)?, v) }
+
+/**
+ * Computes the product of direction `v` with the Hessian; it equals `hvp`, since a Hessian is symmetric.
+ *
+ * @param f function written in recorded operations that answers one element
+ * @param x evaluation point
+ * @param v direction shaped like `x`
+ * @returns product shaped like `x`
+ */
+
+@since("0.1.0")
+export fn vhp(f: TapeFn, x: &Tensor, v: &Tensor) -> Fallible[Tensor] { hvp(f, x, v) }
+
+/**
+ * Computes the product of weights `v` with the Jacobian of `f` in one walk, without the matrix.
+ *
+ * @param f function written in recorded operations
+ * @param x evaluation point
+ * @param v weights shaped like the output of `f`
+ * @returns product shaped like `x`
+ */
+
+@since("0.1.0")
+export fn vjp(f: TapeFn, x: &Tensor, v: &Tensor) -> Fallible[Tensor] { weighted(&traced(f, x)?, v) }
+
+/// `f` recorded at `x`.
+fn traced(f: TapeFn, x: &Tensor) -> Fallible[Traced] {
+  let (tape, input) = Tapes.leaf(&Tapes.empty(), *x)
+  let (ran, output) = f((tape, input))?
+
+  Ok(Traced{tape: ran, input: input, output: output})
+}
+
+/// The recorded gradient of single-element `f` at `x`, as a function of `x` itself.
+fn slopeOf(f: TapeFn, x: &Tensor) -> Fallible[Traced] {
+  let run = traced(f, x)?
+  let (tape, slopes) = Engine.grad(&run.tape, &run.output, &[run.input])?
+
+  Ok(Traced{tape: tape, input: run.input, output: slopes[0]})
+}
+
+/// The gradient of the traced output weighted by `seed`, zero when the output does not depend on the input.
+fn weighted(run: &Traced, seed: &Tensor) -> Fallible[Tensor] {
+  let (seeded, weight) = Tapes.constant(&Tapes.pause(&run.tape), *seed)
+  let (_, grads) = Engine.backwardFrom(&seeded, &run.output, &weight)?
+
+  match Engine.gradOf(&grads, &run.input) {
+    case Some(reached) => Ok(reached.value)
+    case None => Create.fullLike(&run.input.value, 0.0)
+  }
+}
+
+/// The gradient of every output element, one row each.
+fn rowsOf(run: &Traced) -> Fallible[Tensor] {
+  let outputs = Tensors.count(&run.output.value)
+  var entries: Array[Float64] = []
+
+  for row in 0..outputs {
+    let unit = (0..outputs).toArray().map(|index: Int| if index == row { 1.0 } else { 0.0 })
+    let seed = Tensors.fromValues(&unit, &run.output.value.shape, run.output.value.dtype)?
+
+    entries = entries.concat(Tensors.values(&weighted(run, &seed)?))
+  }
+
+  Tensors.fromValues(&entries, &[outputs, Tensors.count(&run.input.value)], Dtypes.Float64)
+}
+
+/**
+ * Estimates the Jacobian of `f` at `x` by central differences, to check exact ones against.
+ *
+ * Each difference is divided by the distance that the dtype of `x` really covered.
+ *
+ * @param f function of plain tensors
+ * @param x rank-1 evaluation point
+ * @param eps positive finite step, refused when it rounds away at some element
+ * @returns `[outputs, inputs]` matrix
+ */
+
+@since("0.1.0")
+export fn numericalJacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Fallible[Tensor] {
+  if Tensors.rank(x) != 1 || !F.isFinite(eps) || eps <= 0.0 {
+    return Error.fail(Error.InvalidArgument, "numericalJacobian requires rank-1 x and a finite eps > 0, got eps " + eps.toText())
+  }
+
+  let point = Tensors.values(x)
+  var columns: Array[Array[Float64]] = []
+
+  for j in 0..point.length() {
+    let above = moved(&point, j, eps, x.dtype)?
+    let below = moved(&point, j, -eps, x.dtype)?
+    let span = Tensors.values(&above)[j] - Tensors.values(&below)[j]
+
+    if span == 0.0 { return Error.fail(Error.InvalidArgument, "step " + eps.toText() + " rounds away at element " + j.toText()) }
+
+    let high = Tensors.values(&f(&above)?)
+    let low = Tensors.values(&f(&below)?)
+
+    if high.length() != low.length() || (j > 0 && high.length() != columns[0].length()) {
+      return Error.fail(Error.ShapeMismatch, "numericalJacobian needs one output size at every point")
+    }
+
+    columns = columns.push((0..high.length()).toArray().map(|i: Int| (high[i] - low[i]) / span))
+  }
+
+  let outputs = if columns.isEmpty() { Tensors.count(&f(x)?) } else { columns[0].length() }
+  var entries: Array[Float64] = []
+
+  for i in 0..outputs {
+    for column in columns { entries = entries.push(column[i]) }
+  }
+
+  Tensors.fromValues(&entries, &[outputs, point.length()], Dtypes.Float64)
+}
+
+/// `point` with `delta` added to element `index`, rounded onto `dtype`.
+fn moved(point: &Array[Float64], index: Int, delta: Float64, dtype: DType) -> Fallible[Tensor] {
+  var copy = *point
+
+  copy[index] = copy[index] + delta
 
   Tensors.fromValues(&copy, &[copy.length()], dtype)
 }
 
 /**
- * Computes the `[m, n]` Jacobian matrix of `f: R^n -> R^m` at `x` via 2nd-order central differences.
+ * Checks the exact Hessian of `f` at `x` against central differences of its exact gradient.
  *
- * @param f vector-valued function
- * @param x rank-1 evaluation point `[n]`
- * @param eps positive finite-difference step
- * @returns `[m, n]` Jacobian matrix
- */
-
-@since("0.1.0")
-export fn jacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
-  if Tensors.rank(x) != 1 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "jacobian requires rank-1 x and eps > 0") }
-
-  let n = x.shape[0]
-  let xv = Tensors.values(x)
-  let y0 = f(x)?
-  let m = Tensors.count(&y0)
-  var jac: Array[Float64] = []
-
-  for _ in 0..(m * n) { jac = jac.push(0.0) }
-
-  let inv2Eps = 1.0 / (2.0 * eps)
-
-  for j in 0..n {
-    let xp = perturb(&xv, j, eps, x.dtype)?
-    let xm = perturb(&xv, j, -eps, x.dtype)?
-    let yp = Tensors.values(&f(&xp)?)
-    let ym = Tensors.values(&f(&xm)?)
-
-    for i in 0..m { jac[i * n + j] = (yp[i] - ym[i]) * inv2Eps }
-  }
-
-  Tensors.fromValues(&jac, &[m, n], Dtypes.Float64)
-}
-
-/**
- * Computes the `[n, n]` Hessian matrix of scalar function `f: R^n -> R` at `x` via central second differences.
- *
- * @param f scalar-valued function
- * @param x rank-1 evaluation point `[n]`
- * @param eps positive step size
- * @returns symmetric `[n, n]` Hessian matrix
- */
-
-@since("0.1.0")
-export fn hessian(f: ScalarFn, x: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
-  if Tensors.rank(x) != 1 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "hessian requires rank-1 x and eps > 0") }
-
-  let n = x.shape[0]
-  let xv = Tensors.values(x)
-  let f0 = f(x)?
-  let invEps2 = 1.0 / (eps * eps)
-  let inv4Eps2 = 1.0 / (4.0 * eps * eps)
-  var h: Array[Float64] = []
-
-  for _ in 0..(n * n) { h = h.push(0.0) }
-
-  for i in 0..n {
-    let xp = perturb(&xv, i, eps, x.dtype)?
-    let xm = perturb(&xv, i, -eps, x.dtype)?
-
-    h[i * n + i] = (f(&xp)? - 2.0 * f0 + f(&xm)?) * invEps2
-
-    for j in (i + 1)..n {
-      var pp = xv
-      var pm = xv
-      var mp = xv
-      var mm = xv
-
-      pp[i] = pp[i] + eps
-      pp[j] = pp[j] + eps
-      pm[i] = pm[i] + eps
-      pm[j] = pm[j] - eps
-      mp[i] = mp[i] - eps
-      mp[j] = mp[j] + eps
-      mm[i] = mm[i] - eps
-      mm[j] = mm[j] - eps
-
-      let vpp = f(&Tensors.fromValues(&pp, &[n], x.dtype)?)?
-      let vpm = f(&Tensors.fromValues(&pm, &[n], x.dtype)?)?
-      let vmp = f(&Tensors.fromValues(&mp, &[n], x.dtype)?)?
-      let vmm = f(&Tensors.fromValues(&mm, &[n], x.dtype)?)?
-      let hij = (vpp - vpm - vmp + vmm) * inv4Eps2
-
-      h[i * n + j] = hij
-      h[j * n + i] = hij
-    }
-  }
-
-  Tensors.fromValues(&h, &[n, n], Dtypes.Float64)
-}
-
-/**
- * Computes the Hessian-vector product `H(x) @ v` for scalar function `f` at `x`.
- *
- * @param f scalar-valued function
- * @param x rank-1 evaluation point `[n]`
- * @param v rank-1 tangent vector `[n]`
- * @param eps positive finite-difference step
- * @returns rank-1 product `[n]`
- */
-
-@since("0.1.0")
-export fn hvp(f: ScalarFn, x: &Tensor, v: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
-  if Tensors.rank(x) != 1 || x.shape != v.shape || eps <= 0.0 {
-    return Error.fail(Error.InvalidArgument, "hvp requires matching rank-1 x and v and eps > 0")
-  }
-
-  let hMat = hessian(f, x, eps)?
-  let n = x.shape[0]
-  let hv = Tensors.values(&hMat)
-  let vv = Tensors.values(v)
-  var out: Array[Float64] = []
-
-  for r in 0..n {
-    var acc = 0.0
-
-    for c in 0..n { acc = acc + hv[r * n + c] * vv[c] }
-
-    out = out.push(acc)
-  }
-
-  Tensors.fromValues(&out, &[n], Dtypes.Float64)
-}
-
-/**
- * Computes the vector-Hessian product `v^T @ H(x)` (equals `hvp` for symmetric Hessians).
- *
- * @param f scalar-valued function
- * @param x rank-1 evaluation point `[n]`
- * @param v rank-1 cotangent vector `[n]`
- * @param eps positive finite-difference step
- * @returns rank-1 product `[n]`
- */
-
-@since("0.1.0")
-export fn vhp(f: ScalarFn, x: &Tensor, v: &Tensor, eps: Float64) -> Result[Tensor, KitError] { hvp(f, x, v, eps) }
-
-/**
- * Computes the vector-Jacobian product `v^T @ J(x)` for `f: R^n -> R^m`.
- *
- * @param f vector-valued function
- * @param x rank-1 input `[n]`
- * @param v rank-1 cotangent vector `[m]`
- * @param eps positive step size
- * @returns rank-1 vector `[n]`
- */
-
-@since("0.1.0")
-export fn vjp(f: VectorFn, x: &Tensor, v: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
-  let jMat = jacobian(f, x, eps)?
-  let m = jMat.shape[0]
-  let n = jMat.shape[1]
-
-  if Tensors.rank(v) != 1 || v.shape[0] != m { return Error.fail(Error.ShapeMismatch, "vjp cotangent length must match output size") }
-
-  let jv = Tensors.values(&jMat)
-  let vv = Tensors.values(v)
-  var out: Array[Float64] = []
-
-  for c in 0..n {
-    var acc = 0.0
-
-    for r in 0..m { acc = acc + vv[r] * jv[r * n + c] }
-
-    out = out.push(acc)
-  }
-
-  Tensors.fromValues(&out, &[n], Dtypes.Float64)
-}
-
-/**
- * Verifies that an analytical Hessian matches the finite-difference Hessian within `tol`.
- *
- * @param f scalar-valued function
+ * @param f function written in recorded operations that answers one element
  * @param x rank-1 evaluation point
- * @param analyticalHessian candidate `[n, n]` Hessian matrix
  * @param eps finite-difference step
- * @param tol maximum allowed absolute element error
- * @returns `true` if every entry agrees within `tol`
+ * @param tol largest accepted absolute difference
+ * @returns `true` when every entry agrees within `tol`
  */
 
 @since("0.1.0")
-export fn gradgradcheck(f: ScalarFn, x: &Tensor, analyticalHessian: &Tensor, eps: Float64, tol: Float64) -> Result[Bool, KitError] {
-  let numH = hessian(f, x, eps)?
+export fn gradgradcheck(f: TapeFn, x: &Tensor, eps: Float64, tol: Float64) -> Fallible[Bool] {
+  let exact = Tensors.values(&hessian(f, x)?)
+  let estimate = Tensors.values(&numericalJacobian(|point: &Tensor| slopeAt(f, point), x, eps)?)
 
-  if numH.shape != analyticalHessian.shape { return Ok(false) }
-
-  let nv = Tensors.values(&numH)
-  let av = Tensors.values(analyticalHessian)
-
-  for i in 0..nv.length() {
-    if F.abs(nv[i] - av[i]) > tol { return Ok(false) }
+  for i in 0..exact.length() {
+    if !(F.abs(exact[i] - estimate[i]) <= tol) { return Ok(false) }
   }
 
   Ok(true)
 }
+
+/// The value of the exact gradient of `f` at `x`.
+fn slopeAt(f: TapeFn, x: &Tensor) -> Fallible[Tensor] { Ok(slopeOf(f, x)?.output.value) }

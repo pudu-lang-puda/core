@@ -25,9 +25,9 @@ Provides the value-semantic buffer interoperability surface for `Kit.Tensor`: va
 export type DlpackCapsule = { values: Array[Float64], shape: Array[Int], strides: Array[Int], dtype: DType, byteOffset: Int } derives Show, Ord, Encode, Decode
 export type TaggedTensor = { tag: Str, tensor: Tensor }
 
-export fn fromDlpack(capsule: &DlpackCapsule) -> Result[Tensor, KitError]
-export fn asSubclass(tensor: &Tensor, tag: Str) -> Result[TaggedTensor, KitError]
-export fn moduleLoad(destination: &Tensor, source: &Tensor) -> Result[Tensor, KitError]
+export fn fromDlpack(capsule: &DlpackCapsule) -> Fallible[Tensor]
+export fn asSubclass(tensor: &Tensor, tag: Str) -> Fallible[TaggedTensor]
+export fn moduleLoad(destination: &Tensor, source: &Tensor) -> Fallible[Tensor]
 export fn dataPtr(tensor: &Tensor) -> UInt64
 export fn constDataPtr(tensor: &Tensor) -> UInt64
 ```

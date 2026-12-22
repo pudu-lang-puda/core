@@ -24,15 +24,15 @@ Provides zero-tape, explicit-gradient full-batch Linear training (`preparedFit`,
 ```pudu
 export type MomentumState = { weight: Tensor, bias: Tensor, velWeight: Tensor, velBias: Tensor, steps: Int, learningRate: Float64, beta: Float64 }
 
-export fn linearForward(x: &Tensor, w: &Tensor, b: &Tensor) -> Result[Tensor, KitError]
-export fn linearSse(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor) -> Result[Float64, KitError]
-export fn preparedFit(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor, lr: Float64, steps: Int) -> Result[(Tensor, Tensor), KitError]
-export fn momentumFit(state: &MomentumState, x: &Tensor, y: &Tensor, steps: Int) -> Result[MomentumState, KitError]
-export fn checkedPermutation(n: Int, seed: Int) -> Result[Array[Int], KitError]
+export fn linearForward(x: &Tensor, w: &Tensor, b: &Tensor) -> Fallible[Tensor]
+export fn linearSse(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor) -> Fallible[Float64]
+export fn preparedFit(x: &Tensor, y: &Tensor, w: &Tensor, b: &Tensor, lr: Float64, steps: Int) -> Fallible[(Tensor, Tensor)]
+export fn momentumFit(state: &MomentumState, x: &Tensor, y: &Tensor, steps: Int) -> Fallible[MomentumState]
+export fn checkedPermutation(n: Int, seed: Int) -> Fallible[Array[Int]]
 export fn verifyPermutation(perm: &Array[Int], n: Int) -> Bool
-export fn columnSplitMatmul(x: &Tensor, left: &Tensor, right: &Tensor) -> Result[(Tensor, Tensor), KitError]
-export fn mlpForward(x: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor) -> Result[Tensor, KitError]
-export fn mlpStep(x: &Tensor, y: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor, lr: Float64) -> Result[(Tensor, Tensor, Tensor, Tensor), KitError]
+export fn columnSplitMatmul(x: &Tensor, left: &Tensor, right: &Tensor) -> Fallible[(Tensor, Tensor)]
+export fn mlpForward(x: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor) -> Fallible[Tensor]
+export fn mlpStep(x: &Tensor, y: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor, lr: Float64) -> Fallible[(Tensor, Tensor, Tensor, Tensor)]
 ```
 
 ### Governance

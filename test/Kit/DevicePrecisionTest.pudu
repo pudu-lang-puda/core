@@ -1,0 +1,228 @@
+/** @Test.Kit.DevicePrecisionTest — a device answer carries the precision its dtype names, in every execution mode */
+module DevicePrecisionTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Compute.Contracts.Backend {Backend}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Cpu.Backend.Cpu as Cpu
+import Kit.Metal.Backend.Bridge as Bridge
+import Kit.Metal.Backend.Metal {ExecutionMode, Metal}
+import Kit.Metal.Backend.Metal as Metals
+import Kit.Tensor.Ops.Elementwise {Binary, Unary}
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type PrecisionFacts = { reference: Array[Str], host: Array[Str], device: Array[Str], strict: Array[Str] }
+
+const BINARIES: Array[Binary] = [Elementwise.Add, Elementwise.Subtract, Elementwise.Multiply, Elementwise.Divide, Elementwise.Maximum, Elementwise.Minimum]
+
+const UNARIES: Array[Unary] = [
+  Elementwise.Negate, Elementwise.Absolute, Elementwise.SquareRoot, Elementwise.Exp, Elementwise.Tanh,
+  Elementwise.Sigmoid, Elementwise.Relu, Elementwise.Silu, Elementwise.GeluTanh
+]
+
+fn matrix(values: Array[Float64], dtype: DType) -> Fallible[Tensor] { Tensors.fromValues(&values, &[2, values.length() / 2], dtype) }
+
+/// Attention averages values below two in magnitude, which may cancel to almost nothing. Its error follows those values
+/// and not the result: eight rounding units of a value of two.
+const AVERAGED: Float64 = 16.0
+
+/// Whether two results agree: equal, both undefined, or within `slack` of the expected magnitude or `floor` in all.
+fn agrees(found: Float64, expected: Float64, slack: Float64, floor: Float64) -> Bool {
+  if F.isNan(expected) { return F.isNan(found) }
+
+  if found == expected { return true }
+
+  let off = F.abs(found - expected)
+
+  off <= floor || off <= slack * (if F.abs(expected) > 1e-30 { F.abs(expected) } else { 1e-30 })
+}
+
+/// Empty when the device answer has the reference's dtype and values, else one line per difference.
+fn differs(label: Str, found: Fallible[Tensor], expected: Fallible[Tensor], slack: Float64) -> Array[Str] { differsAbove(label, found, expected, slack, 0.0) }
+
+/// As `differs`, where an error up to `floor` is within the rounding of the inputs.
+fn differsAbove(label: Str, found: Fallible[Tensor], expected: Fallible[Tensor], slack: Float64, floor: Float64) -> Array[Str] {
+  match (found, expected) {
+    case (Ok(a), Ok(b)) => {
+      var lines: Array[Str] = if a.dtype == b.dtype && a.shape == b.shape { [] } else { [label + " answers " + show(a.dtype) + show(a.shape)] }
+      let left = Tensors.values(&a)
+      let right = Tensors.values(&b)
+
+      for i in 0..right.length() {
+        if !agrees(left[i], right[i], slack, floor) { lines = lines.push(label + " at " + show(i) + " is " + show(left[i]) + ", expected " + show(right[i])) }
+      }
+
+      lines
+    }
+    case (Err(problem), _) => [label + " failed: " + problem.message]
+    case (_, Err(problem)) => [label + " has no reference: " + problem.message]
+  }
+}
+
+/// Every operation at one dtype, next to the reference backend.
+fn compared(backend: &Metal, left: &Tensor, right: &Tensor, slack: Float64) -> Array[Str] {
+  let host = Cpu.host()
+  let name = show(left.dtype) + " "
+  var lines: Array[Str] = []
+
+  for op in BINARIES { lines = lines.concat(differs(name + show(op), backend.binary(op, left, right), host.binary(op, left, right), slack)) }
+
+  for op in UNARIES { lines = lines.concat(differs(name + show(op), backend.unary(op, left), host.unary(op, left), slack)) }
+
+  lines
+    .concat(differs(name + "product", backend.matmulT(left, right), host.matmulT(left, right), slack))
+    .concat(differs(name + "row sum", backend.reduce(Reduce.Sum, left, 1, false), host.reduce(Reduce.Sum, left, 1, false), slack))
+    .concat(differs(name + "row largest", backend.reduce(Reduce.Max, left, 1, true), host.reduce(Reduce.Max, left, 1, true), slack))
+    .concat(differs(name + "swiglu", backend.swiglu(left, right), host.swiglu(left, right), slack))
+    .concat(differs(name + "softmax", backend.softmax(left, 1), host.softmax(left, 1), slack))
+}
+
+/// Integers past the exact range of binary32, binary64 fractions below its spacing, and binary32 itself.
+fn modeFailures(mode: ExecutionMode) -> Fallible[Array[Str]] {
+  let backend = Metals.withMode(mode)
+  let whole = compared(&backend, &matrix([16777216.0, 3.0, -7.0, 1000001.0], Dtypes.Int32)?, &matrix([1.0, 2.0, 2.0, 3.0], Dtypes.Int32)?, 1e-6)
+  let double = compared(&backend, &matrix([1.0, 0.1, -0.3, 2.5], Dtypes.Float64)?, &matrix([1e-12, 0.7, 1.1, -0.2], Dtypes.Float64)?, 1e-14)
+  let single = compared(&backend, &matrix([1.0, 0.1, -0.3, 2.5], Dtypes.Float32)?, &matrix([0.3, 0.7, 1.1, -0.2], Dtypes.Float32)?, 2e-6)
+  let weight = Tensors.fromValues(&[1.0, 2.0], &[2], Dtypes.Float64)?
+  let input = matrix([1.0, 0.1, -0.3, 2.5], Dtypes.Float64)?
+  let normalized = differs("Float64 root mean square", backend.rmsNorm(&input, &weight, 1e-12), Cpu.host().rmsNorm(&input, &weight, 1e-12), 1e-14)
+  let sum = backend.binary(Elementwise.Add, &matrix([0.1, 0.2, 0.3, 0.4], Dtypes.Float32)?, &matrix([0.7, 0.7, 0.7, 0.7], Dtypes.Float32)?)?
+  let stored = if Tensors.values(&sum) == Tensors.values(&Tensors.cast(&sum, Dtypes.Float32)) { [] } else { ["a Float32 sum holds values Float32 cannot"] }
+
+  let sequences = sequenceFailures(&backend, Dtypes.Float32, 2e-5)?.concat(sequenceFailures(&backend, Dtypes.Float64, 1e-13)?)
+
+  Ok(sequences.concat(whole).concat(double).concat(single).concat(normalized).concat(stored).concat(edgeFailures(&backend)?))
+}
+
+/// Values running from `start` in steps of `0.37`, folded into `[-2, 2)`.
+fn sample(shape: Array[Int], start: Float64, dtype: DType) -> Fallible[Tensor] {
+  var count = 1
+
+  for extent in shape { count = count * extent }
+
+  var values: Array[Float64] = []
+
+  for i in 0..count {
+    let raw = start + 0.37 * F.fromInt(i)
+
+    values = values.push(raw - 4.0 * F.floor((raw + 2.0) / 4.0))
+  }
+
+  Tensors.fromValues(&values, &shape, dtype)
+}
+
+/// Rotation, grouped attention, and row normalization next to the reference mode, and the operands they refuse.
+fn sequenceFailures(backend: &Metal, dtype: DType, slack: Float64) -> Fallible[Array[Str]] {
+  let base = Metals.withMode(Metals.ReferenceSimulation)
+  let name = show(dtype) + " "
+  let unit = if dtype == Dtypes.Float32 { Precision.pow2(-24) } else { Precision.pow2(-53) }
+  let q = sample([3, 4, 6], 0.1, dtype)?
+  let k = sample([5, 2, 6], 0.7, dtype)?
+  let v = sample([5, 2, 6], -1.3, dtype)?
+  let rows = sample([3, 4], 0.4, dtype)?
+  let gamma = sample([4], 0.9, dtype)?
+  let beta = sample([4], -0.2, dtype)?
+  let odd = sample([3, 4, 5], 0.1, dtype)?
+  let uneven = sample([5, 3, 6], 0.7, dtype)?
+  let short = sample([4, 2, 6], 0.7, dtype)?
+
+  Ok(differs(name + "rotation", backend.rope(&q, 3, 10000.0), base.rope(&q, 3, 10000.0), slack)
+      .concat(differsAbove(name + "attention", backend.sdpaCausal(&q, &k, &v, 2, true), base.sdpaCausal(&q, &k, &v, 2, true), slack, AVERAGED * unit))
+      .concat(differs(name + "layer norm", Metals.layerNorm(backend, &rows, &gamma, &beta, 1e-5), Metals.layerNorm(&base, &rows, &gamma, &beta, 1e-5), slack))
+      .concat(differs(name + "row norm", Metals.l2NormRows(backend, &rows), Metals.l2NormRows(&base, &rows), slack))
+      .concat(unrefused(name + "rotation of an odd width", backend.rope(&odd, 0, 10000.0), "AI0101"))
+      .concat(unrefused(name + "rotation before the start", backend.rope(&q, -1, 10000.0), "AI0102"))
+      .concat(unrefused(name + "attention with indivisible heads", backend.sdpaCausal(&q, &uneven, &uneven, 0, true), "AI0101"))
+      .concat(unrefused(name + "attention with fewer values than keys", backend.sdpaCausal(&q, &k, &short, 0, true), "AI0101"))
+      .concat(unrefused(name + "root mean square of a flat tensor", backend.rmsNorm(&gamma, &gamma, 1e-5), "AI0101")))
+}
+
+/// Saturated, infinite, and undefined inputs follow the reference definitions.
+fn edgeFailures(backend: &Metal) -> Fallible[Array[Str]] {
+  let undefined = 0.0 / 0.0
+  let infinite = 1.0 / 0.0
+  let host = Cpu.host()
+  let edges = matrix([undefined, infinite, -infinite, 200.0, -200.0, 30.0, -30.0, 0.0], Dtypes.Float32)?
+  let ones = matrix([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], Dtypes.Float32)?
+  let holed = matrix([1.0, undefined, 3.0, 4.0, 5.0, 6.0], Dtypes.Float32)?
+  var lines: Array[Str] = []
+
+  for op in [Reduce.Sum, Reduce.Mean, Reduce.Max, Reduce.Min] {
+    lines = lines.concat(differs("holed row " + show(op), backend.reduce(op, &holed, 1, false), host.reduce(op, &holed, 1, false), 2e-6))
+  }
+
+  for op in BINARIES { lines = lines.concat(differs("edge " + show(op), backend.binary(op, &edges, &ones), host.binary(op, &edges, &ones), 2e-6)) }
+
+  for op in UNARIES { lines = lines.concat(differs("edge " + show(op), backend.unary(op, &edges), host.unary(op, &edges), 2e-5)) }
+
+  Ok(lines)
+}
+
+/// Empty when `attempt` was refused with `code`, else a line naming what happened.
+fn unrefused[T](label: Str, attempt: Fallible[T], code: Str) -> Array[Str] {
+  match attempt {
+    case Ok(_) => [label + " was accepted"]
+    case Err(found) => if Error.code(&found) == code { [] } else { [label + " failed with " + Error.code(&found)] }
+  }
+}
+
+/// A strict device refuses a dtype its kernels cannot hold, rather than answering in a narrower one.
+fn strictFailures() -> Fallible[Array[Str]] {
+  let strict = Metals.withStrictGpu()
+  let double = matrix([1.0, 0.1, -0.3, 2.5], Dtypes.Float64)?
+  let whole = matrix([1.0, 2.0, 3.0, 4.0], Dtypes.Int32)?
+
+  Ok(unrefused("a strict Float64 sum", strict.binary(Elementwise.Add, &double, &double), "AI0201")
+      .concat(unrefused("a strict Int32 sum", strict.binary(Elementwise.Add, &whole, &whole), "AI0201"))
+      .concat(unrefused("a strict Float64 exponential", strict.unary(Elementwise.Exp, &double), "AI0201"))
+      .concat(unrefused("a strict Float64 product", strict.matmulT(&double, &double), "AI0201"))
+      .concat(unrefused("a strict Float64 softmax", strict.softmax(&double, 1), "AI0201"))
+      .concat(unrefused("a strict Float64 row sum", strict.reduce(Reduce.Sum, &double, 1, false), "AI0201")))
+}
+
+fn linesOf(runs: Bool, part: Fallible[Array[Str]]) -> Array[Str] {
+  if !runs { return [] }
+
+  match part {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn precisionSchema() -> Validator.Validator[PrecisionFacts] {
+  Rules.schema([
+      Rules.check("reference", |f: PrecisionFacts| f.reference, |v: Array[Str]| v.isEmpty(), "Reference", "The reference mode answers what the host answers."),
+      Rules.check("host", |f: PrecisionFacts| f.host, |v: Array[Str]| v.isEmpty(), "Host", "The host vector library answers at the precision of the dtype."),
+      Rules.check("device", |f: PrecisionFacts| f.device, |v: Array[Str]| v.isEmpty(), "Device", "The device answers at the precision of the dtype."),
+      Rules.check("strict", |f: PrecisionFacts| f.strict, |v: Array[Str]| v.isEmpty(), "Strict", "A strict device refuses what it cannot compute at its dtype.")
+    ])
+}
+
+fn main() -> Int {
+  let vector = Bridge.isAccelerateAvailable()
+  let device = Bridge.isGpuAvailable()
+  let facts = PrecisionFacts {
+    reference: linesOf(true, modeFailures(Metals.ReferenceSimulation)),
+    host: linesOf(vector, if vector { modeFailures(Metals.AccelerateAmx) } else { Ok([]) }),
+    device: linesOf(device, if device { modeFailures(Metals.NativeGpu) } else { Ok([]) }),
+    strict: linesOf(device, if device { strictFailures() } else { Ok([]) })
+  }
+  let ran = Test.run(&Test.suite("DevicePrecision", &[Test.that("answers carry the precision their dtype names", Rules.holds(&precisionSchema(), facts))]))
+
+  for line in facts.reference.concat(facts.host).concat(facts.device).concat(facts.strict) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

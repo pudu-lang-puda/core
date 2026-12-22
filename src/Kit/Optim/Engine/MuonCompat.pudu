@@ -2,10 +2,9 @@
 @since("0.1.0")
 module Kit.Optim.Engine.MuonCompat
 
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryMapper}
-import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Optim.Engine.AdvancedOpt as AdvancedOpt
 import Kit.Optim.Engine.Muon as Muon
 import Kit.Optim.Engine.Muon {MuonConfig, MuonState}
@@ -22,10 +21,10 @@ export type MultiAvgInput = {
 
 /** @Kit.Optim.Engine.MuonCompat.MultiAvgFn — fallible multi-tensor parameter-averaging rule */
 @since("0.1.0")
-export type MultiAvgFn = TryMapper[MultiAvgInput, Array[Tensor], KitError]
+export type MultiAvgFn = Attempt[MultiAvgInput, Array[Tensor]]
 
 /// Applies `AdvancedOpt.swaUpdate` pairwise across equal-length averaged and model tensor arrays.
-fn swaMultiUpdate(input: MultiAvgInput) -> Result[Array[Tensor], KitError] {
+fn swaMultiUpdate(input: MultiAvgInput) -> Fallible[Array[Tensor]] {
   if input.averaged.length() != input.model.length() {
     return Error.fail(Error.ShapeMismatch, "swaMultiUpdate averaged and model lists must have equal length")
   }
@@ -58,7 +57,7 @@ export fn muon(
   params: &Store,
   grads: &Store,
   state: &MuonState
-) -> Result[(Store, MuonState), KitError] {
+) -> Stored[MuonState] {
   Muon.apply(cfg, params, grads, state)
 }
 
@@ -80,7 +79,7 @@ export fn getSwaMultiAvgFn() -> MultiAvgFn { swaMultiUpdate }
  */
 
 @since("0.1.0")
-export fn zeroGrad(grads: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+export fn zeroGrad(grads: &Array[Tensor]) -> Fallible[Array[Tensor]] {
   var out: Array[Tensor] = []
 
   for g in *grads { out = out.push(Create.zeros(&g.shape, g.dtype)?) }

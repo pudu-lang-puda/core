@@ -10,7 +10,7 @@ module Kit.Tensor.Ops.Reduce
 import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Projection}
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType as Dtypes
@@ -43,7 +43,7 @@ const REDUCERS: Map[Reduction, RowReducer] = mapOf([
 
 /// `op` along `axis`; the axis is kept with extent one when `keep` is set.
 @since("0.1.0")
-export fn along(op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] {
+export fn along(op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor] {
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor))?
   let reducer = reducerOf(op)?
   let rows = rowsAlong(tensor, resolved)?
@@ -68,7 +68,7 @@ export fn along(op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result
 
 /// `op` over every element, answering a rank-zero tensor.
 @since("0.1.0")
-export fn all(op: Reduction, tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn all(op: Reduction, tensor: &Tensor) -> Fallible[Tensor] {
   let reducer = reducerOf(op)?
 
   if Tensors.count(tensor) == 0 && (op == Max || op == Min) {
@@ -83,14 +83,14 @@ export fn all(op: Reduction, tensor: &Tensor) -> Result[Tensor, KitError] {
 
 /// The position of the largest element along `axis`, first on ties, as an int64 tensor.
 @since("0.1.0")
-export fn argmax(tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] { argExtreme(tensor, axis, keep, true) }
+export fn argmax(tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor] { argExtreme(tensor, axis, keep, true) }
 
 /// The position of the smallest element along `axis`, first on ties, as an int64 tensor.
 @since("0.1.0")
-export fn argmin(tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] { argExtreme(tensor, axis, keep, false) }
+export fn argmin(tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor] { argExtreme(tensor, axis, keep, false) }
 
 /// Shared walk of `argmax` and `argmin`.
-fn argExtreme(tensor: &Tensor, axis: Int, keep: Bool, largest: Bool) -> Result[Tensor, KitError] {
+fn argExtreme(tensor: &Tensor, axis: Int, keep: Bool, largest: Bool) -> Fallible[Tensor] {
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(tensor))?
   let length = tensor.shape[resolved]
 
@@ -122,7 +122,7 @@ fn argExtreme(tensor: &Tensor, axis: Int, keep: Bool, largest: Bool) -> Result[T
 
 /// The tensor's elements with `axis` moved last, row-major.
 @since("0.1.0")
-export fn rowsAlong(tensor: &Tensor, axis: Int) -> Result[Lanes.Lanes, KitError] {
+export fn rowsAlong(tensor: &Tensor, axis: Int) -> Fallible[Lanes.Lanes] {
   let last = Tensors.rank(tensor) - 1
 
   if axis == last { return Ok(Tensors.lanes(tensor)) }
@@ -161,7 +161,7 @@ fn rowAt(rows: &Lanes.Lanes, row: Int, length: Int) -> Lanes.Lanes {
 
 /// The sum of `tensor` down to `target`, the shape it was broadcast from: leading axes and stretched axes are summed away.
 @since("0.1.0")
-export fn sumTo(tensor: &Tensor, target: &Array[Int]) -> Result[Tensor, KitError] {
+export fn sumTo(tensor: &Tensor, target: &Array[Int]) -> Fallible[Tensor] {
   let axes = Tensors.rank(tensor)
   let lead = axes - target.length()
 
@@ -202,7 +202,7 @@ export fn reducedShape(shape: &Array[Int], axis: Int, keep: Bool) -> Array[Int] 
 }
 
 /// The row kernel of `op`.
-fn reducerOf(op: Reduction) -> Result[RowReducer, KitError] {
+fn reducerOf(op: Reduction) -> Fallible[RowReducer] {
   match REDUCERS.get(op) {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.UnsupportedOperation, "reduction has no definition")

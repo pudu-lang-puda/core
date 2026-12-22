@@ -11,7 +11,7 @@ module Kit.Compute.Contracts.Backend
 import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device {Device}
 import Kit.Core.Types.DType {DType}
 import Kit.Tensor.Ops.Elementwise {Binary, Compare, Unary}
@@ -46,19 +46,19 @@ export type Capability = { name: Str, device: Device, available: Bool, dtypes: A
 @since("0.1.0")
 export trait Backend {
   fn capability(self: &Self) -> Capability
-  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Result[Tensor, KitError]
-  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError]
-  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn matmulT(self: &Self, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
-  fn rmsNorm(self: &Self, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError]
-  fn swiglu(self: &Self, gate: &Tensor, up: &Tensor) -> Result[Tensor, KitError]
-  fn rope(self: &Self, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError]
-  fn sdpaCausal(self: &Self, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError]
-  fn upload(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
-  fn download(self: &Self, tensor: &Tensor) -> Result[Tensor, KitError]
+  fn binary(self: &Self, op: Binary, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn unary(self: &Self, op: Unary, tensor: &Tensor) -> Fallible[Tensor]
+  fn compare(self: &Self, op: Compare, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn reduce(self: &Self, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor]
+  fn matmul(self: &Self, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn matmulT(self: &Self, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+  fn softmax(self: &Self, tensor: &Tensor, axis: Int) -> Fallible[Tensor]
+  fn rmsNorm(self: &Self, input: &Tensor, weight: &Tensor, eps: Float64) -> Fallible[Tensor]
+  fn swiglu(self: &Self, gate: &Tensor, up: &Tensor) -> Fallible[Tensor]
+  fn rope(self: &Self, input: &Tensor, posOffset: Int, theta: Float64) -> Fallible[Tensor]
+  fn sdpaCausal(self: &Self, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Fallible[Tensor]
+  fn upload(self: &Self, tensor: &Tensor) -> Fallible[Tensor]
+  fn download(self: &Self, tensor: &Tensor) -> Fallible[Tensor]
 }
 
 /// Whether `capability` accepts `dtype` for `operation`.

@@ -22,8 +22,8 @@ Builds a parameter-free dropout module and exposes the mask application shared w
 ### Signatures
 
 ```pudu
-export fn create(name: Str, rate: Float64) -> Result[Module, KitError]
-export fn apply(pass: &Pass, input: &Var, rate: Float64) -> Result[(Pass, Var), KitError]
+export fn create(name: Str, rate: Float64) -> Fallible[Module]
+export fn apply(pass: &Pass, input: &Var, rate: Float64) -> Passed[Var]
 ```
 
 ### Governance

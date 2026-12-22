@@ -8,7 +8,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Combinators as Combinators
 import Kit.Core.Platform.Device {Device}
 import Kit.Core.Platform.Device as Devices
@@ -34,7 +34,7 @@ export type UntypedStorage = { nbytes: Int, elementCount: Int, device: Device } 
  */
 
 @since("0.1.0")
-export fn symInt(value: Float64) -> Result[Int, KitError] {
+export fn symInt(value: Float64) -> Fallible[Int] {
   if F.isNan(value) || F.isInfinite(value) {
     return Error.fail(Error.InvalidArgument, "symInt requires a finite value")
   }
@@ -113,7 +113,7 @@ export fn symNot(cond: Bool) -> Bool { !cond }
  */
 
 @since("0.1.0")
-export fn symSqrt(value: Float64) -> Result[Float64, KitError] {
+export fn symSqrt(value: Float64) -> Fallible[Float64] {
   if F.isNan(value) || value < 0.0 {
     return Error.fail(Error.InvalidArgument, "symSqrt requires a non-negative real value")
   }
@@ -146,7 +146,7 @@ export fn symSum(values: &Array[Int]) -> Int {
  */
 
 @since("0.1.0")
-export fn symConstrainRange(value: Int, minVal: Option[Int], maxVal: Option[Int]) -> Result[Int, KitError] {
+export fn symConstrainRange(value: Int, minVal: Option[Int], maxVal: Option[Int]) -> Fallible[Int] {
   if let Some(lo) = minVal {
     if let Some(hi) = maxVal {
       if lo > hi {
@@ -178,7 +178,7 @@ export fn symConstrainRange(value: Int, minVal: Option[Int], maxVal: Option[Int]
  */
 
 @since("0.1.0")
-export fn symConstrainRangeForSize(size: Int, minVal: Option[Int], maxVal: Option[Int]) -> Result[Int, KitError] {
+export fn symConstrainRangeForSize(size: Int, minVal: Option[Int], maxVal: Option[Int]) -> Fallible[Int] {
   if size < 0 {
     return Error.fail(Error.InvalidArgument, "symConstrainRangeForSize requires a non-negative size")
   }
@@ -206,7 +206,7 @@ export fn symConstrainRangeForSize(size: Int, minVal: Option[Int], maxVal: Optio
  */
 
 @since("0.1.0")
-export fn symFreshSize(counter: Int) -> Result[(Int, Int), KitError] {
+export fn symFreshSize(counter: Int) -> Fallible[(Int, Int)] {
   if counter < 0 {
     return Error.fail(Error.InvalidArgument, "symFreshSize counter must be non-negative")
   }
@@ -318,7 +318,7 @@ export fn isSetTo(a: &Tensor, b: &Tensor) -> Bool {
  */
 
 @since("0.1.0")
-export fn recordStream(x: &Tensor, streamId: Int) -> Result[Tensor, KitError] {
+export fn recordStream(x: &Tensor, streamId: Int) -> Fallible[Tensor] {
   if streamId < 0 {
     return Error.fail(Error.InvalidArgument, "recordStream requires a non-negative streamId")
   }

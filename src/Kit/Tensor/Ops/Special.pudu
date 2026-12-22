@@ -5,8 +5,11 @@ module Kit.Tensor.Ops.Special
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Combine, Transform}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Core.Numeric.ErrorFunction as ErrorFunction
+import Kit.Core.Numeric.Gamma as Gamma
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -36,177 +39,32 @@ export type SpecialBinary =
 
 const LN2: Float64 = 0.6931471805599453
 const SQRT2: Float64 = 1.4142135623730951
-const INV_SQRT_PI: Float64 = 0.5641895835477563
-const TWO_OVER_SQRT_PI: Float64 = 1.1283791670955126
 const INV_SQRT_2PI: Float64 = 0.3989422804014327
 
 fn nanVal() -> Float64 { 0.0 / 0.0 }
 
 fn posInfVal() -> Float64 { 1.0 / 0.0 }
 
-fn lnOpt(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), nanVal()) }
-
 fn sqrtOpt(x: Float64) -> Float64 { Option.unwrapOr(F.sqrt(x), nanVal()) }
 
 const SPECIAL_UNARY: Map[SpecialUnary, Transform[Float64]] = mapOf([
-    (Erf, erfOne),
-    (Erfc, erfcOne),
-    (Erfinv, erfinvOne),
-    (Lgamma, lgammaOne),
-    (Digamma, digammaOne),
+    (Erf, ErrorFunction.erf),
+    (Erfc, ErrorFunction.erfc),
+    (Erfinv, ErrorFunction.erfinv),
+    (Lgamma, Gamma.logGamma),
+    (Digamma, Gamma.digamma),
     (I0, i0One),
     (Sinc, sincOne),
-    (Logit, logitOne),
+    (Logit, Elementary.logit),
     (Expit, expitOne),
     (Ndtr, ndtrOne)
   ])
 
 const SPECIAL_BINARY: Map[SpecialBinary, Combine[Float64]] = mapOf([
-    (Logaddexp, logaddexpPair),
+    (Logaddexp, Elementary.logAddExp),
     (Logaddexp2, logaddexp2Pair),
-    (Xlogy, xlogyPair)
+    (Xlogy, Elementary.xlogy)
   ])
-
-/// Convergent non-alternating series for `erf(x)` on `0 <= x <= 2.5`.
-fn erfSeries(ax: Float64) -> Float64 {
-  let x2 = ax * ax
-  var term = ax
-  var sum = ax
-  var k = 1
-
-  while k < 100 {
-    term = term * (2.0 * x2) / F.fromInt(2 * k + 1)
-    sum = sum + term
-    if term <= F.abs(sum) * 1e-16 { break }
-
-    k = k + 1
-  }
-
-  TWO_OVER_SQRT_PI * F.exp(-x2) * sum
-}
-
-/// Modified Lentz continued fraction for `erfc(x)` on `x > 0.5`.
-fn erfcContinuedFraction(ax: Float64) -> Float64 {
-  if ax > 27.3 { return 0.0 }
-
-  let tiny = 1e-300
-  var f = ax
-  var c = ax
-  var d = 0.0
-  var n = 1
-
-  while n < 200 {
-    let a = 0.5 * F.fromInt(n)
-
-    d = ax + a * d
-    if F.abs(d) < tiny { d = tiny }
-
-    c = ax + a / c
-    if F.abs(c) < tiny { c = tiny }
-
-    d = 1.0 / d
-
-    let delta = c * d
-
-    f = f * delta
-    if F.abs(delta - 1.0) < 1e-16 { break }
-
-    n = n + 1
-  }
-
-  INV_SQRT_PI * F.exp(-ax * ax) / f
-}
-
-fn erfOne(x: Float64) -> Float64 {
-  if F.isNan(x) { return x }
-  if x == 0.0 { return 0.0 }
-
-  let ax = F.abs(x)
-  let r = if ax <= 2.0 { erfSeries(ax) } else { 1.0 - erfcContinuedFraction(ax) }
-
-  if x < 0.0 { -r } else { r }
-}
-
-fn erfcOne(x: Float64) -> Float64 {
-  if F.isNan(x) { return x }
-  if x == 0.0 { return 1.0 }
-  if x < 0.0 { return 2.0 - erfcOne(-x) }
-  if x <= 0.5 { return 1.0 - erfSeries(x) }
-
-  erfcContinuedFraction(x)
-}
-
-fn erfinvOne(y: Float64) -> Float64 {
-  if F.isNan(y) || y < -1.0 || y > 1.0 { return nanVal() }
-  if y == 0.0 { return 0.0 }
-  if y == 1.0 { return posInfVal() }
-  if y == -1.0 { return -posInfVal() }
-
-  let ay = F.abs(y)
-  let a = 0.147
-  let l = lnOpt((1.0 - ay) * (1.0 + ay))
-  let p = 2.0 / (F.pi() * a) + l * 0.5
-  var x = sqrtOpt(sqrtOpt(p * p - l / a) - p)
-
-  for _ in 0..5 {
-    let err = if ay > 0.75 { (1.0 - ay) - erfcOne(x) } else { erfOne(x) - ay }
-    let deriv = TWO_OVER_SQRT_PI * F.exp(-x * x)
-    let u = err / deriv
-
-    x = x - u / (1.0 + x * u)
-    if F.abs(u) <= F.abs(x) * 1e-15 { break }
-  }
-
-  if y < 0.0 { -x } else { x }
-}
-
-fn lgammaOne(z: Float64) -> Float64 {
-  let coeffs: Array[Float64] = [
-    0.99999999999980993,
-    676.5203681218851,
-      -1259.1392167224028,
-    771.32342877765313,
-      -176.61502916214059,
-    12.507343278686905,
-      -0.13857109526572012,
-    9.9843695780195716e-6,
-    1.5056327351493116e-7
-  ]
-
-  if z < 0.5 { return lnOpt(F.pi() / F.abs(F.sin(F.pi() * z))) - lgammaOne(1.0 - z) }
-
-  let zm = z - 1.0
-  var x = coeffs[0]
-
-  for i in 1..coeffs.length() { x = x + coeffs[i] / (zm + F.fromInt(i)) }
-
-  let t = zm + 7.5
-
-  0.5 * lnOpt(2.0 * F.pi()) + (zm + 0.5) * lnOpt(t) - t + lnOpt(x)
-}
-
-fn digammaOne(xIn: Float64) -> Float64 {
-  if F.isNan(xIn) { return xIn }
-  if xIn <= 0.0 {
-    if xIn == F.floor(xIn) { return nanVal() }
-
-    return digammaOne(1.0 - xIn) - F.pi() * F.cos(F.pi() * xIn) / F.sin(F.pi() * xIn)
-  }
-
-  var x = xIn
-  var result = 0.0
-
-  while x < 12.0 {
-    result = result - 1.0 / x
-    x = x + 1.0
-  }
-
-  let inv = 1.0 / x
-  let inv2 = inv * inv
-  let poly = (1.0 / 12.0) - inv2 * ((1.0 / 120.0) - inv2 * ((1.0 / 252.0) - inv2 * ((1.0 / 240.0) - inv2 * ((1.0 / 132.0) - inv2 * ((691.0 / 32760.0) - inv2 * (1.0 / 12.0))))))
-
-  result + lnOpt(x) - 0.5 * inv - inv2 * poly
-}
 
 fn i0One(x: Float64) -> Float64 {
   if F.isNan(x) { return x }
@@ -264,8 +122,6 @@ fn sincOne(x: Float64) -> Float64 {
   F.sin(px) / px
 }
 
-fn logitOne(p: Float64) -> Float64 { lnOpt(p / (1.0 - p)) }
-
 fn expitOne(x: Float64) -> Float64 {
   if x >= 0.0 { 1.0 / (1.0 + F.exp(-x)) } else {
     let ex = F.exp(x)
@@ -274,24 +130,9 @@ fn expitOne(x: Float64) -> Float64 {
   }
 }
 
-fn ndtrOne(x: Float64) -> Float64 { 0.5 * erfcOne(-x / SQRT2) }
+fn ndtrOne(x: Float64) -> Float64 { 0.5 * ErrorFunction.erfc(-x / SQRT2) }
 
-fn log1pSafe(x: Float64) -> Float64 {
-  if F.abs(x) < 1e-5 { return x - 0.5 * x * x + x * x * x / 3.0 }
-
-  lnOpt(1.0 + x)
-}
-
-fn logaddexpPair(a: Float64, b: Float64) -> Float64 {
-  let m = if a > b { a } else { b }
-  let d = if a > b { b - a } else { a - b }
-
-  m + log1pSafe(F.exp(d))
-}
-
-fn logaddexp2Pair(a: Float64, b: Float64) -> Float64 { logaddexpPair(a * LN2, b * LN2) / LN2 }
-
-fn xlogyPair(x: Float64, y: Float64) -> Float64 { if x == 0.0 && !F.isNan(y) { 0.0 } else { x * lnOpt(y) } }
+fn logaddexp2Pair(a: Float64, b: Float64) -> Float64 { Elementary.logAddExp(a * LN2, b * LN2) / LN2 }
 
 /**
  * Applies a unary special mathematical function elementwise to `tensor`.
@@ -302,7 +143,7 @@ fn xlogyPair(x: Float64, y: Float64) -> Float64 { if x == 0.0 && !F.isNan(y) { 0
  */
 
 @since("0.1.0")
-export fn specialUnary(kind: SpecialUnary, tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn specialUnary(kind: SpecialUnary, tensor: &Tensor) -> Fallible[Tensor] {
   let Some(op) = SPECIAL_UNARY.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown special unary op") }
   var out: Array[Float64] = []
 
@@ -321,7 +162,7 @@ export fn specialUnary(kind: SpecialUnary, tensor: &Tensor) -> Result[Tensor, Ki
  */
 
 @since("0.1.0")
-export fn specialBinary(kind: SpecialBinary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn specialBinary(kind: SpecialBinary, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let Some(op) = SPECIAL_BINARY.get(kind) else { return Error.fail(Error.UnsupportedOperation, "unknown special binary op") }
   let target = Shape.broadcast(&left.shape, &right.shape)?
   let a = Tensors.values(&View.expand(left, &target)?)

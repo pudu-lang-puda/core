@@ -2,7 +2,7 @@
 @since("0.1.0")
 module Kit.Distributed.Schemas.Topology
 
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
 import Kit.Distributed.Config.Topology {ProcessGrid}
@@ -46,7 +46,7 @@ export fn validateGrid(grid: &ProcessGrid) -> Validation.ValidationResult {
  */
 
 @since("0.1.0")
-export fn enforceGrid(grid: ProcessGrid) -> Result[ProcessGrid, KitError] {
+export fn enforceGrid(grid: ProcessGrid) -> Fallible[ProcessGrid] {
   let schema = processGridSchema()
 
   Rules.enforce(&schema, grid)

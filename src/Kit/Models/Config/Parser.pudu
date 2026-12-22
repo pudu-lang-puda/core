@@ -9,7 +9,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Models.Config.Spec {ModelConfig}
 import Kit.Models.Config.Spec as Spec
 
@@ -65,7 +65,7 @@ export type ImagePreprocessConfig = {
  */
 
 @since("0.1.0")
-export fn parseLlamaConfigJson(jsonText: Str) -> Result[ModelConfig, KitError] {
+export fn parseLlamaConfigJson(jsonText: Str) -> Fallible[ModelConfig] {
   let obj = parseObj(jsonText)?
   let modelType = reqStr(&obj, "model_type")?
 
@@ -111,7 +111,7 @@ export fn parseLlamaConfigJson(jsonText: Str) -> Result[ModelConfig, KitError] {
  */
 
 @since("0.1.0")
-export fn parseBertConfigJson(jsonText: Str) -> Result[BertRawConfig, KitError] {
+export fn parseBertConfigJson(jsonText: Str) -> Fallible[BertRawConfig] {
   let obj = parseObj(jsonText)?
   let modelType = reqStr(&obj, "model_type")?
 
@@ -157,7 +157,7 @@ export fn parseBertConfigJson(jsonText: Str) -> Result[BertRawConfig, KitError] 
  */
 
 @since("0.1.0")
-export fn parseMobileNetConfigJson(jsonText: Str) -> Result[MobileNetRawConfig, KitError] {
+export fn parseMobileNetConfigJson(jsonText: Str) -> Fallible[MobileNetRawConfig] {
   let obj = parseObj(jsonText)?
   let modelType = reqStr(&obj, "model_type")?
 
@@ -193,7 +193,7 @@ export fn parseMobileNetConfigJson(jsonText: Str) -> Result[MobileNetRawConfig, 
  */
 
 @since("0.1.0")
-export fn parseImagePreprocessJson(jsonText: Str) -> Result[ImagePreprocessConfig, KitError] {
+export fn parseImagePreprocessJson(jsonText: Str) -> Fallible[ImagePreprocessConfig] {
   let obj = parseObj(jsonText)?
   let sizeObj = reqSubObj(&obj, "size")?
   let cropObj = reqSubObj(&obj, "crop_size")?
@@ -228,7 +228,7 @@ export fn parseImagePreprocessJson(jsonText: Str) -> Result[ImagePreprocessConfi
 
 /// Loads and parses a Llama `config.json` file from disk.
 @since("0.1.0")
-export fn loadLlamaConfigFile(path: Str) -> Result[ModelConfig, KitError] {
+export fn loadLlamaConfigFile(path: Str) -> Fallible[ModelConfig] {
   let text = readText(path)?
 
   parseLlamaConfigJson(text)
@@ -236,7 +236,7 @@ export fn loadLlamaConfigFile(path: Str) -> Result[ModelConfig, KitError] {
 
 /// Loads and parses a BERT `config.json` file from disk.
 @since("0.1.0")
-export fn loadBertConfigFile(path: Str) -> Result[BertRawConfig, KitError] {
+export fn loadBertConfigFile(path: Str) -> Fallible[BertRawConfig] {
   let text = readText(path)?
 
   parseBertConfigJson(text)
@@ -244,7 +244,7 @@ export fn loadBertConfigFile(path: Str) -> Result[BertRawConfig, KitError] {
 
 /// Loads and parses a MobileNetV2 `config.json` file from disk.
 @since("0.1.0")
-export fn loadMobileNetConfigFile(path: Str) -> Result[MobileNetRawConfig, KitError] {
+export fn loadMobileNetConfigFile(path: Str) -> Fallible[MobileNetRawConfig] {
   let text = readText(path)?
 
   parseMobileNetConfigJson(text)
@@ -252,19 +252,19 @@ export fn loadMobileNetConfigFile(path: Str) -> Result[MobileNetRawConfig, KitEr
 
 /// Loads and parses an image `preprocessor_config.json` file from disk.
 @since("0.1.0")
-export fn loadImagePreprocessFile(path: Str) -> Result[ImagePreprocessConfig, KitError] {
+export fn loadImagePreprocessFile(path: Str) -> Fallible[ImagePreprocessConfig] {
   let text = readText(path)?
 
   parseImagePreprocessJson(text)
 }
 
-fn readText(path: Str) -> Result[Str, KitError] {
+fn readText(path: Str) -> Fallible[Str] {
   let Ok(text) = Io.read(path) else { return Error.fail(Error.CorruptArtifact, "failed to read config file `" + path + "`") }
 
   Ok(text)
 }
 
-fn parseObj(text: Str) -> Result[Array[(Str, Json)], KitError] {
+fn parseObj(text: Str) -> Fallible[Array[(Str, Json)]] {
   let Ok(val) = JsonMod.decode(text) else { return Error.fail(Error.CorruptArtifact, "invalid JSON document") }
   let Some(entries) = JsonMod.asObject(&val) else { return Error.fail(Error.InvalidArgument, "expected JSON object") }
 
@@ -279,28 +279,28 @@ fn findField(entries: &Array[(Str, Json)], key: Str) -> Option[Json] {
   None
 }
 
-fn reqSubObj(entries: &Array[(Str, Json)], key: Str) -> Result[Array[(Str, Json)], KitError] {
+fn reqSubObj(entries: &Array[(Str, Json)], key: Str) -> Fallible[Array[(Str, Json)]] {
   let Some(v) = findField(entries, key) else { return Error.fail(Error.InvalidArgument, "missing object field `" + key + "`") }
   let Some(sub) = JsonMod.asObject(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a JSON object") }
 
   Ok(sub)
 }
 
-fn reqStr(entries: &Array[(Str, Json)], key: Str) -> Result[Str, KitError] {
+fn reqStr(entries: &Array[(Str, Json)], key: Str) -> Fallible[Str] {
   let Some(v) = findField(entries, key) else { return Error.fail(Error.InvalidArgument, "missing string field `" + key + "`") }
   let Ok(s) = Str.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a string") }
 
   Ok(s)
 }
 
-fn optStr(entries: &Array[(Str, Json)], key: Str, fallback: Str) -> Result[Str, KitError] {
+fn optStr(entries: &Array[(Str, Json)], key: Str, fallback: Str) -> Fallible[Str] {
   let Some(v) = findField(entries, key) else { return Ok(fallback) }
   let Ok(s) = Str.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a string") }
 
   Ok(s)
 }
 
-fn reqPosInt(entries: &Array[(Str, Json)], key: Str) -> Result[Int, KitError] {
+fn reqPosInt(entries: &Array[(Str, Json)], key: Str) -> Fallible[Int] {
   let Some(v) = findField(entries, key) else { return Error.fail(Error.InvalidArgument, "missing integer field `" + key + "`") }
   let Ok(n) = Int.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be an integer") }
 
@@ -309,7 +309,7 @@ fn reqPosInt(entries: &Array[(Str, Json)], key: Str) -> Result[Int, KitError] {
   Ok(n)
 }
 
-fn optPosInt(entries: &Array[(Str, Json)], key: Str, fallback: Int) -> Result[Int, KitError] {
+fn optPosInt(entries: &Array[(Str, Json)], key: Str, fallback: Int) -> Fallible[Int] {
   let Some(v) = findField(entries, key) else { return Ok(fallback) }
   let Ok(n) = Int.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be an integer") }
 
@@ -318,28 +318,28 @@ fn optPosInt(entries: &Array[(Str, Json)], key: Str, fallback: Int) -> Result[In
   Ok(n)
 }
 
-fn optInt(entries: &Array[(Str, Json)], key: Str, fallback: Int) -> Result[Int, KitError] {
+fn optInt(entries: &Array[(Str, Json)], key: Str, fallback: Int) -> Fallible[Int] {
   let Some(v) = findField(entries, key) else { return Ok(fallback) }
   let Ok(n) = Int.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be an integer") }
 
   Ok(n)
 }
 
-fn optFloat(entries: &Array[(Str, Json)], key: Str, fallback: Float64) -> Result[Float64, KitError] {
+fn optFloat(entries: &Array[(Str, Json)], key: Str, fallback: Float64) -> Fallible[Float64] {
   let Some(v) = findField(entries, key) else { return Ok(fallback) }
   let Ok(f) = Float64.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a number") }
 
   Ok(f)
 }
 
-fn optBool(entries: &Array[(Str, Json)], key: Str, fallback: Bool) -> Result[Bool, KitError] {
+fn optBool(entries: &Array[(Str, Json)], key: Str, fallback: Bool) -> Fallible[Bool] {
   let Some(v) = findField(entries, key) else { return Ok(fallback) }
   let Ok(b) = Bool.decode(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a boolean") }
 
   Ok(b)
 }
 
-fn reqFloatArray(entries: &Array[(Str, Json)], key: Str) -> Result[Array[Float64], KitError] {
+fn reqFloatArray(entries: &Array[(Str, Json)], key: Str) -> Fallible[Array[Float64]] {
   let Some(v) = findField(entries, key) else { return Error.fail(Error.InvalidArgument, "missing float array `" + key + "`") }
   let Some(items) = JsonMod.asList(&v) else { return Error.fail(Error.InvalidArgument, "field `" + key + "` must be a JSON array") }
   var out: Array[Float64] = []

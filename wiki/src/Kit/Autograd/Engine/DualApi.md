@@ -35,7 +35,9 @@ Exposes a clean user-facing API over `Kit.Autograd.Engine.Forward` and `Kit.Auto
 
 - `makeDual` refuses mismatched primal and tangent shapes via `Forward.dual`.
 - `getAnalyticalJacobian` refuses non-rank-1 or empty input tensors.
+- `getNumericalJacobian` delegates to `HigherOrder.numericalJacobian`, so it divides by the step the dtype really took and refuses a step that rounds to zero.
 - `gradcheck` refuses non-positive `eps` or negative tolerances (`atol`, `rtol`), and returns `Ok(false)` on shape mismatch or elementwise tolerance violation.
+- A NaN setting is refused by the range check `!(eps > 0.0)`, which is true for NaN, so the call is refused instead of answered.
 
 ## Grill Log
 
@@ -44,6 +46,10 @@ Exposes a clean user-facing API over `Kit.Autograd.Engine.Forward` and `Kit.Auto
 - **Q:** What tolerance criterion should `gradcheck` enforce?
   **A:** Elementwise `|num - ana| <= atol + rtol * |num|` across all Jacobian entries after verifying matching shapes. _Rationale:_ handles both near-zero and large-magnitude derivatives cleanly. **RESOLVED**
 
+- **Q:** What happens to a NaN setting that reaches a range check on this page?
+  **A:** It is refused. The changed checks are negated comparisons such as `!(eps > 0.0)`, which is true for NaN, so the call fails instead of passing a NaN value on. Checks changed on this page: `!(eps > 0.0)`, `!(atol >= 0.0)`, `!(rtol >= 0.0)`. **RESOLVED**
+
 ## Referenced by
 
 - [[src/Kit/Autograd/_MOC]]
+- [[src/Kit/Autograd/Engine/HigherOrder]]

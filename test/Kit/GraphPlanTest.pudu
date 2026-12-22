@@ -1,0 +1,68 @@
+/** @Test.Kit.GraphPlanTest — fusion keeps every value that is read twice, and the peak follows live values */
+module GraphPlanTest
+
+import Std.Io as Io
+import Std.Test as Test
+import Kit.Compute.Graph.Plan {ExecutionPlan, GraphNode}
+import Kit.Compute.Graph.Plan as Plan
+import Kit.Core.Validation.Rules as Rules
+import PuduLangValidator.Validator as Validator
+
+type PlanFacts = { chain: (Array[Array[Int]], Int), shared: (Array[Array[Int]], Int), sequence: Int, twice: Array[Array[Int]], outputs: Int, empty: Int }
+
+fn members(plan: &ExecutionPlan) -> Array[Array[Int]] { plan.groups.map(|g: Plan.FusedGroup| g.nodeIds) }
+
+/// Four matrix products in a row, each reading only the one before.
+fn sequence() -> Array[GraphNode] {
+  [
+    Plan.node(0, Plan.MatmulOp, [], 100),
+    Plan.node(1, Plan.MatmulOp, [0], 100),
+    Plan.node(2, Plan.MatmulOp, [1], 100),
+    Plan.node(3, Plan.MatmulOp, [2], 100)
+  ]
+}
+
+fn runPlans() -> PlanFacts {
+  let chain = Plan.compile(&[Plan.node(0, Plan.BinaryOp, [], 10), Plan.node(1, Plan.UnaryOp, [0], 10), Plan.node(2, Plan.UnaryOp, [1], 10)])
+  let shared = Plan.compile(&[
+      Plan.node(0, Plan.BinaryOp, [], 10),
+      Plan.node(1, Plan.UnaryOp, [0], 10),
+      Plan.node(2, Plan.MatmulOp, [0, 1], 10)
+    ])
+  let twice = Plan.compile(&[Plan.node(0, Plan.UnaryOp, [], 10), Plan.node(1, Plan.BinaryOp, [0, 0], 10)])
+  let outputs = Plan.compile(&[
+      Plan.node(0, Plan.MatmulOp, [], 5),
+      Plan.node(1, Plan.MatmulOp, [], 7),
+      Plan.node(2, Plan.MatmulOp, [], 11)
+    ])
+
+  PlanFacts {
+    chain: (members(&chain), chain.peakBytes),
+    shared: (members(&shared), shared.peakBytes),
+    sequence: Plan.compile(&sequence()).peakBytes,
+    twice: members(&twice),
+    outputs: outputs.peakBytes,
+    empty: Plan.compile(&[]).peakBytes
+  }
+}
+
+fn planSchema() -> Validator.Validator[PlanFacts] {
+  Rules.schema([
+      Rules.check("chain", |f: PlanFacts| f.chain, |v: (Array[Array[Int]], Int)| v == ([[0, 1, 2]], 10), "Chain", "A chain with single readers stores only its last value."),
+      Rules.check("shared", |f: PlanFacts| f.shared, |v: (Array[Array[Int]], Int)| v == ([[0], [1], [2]], 30), "Shared", "A value with two readers is stored."),
+      Rules.check("sequence", |f: PlanFacts| f.sequence, |v: Int| v == 200, "Sequence", "A value is released after its last reader."),
+      Rules.check("twice", |f: PlanFacts| f.twice, |v: Array[Array[Int]]| v == [[0, 1]], "Twice", "One node reading a value twice is one reader."),
+      Rules.check("outputs", |f: PlanFacts| f.outputs, |v: Int| v == 23, "Outputs", "Values without a reader stay live to the end."),
+      Rules.check("empty", |f: PlanFacts| f.empty, |v: Int| v == 0, "Empty", "An empty graph holds nothing.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = runPlans()
+  let ran = Test.run(&Test.suite("GraphPlan", &[Test.that("fusion and peak follow the readers", Rules.holds(&planSchema(), facts))]))
+  let _facts = if Test.failuresOf(&ran).isEmpty() { Ok(()) } else { Io.writeErrorLine(show(facts)) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

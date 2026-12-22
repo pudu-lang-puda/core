@@ -20,7 +20,7 @@ Exposes exact binary64 `vDSP` + `vvexp` row-wise softmax without adding line blo
 ## Interface
 
 ```pudu
-export fn vdspSoftmaxF64(input: &Lanes.Lanes, rows: Int, cols: Int) -> Result[Lanes.Lanes, KitError]
+export fn vdspSoftmaxF64(input: &Lanes.Lanes, rows: Int, cols: Int) -> Fallible[Lanes.Lanes]
 ```
 
 ## Grill Log

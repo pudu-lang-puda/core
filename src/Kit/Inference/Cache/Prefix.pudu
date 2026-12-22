@@ -6,7 +6,7 @@ import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /** @Kit.Inference.Cache.Prefix.CachedBlock — one full cached prompt block with chained hash, exact tokens, and LRU tick */
 @since("0.1.0")
@@ -25,7 +25,7 @@ export type PrefixCache = { blockSize: Int, maxBlocks: Int, tick: Int, blocks: A
  */
 
 @since("0.1.0")
-export fn create(blockSize: Int, maxBlocks: Int) -> Result[PrefixCache, KitError] {
+export fn create(blockSize: Int, maxBlocks: Int) -> Fallible[PrefixCache] {
   if blockSize <= 0 || maxBlocks <= 0 {
     return Error.fail(Error.InvalidArgument, "PrefixCache requires positive blockSize and maxBlocks")
   }

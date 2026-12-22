@@ -10,7 +10,7 @@ import Std.Time as Time
 import Kit.Arch.Modalities.ImagePreprocess as ImgPrep
 import Kit.Arch.Modalities.MobileNet as MobileNet
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.Init.Schemes as Schemes
 import Kit.Nn.State.Store as Stores
@@ -41,7 +41,7 @@ fn elapsedMs(startNs: Int) -> Float64 {
   F.fromInt(Time.monotonicNanos() - startNs) / 1000000.0
 }
 
-fn loadFrozenMobileNet(meta: &MobileNetMeta) -> Result[Stores.Store, KitError] {
+fn loadFrozenMobileNet(meta: &MobileNetMeta) -> Fallible[Stores.Store] {
   let blob = BinSt.loadBinaryFile(meta.binPath)?
   var store = Stores.empty()
 
@@ -113,7 +113,7 @@ fn maxAbsDiff(a: &Tensor, b: &Tensor) -> Float64 {
   worst
 }
 
-fn runProjectC() -> Result[Array[Str], KitError] {
+fn runProjectC() -> Fallible[Array[Str]] {
   let tTotal = Time.monotonicNanos()
   let metaPath = ".research/fixtures/mobilenet_v2_meta.json"
   let Ok(rawMeta) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }

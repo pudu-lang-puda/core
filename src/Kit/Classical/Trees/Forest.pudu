@@ -1,0 +1,72 @@
+/** @Kit.Classical.Trees.Forest — trees grown on resampled rows, whose answers are averaged */
+@since("0.1.0")
+module Kit.Classical.Trees.Forest
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table {Table}
+import Kit.Classical.Data.Table as Tables
+import Kit.Classical.Trees.Tree {Goal, Tree, TreeSettings}
+import Kit.Classical.Trees.Tree as Trees
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Classical.Trees.Forest.ForestSettings — how many trees are grown, and how each one is */
+@since("0.1.0")
+export type ForestSettings = { trees: Int, tree: TreeSettings } derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Trees.Forest.Forest — trees over the same columns and classes */
+@since("0.1.0")
+export type Forest = { trees: Array[Tree] } derives Show, Ord, Encode, Decode
+
+/// Trees that each see as many rows as the table has, drawn with replacement. Every tree has a stream of its own.
+@since("0.1.0")
+export fn fitForest(stream: &Stream, table: &Table, goal: Goal, settings: &ForestSettings) -> Fallible[Forest] {
+  let rows = Tables.matrixOf(&table.features)?
+  let count = rows.length()
+  let outcomes = Trees.outcomesOf(goal, &table.targets)?
+  var trees: Array[Tree] = []
+
+  Tables.atLeast("trees", settings.trees, 1)?
+  Trees.checkTree(&settings.tree, table.features.shape[1])?
+
+  for lane in 0..settings.trees {
+    var random = Streams.fork(stream, lane)
+    var drawn: Array[Int] = []
+
+    for _ in 0..count {
+      let (next, row) = Streams.below(&random, count)
+
+      random = next
+      drawn = drawn.push(row)
+    }
+
+    let (_, tree) = Trees.grown(&random, &rows, &outcomes, drawn, &settings.tree)?
+
+    trees = trees.push(tree)
+  }
+
+  Ok(Forest{trees: trees})
+}
+
+/// The mean of the trees' answers, or the class of the largest mean fraction.
+@since("0.1.0")
+export fn predictForest(forest: &Forest, features: &Tensor) -> Fallible[Array[Float64]] {
+  let first = forest.trees[0]
+
+  Ok(Tables.rowsOf(features, first.columns)?.map(|row: Array[Float64]| {
+        var sums = first.nodes[0].answer.map(|_part: Float64| 0.0)
+
+        for tree in forest.trees {
+          let answer = tree.nodes[Trees.leafOf(&tree, &row)].answer
+
+          for at in 0..sums.length() { sums[at] = sums[at] + answer[at] }
+        }
+
+        Trees.decided(&sums.map(|sum: Float64| sum / F.fromInt(forest.trees.length())), &first.classes)
+      }))
+}

@@ -5,7 +5,7 @@ module Kit.Interop.Schemas.Bundle
 import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Predicates as Predicates
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
@@ -54,7 +54,7 @@ export fn validateBundle(manifest: &BundleManifest) -> Validation.ValidationResu
  */
 
 @since("0.1.0")
-export fn enforceBundle(manifest: BundleManifest) -> Result[BundleManifest, KitError] {
+export fn enforceBundle(manifest: BundleManifest) -> Fallible[BundleManifest] {
   let schema = bundleSchema()
 
   Rules.enforce(&schema, manifest)

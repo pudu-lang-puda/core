@@ -1,0 +1,20 @@
+/** @Kit.Distributed.Config.Group — how processes find each other and how long they wait */
+@since("0.1.0")
+module Kit.Distributed.Config.Group
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Distributed.Config.Group.GroupOptions — what one process knows about its group
+ *
+ * @field name     only processes with the same name join each other
+ * @field host     address that rank zero listens on
+ * @field port     port that rank zero listens on; zero lets the system choose one
+ * @field size     number of processes in the group
+ * @field rank     the wanted rank, or none to be given a free one
+ * @field patience milliseconds to wait for the others
+ */
+
+@since("0.1.0")
+export type GroupOptions = { name: Str, host: Str, port: Int, size: Int, rank: Option[Int], patience: Int } derives Show, Ord, Encode, Decode

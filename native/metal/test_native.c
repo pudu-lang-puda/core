@@ -119,7 +119,7 @@ int main(void) {
     name[i] = (char)kit_metal_device_name_byte(i);
   }
   printf("native_test: abi=%d available=%d device=\"%s\"\n", abi, avail, name);
-  if (abi != 2 || !avail) {
+  if (abi != 3 || !avail) {
     fprintf(stderr, "Metal GPU unavailable or ABI mismatch\n");
     return 1;
   }

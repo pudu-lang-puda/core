@@ -1,0 +1,180 @@
+/** @Kit.Nn.Losses.Preference — losses that prefer some answers over others, on the tape
+ *
+ * Every loss reads log-probabilities, one element per example, and answers their mean loss. Losses
+ * that also want the likelihood of the chosen answers leave that term to the caller, which has the
+ * logits and decides its weight.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Losses.Preference
+
+import Std.Math.Float as F
+import Kit.Autograd.Graph.Tape {CustomRule, Node, Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Smooth as Smooth
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Nn.Losses.Preference.Pairs — log-probabilities of the chosen and the rejected answer to each prompt */
+@since("0.1.0")
+export type Pairs = { chosen: Var, rejected: Var }
+
+/** @Kit.Nn.Losses.Preference.Prospect — the options of the loss over unpaired answers
+ *
+ * @field beta       how strongly the policy is held to the reference
+ * @field divergence estimated divergence of the policy from the reference
+ * @field gain       weight of desirable answers
+ * @field loss       weight of undesirable answers
+ */
+
+@since("0.1.0")
+export type Prospect = { beta: Float64, divergence: Float64, gain: Float64, loss: Float64 }
+
+/// The mean of `-log(sigmoid(beta * m))`, where `m` is how much more the policy prefers the chosen answer than the reference does.
+@since("0.1.0")
+export fn direct(tape: &Tape, policy: &Pairs, reference: &Pairs, beta: Float64) -> Taped[Var] {
+  positive("beta", beta)?
+
+  let (first, margin) = relativeMargin(tape, policy, reference)?
+  let (second, scaled) = Arith.scale(&first, &margin, -beta)?
+  let (third, costs) = Smooth.softplus(&second, &scaled)?
+
+  Structure.mean(&third, &costs)
+}
+
+/// The mean of `(m - 1 / (2 beta))^2`, which stops pushing once the margin is reached.
+@since("0.1.0")
+export fn identity(tape: &Tape, policy: &Pairs, reference: &Pairs, beta: Float64) -> Taped[Var] {
+  positive("beta", beta)?
+
+  let (first, margin) = relativeMargin(tape, policy, reference)?
+  let (second, off) = Arith.shift(&first, &margin, -0.5 / beta)?
+  let (third, squared) = Arith.multiply(&second, &off, &off)?
+
+  Structure.mean(&third, &squared)
+}
+
+/// The mean of `-beta * log(sigmoid(d))`, where `d` is the logarithm of the ratio of the odds of both answers.
+/// The log-probabilities are means per token and lie below zero.
+@since("0.1.0")
+export fn oddsRatio(tape: &Tape, policy: &Pairs, beta: Float64) -> Taped[Var] {
+  positive("beta", beta)?
+  matching("chosen", &policy.chosen, "rejected", &policy.rejected)?
+
+  let (first, chosen) = logOdds(tape, &policy.chosen)?
+  let (second, rejected) = logOdds(&first, &policy.rejected)?
+  let (third, against) = Arith.subtract(&second, &rejected, &chosen)?
+  let (fourth, costs) = Smooth.softplus(&third, &against)?
+  let (fifth, average) = Structure.mean(&fourth, &costs)?
+
+  Arith.scale(&fifth, &average, beta)
+}
+
+/// The mean of `max(0, margin - (chosen - rejected))`; it needs no reference.
+@since("0.1.0")
+export fn contrastive(tape: &Tape, policy: &Pairs, margin: Float64) -> Taped[Var] {
+  notNegative("margin", margin)?
+  matching("chosen", &policy.chosen, "rejected", &policy.rejected)?
+
+  let (first, against) = Arith.subtract(tape, &policy.rejected, &policy.chosen)?
+  let (second, short) = Arith.shift(&first, &against, margin)?
+  let (third, costs) = Arith.relu(&second, &short)?
+
+  Structure.mean(&third, &costs)
+}
+
+/// The mean cost of answers that were each judged alone: `gain * (1 - sigmoid(beta (r - divergence)))` for a desirable one
+/// and `loss * (1 - sigmoid(beta (divergence - r)))` for another, where `r` is `policy - reference`.
+@since("0.1.0")
+export fn prospect(tape: &Tape, policy: &Var, reference: &Var, desirable: &Array[Bool], options: &Prospect) -> Taped[Var] {
+  positive("beta", options.beta)?
+  notNegative("divergence", options.divergence)?
+  notNegative("gain", options.gain)?
+  notNegative("loss", options.loss)?
+  matching("policy", policy, "reference", reference)?
+
+  if desirable.length() != policy.value.shape[0] {
+    return Error.fail(Error.ShapeMismatch, desirable.length().toText() + " judgements do not match " + policy.value.shape[0].toText() + " answers")
+  }
+
+  let dtype = policy.value.dtype
+  let (first, slopes) = Tapes.constant(tape, Tensors.fromValues(&desirable.map(|good: Bool| if good { -options.beta } else { options.beta }), &policy.value.shape, dtype)?)
+  let (second, weights) = Tapes.constant(&first, Tensors.fromValues(&desirable.map(|good: Bool| if good { options.gain } else { options.loss }), &policy.value.shape, dtype)?)
+  let (third, ratio) = Arith.subtract(&second, policy, reference)?
+  let (fourth, off) = Arith.shift(&third, &ratio, -options.divergence)?
+  let (fifth, turned) = Arith.multiply(&fourth, &off, &slopes)?
+  let (sixth, regret) = Arith.sigmoid(&fifth, &turned)?
+  let (seventh, costs) = Arith.multiply(&sixth, &regret, &weights)?
+
+  Structure.mean(&seventh, &costs)
+}
+
+/// `(chosen - rejected)` of the policy less that of the reference.
+fn relativeMargin(tape: &Tape, policy: &Pairs, reference: &Pairs) -> Taped[Var] {
+  matching("chosen", &policy.chosen, "rejected", &policy.rejected)?
+  matching("chosen", &policy.chosen, "reference chosen", &reference.chosen)?
+  matching("chosen", &policy.chosen, "reference rejected", &reference.rejected)?
+
+  let (first, own) = Arith.subtract(tape, &policy.chosen, &policy.rejected)?
+  let (second, held) = Arith.subtract(&first, &reference.chosen, &reference.rejected)?
+
+  Arith.subtract(&second, &own, &held)
+}
+
+/// `x - log(1 - e^x)`, the log-odds of a probability given by its logarithm.
+fn logOdds(tape: &Tape, input: &Var) -> Taped[Var] {
+  if !Tensors.values(&input.value).filter(|value: Float64| !(value < 0.0)).isEmpty() {
+    return Error.fail(Error.InvalidArgument, "odds need log-probabilities below zero")
+  }
+
+  let (first, complement) = logComplement(tape, input)?
+
+  Arith.subtract(&first, input, &complement)
+}
+
+/// `log(1 - e^x)` as one node, because composed operations lose every digit where `e^x` is close to one.
+fn logComplement(tape: &Tape, input: &Var) -> Taped[Var] {
+  let value = Elementwise.unary(Elementwise.Log, &Elementwise.unary(Elementwise.Negate, &Math.unaryMath(Math.Expm1, &input.value)?)?)?
+
+  Ok(Tapes.recordCustom(tape, [*input], value, CustomRule{pull: complementRule}))
+}
+
+/// The slope of `log(1 - e^x)` is `1 - e^(-out)`.
+fn complementRule(call: (Tape, Node, Var)) -> Fallible[(Tape, Array[Var])] {
+  let (first, negated) = Arith.negate(&call[0], &call[1].output)?
+  let (second, raised) = Arith.exp(&first, &negated)?
+  let (third, turned) = Arith.negate(&second, &raised)?
+  let (fourth, slope) = Arith.shift(&third, &turned, 1.0)?
+  let (fifth, grad) = Arith.multiply(&fourth, &call[2], &slope)?
+
+  Ok((fifth, [grad]))
+}
+
+fn matching(name: Str, left: &Var, other: Str, right: &Var) -> Fallible[()] {
+  if Tensors.rank(&left.value) != 1 || left.value.shape[0] < 1 {
+    return Error.fail(Error.ShapeMismatch, name + " needs one log-probability for each example, not " + Shape.render(&left.value.shape))
+  }
+  if left.value.shape != right.value.shape {
+    return Error.fail(Error.ShapeMismatch, name + " " + Shape.render(&left.value.shape) + " and " + other + " " + Shape.render(&right.value.shape) + " differ")
+  }
+
+  Ok(())
+}
+
+fn positive(name: Str, value: Float64) -> Fallible[()] {
+  if !F.isFinite(value) || value <= 0.0 { return Error.fail(Error.InvalidArgument, name + " must be finite and positive, not " + show(value)) }
+
+  Ok(())
+}
+
+fn notNegative(name: Str, value: Float64) -> Fallible[()] {
+  if !F.isFinite(value) || value < 0.0 { return Error.fail(Error.InvalidArgument, name + " must be finite and not negative, not " + show(value)) }
+
+  Ok(())
+}

@@ -12,7 +12,7 @@ import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Graph.Tape {Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.Layers.Activation as Activation
@@ -26,7 +26,7 @@ import Kit.Nn.State.Store as Stores
 import Kit.Optim.Clipping.Gradients as Clipping
 import Kit.Optim.Engine.Optimizers as Optimizers
 import Kit.Optim.Groups.Parameters as Parameters
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -62,7 +62,7 @@ fn dist2d(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
 }
 
 /// Encodes a single 4D state into latent `z` using `enc` + `store` in evaluation mode.
-fn encodeState(enc: &Module, store: &Store, state: &Array[Float64]) -> Result[Tensor, KitError] {
+fn encodeState(enc: &Module, store: &Store, state: &Array[Float64]) -> Fallible[Tensor] {
   let (t0, bound) = Stores.bind(&Tapes.empty(), store)
   let (t1, xVar) = Tapes.constant(&t0, tensor(*state, [1, 4]))
   let p0 = Modules.begin(&t1, &bound, Modules.EVALUATION, Streams.seeded(1))
@@ -72,7 +72,7 @@ fn encodeState(enc: &Module, store: &Store, state: &Array[Float64]) -> Result[Te
 }
 
 /// Predicts next latent `z_{t+1}` via Forward JEPA Dynamics Predictor `pred([z_t, a_t])`.
-fn predictNextLatent(pred: &Module, store: &Store, zT: &Tensor, act: &Array[Float64]) -> Result[Tensor, KitError] {
+fn predictNextLatent(pred: &Module, store: &Store, zT: &Tensor, act: &Array[Float64]) -> Fallible[Tensor] {
   let (t0, bound) = Stores.bind(&Tapes.empty(), store)
   let (t1, zVar) = Tapes.constant(&t0, *zT)
   let (t2, aVar) = Tapes.constant(&t1, tensor(*act, [1, 2]))
@@ -84,7 +84,7 @@ fn predictNextLatent(pred: &Module, store: &Store, zT: &Tensor, act: &Array[Floa
 }
 
 /// Search-free Direct Mode: 1 forward pass through the 4-slot Isomorphic Intent-to-Action Operator.
-fn directPlan(intentOp: &Module, store: &Store, zT: &Tensor, zGoal: &Tensor, prevAct: &Array[Float64]) -> Result[Array[Float64], KitError] {
+fn directPlan(intentOp: &Module, store: &Store, zT: &Tensor, zGoal: &Tensor, prevAct: &Array[Float64]) -> Fallible[Array[Float64]] {
   let (t0, bound) = Stores.bind(&Tapes.empty(), store)
   let (t1, zVar) = Tapes.constant(&t0, *zT)
   let (t2, gVar) = Tapes.constant(&t1, *zGoal)
@@ -113,7 +113,7 @@ fn latentDistSq(a: &Tensor, b: &Tensor) -> Float64 {
 }
 
 /// Pure CEM Planning baseline: 3 refinement rounds x 24 candidates = 72 forward JEPA evaluations per step.
-fn cemPlan(pred: &Module, store: &Store, zT: &Tensor, zGoal: &Tensor, rng: &Stream) -> Result[(Stream, Array[Float64]), KitError] {
+fn cemPlan(pred: &Module, store: &Store, zT: &Tensor, zGoal: &Tensor, rng: &Stream) -> Drawn[Array[Float64]] {
   var curRng = *rng
   var muX = 0.0
   var muY = 0.0
@@ -180,7 +180,7 @@ fn guardedPlan(
   zGoal: &Tensor,
   prevAct: &Array[Float64],
   rng: &Stream
-) -> Result[(Stream, Array[Float64]), KitError] {
+) -> Drawn[Array[Float64]] {
   let baseAct = directPlan(intentOp, store, zT, zGoal, prevAct)?
   let basePred = predictNextLatent(pred, store, zT, &baseAct)?
   var bestAct = baseAct
@@ -206,7 +206,7 @@ fn guardedPlan(
   Ok((curRng, bestAct))
 }
 
-fn runWorldModelScenario() -> Result[WorldModelFacts, KitError] {
+fn runWorldModelScenario() -> Fallible[WorldModelFacts] {
   let obsDim = 4
   let latDim = 6
   let actDim = 2

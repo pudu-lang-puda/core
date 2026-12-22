@@ -1,0 +1,112 @@
+/** @Kit.Classical.Selection.Search — settings compared by how their estimators do on rows they were not fitted on
+ *
+ * Whatever is learned from data, scaling included, belongs inside the trainer. It then sees only
+ * the rows of its fold, and nothing of the test rows leaks into the fit.
+ */
+
+@since("0.1.0")
+module Kit.Classical.Selection.Search
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table {Predictor, Table}
+import Kit.Classical.Data.Table as Tables
+import Kit.Classical.Selection.Folds {Fold}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+
+/** @Kit.Classical.Selection.Search.Trainer — fits an estimator to a table */
+@since("0.1.0")
+export type Trainer = fn(Table) -> Fallible[Predictor]
+
+/** @Kit.Classical.Selection.Search.Score — how good answers are, given the answers and then the targets */
+@since("0.1.0")
+export type Score = fn(Array[Float64], Array[Float64]) -> Fallible[Float64]
+
+/** @Kit.Classical.Selection.Search.Direction — whether a higher or a lower score is better */
+@since("0.1.0")
+export type Direction =
+  | Higher
+  | Lower
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Selection.Search.Search — the best settings, their mean score, and the mean score of every candidate */
+@since("0.1.0")
+export type Search[S] = { best: S, bestScore: Float64, scores: Array[Float64] }
+
+/// Whether the first score is better than the second.
+const BETTER: Map[Direction, fn(Float64, Float64) -> Bool] = mapOf([
+    (Higher, |new: Float64, old: Float64| new > old),
+    (Lower, |new: Float64, old: Float64| new < old)
+  ])
+
+/// The score of every fold: an estimator fitted on its training rows, judged on its test rows.
+@since("0.1.0")
+export fn crossValidate(table: &Table, folds: &Array[Fold], trainer: Trainer, score: Score) -> Fallible[Array[Float64]] {
+  var scores: Array[Float64] = []
+
+  if folds.isEmpty() { return Error.fail(Error.InvalidArgument, "cross-validation needs at least one fold") }
+
+  for fold in folds {
+    let predictor = trainer(Tables.pick(table, &fold.train)?)?
+    let test = Tables.pick(table, &fold.test)?
+
+    scores = scores.push(score(predictor(test.features)?, test.targets)?)
+  }
+
+  Ok(scores)
+}
+
+/// The candidate of the best mean score over the folds; the first of equals wins.
+@since("0.1.0")
+export fn searchGrid[S](
+  table: &Table,
+  folds: &Array[Fold],
+  candidates: &Array[S],
+  trainerOf: fn(S) -> Trainer,
+  score: Score,
+  direction: Direction
+) -> Fallible[Search[S]] {
+  let Some(better) = BETTER.get(direction) else { return Error.fail(Error.UnsupportedOperation, direction.show() + " has no implementation") }
+
+  if candidates.isEmpty() { return Error.fail(Error.InvalidArgument, "a search needs at least one candidate") }
+
+  var means: Array[Float64] = []
+  var best = 0
+
+  for at in 0..candidates.length() {
+    let scores = crossValidate(table, folds, trainerOf(candidates[at]), score)?
+    var sum = 0.0
+
+    for part in scores { sum = sum + part }
+
+    let mean = sum / F.fromInt(scores.length())
+
+    // A mean without a value compares false with everything and would hide or keep a winner by accident.
+    if !F.isFinite(mean) { return Error.fail(Error.UndefinedResult, "candidate " + at.toText() + " has no finite score") }
+
+    means = means.push(mean)
+
+    if better(mean, means[best]) { best = at }
+  }
+
+  Ok(Search{best: candidates[best], bestScore: means[best], scores: means})
+}
+
+/// Every way to take one value from each axis; the last axis changes fastest.
+@since("0.1.0")
+export fn combinations(axes: &Array[Array[Float64]]) -> Array[Array[Float64]] {
+  var found: Array[Array[Float64]] = [[]]
+
+  for axis in axes {
+    var longer: Array[Array[Float64]] = []
+
+    for start in found { for value in axis { longer = longer.push(start.push(value)) } }
+
+    found = longer
+  }
+
+  found
+}

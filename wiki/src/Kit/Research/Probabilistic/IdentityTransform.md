@@ -17,7 +17,7 @@ Bijective identity transform constructor (`identityTransform`) returning a `Tran
 ## Grill Log
 
 - **Q**: Why expose `TransformSpec` with `TransformOp` fields instead of inline function types?
-  **A**: Pudu grammar prohibits inline `fn(...)` types in signatures and record fields; aliasing `Kit.Core.Functions.Callback.TryProjection[Tensor, Tensor, KitError]` keeps the bundle type-safe and composable.
+  **A**: Pudu grammar prohibits inline `fn(...)` types in signatures and record fields; aliasing `AttemptOn[Tensor]` keeps the bundle type-safe and composable.
 - **Q**: Why does `identityTransform` preserve the input tensor's dtype on `forward`, `inverse`, and `logAbsDetJacobian`?
   **A**: Returning `Ok(*x)` for `forward`/`inverse` and `Create.zeros(&x.shape, x.dtype)` for `logAbsDetJacobian` preserves exact shape, dtype, and element values without lossy casting, while tagging `kind: Transforms.IdentityTransform` for interoperability with `Kit.Research.Probabilistic.Transforms`.
 

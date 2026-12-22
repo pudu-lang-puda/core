@@ -17,10 +17,14 @@ The autograd unit is layered in six tiers, lowest first: Graph, Ops, Rules, Engi
 
 - [[Ops/Arith]]: recorded pointwise arithmetic and activations.
 - [[Ops/Structure]]: recorded matrix products, shape changes, reductions, and row gathers.
+- [[Ops/Smooth]]: recorded square root, sine, cosine, error function, and softplus.
+- [[Ops/Select]]: recorded selection, absolute value, maximum, minimum, clamping, and the constant comparison mask.
+- [[Ops/Region]]: the element type of each operation inside a lowered region, and the recorded cast.
 
 ## Rules
 
 - [[Rules/Backward]]: one gradient rule per operation in a const table.
+- [[Rules/Pointwise]]: rule bodies for the pointwise operation kinds.
 
 ## Engine
 
@@ -29,6 +33,7 @@ The autograd unit is layered in six tiers, lowest first: Graph, Ops, Rules, Engi
 ## Composite
 
 - [[Composite/Functions]]: stabilized log-sum-exp, softmax, GELU, and SiLU built from recorded ops.
+- [[Composite/Activations]]: leaky ReLU, ELU, hard tanh, and Mish built from recorded ops.
 
 ## Check
 

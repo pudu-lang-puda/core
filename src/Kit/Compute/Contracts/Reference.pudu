@@ -6,10 +6,35 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Refuses an input a rotary embedding cannot rotate: it needs `[seqLen, heads, headDim]` with an even `headDim`.
+@since("0.1.0")
+export fn checkRotation(input: &Tensor, posOffset: Int) -> Fallible[()] {
+  if Tensors.rank(input) != 3 || input.shape[2] % 2 != 0 {
+    return Error.fail(Error.ShapeMismatch, "rope requires [seqLen, heads, headDim] with an even headDim, found " + Shape.render(&input.shape))
+  }
+  if posOffset < 0 { return Error.fail(Error.InvalidArgument, "rope position must not be negative, found " + posOffset.toText()) }
+
+  Ok(())
+}
+
+/// Refuses operands that do not describe one grouped attention: keys match values, widths agree, and key heads divide query heads.
+@since("0.1.0")
+export fn checkAttention(q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int) -> Fallible[()] {
+  let matched = Tensors.rank(q) == 3 && Tensors.rank(k) == 3 && k.shape == v.shape && q.shape[2] == k.shape[2]
+
+  if !matched || k.shape[1] < 1 || q.shape[1] % k.shape[1] != 0 {
+    return Error.fail(Error.ShapeMismatch, "attention cannot match queries " + Shape.render(&q.shape) + " with keys " + Shape.render(&k.shape) + " and values " + Shape.render(&v.shape))
+  }
+  if pastLen < 0 { return Error.fail(Error.InvalidArgument, "attention past length must not be negative, found " + pastLen.toText()) }
+
+  Ok(())
+}
 
 /**
  * Applies split-half rotary position embeddings to rank-3 `[seqLen, heads, headDim]` tensor `input`.
@@ -21,8 +46,8 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn rope(input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
-  if Tensors.rank(input) != 3 { return Error.fail(Error.ShapeMismatch, "rope requires rank-3 [seqLen, heads, headDim]") }
+export fn rope(input: &Tensor, posOffset: Int, theta: Float64) -> Fallible[Tensor] {
+  checkRotation(input, posOffset)?
 
   let seqLen = input.shape[0]
   let heads = input.shape[1]
@@ -67,10 +92,8 @@ export fn rope(input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor,
  */
 
 @since("0.1.0")
-export fn sdpaCausal(q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
-  if Tensors.rank(q) != 3 || Tensors.rank(k) != 3 || Tensors.rank(v) != 3 {
-    return Error.fail(Error.ShapeMismatch, "sdpaCausal requires rank-3 q, k, v")
-  }
+export fn sdpaCausal(q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Fallible[Tensor] {
+  checkAttention(q, k, v, pastLen)?
 
   let qLen = q.shape[0]
   let numHeads = q.shape[1]

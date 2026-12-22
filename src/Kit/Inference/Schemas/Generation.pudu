@@ -3,7 +3,7 @@
 module Kit.Inference.Schemas.Generation
 
 import Std.Math.Float as F
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
 import Kit.Inference.Config.Generation {GenerationConfig}
@@ -50,7 +50,7 @@ export fn validateConfig(config: &GenerationConfig) -> Validation.ValidationResu
  */
 
 @since("0.1.0")
-export fn enforceConfig(config: GenerationConfig) -> Result[GenerationConfig, KitError] {
+export fn enforceConfig(config: GenerationConfig) -> Fallible[GenerationConfig] {
   let schema = generationConfigSchema()
 
   Rules.enforce(&schema, config)

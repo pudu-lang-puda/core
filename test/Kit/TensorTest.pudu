@@ -8,6 +8,7 @@ import Std.Test as Test
 import Kit
 import Kit.Compute.Dispatch.Runtime as Runtimes
 import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
@@ -64,7 +65,7 @@ fn tensor(values: Array[Float64], shape: Array[Int]) -> Tensor {
 }
 
 /// The values of a computed tensor, or an empty array when the computation failed.
-fn valuesOf(result: Result[Tensor, Error.KitError]) -> Array[Float64] {
+fn valuesOf(result: Fallible[Tensor]) -> Array[Float64] {
   match result {
     case Ok(found) => Tensors.values(&found)
     case Err(_) => []
@@ -72,7 +73,7 @@ fn valuesOf(result: Result[Tensor, Error.KitError]) -> Array[Float64] {
 }
 
 /// The shape of a computed tensor, or an empty array when the computation failed.
-fn shapeOf(result: Result[Tensor, Error.KitError]) -> Array[Int] {
+fn shapeOf(result: Fallible[Tensor]) -> Array[Int] {
   match result {
     case Ok(found) => found.shape
     case Err(_) => [-1]

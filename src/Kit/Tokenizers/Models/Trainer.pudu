@@ -5,7 +5,7 @@ module Kit.Tokenizers.Models.Trainer
 import Std.Map as Map
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tokenizers.Models.Subword {MergePair, VocabSpec}
 import Kit.Tokenizers.Models.Subword as Subword
 import Kit.Tokenizers.Text.Preprocess as Preprocess
@@ -27,7 +27,7 @@ const SPECIAL_TOKENS: Array[Str] = ["<pad>", "<unk>", "<bos>", "<eos>"]
  */
 
 @since("0.1.0")
-export fn trainBpe(corpus: &Array[Str], targetVocabSize: Int) -> Result[VocabSpec, KitError] {
+export fn trainBpe(corpus: &Array[Str], targetVocabSize: Int) -> Fallible[VocabSpec] {
   if targetVocabSize < SPECIAL_TOKENS.length() + 1 {
     return Error.fail(Error.InvalidArgument, "targetVocabSize must exceed reserved special token count")
   }

@@ -1,0 +1,5 @@
+# Text is stored and checked out with LF on every platform: the lock file and the formatter compare bytes.
+* text=auto eol=lf
+*.ico binary
+*.png binary
+*.woff2 binary

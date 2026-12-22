@@ -1,0 +1,177 @@
+/** @Test.Kit.MetricReferenceTest — classification, ranking, regression, and text metrics against independently computed values */
+module MetricReferenceTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Metrics.Classification as Classification
+import Kit.Training.Metrics.Eval as Eval
+import Kit.Training.Metrics.Ranking as Ranking
+import Kit.Training.Metrics.Residuals as Residuals
+import Kit.Training.Metrics.Text as Text
+import PuduLangValidator.Validator as Validator
+
+/// One measured number and the value that it must have.
+type Case = { name: Str, found: Fallible[Float64], expected: Float64 }
+
+type MetricFacts = { wrong: Array[Str], accepted: Array[Str] }
+
+const PREDICTED: Array[Int] = [0, 2, 1, 2, 2, 0, 1, 1, 3, 0]
+const ACTUAL: Array[Int] = [0, 1, 1, 2, 2, 0, 2, 1, 3, 3]
+const SCORES: Array[Float64] = [0.9, 0.8, 0.8, 0.7, 0.6, 0.55, 0.5, 0.5, 0.3, 0.1]
+const RELEVANT: Array[Bool] = [true, true, false, true, false, true, false, true, false, false]
+const GUESSES: Array[Float64] = [2.5, 0.0, 2.0, 8.0, -1.5]
+const TRUTHS: Array[Float64] = [3.0, -0.5, 2.0, 7.0, -1.0]
+
+fn words(text: Str) -> Array[Str] { text.split(" ") }
+
+fn chances() -> Fallible[Tensor] { Tensors.fromValues(&[0.7, 0.2, 0.1, 0.1, 0.5, 0.4, 0.3, 0.3, 0.4, 0.25, 0.35, 0.4], &[4, 3], Dtypes.Float64) }
+
+/// The table of all ten decisions, gathered in two uneven batches and merged with a third.
+fn table() -> Fallible[Classification.Confusion] {
+  let first = Classification.observe(&Classification.empty(4)?, &PREDICTED.slice(0, 3), &ACTUAL.slice(0, 3))?
+  let second = Classification.observe(&first, &PREDICTED.slice(3, 7), &ACTUAL.slice(3, 7))?
+
+  Classification.merge(&second, &Classification.observe(&Classification.empty(4)?, &PREDICTED.slice(7, 10), &ACTUAL.slice(7, 10))?)
+}
+
+fn averaged(average: Classification.Average, pick: fn(Eval.ClassificationMetrics) -> Float64) -> Fallible[Float64] { Ok(pick(Classification.summarize(&table()?, average)?)) }
+
+fn residuals() -> Fallible[Residuals.Residuals] {
+  let first = Residuals.observe(&Residuals.EMPTY, &GUESSES.slice(0, 2), &TRUTHS.slice(0, 2))?
+
+  Ok(Residuals.merge(&first, &Residuals.observe(&Residuals.EMPTY, &GUESSES.slice(2, 5), &TRUTHS.slice(2, 5))?))
+}
+
+fn translated() -> Fallible[Float64] {
+  let first = Text.compare(&Text.overlaps(4)?, &words("the quick brown fox jumped over the lazy dog"), &[words("the quick brown fox jumps over the lazy dog"), words("a quick brown fox jumped over a lazy dog")])?
+
+  Ok(Text.bleu(&Text.compare(&first, &words("a small cat sat on the mat today"), &[words("a small cat sat on the mat")])?))
+}
+
+fn short() -> Fallible[Float64] { Ok(Text.bleu(&Text.compare(&Text.overlaps(4)?, &words("the cat sat on"), &[words("the cat sat on the mat")])?)) }
+
+fn cases() -> Fallible[Array[Case]] {
+  let odds = chances()?
+  let errors = residuals()?
+  let precision = |m: Eval.ClassificationMetrics| m.precision
+  let recall = |m: Eval.ClassificationMetrics| m.recall
+  let f1 = |m: Eval.ClassificationMetrics| m.f1
+
+  Ok([
+      Case{name: "macro precision", found: averaged(Classification.Macro, precision), expected: 0.75},
+      Case{name: "macro recall", found: averaged(Classification.Macro, recall), expected: 0.7083333333333333},
+      Case{name: "macro f1", found: averaged(Classification.Macro, f1), expected: 0.7},
+      Case{name: "weighted precision", found: averaged(Classification.Weighted, precision), expected: 0.7333333333333333},
+      Case{name: "weighted recall", found: averaged(Classification.Weighted, recall), expected: 0.7},
+      Case{name: "weighted f1", found: averaged(Classification.Weighted, f1), expected: 0.6933333333333332},
+      Case{name: "micro f1", found: averaged(Classification.Micro, f1), expected: 0.7},
+      Case{name: "balanced accuracy", found: balanced(), expected: 0.7083333333333333},
+      Case{name: "correlation", found: correlated(), expected: 0.60279628678631},
+      Case{name: "one positive class", found: positive(), expected: 0.5},
+      Case{name: "top one", found: Classification.topAccuracy(&odds, &[0, 2, 1, 2], 1), expected: 0.5},
+      Case{name: "top two", found: Classification.topAccuracy(&odds, &[0, 2, 1, 2], 2), expected: 0.75},
+      Case{name: "log loss", found: Classification.logLoss(&odds, &[0, 2, 1, 2]), expected: 0.8483073030032446},
+      Case{name: "calibration error", found: Classification.calibrationError(&odds, &[0, 2, 1, 2], 5), expected: 0.25},
+      Case{name: "area under the curve", found: Ranking.rocArea(&SCORES, &RELEVANT), expected: 0.76},
+      Case{name: "average precision", found: Ranking.averagePrecision(&SCORES, &RELEVANT), expected: 0.7416666666666667},
+      Case{name: "one shared score", found: Ranking.rocArea(&[0.5, 0.5, 0.5], &[true, false, true]), expected: 0.5},
+      Case{name: "mean squared", found: Ok(Residuals.meanSquared(&errors)), expected: 0.35},
+      Case{name: "root mean squared", found: Ok(Residuals.rootMeanSquared(&errors)), expected: 0.5916079783099616},
+      Case{name: "mean absolute", found: Ok(Residuals.meanAbsolute(&errors)), expected: 0.5},
+      Case{name: "determination", found: Residuals.determination(&errors), expected: 0.9575242718446602},
+      Case{name: "corpus bleu", found: translated(), expected: 0.8574595035214633},
+      Case{name: "brevity", found: short(), expected: F.exp(-0.5)},
+      Case{name: "rouge 2", found: rouge(2), expected: 0.75},
+      Case{name: "longest common", found: longest(), expected: 6.0 / 11.0},
+      Case{name: "word errors", found: Text.wordErrorRate(&[words("the cat sit down"), words("yes")], &[words("the cat sat"), words("yes")]), expected: 0.5}
+    ])
+}
+
+fn balanced() -> Fallible[Float64] { Classification.balancedAccuracy(&table()?) }
+
+fn correlated() -> Fallible[Float64] { Classification.correlation(&table()?) }
+
+/// Class 2 called class 1 is a false positive too.
+fn positive() -> Fallible[Float64] { Ok(Eval.classificationReport(&[1, 1, 0], &[1, 2, 0])?.precision) }
+
+fn rouge(order: Int) -> Fallible[Float64] { Ok(Text.rouge(&words("the quick brown fox jumped over the lazy dog"), &words("the quick brown fox jumps over the lazy dog"), order)?.f1) }
+
+fn longest() -> Fallible[Float64] { Ok(Text.rougeLongest(&words("a b c d e"), &words("a c b e f d"))?.f1) }
+
+fn accepted[T](name: Str, found: Fallible[T]) -> Array[Str] {
+  match found {
+    case Ok(_) => [name + " is accepted"]
+    case Err(_) => []
+  }
+}
+
+fn acceptedCalls() -> Fallible[Array[Str]] {
+  let odds = chances()?
+  let two = Classification.empty(2)?
+  let pairs = Text.overlaps(2)?
+  let nan = 0.0 / 0.0
+
+  Ok(accepted("no class", Classification.empty(0))
+      .concat(accepted("an unknown class", Classification.observe(&two, &[2], &[0])))
+      .concat(accepted("an empty table", Classification.summarize(&two, Classification.Macro)))
+      .concat(accepted("more ranks than classes", Classification.topAccuracy(&odds, &[0, 2, 1, 2], 4)))
+      .concat(accepted("a target outside the classes", Classification.logLoss(&odds, &[0, 3, 1, 2])))
+      .concat(accepted("no bin", Classification.calibrationError(&odds, &[0, 2, 1, 2], 0)))
+      .concat(accepted("one kind of label", Ranking.rocArea(&[0.1, 0.2], &[true, true])))
+      .concat(accepted("no relevant row", Ranking.averagePrecision(&[0.1, 0.2], &[false, false])))
+      .concat(accepted("an undefined score", Ranking.rocArea(&[0.1, nan], &[true, false])))
+      .concat(accepted("fewer scores than labels", Ranking.rocArea(&[0.1], &[true, false])))
+      .concat(accepted("a constant target", determinationOf(&[1.0, 2.0], &[3.0, 3.0])))
+      .concat(accepted("no order", Text.overlaps(0)))
+      .concat(accepted("no reference", Text.compare(&pairs, &words("a b"), &[])))
+      .concat(accepted("empty references", Text.wordErrorRate(&[words("a")], &[[]]))))
+}
+
+fn determinationOf(guesses: &Array[Float64], truths: &Array[Float64]) -> Fallible[Float64] { Residuals.determination(&Residuals.observe(&Residuals.EMPTY, guesses, truths)?) }
+
+fn wrongCases() -> Fallible[Array[Str]] {
+  var wrong: Array[Str] = []
+
+  for case_ in cases()? {
+    match case_.found {
+      case Ok(value) => if !(F.abs(value - case_.expected) < 1e-12) { wrong = wrong.push(case_.name + " is " + value.toText()) }
+      case Err(problem) => wrong = wrong.push(case_.name + " failed: " + problem.message)
+    }
+  }
+
+  Ok(wrong)
+}
+
+fn metricSchema() -> Validator.Validator[MetricFacts] {
+  Rules.schema([
+      Rules.check("wrong", |f: MetricFacts| f.wrong.isEmpty(), Rules.isTrue, "Values", "Every metric has its reference value."),
+      Rules.check("accepted", |f: MetricFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Inputs without a defined metric are refused.")
+    ])
+}
+
+fn measured() -> Fallible[MetricFacts] { Ok(MetricFacts{wrong: wrongCases()?, accepted: acceptedCalls()?}) }
+
+fn main() -> Int {
+  match measured() {
+    case Err(problem) => {
+      let _reported = Io.writeErrorLine("metrics failed: " + problem.message)
+
+      1
+    }
+    case Ok(facts) => {
+      for problem in facts.wrong.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+      let ran = Test.run(&Test.suite("MetricReference", &[Test.that("metrics match independent values", Rules.holds(&metricSchema(), facts))]))
+
+      for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+      Test.report(&ran)
+    }
+  }
+}

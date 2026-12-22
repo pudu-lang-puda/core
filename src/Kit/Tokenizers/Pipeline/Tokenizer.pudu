@@ -7,7 +7,7 @@ import Std.Json {Decode, Encode}
 import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tokenizers.Models.Subword as Subword
 import Kit.Tokenizers.Models.Subword {VocabSpec}
 import Kit.Tokenizers.Schemas.Spec as SpecSchemas
@@ -40,7 +40,7 @@ export const DEFAULT_OPTIONS: BatchOptions = BatchOptions{maxLength: 0, padToMax
  */
 
 @since("0.1.0")
-export fn create(spec: VocabSpec, normalizers: Array[NormalizerKind], preTokenizer: PreTokenizerKind) -> Result[Tokenizer, KitError] {
+export fn create(spec: VocabSpec, normalizers: Array[NormalizerKind], preTokenizer: PreTokenizerKind) -> Fallible[Tokenizer] {
   let accepted = SpecSchemas.enforceSpec(spec)?
 
   Ok(Tokenizer{spec: accepted, normalizers: normalizers, preTokenizer: preTokenizer})
@@ -61,9 +61,10 @@ export fn encode(tokenizer: &Tokenizer, text: Str, options: BatchOptions) -> Enc
   let pieces = Preprocess.pretokenize(tokenizer.preTokenizer, clean)
   let bosOpt = if options.addSpecialTokens { Subword.tokenToId(&tokenizer.spec, tokenizer.spec.bosToken) } else { None }
   let eosOpt = if options.addSpecialTokens { Subword.tokenToId(&tokenizer.spec, tokenizer.spec.eosToken) } else { None }
+  let words = Subword.lexicon(&tokenizer.spec, Subword.PLAIN)
   var bodyIds: Array[Int] = []
 
-  for piece in pieces { bodyIds = bodyIds.concat(Subword.encodePiece(&tokenizer.spec, piece)) }
+  for piece in pieces { bodyIds = bodyIds.concat(Subword.encodeAtomic(&words, piece)) }
 
   if options.truncate && options.maxLength > 0 {
     let bosCount = match bosOpt {

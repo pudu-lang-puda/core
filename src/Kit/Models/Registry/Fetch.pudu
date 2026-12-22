@@ -1,0 +1,230 @@
+/** @Kit.Models.Registry.Fetch — published files, downloaded once and never used before their digest is checked */
+@since("0.1.0")
+module Kit.Models.Registry.Fetch
+
+import Std.Fs as Fs
+import Std.Http.Client as Client
+import Std.Http.Client {Limits}
+import Std.Http as Http
+import Std.Http {Response}
+import Std.Http.Retry as Retry
+import Std.Io as Io
+import Std.Option as Option
+import Std.Path as Path
+import Std.Text as Text
+import Kit.Core.Errors.Error {Attempt, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Platform.Digest as Digest
+
+/** @Kit.Models.Registry.Fetch.Artifact — a published file and the content it must have
+ *
+ * @field url     the https address
+ * @field name    the file name in the cache, without folders
+ * @field sha256  the required digest in 64 hexadecimal digits
+ */
+
+@since("0.1.0")
+export type Artifact = { url: Str, name: Str, sha256: Str }
+
+/** @Kit.Models.Registry.Fetch.Span — `count` bytes of a file, starting at `from` */
+@since("0.1.0")
+export type Span = { url: Str, from: Int, count: Int }
+
+/** @Kit.Models.Registry.Fetch.Part — bytes that arrived, where they belong, and how long the whole file is */
+@since("0.1.0")
+export type Part = { from: Int, total: Int, body: Bytes }
+
+/** @Kit.Models.Registry.Fetch.Transport — obtains a span, or none where the file has nothing at that offset */
+@since("0.1.0")
+export type Transport = Attempt[Span, Option[Part]]
+
+/// Bytes asked for at once. Memory stays at one span, and an interruption loses at most one.
+const SPAN_BYTES: Int = 8388608
+
+/// How long one span may take. Slower connections than 70 kB a second are refused.
+const SPAN_MILLIS: Int = 120000
+
+/// Where the finished and the unfinished file lie.
+type Place = { folder: Str, file: Str, rest: Str }
+
+/**
+ * Finds a file in the cache without network access. A file whose content is not the required one is removed.
+ *
+ * @param artifact the file
+ * @param folder the cache folder
+ * @returns the path of a file whose digest was just checked, or none
+ */
+
+@since("0.1.0")
+export fn cached(artifact: &Artifact, folder: Str) -> Fallible[Option[Str]] {
+  let place = placeOf(artifact, folder)?
+
+  if !Io.exists(place.file) { return Ok(None) }
+  if matches(artifact, place.file)? { return Ok(Some(place.file)) }
+
+  discard(place.file)?
+
+  Ok(None)
+}
+
+/**
+ * Answers the path of a file, downloading what the cache lacks. An interrupted download continues where it stopped.
+ *
+ * @param artifact the file
+ * @param folder the cache folder, created when absent
+ * @returns the path of a file whose digest was just checked, or `IntegrityFailure` when the content is another
+ */
+
+@since("0.1.0")
+export fn fetch(artifact: &Artifact, folder: Str) -> Fallible[Str] { fetchWith(artifact, folder, overHttps) }
+
+/// Does what `fetch` does with `transport` in place of the network.
+@since("0.1.0")
+export fn fetchWith(artifact: &Artifact, folder: Str, transport: Transport) -> Fallible[Str] {
+  if let Some(path) = cached(artifact, folder)? { return Ok(path) }
+
+  let place = placeOf(artifact, folder)?
+
+  written(Io.makeDirectory(place.folder), place.folder)?
+
+  // The bytes may all have arrived before an interruption.
+  if !Io.exists(place.rest) || !matches(artifact, place.rest)? {
+    complete(artifact, &place, transport)?
+
+    if !matches(artifact, place.rest)? {
+      discard(place.rest)?
+
+      return Error.fail(Error.IntegrityFailure, "`" + artifact.url + "` does not have the content that sha256 " + artifact.sha256 + " requires")
+    }
+  }
+
+  let Ok(_) = Fs.rename(place.rest, place.file) else { return Error.fail(Error.IoFailure, "cannot move `" + place.rest + "` into place") }
+
+  Ok(place.file)
+}
+
+/// Asks for spans until the unfinished file has all bytes.
+fn complete(artifact: &Artifact, place: &Place, transport: Transport) -> Fallible[()] {
+  var held = sizeOf(place.rest)
+  var total = -1
+  var again = held > 0
+
+  while total < 0 || held < total {
+    match transport(Span{url: artifact.url, from: held, count: SPAN_BYTES})? {
+      case None => {
+        if !again { return Error.fail(Error.CorruptArtifact, "`" + artifact.url + "` has nothing at byte " + held.toText()) }
+
+        // The unfinished file is longer than the published one, so it belongs to other content.
+        discard(place.rest)?
+        again = false
+        held = 0
+        total = -1
+      }
+      case Some(part) => {
+        if part.from != held && !(part.from == 0 && part.body.length() == part.total) { return Error.fail(Error.CorruptArtifact, "`" + artifact.url + "` answered from byte " + part.from.toText() + " instead of " + held.toText()) }
+        if total >= 0 && part.total != total {
+          discard(place.rest)?
+
+          return Error.fail(Error.CorruptArtifact, "`" + artifact.url + "` changed its size from " + total.toText() + " to " + part.total.toText() + " bytes")
+        }
+
+        let size = part.body.length()
+
+        if part.from + size > part.total || size == 0 && part.total > part.from { return Error.fail(Error.CorruptArtifact, "`" + artifact.url + "` answered " + size.toText() + " bytes where " + (part.total - part.from).toText() + " remain") }
+
+        // An answer from the start holds the whole file, whatever had arrived before.
+        written(if part.from == 0 { Io.writeAllBytes(place.rest, &part.body) } else { Io.appendAllBytes(place.rest, &part.body) }, place.rest)?
+        held = part.from + size
+        total = part.total
+      }
+    }
+  }
+
+  Ok(())
+}
+
+/**
+ * Reads the answer to a request for `span`.
+ *
+ * @param span what was asked for
+ * @param response the answer
+ * @returns the bytes with their place, none when the file has nothing there, or `IoFailure` for any other answer
+ */
+
+@since("0.1.0")
+export fn partOf(span: &Span, response: &Response) -> Fallible[Option[Part]] {
+  let body = Http.responseBytes(response)
+
+  // 200 is the whole file, 206 a span of it, and 416 an offset past its end.
+  match response.status.code {
+    case 200 => Ok(Some(Part{from: 0, total: body.length(), body: body}))
+    case 206 => {
+      let Some((from, total)) = extentOf(Option.unwrapOr(Http.header(&response.headers, "content-range"), "")) else {
+        return Error.fail(Error.CorruptArtifact, "`" + span.url + "` answered a span without saying where it belongs")
+      }
+
+      Ok(Some(Part{from: from, total: total, body: body}))
+    }
+    case 416 => Ok(None)
+    case code => Error.fail(Error.IoFailure, "`" + span.url + "` answered with status " + code.toText())
+  }
+}
+
+/// The start and the whole length in `bytes 0-99/1234`. A server that does not know the length is not usable.
+fn extentOf(text: Str) -> Option[(Int, Int)] {
+  let halves = Text.stripPrefix(text.trim().toLower(), "bytes ").split("/")
+
+  if halves.length() != 2 { return None }
+
+  match (halves[0].split("-")[0].trim().toInt(), halves[1].trim().toInt()) {
+    case (Some(from), Some(total)) => if from >= 0 && total > from { Some((from, total)) } else { None }
+    case _ => None
+  }
+}
+
+fn overHttps(span: Span) -> Fallible[Option[Part]] {
+  let range = "bytes=" + span.from.toText() + "-" + (span.from + span.count - 1).toText()
+  let request = Http.withHeader(&Http.request(Http.Get, span.url), Http.headerRange(), range)
+  let held = Limits{..Client.limits(), bodyBytes: span.count, deadlineMillis: SPAN_MILLIS}
+
+  match Retry.send(&request, &held, &Retry.backoff(), span.from) {
+    case Ok(response) => partOf(&span, &response)
+    case Err(problem) => Error.fail(Error.IoFailure, "cannot reach `" + span.url + "`: " + Client.explain(&problem))
+  }
+}
+
+/// Where `artifact` lies in `folder`, after refusing what is no artifact.
+fn placeOf(artifact: &Artifact, folder: Str) -> Fallible[Place] {
+  let digest = artifact.sha256.toLower()
+  let name = artifact.name
+
+  if !Digest.isDigest(digest) { return Error.fail(Error.InvalidArgument, "sha256 has to be 64 hexadecimal digits, not `" + artifact.sha256 + "`") }
+  if !artifact.url.toLower().startsWith("https://") { return Error.fail(Error.InvalidArgument, "url has to be an https address, not `" + artifact.url + "`") }
+  if name.isEmpty() || name.startsWith(".") || name.contains("/") || name.contains("\\") || name.contains(":") {
+    return Error.fail(Error.InvalidArgument, "name has to be a plain file name, not `" + name + "`")
+  }
+  if folder.isEmpty() { return Error.fail(Error.InvalidArgument, "folder of the cache is empty") }
+
+  let own = Path.join(folder, digest)
+  let file = Path.join(own, name)
+
+  Ok(Place{folder: own, file: file, rest: file + ".part"})
+}
+
+fn matches(artifact: &Artifact, path: Str) -> Fallible[Bool] { Ok(Digest.ofFile(path)? == artifact.sha256.toLower()) }
+
+fn sizeOf(path: Str) -> Int {
+  match Fs.metadata(path) {
+    case Ok(known) => known.size
+    case Err(_) => 0
+  }
+}
+
+fn discard(path: Str) -> Fallible[()] { written(Io.removeIfPresent(path), path) }
+
+fn written[E](outcome: Result[(), E], path: Str) -> Fallible[()] {
+  match outcome {
+    case Ok(_) => Ok(())
+    case Err(_) => Error.fail(Error.IoFailure, "cannot write `" + path + "`")
+  }
+}

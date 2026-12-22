@@ -10,19 +10,19 @@ module Kit.Nn.Losses.Sequence
 
 import Std.Math.Float as F
 import Kit.Autograd.Composite.Functions as Functions
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// CTC negative log-likelihood of a label sequence under logits `[T, C]`.
 @since("0.1.0")
-export fn ctc(tape: &Tape, logits: &Var, labels: &Array[Int], blank: Int) -> Result[(Tape, Var), KitError] {
+export fn ctc(tape: &Tape, logits: &Var, labels: &Array[Int], blank: Int) -> Taped[Var] {
   let shape = logits.value.shape
 
   if shape.length() != 2 { return Error.fail(Error.InvalidArgument, "CTC logits need rank two [T, C]") }
@@ -91,7 +91,7 @@ export fn ctc(tape: &Tape, logits: &Var, labels: &Array[Int], blank: Int) -> Res
 }
 
 /// Log-probabilities of the extended label states at one timestep, shaped `[1, states]`.
-fn emission(tape: &Tape, logits: &Var, extended: &Array[Int], step: Int, classes: Int) -> Result[(Tape, Var), KitError] {
+fn emission(tape: &Tape, logits: &Var, extended: &Array[Int], step: Int, classes: Int) -> Taped[Var] {
   let states = extended.length()
   let (first, row) = Structure.gather(tape, logits, &[step])?
   let (second, flat) = Structure.reshape(&first, &row, &[classes])?
@@ -103,7 +103,7 @@ fn emission(tape: &Tape, logits: &Var, extended: &Array[Int], step: Int, classes
 }
 
 /// `alpha` scaled by the reciprocal of its positive total, with the logarithm of that total.
-fn normalize(tape: &Tape, alpha: &Var, phase: Str) -> Result[(Tape, Var, Float64), KitError] {
+fn normalize(tape: &Tape, alpha: &Var, phase: Str) -> Fallible[(Tape, Var, Float64)] {
   let (first, total) = Structure.sum(tape, alpha)?
   let mass = Tensors.item(&total.value)?
 

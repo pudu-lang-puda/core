@@ -8,7 +8,7 @@ import Std.Show {Show}
 import Kit.Autograd.Graph.Op as Ops
 import Kit.Autograd.Graph.Tape {Node, Tape}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -117,7 +117,7 @@ export fn requiresGrad(node: &Node) -> Bool { node.output.tracked }
  */
 
 @since("0.1.0")
-export fn inputGradBuffers(node: &Node) -> Result[Array[Option[Tensor]], KitError] {
+export fn inputGradBuffers(node: &Node) -> Fallible[Array[Option[Tensor]]] {
   var buffers: Array[Option[Tensor]] = []
 
   for inp in node.inputs {
@@ -143,7 +143,7 @@ export fn inputGradBuffers(node: &Node) -> Result[Array[Option[Tensor]], KitErro
  */
 
 @since("0.1.0")
-export fn enforceGradLayoutPolicy(grad: &Tensor, reference: &Tensor) -> Result[Tensor, KitError] {
+export fn enforceGradLayoutPolicy(grad: &Tensor, reference: &Tensor) -> Fallible[Tensor] {
   if grad.shape != reference.shape {
     return Error.fail(Error.ShapeMismatch, "enforceGradLayoutPolicy requires gradient shape to match reference shape")
   }

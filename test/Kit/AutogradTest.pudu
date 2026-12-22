@@ -12,12 +12,12 @@ import Kit.Autograd.Engine.Backward as Engine
 import Kit.Autograd.Engine.Control as Control
 import Kit.Autograd.Engine.Forward {Dual}
 import Kit.Autograd.Engine.Forward as Forward
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Tensor.Construct.Create as Create
@@ -40,7 +40,7 @@ fn tensor(values: Array[Float64], shape: Array[Int]) -> Tensor {
 }
 
 /// The values of a recorded result, empty on failure.
-fn valuesOf(outcome: Result[(Tape, Array[Var]), KitError], index: Int) -> Array[Float64] {
+fn valuesOf(outcome: Taped[Array[Var]], index: Int) -> Array[Float64] {
   match outcome {
     case Ok((_, found)) => Tensors.values(&found[index].value)
     case Err(_) => []
@@ -48,7 +48,7 @@ fn valuesOf(outcome: Result[(Tape, Array[Var]), KitError], index: Int) -> Array[
 }
 
 /// `sum(x + b)` with `b` broadcast over rows, differentiated with respect to both.
-fn broadcastGrads() -> Result[(Tape, Array[Var]), KitError] {
+fn broadcastGrads() -> Taped[Array[Var]] {
   let (first, x) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]))
   let (second, b) = Tapes.leaf(&first, tensor([1.0, 1.0, 1.0], [3]))
   let (third, total) = Arith.add(&second, &x, &b)?
@@ -58,7 +58,7 @@ fn broadcastGrads() -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// `sum(x * x + x)`, where `x` is used three times.
-fn sharedGrads() -> Result[(Tape, Array[Var]), KitError] {
+fn sharedGrads() -> Taped[Array[Var]] {
   let (first, x) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 2.0, 3.0], [3]))
   let (second, squared) = Arith.multiply(&first, &x, &x)?
   let (third, total) = Arith.add(&second, &squared, &x)?
@@ -68,7 +68,7 @@ fn sharedGrads() -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// The first three derivatives of `x * x * x` at two: 12, 12, and 6.
-fn derivatives() -> Result[Array[Float64], KitError] {
+fn derivatives() -> Fallible[Array[Float64]] {
   let (first, x) = Tapes.leaf(&Tapes.empty(), Create.scalar(2.0, Dtypes.Float64))
   let (second, squared) = Arith.multiply(&first, &x, &x)?
   let (third, cubed) = Arith.multiply(&second, &squared, &x)?
@@ -90,7 +90,7 @@ fn pausedNodes() -> Int {
 }
 
 /// The gradient reaching a leaf the output never used.
-fn unreachedGrads() -> Result[(Tape, Array[Var]), KitError] {
+fn unreachedGrads() -> Taped[Array[Var]] {
   let (first, x) = Tapes.leaf(&Tapes.empty(), Create.scalar(3.0, Dtypes.Float64))
   let (second, unused) = Tapes.leaf(&first, tensor([5.0, 6.0], [2]))
   let (third, doubled) = Arith.scale(&second, &x, 2.0)?
@@ -99,7 +99,7 @@ fn unreachedGrads() -> Result[(Tape, Array[Var]), KitError] {
 }
 
 /// Embedding rows `[0, 2, 0]` of a three-row table, summed: row zero is used twice.
-fn gatherGrads() -> Result[(Tape, Array[Var]), KitError] {
+fn gatherGrads() -> Taped[Array[Var]] {
   let (first, table) = Tapes.leaf(&Tapes.empty(), tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2]))
   let (second, rows) = Structure.gather(&first, &table, &[0, 2, 0])?
   let (third, summed) = Structure.sum(&second, &rows)?
@@ -155,7 +155,7 @@ fn gradSchema() -> Validator.Validator[GradFacts] {
 }
 
 /// `x * y + x / y - exp(x)` over two matrices.
-fn arithmetic(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+fn arithmetic(inputs: Inputs) -> Taped[Var] {
   let x = inputs.vars[0]
   let y = inputs.vars[1]
   let (first, times) = Arith.multiply(&inputs.tape, &x, &y)?
@@ -168,7 +168,7 @@ fn arithmetic(inputs: Inputs) -> Result[(Tape, Var), KitError] {
 }
 
 /// `tanh(x) * sigmoid(x) + log(x) + relu(x) + x^2.5 - 3x + 1`, away from relu's kink.
-fn pointwise(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+fn pointwise(inputs: Inputs) -> Taped[Var] {
   let x = inputs.vars[0]
   let (first, bent) = Arith.tanh(&inputs.tape, &x)?
   let (second, gate) = Arith.sigmoid(&first, &x)?
@@ -186,10 +186,10 @@ fn pointwise(inputs: Inputs) -> Result[(Tape, Var), KitError] {
 }
 
 /// A plain matrix product.
-fn product(inputs: Inputs) -> Result[(Tape, Var), KitError] { Structure.matmul(&inputs.tape, &inputs.vars[0], &inputs.vars[1]) }
+fn product(inputs: Inputs) -> Taped[Var] { Structure.matmul(&inputs.tape, &inputs.vars[0], &inputs.vars[1]) }
 
 /// `softmax(x) * logSoftmax(x)` along the last axis, squared through a product.
-fn normalized(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+fn normalized(inputs: Inputs) -> Taped[Var] {
   let x = inputs.vars[0]
   let (first, soft) = Functions.softmax(&inputs.tape, &x, -1)?
   let (second, logged) = Functions.logSoftmax(&first, &x, -1)?
@@ -198,7 +198,7 @@ fn normalized(inputs: Inputs) -> Result[(Tape, Var), KitError] {
 }
 
 /// `gelu(x) + silu(x)`.
-fn activations(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+fn activations(inputs: Inputs) -> Taped[Var] {
   let x = inputs.vars[0]
   let (first, a) = Functions.gelu(&inputs.tape, &x)?
   let (second, b) = Functions.silu(&first, &x)?
@@ -207,7 +207,7 @@ fn activations(inputs: Inputs) -> Result[(Tape, Var), KitError] {
 }
 
 /// A permutation, a reshape, a row mean, and a broadcast weight.
-fn structure(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+fn structure(inputs: Inputs) -> Taped[Var] {
   let x = inputs.vars[0]
   let (first, swapped) = Structure.permute(&inputs.tape, &x, &[1, 0])?
   let (second, flat) = Structure.reshape(&first, &swapped, &[2, 3])?
@@ -218,7 +218,7 @@ fn structure(inputs: Inputs) -> Result[(Tape, Var), KitError] {
 }
 
 /// Rows `[1, 0, 1]` of a table, squared.
-fn gathered(inputs: Inputs) -> Result[(Tape, Var), KitError] {
+fn gathered(inputs: Inputs) -> Taped[Var] {
   let (first, rows) = Structure.gather(&inputs.tape, &inputs.vars[0], &[1, 0, 1])?
 
   Arith.multiply(&first, &rows, &rows)
@@ -269,7 +269,7 @@ fn checkSchema() -> Validator.Validator[CheckFacts] {
 
 type ForwardControlFacts = { jvpVal: Float64, jvpMatmul: Float64, noGradLen: Int, noGradRestored: Bool, hookVal: Float64, checkpointVal: Float64, customVal: Float64 }
 
-fn runForwardControl() -> Result[ForwardControlFacts, KitError] {
+fn runForwardControl() -> Fallible[ForwardControlFacts] {
   let x = tensor([2.0, 3.0], [2])
   let v = tensor([1.0, -1.0], [2])
   let jvpOut = Forward.jvp(|d: Dual| {
@@ -288,20 +288,18 @@ fn runForwardControl() -> Result[ForwardControlFacts, KitError] {
   let (t1, leafX) = Tapes.leaf(&baseTape, tensor([3.0], [1]))
   let (afterNoGrad, _) = Control.noGrad(&t1, |t: Tape| Arith.multiply(&t, &leafX, &leafX))?
   let (t2, sq) = Arith.multiply(&t1, &leafX, &leafX)?
-  let (_, grads) = Engine.backward(&t2, &sq)?
-  let hooks = Control.registerHook(&Control.emptyHooks(), &leafX, |g: Var| {
-      let (_, scaled) = Arith.scale(&t2, &g, 2.0)?
-      Ok(scaled)
-    })
-  let hooked = Control.applyHooks(&grads, &hooks)?
+  let hooks = Control.registerHook(&Control.emptyHooks(), &leafX, |pair: (Tape, Var)| Arith.scale(&pair[0], &pair[1], 2.0))
+  let (_, hooked) = Control.backward(&t2, &sq, &hooks)?
   let Some(hookGx) = Engine.gradOf(&hooked, &leafX) else { return Error.fail(Error.InvalidArgument, "missing hooked grad") }
   let hookVal = Tensors.item(&hookGx.value)?
-  let (t3, ckOut) = Control.checkpoint(&t1, &leafX, |pair: (Tape, Var)| Arith.multiply(&pair[0], &pair[1], &pair[1]))?
+  let (t3, ckOut) = Control.checkpoint(&t1, &[leafX], |call: (Tape, Array[Var])| Arith.multiply(&call[0], &call[1][0], &call[1][0]))?
   let (_, ckGrads) = Engine.backward(&t3, &ckOut)?
   let Some(ckGx) = Engine.gradOf(&ckGrads, &leafX) else { return Error.fail(Error.InvalidArgument, "missing checkpoint grad") }
   let checkpointVal = Tensors.item(&ckGx.value)?
-  let (_, customOut) = Control.customBackward(&t1, &leafX, |pair: (Tape, Var)| Arith.scale(&pair[0], &pair[1], 5.0))?
-  let customVal = Tensors.item(&customOut.value)?
+  let (t4, customOut) = Control.customBackward(&t1, &leafX, tensor([3.0], [1]), |pair: (Tape, Var)| Arith.scale(&pair[0], &pair[1], 5.0))?
+  let (_, customGrads) = Engine.backward(&t4, &customOut)?
+  let Some(customGx) = Engine.gradOf(&customGrads, &leafX) else { return Error.fail(Error.InvalidArgument, "missing custom grad") }
+  let customVal = Tensors.item(&customGx.value)?
 
   Ok(ForwardControlFacts {
       jvpVal: jvpVal,
@@ -328,7 +326,7 @@ fn forwardControlSchema() -> Validator.Validator[ForwardControlFacts] {
       Rules.check("noGradRestored", |f: ForwardControlFacts| f.noGradRestored, Rules.isTrue, "NoGradRestored", "noGrad restores prior recording state."),
       Rules.check("hook", |f: ForwardControlFacts| f.hookVal, |v: Float64| F.abs(v - 12.0) < 1e-12, "Hook", "Registered hook scales gradient by 2."),
       Rules.check("checkpoint", |f: ForwardControlFacts| f.checkpointVal, |v: Float64| F.abs(v - 6.0) < 1e-12, "Checkpoint", "Checkpointed block preserves exact gradient."),
-      Rules.check("custom", |f: ForwardControlFacts| f.customVal, |v: Float64| F.abs(v - 15.0) < 1e-12, "CustomVjp", "Custom VJP computes custom backward output.")
+      Rules.check("custom", |f: ForwardControlFacts| f.customVal, |v: Float64| F.abs(v - 5.0) < 1e-12, "CustomVjp", "The gradient of a custom node comes from its own rule.")
     ])
 }
 

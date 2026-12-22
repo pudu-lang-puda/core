@@ -1,0 +1,301 @@
+/** @Test.Kit.OptimizerReferenceTest — optimizers, averages, and schedules against results of a separate program */
+module OptimizerReferenceTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Optim.Engine.AdvancedOpt {AdadeltaState, AdafactorState, NAdamState, RpropState}
+import Kit.Optim.Engine.Compat {AveragedModelState, SparseAdamState}
+import Kit.Optim.Engine.Compat as Optimizers
+import Kit.Optim.Engine.SecondOrder {AsgdState}
+import Kit.Optim.Engine.SecondOrder as SecondOrder
+import Kit.Optim.Schedule.Advanced as Advanced
+import Kit.Optim.Schedule.Compat as Schedules
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type OptimizerFacts = { broken: Array[Str], accepted: Array[Str] }
+
+/// One parameter of four values and its gradients at three steps, with a zero and a change of sign.
+const START: Array[Float64] = [1.5, -2.0, 0.25, 3.0]
+
+const GRADIENTS: Array[Array[Float64]] = [[0.5, -1.0, 0.0, 2.0], [0.25, 1.0, -0.5, 0.0], [-1.5, 0.5, 0.75, 1.0]]
+
+const STEPS: Array[Int] = [0, 1, 4, 5, 7, 16, 19]
+
+const NAN: Float64 = 0.0 / 0.0
+
+const ADADELTA: Array[Float64] = [1.491827698155855, -2.0236316291169474, 0.24289820027018416, 2.94520748054787]
+
+const NADAM: Array[Float64] = [1.3191991140772252, -1.856408970194005, 0.1414816827823037, 2.694853546605961]
+
+const RPROP: Array[Float64] = [1.2599999999999998, -1.96, 0.35, 2.8]
+
+const ADAFACTOR: Array[Float64] = [1.2290661817543111, -2.0299273195223457, 0.30941861071711485, 2.6664197414342077]
+
+const SPARSE: Array[Float64] = [1.3540435727145272, -1.9494650037514965, 0.2982739386250832, 2.8172990571857013]
+
+const ASGD: Array[Float64] = [1.368901353929202, -1.7794147551413222, 0.19357601241600927, 2.3342828187309452, 1.3304506302067582, -1.7977882983278906, 0.23349954709199816, 2.4364570873439577]
+
+const LBFGS: Array[Float64] = [0.3081570816260101, -0.7955305910773524, 0.4695889378007561]
+
+const WARM: Array[Float64] = [0.8, 0.6901650429449553, 0.8, 0.7872221848584007, 0.6901650429449553, 0.8, 0.7872221848584007]
+
+const CYCLIC: Array[Float64] = [0.1, 0.24, 0.66, 0.8, 0.52, 0.66, 0.24]
+
+const ONECYCLE: Array[Float64] = [0.08, 0.14875388202501894, 0.7312461179749811, 0.8, 0.7604271596138067, 0.08798013960577533, 0.0008000000000000229]
+
+const POLYNOMIAL: Array[Float64] = [0.8, 0.7354113302371543, 0.5546633369868303, 0.4990314200896341, 0.39531250000000007, 0.1, 0.1]
+
+const MULTI: Array[Float64] = [0.8, 0.8, 0.4, 0.4, 0.2, 0.2, 0.2]
+
+const EXPONENTIAL: Array[Float64] = [0.8, 0.7000000000000001, 0.46894531250000004, 0.4103271484375, 0.31415672302246095, 0.09445366961699904, 0.06327657945045052]
+
+const LINEAR: Array[Float64] = [0.2, 0.275, 0.5, 0.5750000000000001, 0.7250000000000001, 0.8, 0.8]
+
+const CONSTANT: Array[Float64] = [0.2, 0.2, 0.2, 0.8, 0.8, 0.8, 0.8]
+
+const SWA: Array[Float64] = [0.8, 0.7771638597533861, 0.5, 0.3851949702904731, 0.222836140246614, 0.2, 0.2]
+
+const SWALINEAR: Array[Float64] = [0.8, 0.7250000000000001, 0.5, 0.425, 0.2749999999999999, 0.19999999999999996, 0.19999999999999996]
+
+const SEQUENTIAL: Array[Float64] = [0.2, 0.2, 0.2, 0.8, 0.6125, 0.18415290331467987, 0.12336805827526405]
+
+const CHAINED: Array[Float64] = [0.2, 0.17500000000000002, 0.11723632812500001, 0.4103271484375, 0.31415672302246095, 0.09445366961699904, 0.06327657945045052]
+
+fn vector(values: Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(&values, &[values.length()], Dtypes.Float64) }
+
+fn square(values: Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(&values, &[2, 2], Dtypes.Float64) }
+
+fn zeros() -> Fallible[Tensor] { vector([0.0, 0.0, 0.0, 0.0]) }
+
+fn close(found: Array[Float64], expected: Array[Float64]) -> Bool {
+  found.length() == expected.length() && (0..found.length()).toArray().filter(|at: Int| !(F.abs(found[at] - expected[at]) <= 1e-12 * (1.0 + F.abs(expected[at])))).isEmpty()
+}
+
+/// The parameter and state after the three gradients.
+fn walked[S](start: Tensor, state: S, step: fn(Tensor, Tensor, S) -> Fallible[(Tensor, S)]) -> Fallible[(Tensor, S)] {
+  var reached = (start, state)
+
+  for gradient in GRADIENTS { reached = step(reached[0], Tensors.fromValues(&gradient, &start.shape, Dtypes.Float64)?, reached[1])? }
+
+  Ok(reached)
+}
+
+fn ends(name: Str, expected: Array[Float64], seen: Fallible[Tensor]) -> Claim {
+  let good = match seen {
+    case Ok(tensor) => Ok(close(Tensors.values(&tensor), expected))
+    case Err(problem) => Err(problem)
+  }
+
+  Claim{name: name, seen: good}
+}
+
+fn adadelta() -> Fallible[Tensor] {
+  let (last, _) = walked(vector(START)?, AdadeltaState{sqGrad: zeros()?, sqDelta: zeros()?}, |p: Tensor, g: Tensor, s: AdadeltaState| Optimizers.adadelta(&p, &g, &s, 0.5, 0.75, 1e-3))?
+
+  Ok(last)
+}
+
+fn nadam() -> Fallible[Tensor] {
+  let (last, _) = walked(vector(START)?, NAdamState{m: zeros()?, v: zeros()?, step: 0}, |p: Tensor, g: Tensor, s: NAdamState| Optimizers.nadam(&p, &g, &s, 0.1, 0.75, 0.875, 1e-3, 0.25))?
+
+  Ok(last)
+}
+
+fn rprop() -> Fallible[Tensor] {
+  let sizes = vector([0.1, 0.1, 0.1, 0.1])?
+  let (last, _) = walked(vector(START)?, RpropState{prevGrad: zeros()?, stepSizes: sizes}, |p: Tensor, g: Tensor, s: RpropState| Optimizers.rprop(&p, &g, &s, 0.5, 1.5, 0.06, 0.14))?
+
+  Ok(last)
+}
+
+fn adafactor() -> Fallible[Tensor] {
+  let none = vector([0.0, 0.0])?
+  let (last, _) = walked(square(START)?, AdafactorState{rowVar: none, colVar: none, step: 0}, |p: Tensor, g: Tensor, s: AdafactorState| Optimizers.adafactor(&p, &g, &s, 0.1, 0.75, 1e-3))?
+
+  Ok(last)
+}
+
+fn sparseAdam() -> Fallible[Tensor] {
+  let (last, _) = walked(vector(START)?, SparseAdamState{m: zeros()?, v: zeros()?, step: 0}, |p: Tensor, g: Tensor, s: SparseAdamState| Optimizers.sparseAdam(&p, &g, &s, 0.1, 0.75, 0.875, 1e-3))?
+
+  Ok(last)
+}
+
+/// The last parameter and then the mean of the ones since averaging began.
+fn asgd() -> Fallible[Tensor] {
+  let start = vector(START)?
+  let (last, state) = walked(start, AsgdState{ax: start, step: 0, mu: 1.0}, |p: Tensor, g: Tensor, s: AsgdState| Optimizers.asgd(&p, &g, &s, 0.1, 0.5, 0.75, 1.0))?
+
+  vector(Tensors.values(&last).concat(Tensors.values(&state.ax)))
+}
+
+/// Five steps on a quadratic with a memory of two, against dense updates of the inverse curvature.
+fn lbfgs() -> Fallible[Tensor] {
+  var at = vector([1.0, 1.0, 1.0])?
+  var state = SecondOrder.lbfgsInit(&at)
+
+  for _ in 0..5 {
+    let x = Tensors.values(&at)
+    let slope = vector([4.0 * x[0] + x[1] - 1.0, x[0] + 3.0 * x[1] + 0.5 * x[2] + 2.0, 0.5 * x[1] + 2.0 * x[2] - 0.5])?
+    let (next, memory) = Optimizers.lbfgs(&at, &slope, &state, 0.25, 2)?
+
+    at = next
+    state = memory
+  }
+
+  Ok(at)
+}
+
+/// The mean of three models, and the exponential average that starts at the first.
+fn averagesHold() -> Fallible[Bool] {
+  let models = [vector([1.0, 4.0])?, vector([2.0, -4.0])?, vector([6.0, 0.5])?]
+  let decayed = Optimizers.getEmaAvgFn(0.75)?
+  var mean = AveragedModelState{param: vector([9.0, 9.0])?, nAveraged: 0}
+  var moving = mean
+
+  for model in models {
+    mean = Optimizers.averagedModel(&mean, &model, Optimizers.getSwaAvgFn())?
+    moving = Optimizers.averagedModel(&moving, &model, decayed)?
+  }
+
+  Ok(close(Tensors.values(&mean.param), [3.0, 1.0 / 6.0]) && mean.nAveraged == 3 && close(Tensors.values(&moving.param), [2.4375, 1.625]))
+}
+
+fn rates(name: Str, expected: Array[Float64], schedule: fn(Int) -> Fallible[Float64]) -> Claim {
+  var found: Array[Float64] = []
+
+  for step in STEPS {
+    match schedule(step) {
+      case Ok(rate) => found = found.push(rate)
+      case Err(problem) => { return Claim{name: name, seen: Err(problem)} }
+    }
+  }
+
+  Claim{name: name, seen: Ok(close(found, expected))}
+}
+
+fn held(base: Float64, step: Int) -> Fallible[Float64] { Schedules.constantLr(&Schedules.ConstantLR{base: base, factor: 0.25, totalIters: 5}, step) }
+
+fn fading(base: Float64, step: Int) -> Fallible[Float64] { Schedules.exponentialLr(&Schedules.ExponentialLR{base: base, gamma: 0.875}, step) }
+
+/// The rate falls after more than `patience` epochs without gain, never below the floor. An undefined loss is no gain,
+/// and it does not hide the gains that follow.
+fn plateauHolds() -> Fallible[Bool] {
+  let begin = Schedules.reduceLrOnPlateauInit(0.8, 0.25, 1, 0.1, 0.5)?
+  let after = |losses: Array[Float64]| losses.reduce(|state: Advanced.PlateauState, loss: Float64| Schedules.reduceLrOnPlateau(&state, loss), begin).lr
+
+  Ok(after([4.0, 3.6, 3.0, 2.75]) == 0.8 && after([4.0, 3.6, 3.5]) == 0.2 && after([4.0, 4.0, 4.0, 4.0, 4.0]) == 0.1
+      && after([NAN, 4.0, 3.0, 2.0, 1.0]) == 0.8 && after([4.0, NAN, 3.0, NAN, 2.0]) == 0.8 && after([NAN, NAN]) == 0.2)
+}
+
+fn claims() -> Array[Claim] {
+  [
+    ends("Adadelta", ADADELTA, adadelta()),
+    ends("NAdam", NADAM, nadam()),
+    ends("Rprop", RPROP, rprop()),
+    ends("Adafactor", ADAFACTOR, adafactor()),
+    ends("sparse Adam", SPARSE, sparseAdam()),
+    ends("averaged descent", ASGD, asgd()),
+    ends("limited-memory curvature", LBFGS, lbfgs()),
+    Claim{name: "averaged models", seen: averagesHold()},
+    rates("warm restarts", WARM, |s: Int| Schedules.cosineAnnealingWarmRestarts(&Schedules.CosineAnnealingWarmRestarts{base: 0.8, t0: 4, tMult: 3, etaMin: 0.05}, s)),
+    rates("cycles", CYCLIC, |s: Int| Schedules.cyclicLr(&Schedules.CyclicLR{baseLr: 0.1, maxLr: 0.8, stepSizeUp: 5}, s)),
+    rates("one cycle", ONECYCLE, |s: Int| Schedules.oneCycleLr(&Schedules.OneCycleLR{maxLr: 0.8, totalSteps: 20, pctStart: 0.25, divFactor: 10.0, finalDivFactor: 100.0}, s)),
+    rates("a polynomial", POLYNOMIAL, |s: Int| Schedules.polynomialLr(&Schedules.PolynomialLR{base: 0.8, endLr: 0.1, totalIters: 16, power: 1.5}, s)),
+    rates("milestones", MULTI, |s: Int| Schedules.multiStepLr(&Schedules.MultiStepLR{base: 0.8, milestones: [4, 7], gamma: 0.5}, s)),
+    rates("an exponential", EXPONENTIAL, |s: Int| fading(0.8, s)),
+    rates("a line", LINEAR, |s: Int| Schedules.linearLr(&Schedules.LinearLR{base: 0.8, startFactor: 0.25, endFactor: 1.0, totalIters: 8}, s)),
+    rates("a constant", CONSTANT, |s: Int| held(0.8, s)),
+    rates("averaging by cosine", SWA, |s: Int| Schedules.swaLr(&Schedules.SWALR{base: 0.8, swaLr: 0.2, annealEpochs: 8, cosine: true}, s)),
+    rates("averaging by line", SWALINEAR, |s: Int| Schedules.swaLr(&Schedules.SWALR{base: 0.8, swaLr: 0.2, annealEpochs: 8, cosine: false}, s)),
+    rates("one after another", SEQUENTIAL, |s: Int| Schedules.sequentialLr(&Schedules.SequentialLR{base: 0.8, schedulers: [held, fading], milestones: [5]}, s)),
+    rates("one on another", CHAINED, |s: Int| Schedules.chainedLr(&Schedules.ChainedScheduler{base: 0.8, schedulers: [held, fading]}, s)),
+    Claim{name: "a plateau", seen: plateauHolds()}
+  ]
+}
+
+fn refused[A](name: Str, seen: Fallible[A], word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if (problem.kind == Error.InvalidArgument || problem.kind == Error.ShapeMismatch) && problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn accepted() -> Fallible[Array[Str]] {
+  let p = vector(START)?
+  let delta = AdadeltaState{sqGrad: zeros()?, sqDelta: zeros()?}
+  let moments = NAdamState{m: zeros()?, v: zeros()?, step: 0}
+  let signs = RpropState{prevGrad: zeros()?, stepSizes: p}
+  let two = vector([0.0, 0.0])?
+  let factors = AdafactorState{rowVar: two, colVar: two, step: 0}
+  let (_, wider) = Optimizers.lbfgs(&p, &p, &SecondOrder.lbfgsInit(&p), 0.1, 2)?
+
+  Ok(refused("no Adadelta rate", Optimizers.adadelta(&p, &p, &delta, 0.0, 0.9, 1e-6), "lr")
+      .concat(refused("an Adadelta decay of one", Optimizers.adadelta(&p, &p, &delta, 1.0, 1.0, 1e-6), "rho"))
+      .concat(refused("no Adadelta floor", Optimizers.adadelta(&p, &p, &delta, 1.0, 0.9, 0.0), "eps"))
+      .concat(refused("an undefined NAdam rate", Optimizers.nadam(&p, &p, &moments, NAN, 0.9, 0.99, 1e-8, 0.0), "lr"))
+      .concat(refused("a NAdam decay of one", Optimizers.nadam(&p, &p, &moments, 0.1, 1.0, 0.99, 1e-8, 0.0), "beta1"))
+      .concat(refused("a second NAdam decay below zero", Optimizers.nadam(&p, &p, &moments, 0.1, 0.9, -0.1, 1e-8, 0.0), "beta2"))
+      .concat(refused("a negative weight decay", Optimizers.nadam(&p, &p, &moments, 0.1, 0.9, 0.99, 1e-8, -1.0), "weightDecay"))
+      .concat(refused("an Rprop factor that does not shrink", Optimizers.rprop(&p, &p, &signs, 1.0, 1.2, 0.1, 1.0), "etaMinus"))
+      .concat(refused("an Rprop factor that does not grow", Optimizers.rprop(&p, &p, &signs, 0.5, 1.0, 0.1, 1.0), "etaPlus"))
+      .concat(refused("Rprop steps in the wrong order", Optimizers.rprop(&p, &p, &signs, 0.5, 1.2, 1.0, 0.1), "minStep"))
+      .concat(refused("an endless Adafactor rate", Optimizers.adafactor(&square(START)?, &square(START)?, &factors, 1.0 / 0.0, 0.9, 1e-8), "lr"))
+      .concat(refused("an Adafactor decay of zero", Optimizers.adafactor(&square(START)?, &square(START)?, &factors, 0.1, 0.0, 1e-8), "beta2"))
+      .concat(refused("a sparse Adam decay of one", Optimizers.sparseAdam(&p, &p, &SparseAdamState{m: p, v: p, step: 0}, 0.1, 0.9, 1.0, 1e-8), "sparseAdam"))
+      .concat(refused("a curvature memory of another shape", Optimizers.lbfgs(&two, &two, &wider, 0.1, 2), "shape"))
+      .concat(refused("an average of another shape", Optimizers.averagedModel(&AveragedModelState{param: two, nAveraged: 1}, &p, Optimizers.getSwaAvgFn()), "shapes"))
+      .concat(refused("a decay above one", Optimizers.getEmaAvgFn(1.5), "decay"))
+      .concat(refused("milestones out of order", Schedules.sequentialLr(&Schedules.SequentialLR{base: 0.8, schedulers: [held, held, fading], milestones: [5, 3]}, 1), "milestones"))
+      .concat(refused("an undefined polynomial start", Advanced.polynomial(NAN, 0.1, 4, 1.0, 1), "polynomial"))
+      .concat(refused("an endless polynomial end", Advanced.polynomial(0.1, 1.0 / 0.0, 4, 1.0, 1), "polynomial"))
+      .concat(refused("an endless cycle", Advanced.cyclic(0.1, 1.0 / 0.0, 4, 0), "cyclic")))
+}
+
+fn triedRefusals() -> Array[Str] {
+  match accepted() {
+    case Ok(lines) => lines
+    case Err(problem) => ["no refusals were tried: " + problem.message]
+  }
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn optimizerSchema() -> Validator.Validator[OptimizerFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: OptimizerFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every step and rate equals its reference."),
+      Rules.check("accepted", |f: OptimizerFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Settings out of range are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = OptimizerFacts{broken: broken(), accepted: triedRefusals()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("OptimizerReference", &[Test.that("steps and rates equal the results of a separate program", Rules.holds(&optimizerSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

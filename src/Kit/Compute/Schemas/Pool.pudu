@@ -3,7 +3,7 @@
 module Kit.Compute.Schemas.Pool
 
 import Kit.Compute.Memory.Pool {PoolConfig}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
 import PuduLangValidator.Result as Validation
@@ -45,7 +45,7 @@ export fn validatePoolConfig(config: &PoolConfig) -> Validation.ValidationResult
  */
 
 @since("0.1.0")
-export fn enforcePoolConfig(config: PoolConfig) -> Result[PoolConfig, KitError] {
+export fn enforcePoolConfig(config: PoolConfig) -> Fallible[PoolConfig] {
   let schema = poolConfigSchema()
 
   Rules.enforce(&schema, config)

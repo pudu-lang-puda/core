@@ -4,9 +4,8 @@ module Kit.Optim.Engine.Compat
 
 import Std.Math.Float as F
 import Std.Option as Option
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryMapper}
 import Kit.Optim.Engine.AdvancedOpt {AdadeltaState, AdafactorState, NAdamState, RpropState}
 import Kit.Optim.Engine.AdvancedOpt as AdvancedOpt
 import Kit.Optim.Engine.SecondOrder {AsgdState, LbfgsState}
@@ -24,7 +23,7 @@ export type AvgInput = { averaged: Tensor, model: Tensor, nAveraged: Int }
 
 /** @Kit.Optim.Engine.Compat.AvgFn — fallible parameter-averaging rule */
 @since("0.1.0")
-export type AvgFn = TryMapper[AvgInput, Tensor, KitError]
+export type AvgFn = Attempt[AvgInput, Tensor]
 
 /** @Kit.Optim.Engine.Compat.AveragedModelState — running averaged parameter tensor and update count */
 @since("0.1.0")
@@ -53,7 +52,7 @@ export fn adadelta(
   lr: Float64,
   rho: Float64,
   eps: Float64
-) -> Result[(Tensor, AdadeltaState), KitError] {
+) -> Fallible[(Tensor, AdadeltaState)] {
   AdvancedOpt.adadeltaStep(param, grad, state, lr, rho, eps)
 }
 
@@ -77,7 +76,7 @@ export fn adafactor(
   lr: Float64,
   beta2: Float64,
   eps: Float64
-) -> Result[(Tensor, AdafactorState), KitError] {
+) -> Fallible[(Tensor, AdafactorState)] {
   AdvancedOpt.adafactorStep(param, grad, state, lr, beta2, eps)
 }
 
@@ -103,7 +102,7 @@ export fn asgd(
   lambd: Float64,
   alpha: Float64,
   t0: Float64
-) -> Result[(Tensor, AsgdState), KitError] {
+) -> Fallible[(Tensor, AsgdState)] {
   SecondOrder.asgdStep(param, grad, state, lr, lambd, alpha, t0)
 }
 
@@ -125,7 +124,7 @@ export fn lbfgs(
   state: &LbfgsState,
   lr: Float64,
   historySize: Int
-) -> Result[(Tensor, LbfgsState), KitError] {
+) -> Fallible[(Tensor, LbfgsState)] {
   SecondOrder.lbfgsStep(param, grad, state, lr, historySize)
 }
 
@@ -153,7 +152,7 @@ export fn nadam(
   beta2: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Tensor, NAdamState), KitError] {
+) -> Fallible[(Tensor, NAdamState)] {
   AdvancedOpt.nadamStep(param, grad, state, lr, beta1, beta2, eps, weightDecay)
 }
 
@@ -179,7 +178,7 @@ export fn rprop(
   etaPlus: Float64,
   minStep: Float64,
   maxStep: Float64
-) -> Result[(Tensor, RpropState), KitError] {
+) -> Fallible[(Tensor, RpropState)] {
   AdvancedOpt.rpropStep(param, grad, state, etaMinus, etaPlus, minStep, maxStep)
 }
 
@@ -205,11 +204,11 @@ export fn sparseAdam(
   beta1: Float64,
   beta2: Float64,
   eps: Float64
-) -> Result[(Tensor, SparseAdamState), KitError] {
+) -> Fallible[(Tensor, SparseAdamState)] {
   if param.shape != grad.shape || param.shape != state.m.shape || param.shape != state.v.shape {
     return Error.fail(Error.ShapeMismatch, "sparseAdam tensor shapes must match")
   }
-  if lr <= 0.0 || beta1 < 0.0 || beta1 >= 1.0 || beta2 < 0.0 || beta2 >= 1.0 || eps <= 0.0 {
+  if !(lr > 0.0) || !(beta1 >= 0.0) || !(beta1 < 1.0) || !(beta2 >= 0.0) || !(beta2 < 1.0) || !(eps > 0.0) {
     return Error.fail(Error.InvalidArgument, "invalid sparseAdam hyperparameters")
   }
 
@@ -264,7 +263,7 @@ export fn averagedModel(
   state: &AveragedModelState,
   model: &Tensor,
   avgFn: AvgFn
-) -> Result[AveragedModelState, KitError] {
+) -> Fallible[AveragedModelState] {
   if state.nAveraged < 0 { return Error.fail(Error.InvalidArgument, "averagedModel nAveraged must be >= 0") }
   if state.param.shape != model.shape { return Error.fail(Error.ShapeMismatch, "averagedModel shapes must match") }
   if state.nAveraged == 0 { return Ok(AveragedModelState{param: *model, nAveraged: 1}) }
@@ -282,7 +281,7 @@ export fn averagedModel(
  */
 
 @since("0.1.0")
-export fn getEmaAvgFn(decay: Float64) -> Result[AvgFn, KitError] {
+export fn getEmaAvgFn(decay: Float64) -> Fallible[AvgFn] {
   if decay < 0.0 || decay > 1.0 || !F.isFinite(decay) {
     return Error.fail(Error.InvalidArgument, "getEmaAvgFn decay must be finite and in [0, 1]")
   }

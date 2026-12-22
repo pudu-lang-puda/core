@@ -31,7 +31,7 @@ export type Kind =
   | Gelu
 
 export const ALL: Array[Kind]
-export fn create(kind: Kind, name: Str) -> Result[Module, KitError]
+export fn create(kind: Kind, name: Str) -> Fallible[Module]
 export fn relu(name: Str) -> Module
 export fn sigmoid(name: Str) -> Module
 export fn tanh(name: Str) -> Module

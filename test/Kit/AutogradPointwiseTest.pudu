@@ -1,0 +1,269 @@
+/** @Test.Kit.AutogradPointwiseTest — smooth, selecting, and activation operations carry exact gradients of any order */
+module AutogradPointwiseTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Autograd.Check.Gradcheck as Gradcheck
+import Kit.Autograd.Check.Gradcheck {Inputs, Subject}
+import Kit.Autograd.Composite.Activations as Activations
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Graph.Tape {Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Select as Select
+import Kit.Autograd.Ops.Smooth as Smooth
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// Largest accepted distance from a closed form.
+const EXACT: Float64 = 1e-12
+
+/// One function, a point, and the first and second derivative there in closed form.
+type Closed = { name: Str, subject: Subject, at: Float64, first: Float64, second: Float64 }
+
+type PointwiseFacts = { differences: Array[Str], closed: Array[Str], kinks: Array[Str], extremes: Array[Str], refusals: Array[Str] }
+
+fn sqrtOf(on: Inputs) -> Taped[Var] { Smooth.sqrt(&on.tape, &on.vars[0]) }
+
+fn sinOf(on: Inputs) -> Taped[Var] { Smooth.sin(&on.tape, &on.vars[0]) }
+
+fn cosOf(on: Inputs) -> Taped[Var] { Smooth.cos(&on.tape, &on.vars[0]) }
+
+fn erfOf(on: Inputs) -> Taped[Var] { Smooth.erf(&on.tape, &on.vars[0]) }
+
+fn softplusOf(on: Inputs) -> Taped[Var] { Smooth.softplus(&on.tape, &on.vars[0]) }
+
+fn absOf(on: Inputs) -> Taped[Var] { Select.abs(&on.tape, &on.vars[0]) }
+
+fn maximumOf(on: Inputs) -> Taped[Var] { Select.maximum(&on.tape, &on.vars[0], &on.vars[1]) }
+
+fn minimumOf(on: Inputs) -> Taped[Var] { Select.minimum(&on.tape, &on.vars[0], &on.vars[1]) }
+
+fn clampOf(on: Inputs) -> Taped[Var] { Select.clamp(&on.tape, &on.vars[0], -1.0, 1.0) }
+
+fn chooseOf(on: Inputs) -> Taped[Var] {
+  let (next, mask) = Tapes.constant(&on.tape, Tensors.fromValues(&[1.0, 0.0, 1.0], &[3], Dtypes.Bool)?)
+
+  Select.choose(&next, &mask, &on.vars[0], &on.vars[1])
+}
+
+fn leakyOf(on: Inputs) -> Taped[Var] { Activations.leakyRelu(&on.tape, &on.vars[0], 0.1) }
+
+fn eluOf(on: Inputs) -> Taped[Var] { Activations.elu(&on.tape, &on.vars[0], 1.5) }
+
+fn hardtanhOf(on: Inputs) -> Taped[Var] { Activations.hardtanh(&on.tape, &on.vars[0], -1.0, 1.0) }
+
+fn mishOf(on: Inputs) -> Taped[Var] { Activations.mish(&on.tape, &on.vars[0]) }
+
+fn row(values: Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(&values, &[values.length()], Dtypes.Float64) }
+
+/// The gradients of the summed output with respect to every point.
+fn gradients(subject: Subject, points: Array[Tensor]) -> Fallible[Array[Tensor]] {
+  var tape = Tapes.empty()
+  var vars: Array[Var] = []
+
+  for point in points {
+    let (next, made) = Tapes.leaf(&tape, point)
+
+    tape = next
+    vars = vars.push(made)
+  }
+
+  let (recorded, output) = subject(Inputs{tape: tape, vars: vars})?
+  let (summed, total) = Structure.sum(&recorded, &output)?
+  let (_, found) = Engine.grad(&summed, &total, &vars)?
+
+  Ok(found.map(|v: Var| v.value))
+}
+
+/// The value of `subject` at `x` and its first and second derivative.
+fn expansion(subject: Subject, x: Float64) -> Fallible[Array[Float64]] {
+  let (start, at) = Tapes.leaf(&Tapes.empty(), row([x])?)
+  var (tape, current) = subject(Inputs{tape: start, vars: [at]})?
+  var found = Tensors.values(&current.value)
+
+  for _ in 0..2 {
+    let (summed, total) = Structure.sum(&tape, &current)?
+    let (walked, grads) = Engine.grad(&summed, &total, &[at])?
+
+    tape = walked
+    current = grads[0]
+    found = found.concat(Tensors.values(&current.value))
+  }
+
+  Ok(found)
+}
+
+/// Every operation against central differences, away from kinks and with broadcast operands.
+fn differenceFailures() -> Fallible[Array[Str]] {
+  let generic = [row([-2.3, -0.4, 0.3, 1.7])?]
+  let positive = [row([0.2, 1.3, 4.0])?]
+  let wide = Tensors.fromValues(&[0.1, 2.0, -1.0, 0.7, -0.3, 3.0], &[2, 3], Dtypes.Float64)?
+  let pair = [wide, row([0.5, 0.4, -2.0])?]
+  let subjects: Array[(Str, Subject, Array[Tensor])] = [
+    ("sqrt", sqrtOf, positive),
+    ("sin", sinOf, generic),
+    ("cos", cosOf, generic),
+    ("erf", erfOf, generic),
+    ("softplus", softplusOf, generic),
+    ("abs", absOf, generic),
+    ("maximum", maximumOf, pair),
+    ("minimum", minimumOf, pair),
+    ("clamp", clampOf, generic),
+    ("choose", chooseOf, pair),
+    ("leakyRelu", leakyOf, generic),
+    ("elu", eluOf, generic),
+    ("hardtanh", hardtanhOf, generic),
+    ("mish", mishOf, generic)
+  ]
+  var failed: Array[Str] = []
+
+  for (name, subject, points) in subjects {
+    let verdict = Gradcheck.check(subject, &points, Gradcheck.STEP, Gradcheck.TOLERANCE)?
+
+    if !verdict.passed { failed = failed.push(name + " differs by " + show(verdict.worst)) }
+  }
+
+  Ok(failed)
+}
+
+/// First and second derivatives against closed forms.
+fn closedFailures() -> Fallible[Array[Str]] {
+  let bell = 1.1283791670955126 * F.exp(-0.25)
+  let gate = 1.0 / (1.0 + F.exp(-0.3))
+  let cases = [
+    Closed{name: "sqrt", subject: sqrtOf, at: 4.0, first: 0.25, second: -0.03125},
+    Closed{name: "sin", subject: sinOf, at: 0.7, first: F.cos(0.7), second: -F.sin(0.7)},
+    Closed{name: "cos", subject: cosOf, at: 0.7, first: -F.sin(0.7), second: -F.cos(0.7)},
+    Closed{name: "erf", subject: erfOf, at: 0.5, first: bell, second: -bell},
+    Closed{name: "softplus", subject: softplusOf, at: 0.3, first: gate, second: gate * (1.0 - gate)},
+    Closed{name: "elu", subject: eluOf, at: -1.0, first: 1.5 * F.exp(-1.0), second: 1.5 * F.exp(-1.0)}
+  ]
+  var failed: Array[Str] = []
+
+  for item in cases {
+    let found = expansion(item.subject, item.at)?
+
+    if F.abs(found[1] - item.first) > EXACT { failed = failed.push(item.name + " first is " + show(found[1])) }
+    if F.abs(found[2] - item.second) > EXACT { failed = failed.push(item.name + " second is " + show(found[2])) }
+  }
+
+  // The second derivative of mish has no short closed form; its first derivative is differenced.
+  let step = 1e-5
+  let slope = (expansion(mishOf, 0.4 + step)? [1] - expansion(mishOf, 0.4 - step)? [1]) / (2.0 * step)
+
+  if F.abs(expansion(mishOf, 0.4)? [2] - slope) > 1e-8 { failed = failed.push("mish second") }
+
+  Ok(failed)
+}
+
+/// The stated convention at every tie and kink.
+fn kinkFailures() -> Fallible[Array[Str]] {
+  let zero = [row([0.0])?]
+  let tie = [row([2.0])?, row([2.0])?]
+  var failed: Array[Str] = []
+
+  if Tensors.values(&gradients(absOf, zero)? [0]) != [0.0] { failed = failed.push("abs at zero") }
+
+  for (name, subject) in [("maximum", maximumOf), ("minimum", minimumOf)] {
+    let halves = gradients(subject, tie)?
+
+    if Tensors.values(&halves[0]) != [0.5] || Tensors.values(&halves[1]) != [0.5] { failed = failed.push(name + " tie") }
+  }
+
+  if Tensors.values(&gradients(clampOf, [row([-1.0, 1.0, -1.5, 1.5])?])? [0]) != [1.0, 1.0, 0.0, 0.0] { failed = failed.push("clamp bounds") }
+
+  Ok(failed)
+}
+
+/// Values at which a careless rule overflows or lets NaN leak.
+fn extremeFailures() -> Fallible[Array[Str]] {
+  let nan = 0.0 / 0.0
+  let large = expansion(softplusOf, 800.0)?
+  let small = expansion(softplusOf, -800.0)?
+  let raised = expansion(eluOf, 800.0)?
+  let sides = gradients(seededChoose, [row([0.0, 1.0, 4.0])?, row([1.0, 1.0, 1.0])?])?
+  let (tape, hole) = Tapes.leaf(&Tapes.empty(), row([nan])?)
+  let (next, one) = Tapes.leaf(&tape, row([1.0])?)
+  let (_, highest) = Select.maximum(&next, &hole, &one)?
+  var failed: Array[Str] = []
+
+  if large != [800.0, 1.0, 0.0] { failed = failed.push("softplus 800 gives " + show(large)) }
+  if small != [0.0, 0.0, 0.0] { failed = failed.push("softplus -800 gives " + show(small)) }
+  if raised != [800.0, 1.0, 0.0] { failed = failed.push("elu 800 gives " + show(raised)) }
+  if F.isFinite(Tensors.values(&sides[0])[0]) || Tensors.values(&sides[1]) != [0.0, 0.5, 0.0] {
+    failed = failed.push("choose leaks across sides " + show(sides.map(|t: Tensor| Tensors.values(&t))))
+  }
+  if F.isFinite(expansion(sqrtOf, 0.0)? [1]) { failed = failed.push("sqrt slope at zero is masked") }
+  if !F.isNan(expansion(sqrtOf, -1.0)? [0]) { failed = failed.push("sqrt of a negative") }
+  if !F.isNan(Tensors.values(&highest.value)[0]) { failed = failed.push("maximum hides NaN") }
+
+  Ok(failed)
+}
+
+/// `sqrt` of the chosen side, so the chosen side's gradient at zero is infinite.
+fn seededChoose(on: Inputs) -> Taped[Var] {
+  let (next, chosen) = chooseOf(on)?
+
+  Smooth.sqrt(&next, &chosen)
+}
+
+/// Empty when `outcome` is refused as `expected`, else a line naming what happened.
+fn refusal(label: Str, outcome: Taped[Var], expected: Error.ErrorKind) -> Array[Str] {
+  match outcome {
+    case Ok(_) => [label + " was accepted"]
+    case Err(problem) => if problem.kind == expected { [] } else { [label + " answered " + show(problem.kind)] }
+  }
+}
+
+fn refusalFailures() -> Fallible[Array[Str]] {
+  let nan = 0.0 / 0.0
+  let (first, two) = Tapes.leaf(&Tapes.empty(), row([1.0, 2.0])?)
+  let (tape, three) = Tapes.leaf(&first, row([1.0, 2.0, 3.0])?)
+
+  Ok(refusal("clamp above", Select.clamp(&tape, &two, 1.0, -1.0), Error.InvalidArgument)
+      .concat(refusal("clamp NaN bound", Select.clamp(&tape, &two, nan, 1.0), Error.InvalidArgument))
+      .concat(refusal("float mask", Select.choose(&tape, &two, &two, &two), Error.InvalidArgument))
+      .concat(refusal("maximum shapes", Select.maximum(&tape, &two, &three), Error.ShapeMismatch)))
+}
+
+/// The failures of one part, or the reason that it could not run.
+fn linesOf(part: Fallible[Array[Str]]) -> Array[Str] {
+  match part {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn pointwiseSchema() -> Validator.Validator[PointwiseFacts] {
+  Rules.schema([
+      Rules.check("differences", |f: PointwiseFacts| f.differences, |v: Array[Str]| v.isEmpty(), "Differences", "Every operation agrees with central differences."),
+      Rules.check("closed", |f: PointwiseFacts| f.closed, |v: Array[Str]| v.isEmpty(), "Closed", "First and second derivatives match closed forms."),
+      Rules.check("kinks", |f: PointwiseFacts| f.kinks, |v: Array[Str]| v.isEmpty(), "Kinks", "Ties and kinks follow the stated convention."),
+      Rules.check("extremes", |f: PointwiseFacts| f.extremes, |v: Array[Str]| v.isEmpty(), "Extremes", "Large and undefined inputs neither overflow nor leak."),
+      Rules.check("refusals", |f: PointwiseFacts| f.refusals, |v: Array[Str]| v.isEmpty(), "Refusals", "Malformed arguments are refused with their kind.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = PointwiseFacts {
+    differences: linesOf(differenceFailures()),
+    closed: linesOf(closedFailures()),
+    kinks: linesOf(kinkFailures()),
+    extremes: linesOf(extremeFailures()),
+    refusals: linesOf(refusalFailures())
+  }
+  let ran = Test.run(&Test.suite("AutogradPointwise", &[Test.that("pointwise operations carry exact gradients", Rules.holds(&pointwiseSchema(), facts))]))
+  let _facts = if Test.failuresOf(&ran).isEmpty() { Ok(()) } else { Io.writeErrorLine(show(facts)) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

@@ -12,8 +12,8 @@ import Kit.Autograd.Composite.Functions as Functions
 import Kit.Autograd.Graph.Tape {Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Nn.Modules.Module {Call, Module, Pass, Step}
+import Kit.Core.Errors.Error {Fallible, KitError}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed, Step}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store as Stores
 
@@ -43,7 +43,7 @@ const STEPS: Map[Kind, Step] = mapOf([
 
 /// A parameter-free module applying `kind` under `name`.
 @since("0.1.0")
-export fn create(kind: Kind, name: Str) -> Result[Module, KitError] {
+export fn create(kind: Kind, name: Str) -> Fallible[Module] {
   match STEPS.get(kind) {
     case Some(step) => Ok(Modules.build(name, Stores.empty(), step))
     case None => Error.fail(Error.UnsupportedOperation, "activation kind has no step")
@@ -80,10 +80,10 @@ fn known(kind: Kind, name: Str) -> Module {
 }
 
 /// Passes the call through untouched.
-fn identityStep(call: Call) -> Result[(Pass, Var), KitError] { Ok((call.pass, call.input)) }
+fn identityStep(call: Call) -> Passed[Var] { Ok((call.pass, call.input)) }
 
 /// Applies the recorded rectifier.
-fn reluStep(call: Call) -> Result[(Pass, Var), KitError] {
+fn reluStep(call: Call) -> Passed[Var] {
   let (tape, output) = Arith.relu(&call.pass.tape, &call.input)?
   let pass = call.pass
 
@@ -91,7 +91,7 @@ fn reluStep(call: Call) -> Result[(Pass, Var), KitError] {
 }
 
 /// Applies the recorded logistic sigmoid.
-fn sigmoidStep(call: Call) -> Result[(Pass, Var), KitError] {
+fn sigmoidStep(call: Call) -> Passed[Var] {
   let (tape, output) = Arith.sigmoid(&call.pass.tape, &call.input)?
   let pass = call.pass
 
@@ -99,7 +99,7 @@ fn sigmoidStep(call: Call) -> Result[(Pass, Var), KitError] {
 }
 
 /// Applies the recorded hyperbolic tangent.
-fn tanhStep(call: Call) -> Result[(Pass, Var), KitError] {
+fn tanhStep(call: Call) -> Passed[Var] {
   let (tape, output) = Arith.tanh(&call.pass.tape, &call.input)?
   let pass = call.pass
 
@@ -107,7 +107,7 @@ fn tanhStep(call: Call) -> Result[(Pass, Var), KitError] {
 }
 
 /// Applies the recorded sigmoid-weighted linear unit.
-fn siluStep(call: Call) -> Result[(Pass, Var), KitError] {
+fn siluStep(call: Call) -> Passed[Var] {
   let (tape, output) = Functions.silu(&call.pass.tape, &call.input)?
   let pass = call.pass
 
@@ -115,7 +115,7 @@ fn siluStep(call: Call) -> Result[(Pass, Var), KitError] {
 }
 
 /// Applies the recorded tanh-approximation gaussian error linear unit.
-fn geluStep(call: Call) -> Result[(Pass, Var), KitError] {
+fn geluStep(call: Call) -> Passed[Var] {
   let (tape, output) = Functions.gelu(&call.pass.tape, &call.input)?
   let pass = call.pass
 

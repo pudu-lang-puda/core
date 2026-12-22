@@ -13,7 +13,8 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -24,7 +25,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 /// The matrix product of the last two axes, broadcasting leading axes; a rank-one operand is read as a row or a column.
 @since("0.1.0")
-export fn matmul(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn matmul(left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(left) == 2 && Tensors.rank(right) == 2 {
     let m = left.shape[0]
     let k = left.shape[1]
@@ -69,7 +70,7 @@ export fn matmul(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
 /// Computes `left @ right^T` for 2D `[m, k]` and `[n, k]` tensors without materializing a transposed copy of `right`.
 /// Each row of `right` is already contiguous in `Std.Lanes`, eliminating `O(n*k)` index-gather transpose overhead.
 @since("0.1.0")
-export fn matmulT(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn matmulT(left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(left) != 2 || Tensors.rank(right) != 2 {
     return Error.fail(Error.InvalidArgument, "matmulT requires rank-2 operands")
   }
@@ -124,7 +125,7 @@ fn leading(shape: &Array[Int]) -> Array[Int] { shape.slice(0, shape.length() - 2
 
 /// The product as one dot of a left row with a right column per output element.
 /// Pre-slices the `n` right columns once per batch to avoid redundant per-cell slices.
-fn byDots(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError] {
+fn byDots(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int) -> Fallible[Lanes.Lanes] {
   let columns = Tensors.lanes(&View.t(b)?)
   var out: Array[Float64] = []
 
@@ -152,7 +153,7 @@ fn byDots(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int)
 
 /// The product as, per output row, the sum of the right operand's rows scaled by that left row.
 /// Pre-slices right rows once per batch and unrolls 4 output rows at a time to amortize right-operand loads.
-fn byRows(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int) -> Result[Lanes.Lanes, KitError] {
+fn byRows(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int) -> Fallible[Lanes.Lanes] {
   let bRows = Tensors.lanes(b)
   let left = Lanes.toArray(aRows)
   let Some(zeros) = Lanes.filled(n, 0.0) else { return Error.fail(Error.InvalidArgument, "product width " + n.toText()) }
@@ -234,7 +235,7 @@ fn byRows(aRows: &Lanes.Lanes, b: &Tensor, batches: Int, m: Int, k: Int, n: Int)
 }
 
 /// The `length` lanes starting at `start`.
-fn run(lanes: &Lanes.Lanes, start: Int, length: Int) -> Result[Lanes.Lanes, KitError] {
+fn run(lanes: &Lanes.Lanes, start: Int, length: Int) -> Fallible[Lanes.Lanes] {
   match Lanes.slice(lanes, start, length) {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.OutOfBounds, "lanes " + start.toText() + " to " + (start + length).toText() + " of " + Lanes.count(lanes).toText())
@@ -265,7 +266,7 @@ export fn concatAll(pieces: &Array[Lanes.Lanes]) -> Lanes.Lanes {
 
 /// The normalized exponential along `axis`, shifted by the maximum so no exponent overflows.
 @since("0.1.0")
-export fn softmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+export fn softmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor] {
   let rank = Tensors.rank(tensor)
   let resolved = Shape.normalizeAxis(axis, rank)?
 
@@ -282,7 +283,7 @@ export fn softmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
 
 /// The logarithm of the normalized exponential along `axis`, computed without forming the quotient.
 @since("0.1.0")
-export fn logSoftmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+export fn logSoftmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor] {
   let rank = Tensors.rank(tensor)
   let resolved = Shape.normalizeAxis(axis, rank)?
 
@@ -299,7 +300,7 @@ export fn logSoftmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
 }
 
 /// Fast row-wise `Std.Lanes` softmax / logSoftmax along the trailing contiguous axis.
-fn softmaxLastAxis(tensor: &Tensor, takeLog: Bool) -> Result[Tensor, KitError] {
+fn softmaxLastAxis(tensor: &Tensor, takeLog: Bool) -> Fallible[Tensor] {
   let width = tensor.shape[Tensors.rank(tensor) - 1]
   let rows = Tensors.count(tensor) / width
   let raw = Tensors.lanes(tensor)
@@ -322,7 +323,7 @@ fn softmaxLastAxis(tensor: &Tensor, takeLog: Bool) -> Result[Tensor, KitError] {
     let total = Lanes.sum(&eRow)
 
     if takeLog {
-      let logSum = Option.unwrapOr(F.ln(total), 0.0)
+      let logSum = Elementary.log(total)
 
       outRows = outRows.push(Lanes.addScalar(&shiftedRows[r], -logSum))
     } else {
@@ -334,7 +335,7 @@ fn softmaxLastAxis(tensor: &Tensor, takeLog: Bool) -> Result[Tensor, KitError] {
 }
 
 /// `tensor` minus its maximum along `axis`.
-fn shiftByMax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+fn shiftByMax(tensor: &Tensor, axis: Int) -> Fallible[Tensor] {
   let peak = Reduce.along(Reduce.Max, tensor, axis, true)?
 
   Elementwise.binary(Elementwise.Subtract, tensor, &peak)

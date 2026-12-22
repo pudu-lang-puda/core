@@ -1,0 +1,102 @@
+/** @Kit.Core.Numeric.Gamma — the logarithm of the gamma function and its derivative in binary64
+ *
+ * Both functions vanish inside their domain, and a formula built for large arguments loses every
+ * digit there. The logarithm is therefore expanded around two, where it is zero, and shifted from
+ * there; its other zero, at one, follows from the recurrence. Large arguments use the asymptotic
+ * series, and negative ones the reflection formula with its argument reduced first.
+ */
+
+@since("0.1.0")
+module Kit.Core.Numeric.Gamma
+
+import Std.Math.Float as F
+import Kit.Core.Numeric.Elementary as Elementary
+
+/// From this argument the asymptotic series is exact to working precision.
+const ASYMPTOTIC: Float64 = 12.0
+
+/// One minus the Euler constant, the slope of the logarithm at two.
+const SLOPE_AT_TWO: Float64 = 0.42278433509846713
+
+/// Half the logarithm of `2 * pi`.
+const HALF_LOG_TAU: Float64 = 0.9189385332046728
+
+/// Coefficients `(-1)^k (zeta(k) - 1) / k` of the expansion around two, from `k = 2`.
+const AROUND_TWO: Array[Float64] = [0.3224670334241132, -0.0673523010531981, 0.020580808427784546, -0.007385551028673986, 0.0028905103307415234, -0.001192753911703261, 0.0005096695247430425, -0.00022315475845357936, 9.945751278180853e-5, -4.492623673813314e-5, 2.0507212775670694e-5, -9.439488275268395e-6, 4.374866789907487e-6, -2.039215753801366e-6, 9.55141213040742e-7, -4.492469198764566e-7, 2.1207184805554667e-7, -1.00432248239681e-7, 4.769810169363981e-8, -2.2711094608943164e-8, 1.0838659214896955e-8, -5.183475041970047e-9, 2.4836745438024785e-9, -1.1921401405860912e-9, 5.731367241678862e-10, -2.7595228851242334e-10, 1.3304764374244491e-10, -6.422964563838101e-11, 3.104424774732227e-11]
+
+/// Coefficients of the asymptotic logarithm in `1 / x^2`, after a leading `1 / x`.
+const LOG_TAIL: Array[Float64] = [8.333333333333333e-2, -2.777777777777778e-3, 7.936507936507937e-4, -5.952380952380953e-4, 8.417508417508417e-4, -1.9175269175269176e-3, 6.410256410256411e-3]
+
+/// Coefficients of the asymptotic derivative in `1 / x^2`, after a leading `1 / x^2`.
+const DERIVATIVE_TAIL: Array[Float64] = [8.333333333333333e-2, -8.333333333333333e-3, 3.968253968253968e-3, -4.166666666666667e-3, 7.575757575757576e-3, -2.1092796092796094e-2, 8.333333333333333e-2]
+
+/// Evaluates a polynomial given lowest power first.
+fn polynomial(coefficients: &Array[Float64], x: Float64) -> Float64 {
+  var sum = 0.0
+
+  for i in 0..coefficients.length() { sum = sum * x + coefficients[coefficients.length() - 1 - i] }
+
+  sum
+}
+
+/// The logarithm at `2 + w` for `|w| <= 0.5`.
+fn aroundTwo(w: Float64) -> Float64 { w * (SLOPE_AT_TWO + w * polynomial(&AROUND_TWO, w)) }
+
+/// The logarithm for arguments of at least a half.
+fn logOfPositive(x: Float64) -> Float64 {
+  if x < 1.5 { return aroundTwo(x - 1.0) - Elementary.log1p(x - 1.0) }
+  if x < ASYMPTOTIC {
+    var shifted = x
+    var product = 1.0
+
+    while shifted > 2.5 {
+      shifted = shifted - 1.0
+      product = product * shifted
+    }
+
+    return aroundTwo(shifted - 2.0) + Elementary.log(product)
+  }
+
+  (x - 0.5) * (Elementary.log(x) - 1.0) - 0.5 + HALF_LOG_TAU + polynomial(&LOG_TAIL, 1.0 / (x * x)) / x
+}
+
+/// The logarithm of the absolute gamma function: infinite at zero, at the negative whole numbers, and at both infinities.
+@since("0.1.0")
+export fn logGamma(x: Float64) -> Float64 {
+  if F.isNan(x) { return x }
+  if F.isInfinite(x) { return F.abs(x) }
+  if x >= 0.5 { return logOfPositive(x) }
+
+  let offset = x - F.round(x)
+
+  if offset == 0.0 { return 1.0 / 0.0 }
+  if F.abs(x) < 1e-20 { return -Elementary.log(F.abs(x)) }
+
+  Elementary.log(F.pi() / F.abs(F.sin(F.pi() * offset))) - logOfPositive(1.0 - x)
+}
+
+/// The derivative of the logarithm: infinite at zero and undefined at the other poles.
+@since("0.1.0")
+export fn digamma(x: Float64) -> Float64 {
+  if F.isNan(x) || x == 1.0 / 0.0 { return x }
+  if x == 0.0 { return -1.0 / x }
+  if x < 0.0 {
+    let offset = x - F.round(x)
+
+    if offset == 0.0 || F.isInfinite(x) { return 0.0 / 0.0 }
+
+    return digamma(1.0 - x) - F.pi() * F.cos(F.pi() * offset) / F.sin(F.pi() * offset)
+  }
+
+  var shifted = x
+  var sum = 0.0
+
+  while shifted < ASYMPTOTIC {
+    sum = sum - 1.0 / shifted
+    shifted = shifted + 1.0
+  }
+
+  let inverseSquare = 1.0 / (shifted * shifted)
+
+  sum + Elementary.log(shifted) - 0.5 / shifted - inverseSquare * polynomial(&DERIVATIVE_TAIL, inverseSquare)
+}

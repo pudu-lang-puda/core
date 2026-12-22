@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /** @Kit.Training.Ops.Experiment.MetricPoint — one logged scalar metric at `step` */
 @since("0.1.0")
@@ -62,7 +62,7 @@ export type RunComparison = {
  */
 
 @since("0.1.0")
-export fn startRun(runId: Str, modelVersion: Str, datasetVersion: Str) -> Result[ExperimentRun, KitError] {
+export fn startRun(runId: Str, modelVersion: Str, datasetVersion: Str) -> Fallible[ExperimentRun] {
   if runId.isEmpty() { return Error.fail(Error.InvalidArgument, "ExperimentRun requires non-empty runId") }
 
   Ok(ExperimentRun{runId: runId, modelVersion: modelVersion, datasetVersion: datasetVersion, params: [], metrics: []})
@@ -93,7 +93,7 @@ export fn logParam(run: &ExperimentRun, key: Str, value: Str) -> ExperimentRun {
  */
 
 @since("0.1.0")
-export fn logMetric(run: &ExperimentRun, name: Str, step: Int, value: Float64) -> Result[ExperimentRun, KitError] {
+export fn logMetric(run: &ExperimentRun, name: Str, step: Int, value: Float64) -> Fallible[ExperimentRun] {
   if name.isEmpty() || !F.isFinite(value) {
     return Error.fail(Error.InvalidArgument, "logMetric requires non-empty name and finite value")
   }
@@ -111,7 +111,7 @@ export fn logMetric(run: &ExperimentRun, name: Str, step: Int, value: Float64) -
  */
 
 @since("0.1.0")
-export fn bestMetric(run: &ExperimentRun, metricName: Str, minimize: Bool) -> Result[Float64, KitError] {
+export fn bestMetric(run: &ExperimentRun, metricName: Str, minimize: Bool) -> Fallible[Float64] {
   var found = false
   var best = 0.0
 
@@ -140,7 +140,7 @@ export fn bestMetric(run: &ExperimentRun, metricName: Str, minimize: Bool) -> Re
  */
 
 @since("0.1.0")
-export fn ucbSuggest(candidates: &Array[Array[Float64]], trials: &Array[Trial], beta: Float64) -> Result[Int, KitError] {
+export fn ucbSuggest(candidates: &Array[Array[Float64]], trials: &Array[Trial], beta: Float64) -> Fallible[Int] {
   if candidates.isEmpty() || beta < 0.0 || !F.isFinite(beta) {
     return Error.fail(Error.InvalidArgument, "ucbSuggest requires non-empty candidates and non-negative beta")
   }
@@ -187,7 +187,7 @@ export fn ucbSuggest(candidates: &Array[Array[Float64]], trials: &Array[Trial], 
  */
 
 @since("0.1.0")
-export fn summarizeHarness(modelId: Str, cases: &Array[EvalCase]) -> Result[HarnessReport, KitError] {
+export fn summarizeHarness(modelId: Str, cases: &Array[EvalCase]) -> Fallible[HarnessReport] {
   if cases.isEmpty() { return Error.fail(Error.InvalidArgument, "summarizeHarness requires at least one EvalCase") }
 
   var scoreSum = 0.0
@@ -219,7 +219,7 @@ export fn compareRuns(
   candidate: &ExperimentRun,
   metricName: Str,
   minimize: Bool
-) -> Result[RunComparison, KitError] {
+) -> Fallible[RunComparison] {
   let baseBest = bestMetric(baseline, metricName, minimize)?
   let candBest = bestMetric(candidate, metricName, minimize)?
   let delta = candBest - baseBest

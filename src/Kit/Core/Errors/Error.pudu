@@ -5,6 +5,7 @@ module Kit.Core.Errors.Error
 import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
+import Kit.Core.Functions.Callback {TryBiMapper, TryMapper, TryProjection}
 
 /** @Kit.Core.Errors.Error.ErrorKind — the closed set of failure categories
  *
@@ -16,6 +17,7 @@ export type ErrorKind =
   | ShapeMismatch
   | InvalidArgument
   | OutOfBounds
+  | UndefinedResult
   | UnsupportedDType
   | UnsupportedOperation
   | DeviceUnavailable
@@ -23,6 +25,7 @@ export type ErrorKind =
   | CorruptArtifact
   | IntegrityFailure
   | IoFailure
+  | PeerLost
   | DependencyViolation
 derives Show, Ord, Encode, Decode
 
@@ -39,11 +42,40 @@ export type KindInfo = { code: Str, title: Str } derives Show, Ord, Encode, Deco
 @since("0.1.0")
 export type KitError = { kind: ErrorKind, message: Str } derives Show, Ord, Encode, Decode
 
+/** @Kit.Core.Errors.Error.Fallible — a value, or the package error that prevented it */
+@since("0.1.0")
+export type Fallible[T] = Result[T, KitError]
+
+/** @Kit.Core.Errors.Error.Threaded — the outcome of a step that carries state: the next state beside its value */
+@since("0.1.0")
+export template Threaded[S, T, E = KitError] {
+  Result[(S, T), E]
+}
+
+/** @Kit.Core.Errors.Error.Attempt — a callback that may fail with the package error, answering its input type unless told otherwise */
+@since("0.1.0")
+export template Attempt[I, O = I] {
+  TryMapper[I, O, KitError]
+}
+
+/** @Kit.Core.Errors.Error.AttemptOn — an `Attempt` that borrows its input */
+@since("0.1.0")
+export template AttemptOn[S, R = S] {
+  TryProjection[S, R, KitError]
+}
+
+/** @Kit.Core.Errors.Error.AttemptWith — an `Attempt` on two inputs, answering the type of the second unless told otherwise */
+@since("0.1.0")
+export template AttemptWith[A, B, O = B] {
+  TryBiMapper[A, B, O, KitError]
+}
+
 /// Stable code and title of every error kind.
 const KINDS: Map[ErrorKind, KindInfo] = mapOf([
     (ShapeMismatch, KindInfo{code: "AI0101", title: "shape mismatch"}),
     (InvalidArgument, KindInfo{code: "AI0102", title: "invalid argument"}),
     (OutOfBounds, KindInfo{code: "AI0103", title: "out of bounds"}),
+    (UndefinedResult, KindInfo{code: "AI0104", title: "undefined result"}),
     (UnsupportedDType, KindInfo{code: "AI0201", title: "unsupported dtype"}),
     (UnsupportedOperation, KindInfo{code: "AI0202", title: "unsupported operation"}),
     (DeviceUnavailable, KindInfo{code: "AI0301", title: "device unavailable"}),
@@ -51,6 +83,7 @@ const KINDS: Map[ErrorKind, KindInfo] = mapOf([
     (CorruptArtifact, KindInfo{code: "AI0401", title: "corrupt artifact"}),
     (IntegrityFailure, KindInfo{code: "AI0402", title: "integrity failure"}),
     (IoFailure, KindInfo{code: "AI0403", title: "io failure"}),
+    (PeerLost, KindInfo{code: "AI0404", title: "peer lost"}),
     (DependencyViolation, KindInfo{code: "AI0501", title: "dependency violation"})
   ])
 
@@ -72,7 +105,7 @@ export fn raise(kind: ErrorKind, message: Str) -> KitError { KitError{kind: kind
 
 /// A failed result of `kind` carrying `message`.
 @since("0.1.0")
-export fn fail[T](kind: ErrorKind, message: Str) -> Result[T, KitError] { Err(raise(kind, message)) }
+export fn fail[T](kind: ErrorKind, message: Str) -> Fallible[T] { Err(raise(kind, message)) }
 
 /// The stable code of `error`, such as `AI0101`.
 @since("0.1.0")

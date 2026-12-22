@@ -32,15 +32,23 @@ export type Window = {
   inputCount: Int
 }
 
-export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Result[Int, KitError]
-export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Result[Window, KitError]
+export type Rounding = | Down | Up
+
+export fn outputExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int) -> Fallible[Int]
+export fn roundedExtent(input: Int, kernel: Int, stride: Int, padding: Int, dilation: Int, rounding: Rounding) -> Fallible[Int]
+export fn windows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int]) -> Fallible[Window]
+export fn roundedWindows(shape: &Array[Int], kernel: &Array[Int], stride: &Array[Int], padding: &Array[Int], dilation: &Array[Int], rounding: Rounding) -> Fallible[Window]
 ```
+
+`Rounding` derives `Show`, `Ord`, `Encode`, and `Decode`.
 
 ### Governance
 
 - `shape` must have rank at least three and every spatial list must match the input's spatial rank (`InvalidArgument`).
 - Kernel extents must be positive; stride extents positive; padding and dilation non-negative.
 - `outputExtent` is `(input + 2 * padding - dilation * (kernel - 1) - 1) / stride + 1`; a non-positive result fails with `ShapeMismatch`.
+- `roundedExtent` is `outputExtent` when the rounding is `Down`, which drops a partial last stride. Under `Up`, a partial last stride adds one window, and that window is kept only when its start lies before `input + padding`. Otherwise the extent is the `Down` extent.
+- `windows` is `roundedWindows` with `Down`. `roundedWindows` builds the same index and mask geometry over the extents of `roundedExtent`, so a window that hangs over the end is partly masked.
 - `indices` has length `channels * positions * span` ordered `(n, c, outPosition, kernelPosition)`, mapping into the flattened row-major input; a padded position stores index zero.
 - `mask` has length `positions * span` ordered `(outPosition, kernelPosition)` with `1.0` when the position lands inside the input and `0.0` when it is padding. Validity does not depend on batch or channel, so the mask broadcasts across them.
 - `spatial` holds the output spatial extents; `inputCount` is the flattened input element count.
@@ -76,6 +84,7 @@ DEPTH MODERATE. Extent arithmetic, flat index mapping, and mask construction are
 
 ## Grill Log
 
+- **Q:** Why does `Up` keep a window that hangs over the end? **A:** Ceiling pooling keeps a final window that starts inside the input or its leading padding, and its positions past the end are masked. _Rationale:_ the mask already removes out-of-range positions, so the window adds no invalid reads. **RESOLVED**
 - **Q:** Why carry the mask separately from indices? **A:** Padding needs a zero value with a zero gradient. _Rationale:_ gathering index zero stays in bounds, and multiplying by a constant zero mask yields both zero value and zero gradient. _Rejected:_ padding tensors with a new recorded op. **RESOLVED**
 - **Q:** Why order indices `(n, c, outPosition, kernelPosition)`? **A:** Convolution reshapes and permutes this layout into patch rows; pooling reads it directly as windows. _Rationale:_ one enumeration serves both consumers. _Rejected:_ separate im2col and pooling index builders. **RESOLVED**
 

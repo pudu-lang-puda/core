@@ -22,11 +22,11 @@ Provides numerically stabilized normalization and activation functions that own 
 ### Signatures
 
 ```pudu
-export fn logSumExp(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Result[(Tape, Var), KitError]
-export fn logSoftmax(tape: &Tape, input: &Var, axis: Int) -> Result[(Tape, Var), KitError]
-export fn softmax(tape: &Tape, input: &Var, axis: Int) -> Result[(Tape, Var), KitError]
-export fn silu(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
-export fn gelu(tape: &Tape, input: &Var) -> Result[(Tape, Var), KitError]
+export fn logSumExp(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Taped[Var]
+export fn logSoftmax(tape: &Tape, input: &Var, axis: Int) -> Taped[Var]
+export fn softmax(tape: &Tape, input: &Var, axis: Int) -> Taped[Var]
+export fn silu(tape: &Tape, input: &Var) -> Taped[Var]
+export fn gelu(tape: &Tape, input: &Var) -> Taped[Var]
 ```
 
 ### Governance

@@ -4,7 +4,7 @@ module Kit.Core.Types.Shape
 
 import Kit.Core.Constants.Limits as Limits
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /// The extents rendered as `[2, 3]`.
 @since("0.1.0")
@@ -44,7 +44,7 @@ export fn count(shape: &Array[Int]) -> Int {
 
 /// Checks every extent is non-negative, the rank is bounded, and the element count stays within `MAX_ELEMENTS`.
 @since("0.1.0")
-export fn validate(shape: &Array[Int]) -> Result[Int, KitError] {
+export fn validate(shape: &Array[Int]) -> Fallible[Int] {
   if shape.length() > Limits.MAX_RANK {
     return Error.fail(Error.InvalidArgument, "rank " + shape.length().toText() + " exceeds " + Limits.MAX_RANK.toText())
   }
@@ -83,7 +83,7 @@ export fn rowMajor(shape: &Array[Int]) -> Array[Int] {
 
 /// The shape two operands broadcast to: trailing axes aligned, an extent of one stretching to the other.
 @since("0.1.0")
-export fn broadcast(left: &Array[Int], right: &Array[Int]) -> Result[Array[Int], KitError] {
+export fn broadcast(left: &Array[Int], right: &Array[Int]) -> Fallible[Array[Int]] {
   let rank = if left.length() > right.length() { left.length() } else { right.length() }
   var result: Array[Int] = []
 
@@ -112,7 +112,7 @@ fn extentFromEnd(shape: &Array[Int], back: Int) -> Int {
 
 /// Strides that read a tensor of `shape` and `strides` as if it had `target`: stretched axes move by zero.
 @since("0.1.0")
-export fn broadcastStrides(shape: &Array[Int], strides: &Array[Int], target: &Array[Int]) -> Result[Array[Int], KitError] {
+export fn broadcastStrides(shape: &Array[Int], strides: &Array[Int], target: &Array[Int]) -> Fallible[Array[Int]] {
   let lead = target.length() - shape.length()
 
   if lead < 0 { return Error.fail(Error.ShapeMismatch, "cannot broadcast " + render(shape) + " to " + render(target)) }
@@ -140,7 +140,7 @@ export fn broadcastStrides(shape: &Array[Int], strides: &Array[Int], target: &Ar
 
 /// `axis` counted from the front, accepting negative axes counted from the back.
 @since("0.1.0")
-export fn normalizeAxis(axis: Int, rank: Int) -> Result[Int, KitError] {
+export fn normalizeAxis(axis: Int, rank: Int) -> Fallible[Int] {
   let resolved = if axis < 0 { axis + rank } else { axis }
 
   if resolved < 0 || resolved >= rank {

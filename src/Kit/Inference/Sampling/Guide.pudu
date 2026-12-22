@@ -1,0 +1,135 @@
+/** @Kit.Inference.Sampling.Guide — the tokens that keep a text within a pattern, step by step */
+@since("0.1.0")
+module Kit.Inference.Sampling.Guide
+
+import Std.Option as Option
+import Std.Text as Text
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Inference.Sampling.Automaton as Automata
+import Kit.Inference.Sampling.Automaton {Automaton}
+import Kit.Inference.Sampling.Pattern {Pattern}
+
+/// The tokens in the order of their bytes, so that neighbours share their beginnings.
+/// `shared` counts the bytes that a token has in common with the one before it.
+type Lexis = { ids: Array[Int], octets: Array[Array[Int]], shared: Array[Int], end: Int }
+
+/** @Kit.Inference.Sampling.Guide.Guide — a place in the pattern. Allowed tokens are remembered per state */
+@since("0.1.0")
+export type Guide = { table: Automaton, lexis: Lexis, state: Int, ended: Bool, known: Map[Int, Array[Int]] }
+
+/** @Kit.Inference.Sampling.Guide.Permitted — the tokens that may come next, and the guide that remembers them */
+@since("0.1.0")
+export type Permitted = { guide: Guide, tokens: Array[Int] }
+
+/**
+ * Starts at the beginning of `pattern`.
+ *
+ * @param pattern  the texts to stay within
+ * @param spelling the bytes of every token by ID; a token without bytes is never allowed
+ * @param end      the token that ends a text, allowed exactly where the text is complete
+ */
+
+@since("0.1.0")
+export fn start(pattern: &Pattern, spelling: &Array[Array[Int]], end: Int) -> Fallible[Guide] {
+  if end < 0 || end >= spelling.length() { return Error.fail(Error.InvalidArgument, "the end token " + end.toText() + " is not among the " + spelling.length().toText() + " tokens") }
+
+  for octets in *spelling {
+    if !octets.filter(|octet: Int| octet < 0 || octet > 255).isEmpty() { return Error.fail(Error.InvalidArgument, "a token is spelled with bytes from 0 to 255, not " + show(octets)) }
+  }
+
+  Ok(Guide{table: Automata.compile(pattern)?, lexis: lexisOf(spelling, end), state: 0, ended: false, known: mapOf([])})
+}
+
+/// The tokens after which the text can still be completed, or the end token where it is complete.
+/// Refuses where the vocabulary has no token that goes on.
+@since("0.1.0")
+export fn permitted(guide: &Guide) -> Fallible[Permitted] {
+  if guide.ended { return Error.fail(Error.InvalidArgument, "the text has ended, so no token can follow") }
+  if let Some(tokens) = guide.known.get(guide.state) { return Ok(Permitted{guide: *guide, tokens: tokens}) }
+
+  let going = continuing(&guide.table, &guide.lexis, guide.state)
+  let tokens = if guide.table.accepting[guide.state] { going.push(guide.lexis.end) } else { going }
+
+  if tokens.isEmpty() { return Error.fail(Error.UnsupportedOperation, "no token of this vocabulary can go on from here within the pattern") }
+
+  Ok(Permitted{guide: Guide{..*guide, known: guide.known.insert(guide.state, tokens)}, tokens: tokens})
+}
+
+/// The guide after `token`, which has to be permitted.
+@since("0.1.0")
+export fn advance(guide: &Guide, token: Int) -> Fallible[Guide] {
+  let now = permitted(guide)?
+
+  if !now.tokens.contains(token) { return Error.fail(Error.InvalidArgument, "token " + token.toText() + " leaves the pattern") }
+  if token == guide.lexis.end { return Ok(Guide{..now.guide, ended: true}) }
+
+  Ok(Guide{..now.guide, state: Automata.follow(&guide.table, guide.state, &guide.lexis.octets[guide.lexis.ids.indexOf(token)])})
+}
+
+/// Whether the text so far is a complete text of the pattern.
+@since("0.1.0")
+export fn isComplete(guide: &Guide) -> Bool { guide.table.accepting[guide.state] }
+
+fn lexisOf(spelling: &Array[Array[Int]], end: Int) -> Lexis {
+  // One character per byte keeps the order of the bytes.
+  let keys = spelling.map(|octets: Array[Int]| Text.fromChars(&octets.map(|octet: Int| Option.unwrapOr(charFromCode(octet), '?'))))
+  let ids = (0..keys.length()).toArray().filter(|id: Int| id != end && !keys[id].isEmpty()).sortBy(|a: Int, b: Int| keys[a] < keys[b])
+  let octets = ids.map(|id: Int| spelling[id])
+  let shared = (0..ids.length()).toArray().map(|at: Int| if at == 0 { 0 } else { common(&octets[at - 1], &octets[at]) })
+
+  Lexis{ids: ids, octets: octets, shared: shared, end: end}
+}
+
+fn common(left: &Array[Int], right: &Array[Int]) -> Int {
+  var count = 0
+
+  while count < left.length() && count < right.length() && left[count] == right[count] { count = count + 1 }
+
+  count
+}
+
+/// Walks the tokens in order and keeps the states of the current one, so shared beginnings are followed once.
+fn continuing(table: &Automaton, lexis: &Lexis, state: Int) -> Array[Int] {
+  let (octets, shared, ids) = (lexis.octets, lexis.shared, lexis.ids)
+  let (moves, classes, width) = (table.moves, table.classes, table.width)
+  var path = [state]
+  // The bytes of the current token that lead somewhere, and whether the one behind them leads nowhere.
+  var good = 0
+  var stuck = false
+  var out: Array[Int] = []
+
+  for at in 0..ids.length() {
+    let same = shared[at]
+
+    // A beginning that led nowhere leads nowhere for every token that shares it.
+    if !(stuck && same > good) {
+      let token = octets[at]
+      let size = token.length()
+
+      if same < good {
+        path = path.slice(0, same + 1)
+        good = same
+      }
+
+      var now = path[good]
+
+      stuck = false
+
+      while !stuck && good < size {
+        now = moves[now * width + classes[token[good]]]
+
+        if now < 0 {
+          stuck = true
+        } else {
+          path = path.push(now)
+          good = good + 1
+        }
+      }
+
+      if !stuck { out = out.push(ids[at]) }
+    }
+  }
+
+  out
+}

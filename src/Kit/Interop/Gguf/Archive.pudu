@@ -1,0 +1,227 @@
+/** @Kit.Interop.Gguf.Archive — whole model archives: metadata, tensor directory, and data */
+@since("0.1.0")
+module Kit.Interop.Gguf.Archive
+
+import Std.Bytes as Bytes
+import Std.Fs as Fs
+import Std.Io as Io
+import Std.Option as Option
+import Kit.Core.Constants.Limits as Limits
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Interop.Gguf.Blocks as Blocks
+import Kit.Interop.Gguf.Format as Format
+import Kit.Interop.Gguf.Format {GgufTensorType}
+import Kit.Interop.Gguf.Value {Value}
+import Kit.Interop.Gguf.Value as Values
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Interop.Gguf.Archive.Entry — one tensor in the directory
+ *
+ * @field name      unique name
+ * @field shape     extents with the fastest dimension last, as everywhere in this package
+ * @field encoding  the number of the element encoding, which may be one that cannot be decoded
+ * @field offset    first byte within the data
+ */
+
+@since("0.1.0")
+export type Entry = { name: Str, shape: Array[Int], encoding: Int, offset: Int }
+
+/** @Kit.Interop.Gguf.Archive.Archive — a parsed archive, whose tensors are decoded on request */
+@since("0.1.0")
+export type Archive = { version: Int, metadata: Array[(Str, Value)], entries: Array[Entry], alignment: Int, data: Bytes }
+
+/** @Kit.Interop.Gguf.Archive.Stored — a tensor to write and the encoding to write it in */
+@since("0.1.0")
+export type Stored = { name: Str, tensor: Tensor, kind: GgufTensorType }
+
+const HEADER_BYTES: Int = 24
+
+const ALIGNMENT_KEY: Str = "general.alignment"
+
+const NAME_BYTES: Int = 64
+
+const KEY_BYTES: Int = 65535
+
+const MOST_DIMENSIONS: Int = 4
+
+const MAGIC: Str = "GGUF"
+
+/// Reads metadata and directory, and keeps the data as it is.
+@since("0.1.0")
+export fn parse(bytes: &Bytes) -> Fallible[Archive] {
+  let header = Format.inspectHeader(&Bytes.toArray(&bytes.take(HEADER_BYTES)).map(|octet: UInt8| Option.unwrapOr(convertInteger[Int](octet), 0)))?
+  var at = HEADER_BYTES
+  var metadata: Array[(Str, Value)] = []
+  var keys: Set[Str] = #{}
+
+  for _ in 0..header.metadataKvCount {
+    let (key, start) = Values.readText(bytes, at)?
+    let (value, next) = Values.read(bytes, start)?
+
+    if keys.contains(key) { return Error.fail(Error.CorruptArtifact, "the archive has the metadata key `" + key + "` twice") }
+
+    keys = keys.insert(key)
+    metadata = metadata.push((key, value))
+    at = next
+  }
+
+  let alignment = alignmentOf(&metadata)?
+  var entries: Array[Entry] = []
+  var names: Set[Str] = #{}
+
+  for _ in 0..header.tensorCount {
+    let (entry, next) = readEntry(bytes, at)?
+
+    if names.contains(entry.name) { return Error.fail(Error.CorruptArtifact, "the archive has the tensor `" + entry.name + "` twice") }
+
+    names = names.insert(entry.name)
+    entries = entries.push(entry)
+    at = next
+  }
+
+  // An archive without tensors may end before the padding.
+  let data = bytes.drop(aligned(at, alignment))
+
+  for entry in entries {
+    if entry.offset % alignment != 0 || entry.offset > data.length() { return Error.fail(Error.CorruptArtifact, "the tensor `" + entry.name + "` cannot lie at byte " + entry.offset.toText() + " of the data") }
+  }
+
+  Ok(Archive{version: header.version, metadata: metadata, entries: entries, alignment: alignment, data: data})
+}
+
+/// Reads the archive at `path`.
+@since("0.1.0")
+export fn load(path: Str) -> Fallible[Archive] {
+  match Io.readAllBytes(path) {
+    case Ok(bytes) => parse(&bytes)
+    case Err(_) => Error.fail(Error.IoFailure, "cannot read `" + path + "`")
+  }
+}
+
+/// The metadata value under `key`.
+@since("0.1.0")
+export fn metadataOf(archive: &Archive, key: Str) -> Option[Value] { valueOf(&archive.metadata, key) }
+
+/// Decodes the tensor called `name`.
+@since("0.1.0")
+export fn tensorOf(archive: &Archive, name: Str) -> Fallible[Tensor] {
+  let found = archive.entries.filter(|entry: Entry| entry.name == name)
+
+  if found.isEmpty() { return Error.fail(Error.InvalidArgument, "the archive has no tensor `" + name + "`") }
+
+  let entry = found[0]
+  let kind = Blocks.kindOf(entry.encoding)?
+  let encoding = Blocks.encodingOf(kind)?
+  let size = bytesFor(&entry.shape, &encoding, name)?
+
+  if size > archive.data.length() - entry.offset { return Error.fail(Error.CorruptArtifact, "the tensor `" + name + "` ends after the archive") }
+
+  Ok(Tensors.wrap(Blocks.decode(kind, &archive.data.slice(entry.offset, entry.offset + size))?, entry.shape, encoding.dtype))
+}
+
+/// The bytes of an archive with `metadata` and `tensors` in their order.
+@since("0.1.0")
+export fn write(metadata: &Array[(Str, Value)], tensors: &Array[Stored]) -> Fallible[Bytes] {
+  let alignment = alignmentOf(metadata)?
+  var head = [Bytes.fromText(MAGIC), Values.writeCount(Format.GGUF_V3, 4), Values.writeCount(tensors.length(), 8), Values.writeCount(metadata.length(), 8)]
+  var keys: Set[Str] = #{}
+
+  for (key, value) in *metadata {
+    if key.isEmpty() || Bytes.fromText(key).length() > KEY_BYTES || keys.contains(key) { return Error.fail(Error.InvalidArgument, "the metadata key `" + key + "` is empty, too long, or there twice") }
+
+    keys = keys.insert(key)
+    head = head.push(Values.writeText(key)).push(Values.write(&value)?)
+  }
+
+  var names: Set[Str] = #{}
+  var data: Array[Bytes] = []
+  var offset = 0
+
+  for stored in *tensors {
+    let shape = stored.tensor.shape
+
+    if stored.name.isEmpty() || Bytes.fromText(stored.name).length() > NAME_BYTES || names.contains(stored.name) { return Error.fail(Error.InvalidArgument, "the tensor name `" + stored.name + "` is empty, longer than 64 bytes, or there twice") }
+    if shape.length() > MOST_DIMENSIONS { return Error.fail(Error.ShapeMismatch, "the tensor `" + stored.name + "` has more than 4 dimensions") }
+
+    let encoding = Blocks.encodingOf(stored.kind)?
+    let _size = bytesFor(&shape, &encoding, stored.name)?
+    let bytes = Blocks.encode(stored.kind, &Tensors.lanes(&stored.tensor))?
+
+    names = names.insert(stored.name)
+    head = head.push(Values.writeText(stored.name)).push(Values.writeCount(shape.length(), 4))
+
+    for extent in shape.reverse() { head = head.push(Values.writeCount(extent, 8)) }
+
+    head = head.push(Values.writeCount(encoding.id, 4)).push(Values.writeCount(offset, 8))
+    data = data.push(bytes).push(padding(bytes.length(), alignment))
+    offset = aligned(offset + bytes.length(), alignment)
+  }
+
+  let front = Bytes.join(&head)
+
+  Ok(Bytes.join(&[front, padding(front.length(), alignment)].concat(data)))
+}
+
+/// Writes an archive to `path`, which holds either the old content or the whole new one.
+@since("0.1.0")
+export fn save(path: Str, metadata: &Array[(Str, Value)], tensors: &Array[Stored]) -> Fallible[()] {
+  match Fs.writeAtomically(path, &write(metadata, tensors)?) {
+    case Ok(_) => Ok(())
+    case Err(_) => Error.fail(Error.IoFailure, "cannot write `" + path + "`")
+  }
+}
+
+fn valueOf(metadata: &Array[(Str, Value)], key: Str) -> Option[Value] {
+  let found = metadata.filter(|pair: (Str, Value)| pair[0] == key)
+
+  if found.isEmpty() { None } else { Some(found[0][1]) }
+}
+
+fn alignmentOf(metadata: &Array[(Str, Value)]) -> Fallible[Int] {
+  match valueOf(metadata, ALIGNMENT_KEY) {
+    case None => Ok(Format.DEFAULT_ALIGNMENT)
+    case Some(Values.Whole(Values.U32, size)) => if size > 0 && size % 8 == 0 { Ok(size) } else { Error.fail(Error.InvalidArgument, "an alignment is a multiple of 8, not " + size.toText()) }
+    case Some(other) => Error.fail(Error.InvalidArgument, "an alignment cannot be " + show(other))
+  }
+}
+
+fn readEntry(bytes: &Bytes, at: Int) -> Fallible[(Entry, Int)] {
+  let (name, start) = Values.readText(bytes, at)?
+  let rank = Values.readCount(bytes, start, 4)?
+
+  if Bytes.fromText(name).length() > NAME_BYTES { return Error.fail(Error.CorruptArtifact, "the tensor name `" + name + "` is longer than 64 bytes") }
+  if rank > MOST_DIMENSIONS { return Error.fail(Error.CorruptArtifact, "the tensor `" + name + "` has " + rank.toText() + " dimensions, above 4") }
+
+  var shape: Array[Int] = []
+  var next = start + 4
+
+  // The archive names the fastest dimension first.
+  for _ in 0..rank {
+    shape = [Values.readCount(bytes, next, 8)?].concat(shape)
+    next = next + 8
+  }
+
+  Ok((Entry{name: name, shape: shape, encoding: Values.readCount(bytes, next, 4)?, offset: Values.readCount(bytes, next + 4, 8)?}, next + 12))
+}
+
+/// Bytes of a tensor, whose last dimension has to fill whole blocks.
+fn bytesFor(shape: &Array[Int], encoding: &Blocks.Encoding, name: Str) -> Fallible[Int] {
+  let last = if shape.isEmpty() { 1 } else { shape[shape.length() - 1] }
+  var count = 1
+
+  if last % encoding.elements != 0 { return Error.fail(Error.ShapeMismatch, "the last dimension of `" + name + "` is " + last.toText() + ", which does not fill blocks of " + encoding.elements.toText()) }
+
+  for extent in *shape {
+    if extent > 0 && count > Limits.MAX_ELEMENTS / extent { return Error.fail(Error.CorruptArtifact, "the tensor `" + name + "` has more elements than any tensor may have") }
+
+    count = count * extent
+  }
+
+  Ok(count / encoding.elements * encoding.bytes)
+}
+
+fn aligned(size: Int, alignment: Int) -> Int { (size + alignment - 1) / alignment * alignment }
+
+fn padding(size: Int, alignment: Int) -> Bytes { Bytes.repeat(&Bytes.fromArray(&[0u8]), aligned(size, alignment) - size) }

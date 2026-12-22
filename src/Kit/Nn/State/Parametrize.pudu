@@ -3,15 +3,14 @@
 module Kit.Nn.State.Parametrize
 
 import Std.Math.Float as F
-import Std.Option as Option
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryTransform}
 import Kit.Core.Functions.Combinators as Combinators
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Pruning as Pruning
-import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
 import Kit.Nn.State.Utils as Utils
 import Kit.Tensor.Construct.Create as Create
@@ -68,7 +67,7 @@ export type UninitializedBuffer = { dtype: DType, persistent: Bool, materialized
  */
 
 @since("0.1.0")
-export type ParametrizationList = { original: Tensor, transforms: Array[TryTransform[Tensor, KitError]] }
+export type ParametrizationList = { original: Tensor, transforms: Array[Attempt[Tensor]] }
 
 /**
  * Ordered sequence of binary pruning masks composed sequentially over a parameter.
@@ -83,7 +82,7 @@ export type PruningContainer = { masks: Array[Tensor] }
 fn originalKey(name: Str) -> Str { "parametrizations." + name + ".original" }
 
 /// Rebuilds `store` omitting any key equal to `dropA` or `dropB`.
-fn stripKeys(store: &Store, dropA: Str, dropB: Str) -> Result[Store, KitError] {
+fn stripKeys(store: &Store, dropA: Str, dropB: Str) -> Fallible[Store] {
   var next = Stores.empty()
 
   for key in store.order {
@@ -99,7 +98,7 @@ fn stripKeys(store: &Store, dropA: Str, dropB: Str) -> Result[Store, KitError] {
 }
 
 /// Applies every transform in `transforms` sequentially starting from `base`.
-fn applyChain(base: &Tensor, transforms: &Array[TryTransform[Tensor, KitError]]) -> Result[Tensor, KitError] {
+fn applyChain(base: &Tensor, transforms: &Array[Attempt[Tensor]]) -> Fallible[Tensor] {
   Combinators.tryPipe(*base, transforms)
 }
 
@@ -109,7 +108,7 @@ fn normalizeVec(values: &Array[Float64], eps: Float64) -> Array[Float64] {
 
   for v in *values { sq = sq + v * v }
 
-  let denom = Option.unwrapOr(F.sqrt(sq), 0.0)
+  let denom = Elementary.sqrt(sq)
   let safe = if denom > eps { denom } else { eps }
   var out: Array[Float64] = []
 
@@ -144,7 +143,7 @@ export fn isLazy(param: &UninitializedParameter) -> Bool {
  */
 
 @since("0.1.0")
-export fn spectralNorm(weight: &Tensor, u: &Tensor, nPowerIterations: Int, eps: Float64) -> Result[(Tensor, Tensor, Float64), KitError] {
+export fn spectralNorm(weight: &Tensor, u: &Tensor, nPowerIterations: Int, eps: Float64) -> Fallible[(Tensor, Tensor, Float64)] {
   if Tensors.rank(weight) < 2 || Tensors.rank(u) != 1 || u.shape[0] != weight.shape[0] {
     return Error.fail(Error.ShapeMismatch, "spectralNorm requires rank >= 2 weight and u [weight.shape[0]]")
   }
@@ -216,7 +215,7 @@ export fn spectralNorm(weight: &Tensor, u: &Tensor, nPowerIterations: Int, eps: 
  */
 
 @since("0.1.0")
-export fn removeSpectralNorm(weight: &Tensor, u: &Tensor, v: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn removeSpectralNorm(weight: &Tensor, u: &Tensor, v: &Tensor, eps: Float64) -> Fallible[Tensor] {
   if Tensors.rank(weight) < 2 || Tensors.rank(u) != 1 || Tensors.rank(v) != 1 {
     return Error.fail(Error.ShapeMismatch, "removeSpectralNorm requires rank >= 2 weight and rank-1 u, v")
   }
@@ -261,7 +260,7 @@ export fn removeSpectralNorm(weight: &Tensor, u: &Tensor, v: &Tensor, eps: Float
  */
 
 @since("0.1.0")
-export fn removeWeightNorm(v: &Tensor, g: &Tensor) -> Result[Tensor, KitError] {
+export fn removeWeightNorm(v: &Tensor, g: &Tensor) -> Fallible[Tensor] {
   Utils.weightNorm(v, g)
 }
 
@@ -281,8 +280,8 @@ export fn registerParametrization(
   store: &Store,
   name: Str,
   list: &ParametrizationList,
-  transform: TryTransform[Tensor, KitError]
-) -> Result[(Store, ParametrizationList), KitError] {
+  transform: Attempt[Tensor]
+) -> Stored[ParametrizationList] {
   let current = Stores.get(store, name)?
   let origKey = originalKey(name)
   let base = if Stores.has(store, origKey) { list.original } else { current }
@@ -312,7 +311,7 @@ export fn removeParametrizations(
   name: Str,
   list: &ParametrizationList,
   leaveParametrized: Bool
-) -> Result[Store, KitError] {
+) -> Fallible[Store] {
   let origKey = originalKey(name)
 
   if !Stores.has(store, origKey) {
@@ -354,7 +353,7 @@ export fn transferParametrizationsAndParams(
   toStore: &Store,
   name: Str,
   list: &ParametrizationList
-) -> Result[(Store, ParametrizationList), KitError] {
+) -> Stored[ParametrizationList] {
   let origKey = originalKey(name)
 
   if !Stores.has(fromStore, origKey) {
@@ -393,7 +392,7 @@ export fn isPruned(store: &Store, name: Str) -> Bool {
  */
 
 @since("0.1.0")
-export fn removePruning(store: &Store, name: Str) -> Result[Store, KitError] {
+export fn removePruning(store: &Store, name: Str) -> Fallible[Store] {
   let origKey = name + "_orig"
   let maskKey = name + "_mask"
 
@@ -418,7 +417,7 @@ export fn removePruning(store: &Store, name: Str) -> Result[Store, KitError] {
  */
 
 @since("0.1.0")
-export fn skipInit(shape: &Array[Int], dtype: DType) -> Result[Tensor, KitError] {
+export fn skipInit(shape: &Array[Int], dtype: DType) -> Fallible[Tensor] {
   if !Dtypes.isFloating(dtype) {
     return Error.fail(Error.UnsupportedDType, "skipInit requires a floating dtype, got " + Dtypes.name(dtype))
   }

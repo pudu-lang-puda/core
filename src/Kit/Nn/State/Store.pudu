@@ -18,7 +18,7 @@ import Kit.Autograd.Engine.Backward {Gradients}
 import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible, Threaded}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -27,6 +27,10 @@ import Kit.Tensor.Storage.Tensor as Tensors
 /** @Kit.Nn.State.Store.Store — parameter tensors by name, in insertion order, with a frozen-name set */
 @since("0.1.0")
 export type Store = { order: Array[Str], tensors: Map[Str, Tensor], frozen: Set[Str] }
+
+/** @Kit.Nn.State.Store.Stored — the updated store beside a value */
+@since("0.1.0")
+export type Stored[T] = Threaded[Store, T]
 
 /** @Kit.Nn.State.Store.Bound — a store's parameters as tracked variables on one tape */
 @since("0.1.0")
@@ -38,7 +42,7 @@ export fn empty() -> Store { Store{order: [], tensors: mapOf([]), frozen: #{}} }
 
 /// `store` with `tensor` added under `name`; a name may be used once.
 @since("0.1.0")
-export fn insert(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitError] {
+export fn insert(store: &Store, name: Str, tensor: Tensor) -> Fallible[Store] {
   if store.tensors.containsKey(name) { return Error.fail(Error.InvalidArgument, "parameter `" + name + "` already exists") }
 
   Ok(Store{order: store.order.push(name), tensors: store.tensors.insert(name, tensor), frozen: store.frozen})
@@ -46,7 +50,7 @@ export fn insert(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitE
 
 /// `store` with `name` set to `tensor`: replaces an existing entry of equal shape or appends a new unfrozen name.
 @since("0.1.0")
-export fn upsert(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitError] {
+export fn upsert(store: &Store, name: Str, tensor: Tensor) -> Fallible[Store] {
   if has(store, name) { return replace(store, name, tensor) }
 
   insert(store, name, tensor)
@@ -54,7 +58,7 @@ export fn upsert(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitE
 
 /// `store` with the parameter `name` replaced by `tensor` of the same shape.
 @since("0.1.0")
-export fn replace(store: &Store, name: Str, tensor: Tensor) -> Result[Store, KitError] {
+export fn replace(store: &Store, name: Str, tensor: Tensor) -> Fallible[Store] {
   let current = get(store, name)?
 
   if current.shape != tensor.shape {
@@ -66,7 +70,7 @@ export fn replace(store: &Store, name: Str, tensor: Tensor) -> Result[Store, Kit
 
 /// The parameter `name`.
 @since("0.1.0")
-export fn get(store: &Store, name: Str) -> Result[Tensor, KitError] {
+export fn get(store: &Store, name: Str) -> Fallible[Tensor] {
   match store.tensors.get(name) {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.InvalidArgument, "no parameter `" + name + "`")
@@ -95,7 +99,7 @@ export fn count(store: &Store) -> Int {
 
 /// `store` with `name` frozen; the name must exist.
 @since("0.1.0")
-export fn freeze(store: &Store, name: Str) -> Result[Store, KitError] {
+export fn freeze(store: &Store, name: Str) -> Fallible[Store] {
   let _ = get(store, name)?
 
   Ok(Store{..*store, frozen: store.frozen.insert(name)})
@@ -103,7 +107,7 @@ export fn freeze(store: &Store, name: Str) -> Result[Store, KitError] {
 
 /// `store` with `name` made trainable again; the name must exist.
 @since("0.1.0")
-export fn unfreeze(store: &Store, name: Str) -> Result[Store, KitError] {
+export fn unfreeze(store: &Store, name: Str) -> Fallible[Store] {
   let _ = get(store, name)?
 
   Ok(Store{..*store, frozen: store.frozen.remove(name)})
@@ -134,7 +138,7 @@ export fn trainable(store: &Store) -> Store {
 
 /// `store` with every entry of `incoming` loaded; each incoming name must exist with the same shape.
 @since("0.1.0")
-export fn load(store: &Store, incoming: &Store) -> Result[Store, KitError] {
+export fn load(store: &Store, incoming: &Store) -> Fallible[Store] {
   var current = *store
 
   for name in incoming.order {
@@ -148,7 +152,7 @@ export fn load(store: &Store, incoming: &Store) -> Result[Store, KitError] {
 
 /// `store` with every entry and frozen flag of `other` added; colliding names fail.
 @since("0.1.0")
-export fn merge(store: &Store, other: &Store) -> Result[Store, KitError] {
+export fn merge(store: &Store, other: &Store) -> Fallible[Store] {
   for name in other.order {
     if has(store, name) { return Error.fail(Error.InvalidArgument, "parameter `" + name + "` already exists") }
   }
@@ -185,7 +189,7 @@ export fn bind(tape: &Tape, store: &Store) -> (Tape, Bound) {
 
 /// The bound variable of parameter `name`.
 @since("0.1.0")
-export fn varOf(bound: &Bound, name: Str) -> Result[Var, KitError] {
+export fn varOf(bound: &Bound, name: Str) -> Fallible[Var] {
   match bound.vars.get(name) {
     case Some(found) => Ok(found)
     case None => Error.fail(Error.InvalidArgument, "parameter `" + name + "` is not bound")
@@ -194,7 +198,7 @@ export fn varOf(bound: &Bound, name: Str) -> Result[Var, KitError] {
 
 /// The gradient of every parameter of `store`, by name; zero for a parameter the output did not reach.
 @since("0.1.0")
-export fn gradientsOf(grads: &Gradients, bound: &Bound, store: &Store) -> Result[Store, KitError] {
+export fn gradientsOf(grads: &Gradients, bound: &Bound, store: &Store) -> Fallible[Store] {
   var found = empty()
 
   for name in store.order {
@@ -249,7 +253,7 @@ export fn selectPrefix(store: &Store, prefix: Str) -> Store {
  */
 
 @since("0.1.0")
-export fn emaUpdate(target: &Store, source: &Store, decay: Float64) -> Result[Store, KitError] {
+export fn emaUpdate(target: &Store, source: &Store, decay: Float64) -> Fallible[Store] {
   if decay < 0.0 || decay > 1.0 || !F.isFinite(decay) {
     return Error.fail(Error.InvalidArgument, "emaUpdate decay must lie in [0.0, 1.0]")
   }

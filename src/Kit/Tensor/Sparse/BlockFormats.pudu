@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -50,7 +50,7 @@ export type BsrMatrix = { rows: Int, cols: Int, blockR: Int, blockC: Int, crowIn
 export type BscMatrix = { rows: Int, cols: Int, blockR: Int, blockC: Int, ccolIndices: Array[Int], rowIndices: Array[Int], values: Array[Float64], dtype: DType } derives Show, Ord, Encode, Decode
 
 /// Validates rank-2 dense input and exact block divisibility for BSR/BSC conversion.
-fn validateBlockInput(dense: &Tensor, blockR: Int, blockC: Int) -> Result[(Int, Int), KitError] {
+fn validateBlockInput(dense: &Tensor, blockR: Int, blockC: Int) -> Fallible[(Int, Int)] {
   if Tensors.rank(dense) != 2 {
     return Error.fail(Error.ShapeMismatch, "block sparse conversion requires a rank-2 tensor, got " + Shape.render(&dense.shape))
   }
@@ -77,7 +77,7 @@ fn blockHasNonZero(raw: &Array[Float64], cols: Int, br: Int, bc: Int, blockR: In
     let rowOff = (rBase + dr) * cols + cBase
 
     for dc in 0..blockC {
-      if F.abs(raw[rowOff + dc]) > 0.0 { return true }
+      if raw[rowOff + dc] != 0.0 { return true }
     }
   }
 
@@ -109,7 +109,7 @@ fn appendBlock(dst: Array[Float64], raw: &Array[Float64], cols: Int, br: Int, bc
  */
 
 @since("0.1.0")
-export fn sparseBsrTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BsrMatrix, KitError] {
+export fn sparseBsrTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Fallible[BsrMatrix] {
   let (rows, cols) = validateBlockInput(dense, blockR, blockC)?
   let nBr = rows / blockR
   let nBc = cols / blockC
@@ -142,7 +142,7 @@ export fn sparseBsrTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Result[Bs
  */
 
 @since("0.1.0")
-export fn sparseBscTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BscMatrix, KitError] {
+export fn sparseBscTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Fallible[BscMatrix] {
   let (rows, cols) = validateBlockInput(dense, blockR, blockC)?
   let nBr = rows / blockR
   let nBc = cols / blockC
@@ -175,7 +175,7 @@ export fn sparseBscTensor(dense: &Tensor, blockR: Int, blockC: Int) -> Result[Bs
  */
 
 @since("0.1.0")
-export fn toSparseBsr(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BsrMatrix, KitError] {
+export fn toSparseBsr(dense: &Tensor, blockR: Int, blockC: Int) -> Fallible[BsrMatrix] {
   sparseBsrTensor(dense, blockR, blockC)
 }
 
@@ -189,7 +189,7 @@ export fn toSparseBsr(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BsrMat
  */
 
 @since("0.1.0")
-export fn toSparseBsc(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BscMatrix, KitError] {
+export fn toSparseBsc(dense: &Tensor, blockR: Int, blockC: Int) -> Fallible[BscMatrix] {
   sparseBscTensor(dense, blockR, blockC)
 }
 
@@ -201,7 +201,7 @@ export fn toSparseBsc(dense: &Tensor, blockR: Int, blockC: Int) -> Result[BscMat
  */
 
 @since("0.1.0")
-export fn toSparse(dense: &Tensor) -> Result[CooMatrix, KitError] { SparseOps.cooFromDense(dense, 0.0) }
+export fn toSparse(dense: &Tensor) -> Fallible[CooMatrix] { SparseOps.cooFromDense(dense, 0.0) }
 
 /**
  * Returns `true` when `csr` satisfies all CSR structural invariants.
@@ -281,7 +281,7 @@ export fn sparseDim(csr: &CsrMatrix) -> Int {
  */
 
 @since("0.1.0")
-export fn smm(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError] { Csr.spmm(a, b) }
+export fn smm(a: &CsrMatrix, b: &Tensor) -> Fallible[Tensor] { Csr.spmm(a, b) }
 
 /**
  * Computes dense-output sparse-dense matrix multiplication `a @ b`.
@@ -292,7 +292,7 @@ export fn smm(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError] { Csr.spmm(
  */
 
 @since("0.1.0")
-export fn dsmm(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError] { Csr.spmm(a, b) }
+export fn dsmm(a: &CsrMatrix, b: &Tensor) -> Fallible[Tensor] { Csr.spmm(a, b) }
 
 /**
  * Computes hybrid sparse-dense matrix multiplication `a @ b`, returning a compressed `CsrMatrix`.
@@ -303,7 +303,7 @@ export fn dsmm(a: &CsrMatrix, b: &Tensor) -> Result[Tensor, KitError] { Csr.spmm
  */
 
 @since("0.1.0")
-export fn hsmm(a: &CsrMatrix, b: &Tensor) -> Result[CsrMatrix, KitError] {
+export fn hsmm(a: &CsrMatrix, b: &Tensor) -> Fallible[CsrMatrix] {
   let dense = Csr.spmm(a, b)?
 
   Csr.fromDense(&dense, 0.0)
@@ -318,7 +318,7 @@ export fn hsmm(a: &CsrMatrix, b: &Tensor) -> Result[CsrMatrix, KitError] {
  */
 
 @since("0.1.0")
-export fn hspmm(a: &CsrMatrix, b: &Tensor) -> Result[CsrMatrix, KitError] { hsmm(a, b) }
+export fn hspmm(a: &CsrMatrix, b: &Tensor) -> Fallible[CsrMatrix] { hsmm(a, b) }
 
 /**
  * Computes `beta * input + alpha * (a @ b)` for dense `input`, sparse CSR `a`, and dense `b`.
@@ -332,7 +332,7 @@ export fn hspmm(a: &CsrMatrix, b: &Tensor) -> Result[CsrMatrix, KitError] { hsmm
  */
 
 @since("0.1.0")
-export fn saddmm(input: &Tensor, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Result[Tensor, KitError] {
+export fn saddmm(input: &Tensor, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Fallible[Tensor] {
   if !F.isFinite(beta) || !F.isFinite(alpha) {
     return Error.fail(Error.InvalidArgument, "saddmm beta and alpha must be finite")
   }
@@ -364,7 +364,7 @@ export fn saddmm(input: &Tensor, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha
  */
 
 @since("0.1.0")
-export fn sspaddmm(input: &CsrMatrix, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Result[CsrMatrix, KitError] {
+export fn sspaddmm(input: &CsrMatrix, a: &CsrMatrix, b: &Tensor, beta: Float64, alpha: Float64) -> Fallible[CsrMatrix] {
   let denseIn = Csr.toDense(input)?
   let res = saddmm(&denseIn, a, b, beta, alpha)?
 
@@ -379,6 +379,6 @@ export fn sspaddmm(input: &CsrMatrix, a: &CsrMatrix, b: &Tensor, beta: Float64, 
  */
 
 @since("0.1.0")
-export fn checkSparseTensorInvariants(csr: &CsrMatrix) -> Result[Bool, KitError] {
+export fn checkSparseTensorInvariants(csr: &CsrMatrix) -> Fallible[Bool] {
   Formats.checkSparseInvariants(csr)
 }

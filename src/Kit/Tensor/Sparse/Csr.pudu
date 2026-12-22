@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -36,7 +36,7 @@ export type CsrMatrix = { rows: Int, cols: Int, values: Array[Float64], colIndic
  */
 
 @since("0.1.0")
-export fn fromDense(tensor: &Tensor, tolerance: Float64) -> Result[CsrMatrix, KitError] {
+export fn fromDense(tensor: &Tensor, tolerance: Float64) -> Fallible[CsrMatrix] {
   if Tensors.rank(tensor) != 2 {
     return Error.fail(Error.ShapeMismatch, "CSR fromDense requires a rank-2 tensor, got " + Shape.render(&tensor.shape))
   }
@@ -55,7 +55,7 @@ export fn fromDense(tensor: &Tensor, tolerance: Float64) -> Result[CsrMatrix, Ki
     for c in 0..cols {
       let v = raw[r * cols + c]
 
-      if F.abs(v) > tolerance {
+      if !(F.abs(v) <= tolerance) {
         values = values.push(v)
         colIndices = colIndices.push(c)
       }
@@ -75,7 +75,7 @@ export fn fromDense(tensor: &Tensor, tolerance: Float64) -> Result[CsrMatrix, Ki
  */
 
 @since("0.1.0")
-export fn toDense(matrix: &CsrMatrix) -> Result[Tensor, KitError] {
+export fn toDense(matrix: &CsrMatrix) -> Fallible[Tensor] {
   let total = matrix.rows * matrix.cols
   var out: Array[Float64] = []
 
@@ -126,7 +126,7 @@ export fn density(matrix: &CsrMatrix) -> Float64 {
  */
 
 @since("0.1.0")
-export fn spmv(matrix: &CsrMatrix, vector: &Tensor) -> Result[Tensor, KitError] {
+export fn spmv(matrix: &CsrMatrix, vector: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(vector) != 1 || vector.shape[0] != matrix.cols {
     return Error.fail(Error.ShapeMismatch, "spmv expects vector of length " + matrix.cols.toText() + ", got " + Shape.render(&vector.shape))
   }
@@ -156,7 +156,7 @@ export fn spmv(matrix: &CsrMatrix, vector: &Tensor) -> Result[Tensor, KitError] 
  */
 
 @since("0.1.0")
-export fn spmm(matrix: &CsrMatrix, dense: &Tensor) -> Result[Tensor, KitError] {
+export fn spmm(matrix: &CsrMatrix, dense: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(dense) != 2 || dense.shape[0] != matrix.cols {
     return Error.fail(Error.ShapeMismatch, "spmm expects dense matrix [" + matrix.cols.toText() + ", n], got " + Shape.render(&dense.shape))
   }

@@ -1,0 +1,219 @@
+/** @Kit.Tensor.Ops.Einsum — sums of products named by their axes, for any number of operands
+ *
+ * An equation such as `bij,bjk->bik` gives every axis a letter. Operands are taken from the left:
+ * a letter that no later operand and no answer needs is summed as soon as possible, and each pair
+ * becomes one batched matrix product, so the cost is that of the products and not of a loop over
+ * every letter at once.
+ */
+
+@since("0.1.0")
+module Kit.Tensor.Ops.Einsum
+
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.CastsAndMeta as Casts
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// A tensor with one letter for each of its axes.
+type Term = { labels: Array[Char], tensor: Tensor }
+
+/// An equation split into the letters of every operand and of the answer.
+type Equation = { inputs: Array[Array[Char]], output: Array[Char] }
+
+fn isLetter(symbol: Char) -> Bool { (symbol >= 'a' && symbol <= 'z') || (symbol >= 'A' && symbol <= 'Z') }
+
+/// The letters of one operand, refused when they hold anything else.
+fn lettersOf(text: Str) -> Fallible[Array[Char]] {
+  let letters = text.trim().chars()
+
+  for symbol in letters {
+    if !isLetter(symbol) { return Error.fail(Error.InvalidArgument, "einsum axes are single letters, got " + text) }
+  }
+
+  Ok(letters)
+}
+
+/// Without an arrow the answer keeps, in alphabetical order, the letters that occur once.
+fn impliedOutput(inputs: &Array[Array[Char]]) -> Array[Char] {
+  var seen: Array[Char] = []
+
+  for letters in *inputs { seen = seen.concat(letters) }
+
+  var kept: Array[Char] = []
+
+  for symbol in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".chars() {
+    if seen.filter(|other: Char| other == symbol).length() == 1 { kept = kept.push(symbol) }
+  }
+
+  kept
+}
+
+fn parsed(equation: Str) -> Fallible[Equation] {
+  let sides = equation.split("->")
+
+  if sides.length() > 2 { return Error.fail(Error.InvalidArgument, "einsum takes one arrow, got " + equation) }
+
+  var inputs: Array[Array[Char]] = []
+
+  for text in sides[0].split(",") { inputs = inputs.push(lettersOf(text)?) }
+
+  if sides.length() == 1 { return Ok(Equation{inputs: inputs, output: impliedOutput(&inputs)}) }
+
+  let output = lettersOf(sides[1])?
+
+  for i in 0..output.length() {
+    if output.slice(0, i).contains(output[i]) || inputs.filter(|letters: Array[Char]| letters.contains(output[i])).isEmpty() {
+      return Error.fail(Error.InvalidArgument, "each axis of an einsum answer comes from an operand and appears once, got " + equation)
+    }
+  }
+
+  Ok(Equation{inputs: inputs, output: output})
+}
+
+/// The place of a letter among the axes, which the caller knows to hold it.
+fn axisOf(labels: &Array[Char], symbol: Char) -> Int {
+  var axis = 0
+
+  while labels[axis] != symbol { axis = axis + 1 }
+
+  axis
+}
+
+fn extentOf(term: &Term, symbol: Char) -> Int { term.tensor.shape[axisOf(&term.labels, symbol)] }
+
+fn extentsOf(term: &Term, symbols: &Array[Char]) -> Array[Int] { symbols.map(|symbol: Char| extentOf(term, symbol)) }
+
+/// Reads the diagonal of every letter that names two axes, by walking both at once.
+fn distinct(term: &Term) -> Fallible[Term] {
+  let tensor = Tensors.contiguous(&term.tensor)
+  let steps = Shape.rowMajor(&tensor.shape)
+  var labels: Array[Char] = []
+  var extents: Array[Int] = []
+  var strides: Array[Int] = []
+
+  for axis in 0..term.labels.length() {
+    let symbol = term.labels[axis]
+
+    if labels.contains(symbol) {
+      let first = axisOf(&labels, symbol)
+
+      if extents[first] != tensor.shape[axis] {
+        return Error.fail(Error.ShapeMismatch, "an einsum letter names axes of different extents in " + Shape.render(&tensor.shape))
+      }
+
+      strides[first] = strides[first] + steps[axis]
+    } else {
+      labels = labels.push(symbol)
+      extents = extents.push(tensor.shape[axis])
+      strides = strides.push(steps[axis])
+    }
+  }
+
+  if labels.length() == term.labels.length() { return Ok(Term{labels: labels, tensor: tensor}) }
+
+  Ok(Term{labels: labels, tensor: Casts.asStrided(&tensor, &extents, &strides, 0)?})
+}
+
+/// Sums away every axis that nothing needs any more.
+fn summed(term: &Term, needed: &Array[Char]) -> Fallible[Term] {
+  var labels: Array[Char] = []
+  var tensor = term.tensor
+
+  for symbol in term.labels {
+    if needed.contains(symbol) { labels = labels.push(symbol) } else {
+      tensor = Reduce.along(Reduce.Sum, &tensor, labels.length(), false)?
+    }
+  }
+
+  Ok(Term{labels: labels, tensor: tensor})
+}
+
+fn arranged(term: &Term, order: &Array[Char]) -> Fallible[Tensor] {
+  View.permute(&term.tensor, &order.map(|symbol: Char| axisOf(&term.labels, symbol)))
+}
+
+/// One pair as a batched matrix product: letters of both sides are either kept as the batch or summed as the inner axis.
+fn contracted(left: &Term, right: &Term, needed: &Array[Char]) -> Fallible[Term] {
+  let shared = left.labels.filter(|symbol: Char| right.labels.contains(symbol))
+  let batch = shared.filter(|symbol: Char| needed.contains(symbol))
+  let inner = shared.filter(|symbol: Char| !needed.contains(symbol))
+  let rows = left.labels.filter(|symbol: Char| !shared.contains(symbol))
+  let columns = right.labels.filter(|symbol: Char| !shared.contains(symbol))
+  let batchExtents = extentsOf(left, &batch)
+  let rowExtents = extentsOf(left, &rows)
+  let columnExtents = extentsOf(right, &columns)
+  let depth = Shape.count(&batchExtents)
+  let width = Shape.count(&extentsOf(left, &inner))
+  let a = View.reshape(&arranged(left, &batch.concat(rows).concat(inner))?, &[depth, Shape.count(&rowExtents), width])?
+  let b = View.reshape(&arranged(right, &batch.concat(inner).concat(columns))?, &[depth, width, Shape.count(&columnExtents)])?
+  let product = Linalg.matmul(&a, &b)?
+
+  Ok(Term{labels: batch.concat(rows).concat(columns), tensor: View.reshape(&product, &batchExtents.concat(rowExtents).concat(columnExtents))?})
+}
+
+/// Pairs every operand with its letters and checks that a letter has one extent throughout.
+fn termsOf(equation: &Equation, operands: &Array[Tensor]) -> Fallible[Array[Term]] {
+  if equation.inputs.length() != operands.length() {
+    return Error.fail(Error.InvalidArgument, "einsum names " + equation.inputs.length().toText() + " operands, got " + operands.length().toText())
+  }
+
+  var terms: Array[Term] = []
+
+  for i in 0..operands.length() {
+    if equation.inputs[i].length() != Tensors.rank(&operands[i]) {
+      return Error.fail(Error.ShapeMismatch, "einsum needs one letter for each axis of " + Shape.render(&operands[i].shape))
+    }
+
+    let term = distinct(&Term{labels: equation.inputs[i], tensor: operands[i]})?
+
+    for earlier in terms {
+      for symbol in term.labels {
+        if earlier.labels.contains(symbol) && extentOf(&earlier, symbol) != extentOf(&term, symbol) {
+          return Error.fail(Error.ShapeMismatch, "an einsum letter has two extents: " + Shape.render(&earlier.tensor.shape) + " and " + Shape.render(&term.tensor.shape))
+        }
+      }
+    }
+
+    terms = terms.push(term)
+  }
+
+  Ok(terms)
+}
+
+/**
+ * Evaluates an equation such as `ij,jk->ik` over its operands. A letter repeated within one operand reads
+ * its diagonal, and a letter missing from the answer is summed. Without `->` the answer keeps the letters
+ * that occur once, in alphabetical order.
+ *
+ * @param equation comma-separated axis letters, then optionally `->` and the axes of the answer
+ * @param operands one tensor for each comma-separated group
+ * @returns the summed product with its axes in the order the equation gives
+ */
+
+@since("0.1.0")
+export fn einsum(equation: Str, operands: &Array[Tensor]) -> Fallible[Tensor] {
+  let plan = parsed(equation)?
+  let terms = termsOf(&plan, operands)?
+  var answer = terms[0]
+
+  for i in 0..terms.length() {
+    var needed = plan.output
+
+    for later in terms.slice(i + 1, terms.length()) { needed = needed.concat(later.labels) }
+
+    if i > 0 {
+      let onlyHere = summed(&terms[i], &needed.concat(answer.labels))?
+
+      answer = contracted(&answer, &onlyHere, &needed)?
+    }
+
+    answer = summed(&answer, &needed)?
+  }
+
+  arranged(&answer, &plan.output)
+}

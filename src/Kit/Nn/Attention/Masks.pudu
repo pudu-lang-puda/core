@@ -1,0 +1,174 @@
+/** @Kit.Nn.Attention.Masks — which keys each query may read, and scaled dot-product attention under that rule
+ *
+ * Two rules decide what a query sees. A `MaskKind` relates positions, and a padding mask names the
+ * keys that exist. A hidden key gets a weight of exactly zero and no gradient. A query that sees no
+ * key at all reads zero, which keeps left-padded causal batches defined.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Attention.Masks
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Autograd.Composite.Functions as Functions
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Select as Select
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Functions.Callback {BiMapper}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Layers.Dropout as Dropout
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.Modules.Module {Pass, Passed}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Nn.Attention.Masks.MaskKind — how the position of a key decides whether a query sees it */
+@since("0.1.0")
+export type MaskKind =
+  | Everything
+  | Causal
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Nn.Attention.Masks.Heads — how attention splits its width and drops its weights
+ *
+ * @field count    number of heads, which divides the width
+ * @field dropout  chance that a weight is dropped while training
+ * @field kind     position rule between queries and keys
+ */
+
+@since("0.1.0")
+export type Heads = { count: Int, dropout: Float64, kind: MaskKind }
+
+/// Whether the query at the first position sees the key at the second, for each kind.
+const PATTERNS: Map[MaskKind, BiMapper[Int, Int, Bool]] = mapOf([
+    (Everything, |_query: Int, _key: Int| true),
+    (Causal, |query: Int, key: Int| key <= query)
+  ])
+
+/// How far below the smallest visible score a hidden score lies; `exp` of it is zero in every dtype.
+const HIDDEN_DROP: Float64 = 1000.0
+
+/// Every position sees every other when a kind is absent from the table, which its totality rules out.
+fn seesAll(_query: Int, _key: Int) -> Bool { true }
+
+/**
+ * The bool mask `[batch, 1, queries, keys]` of what each query sees, or `None` when nothing is hidden.
+ *
+ * @param kind position rule
+ * @param padding bool `[batch, keys]` holding where a key exists, or `None` when all do
+ * @returns the mask, `ShapeMismatch` for another shape, or `InvalidArgument` for a mask that is not bool
+ */
+
+@since("0.1.0")
+export fn visibility(kind: MaskKind, padding: &Option[Tensor], batch: Int, queries: Int, keys: Int) -> Fallible[Option[Tensor]] {
+  let present = match *padding {
+    case Some(mask) => {
+      if mask.dtype != Dtypes.Bool {
+        return Error.fail(Error.InvalidArgument, "a padding mask must be bool, got " + Dtypes.name(mask.dtype))
+      }
+      if mask.shape != [batch, keys] {
+        return Error.fail(Error.ShapeMismatch, "a padding mask must be " + Shape.render(&[batch, keys]) + ", got " + Shape.render(&mask.shape))
+      }
+
+      Tensors.values(&mask)
+    }
+    case None => []
+  }
+
+  if kind == Everything && present.isEmpty() { return Ok(None) }
+
+  let sees = Option.unwrapOr(PATTERNS.get(kind), seesAll)
+  var flags: Array[Float64] = []
+
+  for row in 0..batch {
+    for query in 0..queries {
+      for key in 0..keys {
+        let exists = present.isEmpty() || present[row * keys + key] != 0.0
+
+        flags = flags.push(if exists && sees(query, key) { 1.0 } else { 0.0 })
+      }
+    }
+  }
+
+  Ok(Some(Tensors.fromValues(&flags, &[batch, 1, queries, keys], Dtypes.Bool)?))
+}
+
+/**
+ * Multi-head scaled dot-product attention over projected `[batch, time, width]` sequences.
+ *
+ * Dropout acts on the weights after softmax, because a dropped score would still hold weight.
+ *
+ * @param padding bool `[batch, keys]` holding where a key exists, or `None` when all do
+ * @returns the merged `[batch, queries, width]` context
+ */
+
+@since("0.1.0")
+export fn attend(pass: &Pass, heads: &Heads, queries: &Var, keys: &Var, values: &Var, padding: &Option[Tensor]) -> Passed[Var] {
+  let shape = queries.value.shape
+  let dimension = shape[2] / heads.count
+  let mask = visibility(heads.kind, padding, shape[0], shape[1], keys.value.shape[1])?
+  let (tape1, qHeads) = splitHeads(&pass.tape, queries, heads.count)?
+  let (tape2, kHeads) = splitHeads(&tape1, keys, heads.count)?
+  let (tape3, vHeads) = splitHeads(&tape2, values, heads.count)?
+  let (tape4, kTransposed) = Structure.transpose(&tape3, &kHeads)?
+  let (tape5, product) = Structure.matmul(&tape4, &qHeads, &kTransposed)?
+  let (tape6, scores) = Arith.scale(&tape5, &product, 1.0 / Option.unwrapOr(F.sqrt(F.fromInt(dimension)), 1.0))?
+  let (tape7, weights) = weigh(&tape6, &scores, &mask)?
+  let (dropped, kept) = Dropout.apply(&Modules.withTape(pass, tape7), &weights, heads.dropout)?
+  let (tape8, context) = Structure.matmul(&dropped.tape, &kept, &vHeads)?
+  let (tape9, merged) = Structure.permute(&tape8, &context, &[0, 2, 1, 3])?
+  let (tape10, flat) = Structure.reshape(&tape9, &merged, &shape)?
+
+  Ok((Modules.withTape(&dropped, tape10), flat))
+}
+
+/// Softmax over the visible scores of each query, and exact zeros over the hidden ones.
+fn weigh(tape: &Tape, scores: &Var, mask: &Option[Tensor]) -> Taped[Var] {
+  match *mask {
+    case None => Functions.softmax(tape, scores, 3)
+    case Some(visible) => {
+      let dtype = scores.value.dtype
+      let (tape1, seen) = Tapes.constant(tape, visible)
+      let (tape2, hidden) = Tapes.constant(&tape1, Create.scalar(lowest(scores, &visible) - HIDDEN_DROP, dtype))
+      let (tape3, nothing) = Tapes.constant(&tape2, Create.scalar(0.0, dtype))
+      let (tape4, masked) = Select.choose(&tape3, &seen, scores, &hidden)?
+      let (tape5, weights) = Functions.softmax(&tape4, &masked, 3)?
+
+      Select.choose(&tape5, &seen, &weights, &nothing)
+    }
+  }
+}
+
+/// The smallest score that some query sees, or zero when none does.
+fn lowest(scores: &Var, visible: &Tensor) -> Float64 {
+  let values = Tensors.values(&scores.value)
+  let flags = Tensors.values(visible)
+  let (batch, heads) = (scores.value.shape[0], scores.value.shape[1])
+  let area = if batch == 0 { 0 } else { flags.length() / batch }
+  var found = 0.0
+
+  for at in 0..values.length() {
+    let row = at / (heads * area)
+
+    if flags[row * area + at % area] != 0.0 && values[at] < found { found = values[at] }
+  }
+
+  found
+}
+
+/// Reshapes `[B, T, H * D]` into `[B, H, T, D]`.
+fn splitHeads(tape: &Tape, input: &Var, heads: Int) -> Taped[Var] {
+  let shape = input.value.shape
+  let (tape1, grouped) = Structure.reshape(tape, input, &[shape[0], shape[1], heads, shape[2] / heads])?
+
+  Structure.permute(&tape1, &grouped, &[0, 2, 1, 3])
+}

@@ -22,7 +22,7 @@ Maps a tensor of integer class indices to vectors of length `dimension`. The for
 ### Signatures
 
 ```pudu
-export fn create(stream: &Stream, name: Str, count: Int, dimension: Int, dtype: DType) -> Result[(Stream, Module), KitError]
+export fn create(stream: &Stream, name: Str, count: Int, dimension: Int, dtype: DType) -> Drawn[Module]
 ```
 
 ### Governance

@@ -6,9 +6,8 @@ import Std.Json {Decode, Encode}
 import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
+import Kit.Core.Errors.Error {AttemptOn, Fallible}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
-import Kit.Core.Functions.Callback {TryProjection}
 import Kit.Core.Types.DType {DType}
 import Kit.Tensor.Sparse.Csr as Csr
 import Kit.Tensor.Sparse.Csr {CsrMatrix}
@@ -37,7 +36,7 @@ const LAYOUT_SPECS: Map[CompressedLayout, LayoutSpec] = mapOf([
   ])
 
 /// Looks up the descriptor for `layout` from `LAYOUT_SPECS`.
-fn layoutSpec(layout: CompressedLayout) -> Result[LayoutSpec, KitError] {
+fn layoutSpec(layout: CompressedLayout) -> Fallible[LayoutSpec] {
   match LAYOUT_SPECS.get(layout) {
     case Some(spec) => Ok(spec)
     case None => Error.fail(Error.UnsupportedOperation, "unknown compressed sparse layout")
@@ -61,7 +60,7 @@ fn layoutSpec(layout: CompressedLayout) -> Result[LayoutSpec, KitError] {
  */
 
 @since("0.1.0")
-export fn sparseCompressedTensor(layout: CompressedLayout, compressedIndices: &Array[Int], plainIndices: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, blockR: Int, blockC: Int, dtype: DType) -> Result[Tensor, KitError] {
+export fn sparseCompressedTensor(layout: CompressedLayout, compressedIndices: &Array[Int], plainIndices: &Array[Int], values: &Array[Float64], rows: Int, cols: Int, blockR: Int, blockC: Int, dtype: DType) -> Fallible[Tensor] {
   if rows < 0 || cols < 0 {
     return Error.fail(Error.InvalidArgument, "sparseCompressedTensor dimensions must be non-negative")
   }
@@ -159,7 +158,7 @@ fn sumAll(tensor: &Tensor) -> Float64 {
  */
 
 @since("0.1.0")
-export fn asSparseGradcheck(f: TryProjection[Tensor, Tensor, KitError], sparseInput: &CsrMatrix, analyticGrad: &Tensor, eps: Float64, atol: Float64, rtol: Float64) -> Result[Bool, KitError] {
+export fn asSparseGradcheck(f: AttemptOn[Tensor], sparseInput: &CsrMatrix, analyticGrad: &Tensor, eps: Float64, atol: Float64, rtol: Float64) -> Fallible[Bool] {
   let _ = Formats.checkSparseInvariants(sparseInput)?
 
   if !F.isFinite(eps) || eps <= 0.0 {

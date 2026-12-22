@@ -9,7 +9,7 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper, Transform}
 
 /** @Kit.Tokenizers.Text.Preprocess.NormalizerKind — closed set of text normalization stages */
@@ -126,13 +126,15 @@ fn splitByteLevel(text: Str) -> Array[Str] {
   for i in 0..words.length() {
     let raw = if i == 0 { words[i] } else { " " + words[i] }
 
-    out = out.push(encodeUtf8Bytes(raw))
+    out = out.push(byteSymbols(raw))
   }
 
   out
 }
 
-fn encodeUtf8Bytes(text: Str) -> Str {
+/// Every UTF-8 byte of `text` as its printable symbol.
+@since("0.1.0")
+export fn byteSymbols(text: Str) -> Str {
   let raw = Bytes.fromText(text)
   var out = ""
 
@@ -186,7 +188,7 @@ const BYTE_UNICODE: Array[Str] = [
  */
 
 @since("0.1.0")
-export fn bytesToUnicode(bytes: &Array[Int]) -> Result[Str, KitError] {
+export fn bytesToUnicode(bytes: &Array[Int]) -> Fallible[Str] {
   var out = ""
 
   for b in *bytes {
@@ -208,10 +210,8 @@ export fn bytesToUnicode(bytes: &Array[Int]) -> Result[Str, KitError] {
  */
 
 @since("0.1.0")
-export fn unicodeToBytes(text: Str) -> Result[Array[Int], KitError] {
-  var rev: Map[Str, Int] = Map.empty()
-
-  for i in 0..BYTE_UNICODE.length() { rev = Map.insert(&rev, BYTE_UNICODE[i], i) }
+export fn unicodeToBytes(text: Str) -> Fallible[Array[Int]] {
+  let rev = symbolBytes()
 
   var out: Array[Int] = []
 
@@ -225,6 +225,16 @@ export fn unicodeToBytes(text: Str) -> Result[Array[Int], KitError] {
   }
 
   Ok(out)
+}
+
+/// The byte that each printable symbol stands for.
+@since("0.1.0")
+export fn symbolBytes() -> Map[Str, Int] {
+  var bytes: Map[Str, Int] = Map.empty()
+
+  for value in 0..BYTE_UNICODE.length() { bytes = Map.insert(&bytes, BYTE_UNICODE[value], value) }
+
+  bytes
 }
 
 /// Splits on whitespace while isolating common ASCII punctuation tokens.

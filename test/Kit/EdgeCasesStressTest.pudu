@@ -8,7 +8,7 @@ import Std.Result as Result
 import Std.Test as Test
 import Kit.Arch.Blocks.Attention as Attn
 import Kit.Arch.Modalities.DiffusionRl as DiffRl
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Inference.Batching.Scheduler as Sched
@@ -62,7 +62,7 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
   worst
 }
 
-fn runAttentionEdges() -> Result[AttentionEdgeFacts, KitError] {
+fn runAttentionEdges() -> Fallible[AttentionEdgeFacts] {
   // 1. Extreme logits (+1000 vs -1000): online softmax must not overflow exp() or produce NaN.
   let qExt = tensor([1000.0, 0.0], [1, 1, 2])
   let kExt = tensor([-1.0, 0.0, 1.0, 0.0, 0.0, 0.0], [3, 1, 2])
@@ -92,7 +92,7 @@ fn runAttentionEdges() -> Result[AttentionEdgeFacts, KitError] {
     })
 }
 
-fn runSecurityAndQuantEdges() -> Result[SecurityQuantEdgeFacts, KitError] {
+fn runSecurityAndQuantEdges() -> Fallible[SecurityQuantEdgeFacts] {
   // 1. 0xFFFFFFFFFFFFFFFF 8-byte LE header length overflow attack
   let u64MaxBytes = [255, 255, 255, 255, 255, 255, 255, 255, 123, 125]
   let u64MaxRefused = Result.isErr(&Archives.decodeWireHeader(&u64MaxBytes))
@@ -139,7 +139,7 @@ fn runSecurityAndQuantEdges() -> Result[SecurityQuantEdgeFacts, KitError] {
     })
 }
 
-fn runTokenizerSchedNumEdges() -> Result[TokenizerSchedNumFacts, KitError] {
+fn runTokenizerSchedNumEdges() -> Fallible[TokenizerSchedNumFacts] {
   // 1. BPE empty string, whitespace-only, and multi-byte UTF-8 / emoji
   let spec = Trainer.trainBpe(&["café 🚀 日本語", "café 🚀", "hello world"], 32)?
   let tok = Tokenizers.create(spec, [], Preprocess.ByteLevel)?

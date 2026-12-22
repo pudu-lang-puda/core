@@ -107,7 +107,7 @@ Examples under `examples/` are illustrative programs and are not part of the pub
 
 ## 6. Architecture
 
-The package contains 24 units in 16 layers (0–15) across 1,279 verified dependency edges, declared in [`units.toml`](units.toml), and verified by 28 test suites (90 assertions). A unit may depend only on units in lower layers, and modules inside a unit may import only their own folder tier or a lower one. `pudu run tools/Dag.pudu check` verifies both rules, together with cycle freedom, against declared and observed imports. Each directory under `src/Kit/` has its own `README.md`.
+The package contains 26 units in 16 layers (0–15) across 1,279 verified dependency edges, declared in [`units.toml`](units.toml), and verified by 28 test suites (90 assertions). A unit may depend only on units in lower layers, and modules inside a unit may import only their own folder tier or a lower one. `pudu run tools/Dag.pudu check` verifies both rules, together with cycle freedom, against declared and observed imports. Each directory under `src/Kit/` has its own `README.md`.
 
 | Layer | Unit | Module | Contents |
 | --- | --- | --- | --- |
@@ -125,6 +125,7 @@ The package contains 24 units in 16 layers (0–15) across 1,279 verified depend
 | 6 | data | `Kit.Data` | Datasets, streaming, columnar tables, CSV/JSONL/Parquet, deduplication, lineage, feature store |
 | 7 | safetensors | `Kit.Safetensors` | Bounded header parsing, tiling validation, binary wire format, file persistence |
 | 7 | quantization | `Kit.Quantization` | Int8, 4-bit affine and NF4, GPTQ, blockwise FP8, MXFP4 with Hadamard rotation |
+| 7 | classical | `Kit.Classical` | Linear and logistic models, trees, forests, boosting, neighbours, clusters, components, naive Bayes, scaling, encoding, folds and grid search |
 | 7 | models | `Kit.Models` | Config parsers, pinned manifests, key remapping, tied weights, signed runs, checkpoints |
 | 8 | training | `Kit.Training` | Trainer with resumption, transfer learning, loss scaling, qualification reports, experiment tracking |
 | 9 | arch | `Kit.Arch` | GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5, MobileNet, latent attention, MoE, SSD, DeltaNet, vision, audio, diffusion, RL |
@@ -134,6 +135,7 @@ The package contains 24 units in 16 layers (0–15) across 1,279 verified depend
 | 12 | distributed | `Kit.Distributed` | Collectives, data parallel averaging, tensor and pipeline parallel schedules (single process) |
 | 13 | interop | `Kit.Interop` | GGUF header and Q4_0 codec, portable graph validation, operator-schema and IR parser, artifact bundle checks |
 | 14 | apps | `Kit.Apps` | Vector store, retrieval pipelines, agent memory, durable multi-agent workflows |
+| 14 | serving | `Kit.Serving` | Completions and conversations over HTTP, whole or streamed, with a bounded desk, checked requests, and adapters merged into a copy of the weights |
 | 15 | entry | `Kit` | `version`, `runtime`, `capabilities` |
 
 ## 7. Verification

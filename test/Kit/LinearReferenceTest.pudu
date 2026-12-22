@@ -1,0 +1,383 @@
+/** @Test.Kit.LinearReferenceTest — linear algebra, transforms, sparse products, and quantizers answer independently computed values */
+module LinearReferenceTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {AttemptOn, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Compose.Combine as Combine
+import Kit.Tensor.Construct.Factories as Factories
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Access as Access
+import Kit.Tensor.Ops.Analytics as Analytics
+import Kit.Tensor.Ops.Decomp {LuFactor}
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Ops.Eigen {EigenFactor, SvdFactor}
+import Kit.Tensor.Ops.Einsum as Einsum
+import Kit.Tensor.Ops.FftN as Fft
+import Kit.Tensor.Ops.FinalCompat as Compat
+import Kit.Tensor.Ops.FinalExt as Final
+import Kit.Tensor.Ops.Indexing as Indexing
+import Kit.Tensor.Ops.LinalgAdv as Adv
+import Kit.Tensor.Ops.LinalgComplete as Complete
+import Kit.Tensor.Ops.LinalgComplete {LdlFactor}
+import Kit.Tensor.Ops.LinalgEx as Ex
+import Kit.Tensor.Ops.LinalgExt as Ext
+import Kit.Tensor.Ops.MatrixOps as Matrix
+import Kit.Tensor.Ops.QuantSurface as Quant
+import Kit.Tensor.Ops.QuantSurface {QuantizedTensor}
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Ops.SpecialExt as Extra
+import Kit.Tensor.Ops.SpectralExt as Spectral
+import Kit.Tensor.Sparse.BlockFormats as Blocks
+import Kit.Tensor.Sparse.Csr as Csr
+import Kit.Tensor.Sparse.Csr {CsrMatrix}
+import Kit.Tensor.Sparse.Formats {CscMatrix}
+import Kit.Tensor.Sparse.Formats as Formats
+import Kit.Tensor.Sparse.SparseCopy as Copies
+import Kit.Tensor.Sparse.SparseOps {CooMatrix}
+import Kit.Tensor.Sparse.SparseOps as Ops
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.LinearReferenceTest.Case — one call, and the shape and values it must answer */
+type Case = { name: Str, found: Fallible[Tensor], shape: Array[Int], values: Array[Float64] }
+
+type ReferenceFacts = { mismatches: Array[Str], refusals: Array[Str] }
+
+const NAN: Float64 = 0.0 / 0.0
+
+const INFINITE: Float64 = 1.0 / 0.0
+
+fn like(values: Array[Float64], shape: Array[Int], dtype: DType) -> Tensor { Tensors.wrapRounded(Lanes.fromArray(&values), shape, dtype) }
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Tensor { like(values, shape, Dtypes.Float64) }
+
+fn v(values: Array[Float64]) -> Tensor { t(values, [values.length()]) }
+
+/// A plain number as a tensor without axes.
+fn one(value: Float64) -> Fallible[Tensor] { Ok(t([value], [])) }
+
+/// A number that may be refused, as a tensor without axes.
+fn oneOf(value: Fallible[Float64]) -> Fallible[Tensor] { Ok(t([value?], [])) }
+
+/// A truth value as one or zero.
+fn flag(value: Bool) -> Fallible[Tensor] { Ok(t([if value { 1.0 } else { 0.0 }], [])) }
+
+/// A truth value that may be refused, as one or zero.
+fn flagOf(value: Fallible[Bool]) -> Fallible[Tensor] { flag(value?) }
+
+/// Whole numbers as a vector.
+fn whole(values: Array[Int]) -> Fallible[Tensor] { Ok(v(values.map(|value: Int| F.fromInt(value)))) }
+
+/// Hands a found value on to the step that turns it into a tensor.
+fn via[T](found: Fallible[T], next: AttemptOn[T, Tensor]) -> Fallible[Tensor] { next(&(found?)) }
+
+fn realOf(pair: Fallible[ComplexPair]) -> Fallible[Tensor] { Ok((pair?).real) }
+
+fn imagOf(pair: Fallible[ComplexPair]) -> Fallible[Tensor] { Ok((pair?).imag) }
+
+fn valuesOf(factor: Fallible[EigenFactor]) -> Fallible[Tensor] { Ok((factor?).values) }
+
+fn singular(factor: Fallible[SvdFactor]) -> Fallible[Tensor] { Ok((factor?).s) }
+
+/// Values in rising order, for answers whose order is not part of the contract.
+fn sortedOf(found: Fallible[Tensor]) -> Fallible[Tensor] { Ok((Analytics.sort(&(found?), false)?).values) }
+
+/// The value of a call that reports a status instead of an error.
+fn exact[T](answer: Ex.ExResult[T]) -> Fallible[T] {
+  match answer.value {
+    case Some(value) => Ok(value)
+    case None => Error.fail(Error.InvalidArgument, "status " + answer.info.toText())
+  }
+}
+
+/// The matrix a triangular factorization stands for.
+fn luProduct(answer: Ex.ExResult[LuFactor]) -> Fallible[Tensor] {
+  let parts = Final.luUnpack(&(exact(answer)?))?
+
+  Ext.multiDot(&[parts.p, parts.l, parts.u])
+}
+
+/// The matrix a symmetric factorization stands for.
+fn ldlProduct(answer: Ex.ExResult[LdlFactor]) -> Fallible[Tensor] {
+  let factor = exact(answer)?
+
+  Ext.multiDot(&[factor.l, Factories.diag(&factor.d, 0)?, View.transpose(&factor.l, 0, 1)?])
+}
+
+/// `Q * R` rebuilt from the compact reflectors.
+fn qrProduct(matrix: &Tensor) -> Fallible[Tensor] {
+  let compact = Ex.geqrf(matrix)?
+  let columns = matrix.shape[1]
+  let upper = View.slice(&Indexing.triu(&compact.a, 0)?, 0, 0, columns, 1)?
+
+  Matrix.mm(&View.slice(&Ex.orgqr(&compact.a, &compact.tau)?, 1, 0, columns, 1)?, &upper)
+}
+
+/// `Q * (Q^T * c)`, which is `c` when both orders of the reflectors agree.
+fn ormProduct(matrix: &Tensor, c: &Tensor) -> Fallible[Tensor] {
+  let compact = Ex.geqrf(matrix)?
+
+  Ex.ormqr(&compact.a, &compact.tau, &Ex.ormqr(&compact.a, &compact.tau, c, true, true)?, true, false)
+}
+
+/// `U * diag(S) * V^T` rebuilt from the thin factors.
+fn svdProduct(matrix: &Tensor) -> Fallible[Tensor] {
+  let factor = Eigen.svd(matrix)?
+
+  Ext.multiDot(&[factor.u, Factories.diag(&factor.s, 0)?, factor.vt])
+}
+
+fn onCsr(matrix: &Tensor, use: AttemptOn[CsrMatrix, Tensor]) -> Fallible[Tensor] { use(&(Csr.fromDense(matrix, 0.0)?)) }
+
+fn dense(matrix: Fallible[CsrMatrix]) -> Fallible[Tensor] { Csr.toDense(&(matrix?)) }
+
+/// Whether two values agree within `1e-12` of the largest reference value, the error that sums of products carry.
+fn agrees(found: Float64, expected: Float64, scale: Float64) -> Bool {
+  if F.isNan(expected) { return F.isNan(found) }
+
+  found == expected || F.abs(found - expected) <= 1e-12 * scale
+}
+
+/// Empty when the call answered its reference, else a line naming the difference.
+fn mismatch(entry: Case) -> Array[Str] {
+  match entry.found {
+    case Err(problem) => [entry.name + " failed: " + problem.message]
+    case Ok(tensor) => {
+      let found = Tensors.values(&tensor)
+      var scale = 1.0
+
+      for value in entry.values { if F.abs(value) > scale { scale = F.abs(value) } }
+
+      var agree = tensor.shape == entry.shape && found.length() == entry.values.length()
+
+      if agree {
+        for i in 0..found.length() {
+          if !agrees(found[i], entry.values[i], scale) { agree = false }
+        }
+      }
+
+      if agree { [] } else { [entry.name + " answers " + show(tensor.shape) + show(found) + ", expected " + show(entry.shape) + show(entry.values)] }
+    }
+  }
+}
+
+/// Empty when the call was refused, else a line saying what it answered.
+fn accepted(name: Str, found: Fallible[Tensor]) -> Array[Str] {
+  match found {
+    case Err(_) => []
+    case Ok(tensor) => [name + " answers " + show(Tensors.values(&tensor)) + " instead of a refusal"]
+  }
+}
+
+/// Products, solvers, and factorizations.
+fn products() -> Array[Case] {
+  let skewed = t([4.333333333333, -2.666666666667, 2.666666666667, 0.333333333333, 2.333333333333, -0.333333333333, 1.666666666667, -3.333333333333, 5.333333333333], [3, 3])
+  let a = t([4.0, -2.0, 1.0, 3.0, 6.0, -4.0, 2.0, 1.0, 8.0], [3, 3])
+  let b = t([1.0, 2.0, 0.0, -1.0, 3.0, 0.5], [3, 2])
+  let spd = t([4.0, 1.0, 0.5, 1.0, 3.0, -1.0, 0.5, -1.0, 5.0], [3, 3])
+  let m = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+  let m2 = t([1.0, 2.0, 4.0, 3.0, 1.0, -2.0], [2, 3])
+  let u = v([1.0, -2.0, 3.0])
+  let w = v([2.0, 0.5, -1.0])
+  let tall = t([1.0, 2.0, 3.0, -1.0, 0.0, 4.0, 2.0, 2.0], [4, 2])
+  let ba = t([4.0, -5.0, 1.0, -1.0, -1.0, -0.5, -4.0, -0.5, -1.5, 6.5, 0.5, -0.5], [2, 2, 3])
+  let bb = t([-0.5, -1.5, -2.0, -1.0, 1.0, -0.5, 2.0, -0.5, 0.0, 3.0, 1.0, -1.0], [2, 3, 2])
+  let bi = t([-0.5, 1.0, 4.0, -0.5, -0.5, 2.0, -2.0, -0.5], [2, 2, 2])
+  let bi0 = t([-0.5, 1.0, 4.0, -0.5], [2, 2])
+  let low = t([2.0, 0.0, 0.0, 0.5, 1.6583123951777, 0.0, 0.25, -0.6784005252999682, 2.1159566931467966], [3, 3])
+  let upper = t([4.0, -2.0, 1.0, 0.0, 6.0, -4.0, 0.0, 0.0, 8.0], [3, 3])
+  let b4 = t([0.5, -2.0, 3.0, -0.0, -0.5, -3.5, 3.5, 1.5], [4, 2])
+
+  [
+    Case{name: "mm", found: Matrix.mm(&m, &b), shape: [2, 2], values: [10.0, 1.5, 22.0, 6.0]},
+    Case{name: "mv", found: Matrix.mv(&m, &u), shape: [2], values: [6.0, 12.0]},
+    Case{name: "bmm", found: Matrix.bmm(&ba, &bb), shape: [2, 2, 2], values: [9.0, -1.5, 2.0, 2.75, -9.5, 2.0, 12.5, -1.25]},
+    Case{name: "addmv", found: Matrix.addmv(&u, &a, &w, 0.5, 2.0), shape: [3], values: [12.5, 25.0, -5.5]},
+    Case{name: "addmm", found: Matrix.addmm(&b, &a, &b, 0.5, 2.0), shape: [3, 2], values: [14.5, 22.0, -18.0, -4.5, 53.5, 14.25]},
+    Case{name: "addr", found: Matrix.addr(&a, &u, &w, 0.5, 2.0), shape: [3, 3], values: [6.0, 0.0, -1.5, -6.5, 1.0, 2.0, 13.0, 3.5, -2.0]},
+    Case{name: "baddbmm", found: Matrix.baddbmm(&bi, &ba, &bb, 0.5, 2.0), shape: [2, 2, 2], values: [17.75, -2.5, 6.0, 5.25, -19.25, 5.0, 24.0, -2.75]},
+    Case{name: "addbmm", found: Extra.addbmm(&bi0, &ba, &bb, 0.5, 2.0), shape: [2, 2], values: [-1.25, 1.5, 31.0, 2.75]},
+    Case{name: "inner", found: Matrix.inner(&m, &a), shape: [2, 3], values: [3.0, 3.0, 28.0, 12.0, 18.0, 61.0]},
+    Case{name: "choleskySolve", found: Matrix.choleskySolve(&b, &low), shape: [3, 2], values: [0.13197969543147212, 0.6548223350253808, 0.16243654822335019, -0.5786802030456853, 0.6192893401015227, -0.08121827411167512]},
+    Case{name: "logdet", found: oneOf(Matrix.logdet(&spd)), shape: [], values: [3.896909367618098]},
+    Case{name: "dot", found: oneOf(Access.dot(&u, &w)), shape: [], values: [-2.0]},
+    Case{name: "ger", found: Access.ger(&u, &w), shape: [3, 3], values: [2.0, 0.5, -1.0, -4.0, -1.0, 2.0, 6.0, 1.5, -3.0]},
+    Case{name: "cov", found: Access.cov(&m2), shape: [2, 2], values: [2.333333333333333, -3.833333333333333, -3.833333333333333, 6.333333333333334]},
+    Case{name: "vdot", found: oneOf(Combine.vdot(&u, &w)), shape: [], values: [-2.0]},
+    Case{name: "pdist", found: Combine.pdist(&tall, 2.0), shape: [6], values: [3.605551275463989, 2.23606797749979, 1.0, 5.830951894845301, 3.1622776601683795, 2.8284271247461903]},
+    Case{name: "tensordot", found: Combine.tensordot(&m, &a, 1), shape: [2, 3], values: [16.0, 13.0, 17.0, 43.0, 28.0, 32.0]},
+    Case{name: "tensordot of two axes", found: Combine.tensordot(&m, &m, 2), shape: [], values: [91.0]},
+    Case{name: "einsum", found: Compat.einsum("ij,jk->ik", &m, &a), shape: [2, 3], values: [16.0, 13.0, 17.0, 43.0, 28.0, 32.0]},
+    Case{name: "einsum to a transposed answer", found: Compat.einsum("ij,jk->ki", &m, &a), shape: [3, 2], values: [16.0, 43.0, 13.0, 28.0, 17.0, 32.0]},
+    Case{name: "einsum over batches", found: Compat.einsum("bij,bjk->bik", &ba, &bb), shape: [2, 2, 2], values: [9.0, -1.5, 2.0, 2.75, -9.5, 2.0, 12.5, -1.25]},
+    Case{name: "einsum of a diagonal", found: Einsum.einsum("ii->i", &[a]), shape: [3], values: [4.0, 6.0, 8.0]},
+    Case{name: "einsum of a trace", found: Einsum.einsum("ii", &[a]), shape: [], values: [18.0]},
+    Case{name: "einsum of three operands", found: Einsum.einsum("bij,jk,k->bi", &[ba, a, u]), shape: [2, 2], values: [173.0, -2.0, -69.5, 49.0]},
+    Case{name: "einsum that sums free axes", found: Einsum.einsum("ij,k->j", &[m, u]), shape: [3], values: [10.0, 14.0, 18.0]},
+    Case{name: "einsum with an implied answer", found: Einsum.einsum("ba,bc", &[m, m2]), shape: [3, 3], values: [13.0, 6.0, -4.0, 17.0, 9.0, -2.0, 21.0, 12.0, 0.0]},
+    Case{name: "einsum that keeps a shared axis", found: Einsum.einsum("ij,ij->j", &[m, m]), shape: [3], values: [17.0, 29.0, 45.0]},
+    Case{name: "einsum of an outer product", found: Einsum.einsum("i,j->ji", &[u, w]), shape: [3, 3], values: [2.0, -4.0, 6.0, 0.5, -1.0, 1.5, -1.0, 2.0, -3.0]},
+    Case{name: "svdvals of a tall matrix", found: Ext.svdvals(&tall), shape: [2], values: [5.075921792450198, 3.6379964206866897]},
+    Case{name: "svd of a wide matrix", found: svdProduct(&m), shape: [2, 3], values: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]},
+    Case{name: "svdvals", found: Ext.svdvals(&m), shape: [2], values: [9.508032000695724, 0.7728696356734848]},
+    Case{name: "eigvalsh", found: sortedOf(Ext.eigvalsh(&spd)), shape: [3], values: [1.9719698468470046, 4.607419118127964, 5.420611035025033]},
+    Case{name: "multiDot", found: Ext.multiDot(&[m, a, b]), shape: [2, 2], values: [67.0, 27.5, 139.0, 74.0]},
+    Case{name: "chainMatmul", found: Ex.chainMatmul(&[m, a, b]), shape: [2, 2], values: [67.0, 27.5, 139.0, 74.0]},
+    Case{name: "solveEx", found: exact(Ex.solveEx(&a, &b)), shape: [3, 2], values: [0.22053231939163498, 0.33460076045627374, 0.09505703422053238, -0.3212927756653992, 0.3079847908745248, 0.019011406844106463]},
+    Case{name: "triangularSolve", found: Ex.triangularSolve(&low, &b, false), shape: [3, 2], values: [0.5, 1.0, -0.15075567228888181, -0.9045340337332909, 1.3103894241822802, -0.17185435071243021]},
+    Case{name: "triangularSolve upper", found: Ex.triangularSolve(&upper, &b, true), shape: [3, 2], values: [0.28125, 0.421875, 0.25, -0.125, 0.375, 0.0625]},
+    Case{name: "luFactorEx", found: luProduct(Ex.luFactorEx(&a)), shape: [3, 3], values: [4.0, -2.0, 1.0, 3.0, 6.0, -4.0, 2.0, 1.0, 8.0]},
+    Case{name: "ldlFactorEx", found: ldlProduct(Ex.ldlFactorEx(&spd)), shape: [3, 3], values: [4.0, 1.0, 0.5, 1.0, 3.0, -1.0, 0.5, -1.0, 5.0]},
+    Case{name: "geqrf", found: qrProduct(&tall), shape: [4, 2], values: [1.0, 2.0, 3.0, -1.0, 0.0, 4.0, 2.0, 2.0]},
+    Case{name: "ormqr", found: ormProduct(&tall, &b4), shape: [4, 2], values: [0.5, -2.0, 3.0, -0.0, -0.5, -3.5, 3.5, 1.5]},
+    Case{name: "eig values", found: sortedOf(valuesOf(Ex.eig(&spd, 300))), shape: [3], values: [1.9719698468470046, 4.607419118127964, 5.420611035025033]},
+    Case{name: "lobpcg", found: sortedOf(valuesOf(Ex.lobpcg(&spd, 2, 200, 1e-14))), shape: [2], values: [4.607419118127964, 5.420611035025033]},
+    Case{name: "eig values of an unsymmetric matrix", found: sortedOf(valuesOf(Ex.eig(&skewed, 200))), shape: [3], values: [2.0, 3.0, 7.0]},
+    Case{name: "eigvals", found: sortedOf(Complete.eigvals(&skewed, 200)), shape: [3], values: [2.0, 3.0, 7.0]},
+    Case{name: "svdLowrank", found: singular(Adv.svdLowrank(&tall, 1)), shape: [1], values: [5.075921792450198]},
+    Case{name: "pcaLowrank", found: singular(Adv.pcaLowrank(&tall, 2)), shape: [2], values: [4.161357591273733, 0.6581056127617191]},
+    Case{name: "gradient2d rows", found: via(Ex.gradient2d(&a, 0.5, 2.0), |g: &Ex.Gradient2dResult| Ok(g.dRow)), shape: [3, 3], values: [-2.0, 16.0, -10.0, -2.0, 3.0, 7.0, -2.0, -10.0, 24.0]},
+    Case{name: "gradient2d columns", found: via(Ex.gradient2d(&a, 0.5, 2.0), |g: &Ex.Gradient2dResult| Ok(g.dCol)), shape: [3, 3], values: [-3.0, -0.75, 1.5, 1.5, -1.75, -5.0, -0.5, 1.5, 3.5]},
+    Case{name: "histogramdd2d", found: via(Ex.histogramdd2d(&u, &w, 2, 3), |g: &Ex.Histogram2dResult| Ok(g.hist)), shape: [2, 3], values: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0]}
+  ]
+}
+
+/// Fourier transforms over one and two axes.
+fn transforms() -> Array[Case] {
+  let re = t([2.0, 1.0, 0.0, 1.5, -5.5, 2.0, -2.0, -3.5, 0.5, 1.5, -1.0, -2.0], [3, 4])
+  let im = t([0.0, -0.0, 3.0, 1.5, 0.5, 2.0, -0.5, -2.0, 1.0, 1.0, -0.5, -1.5], [3, 4])
+  let sig = v([1.0, -1.0, 2.0, 0.5, 3.0, 0.0, -2.0, 1.5])
+  let six = v([1.0, -1.0, 2.0, 0.5, 3.0, 0.0])
+  let sixi = v([2.0, 0.5, 3.0, 0.0, -2.0, 1.5])
+  let hr = t([0.5, -5.0, 1.5, 1.0, -3.5, 0.0], [2, 3])
+  let hi = t([-2.0, 1.5, -4.0, -2.0, 1.5, 2.5], [2, 3])
+  let hr0 = v([0.5, -5.0, 1.5])
+  let hi0 = v([-2.0, 1.5, -4.0])
+
+  [
+    Case{name: "fftn real part", found: realOf(Fft.fftn(&re, &im)), shape: [3, 4], values: [-5.5, 5.0, -6.5, -5.0, 9.5, -3.9150635094610964, 1.6339745962155614, 9.049038105676658, 9.5, 0.4150635094610964, 3.3660254037844384, 6.450961894323342]},
+    Case{name: "fftn imaginary part", found: imagOf(Fft.fftn(&re, &im)), shape: [3, 4], values: [4.5, -9.0, 2.5, 8.0, 11.428203230275509, 3.781088913245535, 6.196152422706632, -3.6208348754011492, -2.4282032302755088, -2.281088913245535, -4.196152422706632, -14.87916512459885]},
+    Case{name: "ifftn real part", found: realOf(Fft.ifftn(&re, &im)), shape: [3, 4], values: [-0.4583333333333333, -0.41666666666666663, -0.5416666666666666, 0.41666666666666663, 0.7916666666666666, 0.5375801578602785, 0.28050211698203653, 0.0345886257884247, 0.7916666666666666, 0.7540865088063882, 0.1361645496846301, -0.32625529245509133]},
+    Case{name: "ifftn imaginary part", found: imagOf(Fft.ifftn(&re, &im)), shape: [3, 4], values: [0.375, 0.6666666666666666, 0.20833333333333331, -0.75, -0.20235026918962573, -1.239930427049904, -0.349679368558886, -0.19009074277046126, 0.9523502691896257, -0.30173623961676244, 0.5163460352255527, 0.31509074277046123]},
+    Case{name: "rfftn real part", found: realOf(Fft.rfftn(&re)), shape: [3, 3], values: [-5.5, 0.0, -6.5, 9.5, 1.2679491924311228, 2.5, 9.5, 4.732050807568877, 2.5]},
+    Case{name: "rfftn imaginary part", found: imagOf(Fft.rfftn(&re)), shape: [3, 3], values: [0.0, -8.5, 0.0, 6.928203230275509, 9.330127018922193, 5.196152422706632, -6.928203230275509, 0.6698729810778072, -5.196152422706632]},
+    Case{name: "fft of six real part", found: realOf(Signal.fft(&six, &sixi)), shape: [6], values: [5.5, 0.9641016151377552, -5.696152422706632, 6.499999999999999, 4.696152422706632, -5.964101615137754]},
+    Case{name: "fft of six imaginary part", found: imagOf(Signal.fft(&six, &sixi)), shape: [6], values: [5.0, 4.232050807568877, 0.5, 0.9999999999999998, 0.5, 0.767949192431123]},
+    Case{name: "ihfft real part", found: realOf(Extra.ihfft(&sig)), shape: [5], values: [0.625, -0.25, 0.5, -0.25, 0.375]},
+    Case{name: "ihfft imaginary part", found: imagOf(Extra.ihfft(&sig)), shape: [5], values: [-0.0, 0.32322330470336313, -0.375, -0.6767766952966369, -0.0]},
+    Case{name: "ihfft2 real part", found: realOf(Final.ihfft2(&re)), shape: [3, 3], values: [-0.4583333333333333, 0.0, -0.5416666666666666, 0.7916666666666666, 0.10566243270259357, 0.20833333333333331, 0.7916666666666666, 0.3943375672974064, 0.20833333333333331]},
+    Case{name: "ihfft2 imaginary part", found: imagOf(Final.ihfft2(&re)), shape: [3, 3], values: [0.0, 0.7083333333333333, 0.0, -0.5773502691896257, -0.7775105849101827, -0.4330127018922193, 0.5773502691896257, -0.0558227484231506, 0.4330127018922193]},
+    Case{name: "ihfftn real part", found: realOf(Fft.ihfftn(&re)), shape: [3, 3], values: [-0.4583333333333333, 0.0, -0.5416666666666666, 0.7916666666666666, 0.10566243270259357, 0.20833333333333331, 0.7916666666666666, 0.3943375672974064, 0.20833333333333331]},
+    Case{name: "ihfftn imaginary part", found: imagOf(Fft.ihfftn(&re)), shape: [3, 3], values: [0.0, 0.7083333333333333, 0.0, -0.5773502691896257, -0.7775105849101827, -0.4330127018922193, 0.5773502691896257, -0.0558227484231506, 0.4330127018922193]},
+    Case{name: "irfftn", found: Fft.irfftn(&hr, &hi, 4), shape: [2, 4], values: [-1.75, -0.75, 2.5, 0.75, -0.25, -0.25, 0.5, -0.25]},
+    Case{name: "hfft", found: Spectral.hfft(&hr0, &hi0, 4), shape: [4], values: [-8.0, 2.0, 12.0, -4.0]},
+    Case{name: "hfft2", found: Final.hfft2(&hr, &hi, 4), shape: [2, 4], values: [-14.0, 6.0, 20.0, -6.0, -2.0, -2.0, 4.0, -2.0]},
+    Case{name: "hfftn", found: Fft.hfftn(&hr, &hi, 4), shape: [2, 4], values: [-14.0, 6.0, 20.0, -6.0, -2.0, -2.0, 4.0, -2.0]},
+    Case{name: "fft2Magnitude", found: Final.fft2Magnitude(&re, &im), shape: [3, 4], values: [7.106335201775948, 10.295630140987, 6.96419413859206, 9.433981132056603, 14.861151673826614, 5.442826072270006, 6.407977670567451, 9.746565335178822, 9.805415387810983, 2.3185435831611745, 5.379388643099598, 16.21741237581047]},
+    Case{name: "angle", found: Compat.angle(&ComplexPair{real: re, imag: im}), shape: [3, 4], values: [0.0, 0.0, 1.5707963267948966, 0.7853981633974483, 3.050932766389048, 0.7853981633974483, -2.896613990462929, -2.62244653934327, 1.1071487177940904, 0.5880026035475675, -2.677945044588987, -2.498091544796509]},
+    Case{name: "complexAngle", found: Final.complexAngle(&ComplexPair{real: re, imag: im}), shape: [3, 4], values: [0.0, 0.0, 1.5707963267948966, 0.7853981633974483, 3.050932766389048, 0.7853981633974483, -2.896613990462929, -2.62244653934327, 1.1071487177940904, 0.5880026035475675, -2.677945044588987, -2.498091544796509]},
+    Case{name: "hammingWindow", found: Spectral.hammingWindow(6), shape: [6], values: [0.08000000000000002, 0.3100000000000001, 0.7700000000000001, 1.0, 0.7700000000000001, 0.3100000000000001]},
+    Case{name: "stft", found: Signal.stft(&sig, 4, 2, Signal.Hann), shape: [3, 3], values: [3.0625, 4.562499999999999, 5.0625, 10.5625, 9.062499999999998, 7.5625, 1.5625, 4.562499999999999, 7.5625]}
+  ]
+}
+
+/// Compressed and coordinate matrices.
+fn sparse() -> Array[Case] {
+  let u = v([1.0, -2.0, 3.0])
+  let b4 = t([0.5, -2.0, 3.0, -0.0, -0.5, -3.5, 3.5, 1.5], [4, 2])
+  let sp = t([0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -3.0, 4.0, 0.0, 5.0], [4, 3])
+  let spm = t([-4.5, -1.0, 0.5, -1.0, 3.0, -2.5], [3, 2])
+  let full = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0], [4, 3])
+  let two = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+
+  [
+    Case{name: "smm", found: onCsr(&sp, |c: &CsrMatrix| Blocks.smm(c, &spm)), shape: [4, 2], values: [1.0, -2.0, -4.5, -1.0, -9.0, 7.5, -3.0, -16.5]},
+    Case{name: "dsmm", found: onCsr(&sp, |c: &CsrMatrix| Blocks.dsmm(c, &spm)), shape: [4, 2], values: [1.0, -2.0, -4.5, -1.0, -9.0, 7.5, -3.0, -16.5]},
+    Case{name: "hsmm", found: onCsr(&sp, |c: &CsrMatrix| dense(Blocks.hsmm(c, &spm))), shape: [4, 2], values: [1.0, -2.0, -4.5, -1.0, -9.0, 7.5, -3.0, -16.5]},
+    Case{name: "hspmm", found: onCsr(&sp, |c: &CsrMatrix| dense(Blocks.hspmm(c, &spm))), shape: [4, 2], values: [1.0, -2.0, -4.5, -1.0, -9.0, 7.5, -3.0, -16.5]},
+    Case{name: "saddmm", found: onCsr(&sp, |c: &CsrMatrix| Blocks.saddmm(&b4, c, &spm, 0.5, 2.0)), shape: [4, 2], values: [2.25, -5.0, -7.5, -2.0, -18.25, 13.25, -4.25, -32.25]},
+    Case{name: "sspaddmm", found: onCsr(&sp, |c: &CsrMatrix| dense(Blocks.sspaddmm(&(Csr.fromDense(&b4, 0.0)?), c, &spm, 0.5, 2.0))), shape: [4, 2], values: [2.25, -5.0, -7.5, -2.0, -18.25, 13.25, -4.25, -32.25]},
+    Case{name: "isSparse", found: onCsr(&sp, |c: &CsrMatrix| flag(Blocks.isSparse(c))), shape: [], values: [1.0]},
+    Case{name: "denseDim", found: onCsr(&sp, |c: &CsrMatrix| one(F.fromInt(Blocks.denseDim(c)))), shape: [], values: [0.0]},
+    Case{name: "sparseDim", found: onCsr(&sp, |c: &CsrMatrix| one(F.fromInt(Blocks.sparseDim(c)))), shape: [], values: [2.0]},
+    Case{name: "crowIndices", found: onCsr(&sp, |c: &CsrMatrix| whole(Formats.crowIndices(c))), shape: [5], values: [0.0, 1.0, 2.0, 3.0, 5.0]},
+    Case{name: "colIndices", found: onCsr(&sp, |c: &CsrMatrix| whole(Formats.colIndices(c))), shape: [5], values: [1.0, 0.0, 2.0, 0.0, 2.0]},
+    Case{name: "colIndicesCopy", found: onCsr(&sp, |c: &CsrMatrix| Copies.colIndicesCopy(c)), shape: [5], values: [1.0, 0.0, 2.0, 0.0, 2.0]},
+    Case{name: "checkSparseInvariants", found: onCsr(&sp, |c: &CsrMatrix| flagOf(Formats.checkSparseInvariants(c))), shape: [], values: [1.0]},
+    Case{name: "sparseMask", found: onCsr(&sp, |c: &CsrMatrix| dense(Ops.sparseMask(&full, c))), shape: [4, 3], values: [0.0, 2.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 9.0, 10.0, 0.0, 12.0]},
+    Case{name: "sampledAddmm", found: onCsr(&sp, |c: &CsrMatrix| dense(Ops.sampledAddmm(&b4, &two, c))), shape: [4, 3], values: [-0.0, -9.0, -0.0, 3.0, 0.0, 0.0, -0.0, -0.0, -22.5, 9.5, 0.0, 19.5]},
+    Case{name: "spdiags above", found: dense(Ops.spdiags(&u, 1, 4, 4)), shape: [4, 4], values: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "spdiags below", found: dense(Ops.spdiags(&u, -1, 4, 4)), shape: [4, 4], values: [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0]},
+    Case{name: "duplicate coordinates add up", found: via(Formats.sparseCooTensor(&[0, 0, 1], &[1, 1, 0], &[2.0, 3.0, 4.0], 2, 2, Dtypes.Float64), |c: &CooMatrix| Ops.cooToDense(c)), shape: [2, 2], values: [0.0, 5.0, 4.0, 0.0]},
+    Case{name: "coalesce merges duplicates", found: via(Formats.sparseCooTensor(&[1, 0, 0], &[0, 1, 1], &[4.0, 2.0, 3.0], 2, 2, Dtypes.Float64), |c: &CooMatrix| Copies.valuesCopy(&(Ops.coalesce(c)?))), shape: [2], values: [5.0, 4.0]},
+    Case{name: "indices of coordinates", found: via(Blocks.toSparse(&sp), |c: &CooMatrix| Copies.indicesCopy(c)), shape: [2, 5], values: [0.0, 1.0, 2.0, 3.0, 3.0, 1.0, 0.0, 2.0, 0.0, 2.0]},
+    Case{name: "toSparseCsc", found: via(Formats.toSparseCsc(&sp), |c: &CscMatrix| Formats.cscToDense(c)), shape: [4, 3], values: [0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -3.0, 4.0, 0.0, 5.0]},
+    Case{name: "rows of columns", found: via(Formats.toSparseCsc(&sp), |c: &CscMatrix| Copies.rowIndicesCopy(c)), shape: [5], values: [1.0, 3.0, 0.0, 2.0, 3.0]},
+    Case{name: "column starts", found: via(Formats.toSparseCsc(&sp), |c: &CscMatrix| Copies.ccolIndicesCopy(c)), shape: [4], values: [0.0, 2.0, 3.0, 5.0]}
+  ]
+}
+
+/// Rounding onto an integer grid.
+fn quantized() -> Array[Case] {
+  let x = t([-1.0, 0.2, 3.1, 0.7, -2.4, 0.05], [2, 3])
+  let line = t([0.0, 1.0, 3.0, 2.0, -1.0, 0.0], [1, 1, 6])
+
+  [
+    Case{name: "fakeQuantizePerTensorAffine", found: Quant.fakeQuantizePerTensorAffine(&x, 0.1, 3, -20, 20), shape: [2, 3], values: [-1.0, 0.2, 1.7000000000000002, 0.7000000000000001, -2.3000000000000003, 0.0]},
+    Case{name: "fakeQuantizePerChannelAffine", found: Quant.fakeQuantizePerChannelAffine(&x, &[0.1, 0.02], &[3, -4], 0, -128, 127), shape: [2, 3], values: [-1.0, 0.2, 3.1, 0.7000000000000001, -2.4, 0.04]},
+    Case{name: "quantizePerChannel", found: via(Quant.quantizePerChannel(&x, &[0.1, 0.02], &[3, -4], 0, Dtypes.Int8), |q: &QuantizedTensor| Ok(Quant.intRepr(q))), shape: [2, 3], values: [-7.0, 5.0, 34.0, 31.0, -124.0, -2.0]},
+    Case{name: "quantizedMaxPool1d", found: via(Quant.quantizePerTensor(&line, 0.5, 1, Dtypes.Int8), |q: &QuantizedTensor| Ok(Quant.intRepr(&(Quant.quantizedMaxPool1d(q, 2, 2, 0)?)))), shape: [1, 1, 3], values: [3.0, 7.0, 1.0]}
+  ]
+}
+
+/// Calls outside the domain of their operation.
+fn refusals() -> Array[Str] {
+  var lines: Array[Str] = []
+
+  let skewed = t([4.333333333333, -2.666666666667, 2.666666666667, 0.333333333333, 2.333333333333, -0.333333333333, 1.666666666667, -3.333333333333, 5.333333333333], [3, 3])
+  let m = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+  let x = t([-1.0, 0.2, 3.1, 0.7, -2.4, 0.05], [2, 3])
+
+  lines = lines.concat(accepted("eigenvalues of a rotation, which are not real", valuesOf(Ex.eig(&t([0.0, -1.0, 1.0, 0.0], [2, 2]), 200))))
+  lines = lines.concat(accepted("an einsum letter with two extents", Einsum.einsum("ij,jk->ik", &[m, m])))
+  lines = lines.concat(accepted("an einsum answer from nowhere", Einsum.einsum("ij->z", &[m])))
+  lines = lines.concat(accepted("an einsum with an operand missing", Einsum.einsum("ij,jk->ik", &[m])))
+  lines = lines.concat(accepted("eigenvalues that were not reached", Complete.eigvals(&skewed, 1)))
+  lines = lines.concat(accepted("a product of unmatched extents", Matrix.mm(&m, &m)))
+  lines = lines.concat(accepted("a singular system", exact(Ex.solveEx(&t([1.0, 2.0, 2.0, 4.0], [2, 2]), &t([1.0, 1.0], [2, 1])))))
+  lines = lines.concat(accepted("a coordinate past the matrix", via(Formats.sparseCooTensor(&[2], &[0], &[1.0], 2, 2, Dtypes.Float64), |c: &CooMatrix| Ops.cooToDense(c))))
+  lines = lines.concat(accepted("a quantizer without a scale", Quant.fakeQuantizePerTensorAffine(&x, 0.0, 0, -8, 7)))
+
+  lines
+}
+
+fn referenceSchema() -> Validator.Validator[ReferenceFacts] {
+  Rules.schema([
+      Rules.check("mismatches", |f: ReferenceFacts| f.mismatches, |lines: Array[Str]| lines.isEmpty(), "Mismatches", "Every call answers its reference values and shape."),
+      Rules.check("refusals", |f: ReferenceFacts| f.refusals, |lines: Array[Str]| lines.isEmpty(), "Refusals", "Calls outside the domain of an operation are refused.")
+    ])
+}
+
+fn main() -> Int {
+  var mismatches: Array[Str] = []
+
+  for entry in products().concat(transforms()).concat(sparse()).concat(quantized()) { mismatches = mismatches.concat(mismatch(entry)) }
+
+  let facts = ReferenceFacts{mismatches: mismatches, refusals: refusals()}
+  let ran = Test.run(&Test.suite("LinearReference", &[Test.that("linear algebra answers independent references", Rules.holds(&referenceSchema(), facts))]))
+
+  for line in facts.mismatches.concat(facts.refusals) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

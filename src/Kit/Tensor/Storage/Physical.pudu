@@ -5,7 +5,7 @@ module Kit.Tensor.Storage.Physical
 import Std.Bytes as Bytes
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -25,7 +25,7 @@ export type PhysicalBuffer = { dtype: DType, shape: Array[Int], count: Int, byte
  */
 
 @since("0.1.0")
-export fn pack(tensor: &Tensor) -> Result[PhysicalBuffer, KitError] {
+export fn pack(tensor: &Tensor) -> Fallible[PhysicalBuffer] {
   let bytes = Codec.encode(&Tensors.lanes(tensor), tensor.dtype)?
 
   Ok(PhysicalBuffer{dtype: tensor.dtype, shape: tensor.shape, count: Tensors.count(tensor), bytes: bytes})
@@ -39,7 +39,7 @@ export fn pack(tensor: &Tensor) -> Result[PhysicalBuffer, KitError] {
  */
 
 @since("0.1.0")
-export fn unpack(buf: &PhysicalBuffer) -> Result[Tensor, KitError] {
+export fn unpack(buf: &PhysicalBuffer) -> Fallible[Tensor] {
   let elements = Shape.validate(&buf.shape)?
   let expected = elements * Dtypes.bytes(buf.dtype)
 

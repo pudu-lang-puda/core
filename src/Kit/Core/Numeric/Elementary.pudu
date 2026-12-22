@@ -1,0 +1,229 @@
+/** @Kit.Core.Numeric.Elementary — logarithms, hyperbolic inverses, and remainders that keep their digits and their limits in binary64
+ *
+ * The naive forms fail in two ways: they subtract nearly equal numbers close to a zero of the
+ * function, and they turn a limit such as `ln(0)` into an undefined value. Each function here is
+ * accurate relative to its own result and answers the limit. Every unit reads these definitions,
+ * so a tensor, a loss, and a distribution agree to the last bit.
+ */
+
+@since("0.1.0")
+module Kit.Core.Numeric.Elementary
+
+import Std.Math.Float as F
+import Std.Option as Option
+
+/// An undefined result.
+const UNDEFINED: Float64 = 0.0 / 0.0
+
+const INFINITE: Float64 = 1.0 / 0.0
+
+/// From this magnitude, `x * x + 1` and `x * x` are the same binary64 value.
+const SQUARE_DOMINATES: Float64 = 1e9
+
+/// Below this quotient every whole number is a binary64 value, so one fused step gives the exact remainder.
+const EXACT_QUOTIENT: Float64 = 4503599627370496.0
+
+/// Whether the sign bit is set, which separates `-0.0` from `0.0`.
+@since("0.1.0")
+export fn isSignNegative(x: Float64) -> Bool { x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) }
+
+/// The magnitude of `x` with the sign bit of `sign`, negative zero included.
+@since("0.1.0")
+export fn copySign(x: Float64, sign: Float64) -> Float64 { if isSignNegative(sign) { -F.abs(x) } else { F.abs(x) } }
+
+/// Square root: undefined for a negative or undefined input, never a number in its place.
+@since("0.1.0")
+export fn sqrt(x: Float64) -> Float64 { Option.unwrapOr(F.sqrt(x), UNDEFINED) }
+
+/// `x` to the power `p`, undefined wherever the power is.
+@since("0.1.0")
+export fn power(x: Float64, p: Float64) -> Float64 { Option.unwrapOr(F.powf(x, p), UNDEFINED) }
+
+/// The larger of the best value so far and the next one. An undefined value wins and stays, since no order holds for it.
+@since("0.1.0")
+export fn larger(best: Float64, next: Float64) -> Float64 { if next > best || F.isNan(next) { next } else { best } }
+
+/// The value of a logarithm the runtime refused: minus infinity at zero, undefined below it.
+fn logLimit(x: Float64) -> Float64 { if x == 0.0 { -INFINITE } else { UNDEFINED } }
+
+/// Natural logarithm: minus infinity at zero, undefined for negative input.
+@since("0.1.0")
+export fn log(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), logLimit(x)) }
+
+/// Base-two logarithm, exact at powers of two, with the limits of `log`.
+@since("0.1.0")
+export fn log2(x: Float64) -> Float64 { Option.unwrapOr(F.log2(x), logLimit(x)) }
+
+/// Base-ten logarithm, with the limits of `log`.
+@since("0.1.0")
+export fn log10(x: Float64) -> Float64 { Option.unwrapOr(F.log10(x), logLimit(x)) }
+
+/**
+ * `ln(1 + x)`. Rounding `1 + x` moves the argument; the ratio `x / (u - 1)` cancels that error
+ * because the logarithm is nearly linear over so small a step.
+ */
+
+@since("0.1.0")
+export fn log1p(x: Float64) -> Float64 {
+  let u = 1.0 + x
+
+  if u == 1.0 { return x }
+  if u <= 0.0 || !F.isFinite(u) { return log(u) }
+
+  log(u) * (x / (u - 1.0))
+}
+
+/// `exp(x) - 1`, with the rounding of the exponential cancelled the same way.
+@since("0.1.0")
+export fn expm1(x: Float64) -> Float64 {
+  if F.abs(x) > 1.0 { return F.exp(x) - 1.0 }
+
+  let u = F.exp(x)
+
+  if u == 1.0 { return x }
+
+  (u - 1.0) * (x / log(u))
+}
+
+/// `ln(1 + exp(x))` without overflow: the larger exponent is taken out first.
+@since("0.1.0")
+export fn softplus(x: Float64) -> Float64 { if x > 0.0 { x + log1p(F.exp(-x)) } else { log1p(F.exp(x)) } }
+
+/// `ln(exp(a) + exp(b))`. Equal infinities answer themselves, since their difference is undefined.
+@since("0.1.0")
+export fn logAddExp(a: Float64, b: Float64) -> Float64 {
+  if a == b { return a + F.ln2() }
+
+  let high = if a > b { a } else { b }
+  let low = if a > b { b } else { a }
+
+  high + log1p(F.exp(low - high))
+}
+
+/// `ln` of the summed exponentials of `values[start..stop]`, shifted by the largest so nothing overflows.
+/// An empty span answers minus infinity.
+@since("0.1.0")
+export fn logSumExp(values: &Array[Float64], start: Int, stop: Int) -> Float64 {
+  var peak = -INFINITE
+
+  for at in start..stop { peak = larger(peak, values[at]) }
+
+  // Shifting by an infinite or undefined maximum has no meaning; that maximum is the answer.
+  if !F.isFinite(peak) { return peak }
+
+  var total = 0.0
+
+  for at in start..stop { total = total + F.exp(values[at] - peak) }
+
+  peak + log(total)
+}
+
+/// `ln(p / (1 - p))`. Near a half it reads the distance from the half, which is exact there.
+@since("0.1.0")
+export fn logit(p: Float64) -> Float64 {
+  if p >= 0.25 && p <= 0.75 { return log1p((2.0 * p - 1.0) / (1.0 - p)) }
+
+  log(p / (1.0 - p))
+}
+
+/// `x * ln(y)`, zero whenever `x` is zero and `y` is a number.
+@since("0.1.0")
+export fn xlogy(x: Float64, y: Float64) -> Float64 { if x == 0.0 && !F.isNan(y) { 0.0 } else { x * log(y) } }
+
+/// Inverse sine. The factored cosine keeps its digits next to one.
+@since("0.1.0")
+export fn asin(x: Float64) -> Float64 { F.atan2(x, sqrt((1.0 - x) * (1.0 + x))) }
+
+/// Inverse cosine, accurate next to one where the result vanishes.
+@since("0.1.0")
+export fn acos(x: Float64) -> Float64 { F.atan2(sqrt((1.0 - x) * (1.0 + x)), x) }
+
+/// Inverse hyperbolic sine.
+@since("0.1.0")
+export fn asinh(x: Float64) -> Float64 {
+  let size = F.abs(x)
+
+  if x == 0.0 || !F.isFinite(x) { return x }
+
+  let result = if size > SQUARE_DOMINATES { log(size) + F.ln2() } else {
+    log1p(size + size * size / (1.0 + sqrt(size * size + 1.0)))
+  }
+
+  if x < 0.0 { -result } else { result }
+}
+
+/// Inverse hyperbolic cosine, undefined below one.
+@since("0.1.0")
+export fn acosh(x: Float64) -> Float64 {
+  if x < 1.0 { return UNDEFINED }
+  if x > SQUARE_DOMINATES { return log(x) + F.ln2() }
+
+  let above = x - 1.0
+
+  log1p(above + sqrt(above * (above + 2.0)))
+}
+
+/// Inverse hyperbolic tangent: infinite at one and minus one, undefined past them.
+@since("0.1.0")
+export fn atanh(x: Float64) -> Float64 {
+  let size = F.abs(x)
+
+  if x == 0.0 { return x }
+
+  let result = if size == 1.0 { INFINITE } else { 0.5 * log1p(2.0 * size / (1.0 - size)) }
+
+  if x < 0.0 { -result } else { result }
+}
+
+/// Takes multiples of `divisor` away, largest first. Every subtraction is exact, since the multiple is within a factor of two.
+fn longDivision(dividend: Float64, divisor: Float64) -> Float64 {
+  var rest = dividend
+
+  while rest >= divisor {
+    var multiple = divisor
+
+    while multiple <= rest * 0.5 { multiple = multiple * 2.0 }
+
+    rest = rest - multiple
+  }
+
+  rest
+}
+
+/// The exact remainder of truncated division, with the sign of `a`. A finite `a` is its own remainder by infinity.
+@since("0.1.0")
+export fn fmod(a: Float64, b: Float64) -> Float64 {
+  let dividend = F.abs(a)
+  let divisor = F.abs(b)
+
+  if F.isNan(b) || divisor == 0.0 || !F.isFinite(a) { return UNDEFINED }
+  if dividend < divisor { return a }
+
+  let quotient = dividend / divisor
+  let rest = if quotient < EXACT_QUOTIENT {
+    let candidate = F.fma(-F.trunc(quotient), divisor, dividend)
+
+    if candidate < 0.0 { candidate + divisor } else { candidate }
+  } else {
+    longDivision(dividend, divisor)
+  }
+
+  copySign(rest, a)
+}
+
+/// The exact remainder of floored division, with the sign of `b`.
+@since("0.1.0")
+export fn remainder(a: Float64, b: Float64) -> Float64 {
+  let rest = fmod(a, b)
+
+  if rest == 0.0 { return copySign(0.0, b) }
+  if (rest < 0.0) != (b < 0.0) { rest + b } else { rest }
+}
+
+/// The nearest whole number, with a tie going to the even one, so rounding many values has no drift.
+@since("0.1.0")
+export fn roundEven(x: Float64) -> Float64 {
+  let whole = F.round(x)
+
+  if F.abs(whole - x) == 0.5 { 2.0 * F.round(x * 0.5) } else { whole }
+}

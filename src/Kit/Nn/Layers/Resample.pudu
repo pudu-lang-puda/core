@@ -1,0 +1,293 @@
+/** @Kit.Nn.Layers.Resample — linear resizing and grid sampling over any number of spatial axes, under one alignment rule
+ *
+ * An `Alignment` says where a pixel sits. `Corners` puts the first and last pixels on the ends of the
+ * axis, and `Centers` treats every pixel as an area whose center is sampled. A grid must be read under
+ * the rule that it was made with. Resizing repeats the edge, and sampling outside the input reads zero.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Layers.Resample
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Graph.Tape {Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.Shape as Shape
+import Kit.Nn.Modules.Module {Call, Module, Passed}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Nn.Layers.Resample.Alignment — whether the ends of an axis are pixel centers or pixel edges */
+@since("0.1.0")
+export type Alignment =
+  | Corners
+  | Centers
+derives Show, Ord, Encode, Decode
+
+/// The coordinate maps of one alignment.
+/// `source` takes an answer index, the input extent, and the answer extent to an input position;
+/// `place` takes a grid coordinate and the input extent to an input position;
+/// `base` takes an index and its extent to a grid coordinate.
+type Rule = {
+  source: fn(Int, Int, Int) -> Float64,
+  place: fn(Float64, Int) -> Float64,
+  base: fn(Int, Int) -> Float64
+}
+
+/// The two input pixels around a position, and the share of the later one.
+type Tap = { low: Int, high: Int, share: Float64 }
+
+/// For each answer position, the flat input positions that it mixes and their weights, `corners` at a time.
+type Mixture = { indices: Array[Int], weights: Array[Float64], corners: Int }
+
+const CORNER_RULE: Rule = Rule{source: cornerSource, place: cornerPlace, base: cornerBase}
+
+const CENTER_RULE: Rule = Rule{source: centerSource, place: centerPlace, base: centerBase}
+
+const RULES: Map[Alignment, Rule] = mapOf([(Corners, CORNER_RULE), (Centers, CENTER_RULE)])
+
+fn cornerSource(index: Int, input: Int, answer: Int) -> Float64 {
+  if answer == 1 { 0.0 } else { F.fromInt(index) * F.fromInt(input - 1) / F.fromInt(answer - 1) }
+}
+
+fn cornerPlace(coordinate: Float64, input: Int) -> Float64 { (coordinate + 1.0) * 0.5 * F.fromInt(input - 1) }
+
+fn cornerBase(index: Int, extent: Int) -> Float64 { if extent == 1 { 0.0 } else { -1.0 + 2.0 * F.fromInt(index) / F.fromInt(extent - 1) } }
+
+fn centerSource(index: Int, input: Int, answer: Int) -> Float64 {
+  let position = (F.fromInt(index) + 0.5) * F.fromInt(input) / F.fromInt(answer) - 0.5
+  let last = F.fromInt(input - 1)
+
+  if position < 0.0 { 0.0 } else if position > last { last } else { position }
+}
+
+fn centerPlace(coordinate: Float64, input: Int) -> Float64 { ((coordinate + 1.0) * F.fromInt(input) - 1.0) * 0.5 }
+
+fn centerBase(index: Int, extent: Int) -> Float64 { F.fromInt(2 * index + 1) / F.fromInt(extent) - 1.0 }
+
+fn ruleOf(alignment: Alignment) -> Rule { Option.unwrapOr(RULES.get(alignment), CORNER_RULE) }
+
+/// The whole part of a position, and what is left of it.
+fn floored(position: Float64) -> (Int, Float64) {
+  let whole = F.floor(position)
+
+  (Option.unwrapOr(F.toInt(whole), -2), position - whole)
+}
+
+/// Refuses an input without spatial axes or pixels, and answer extents that do not fit it.
+fn checked(shape: &Array[Int], answer: &Array[Int]) -> Fallible[()] {
+  if shape.length() < 3 || answer.length() != shape.length() - 2 {
+    return Error.fail(Error.ShapeMismatch, "a resize needs [N, C, *spatial] and one extent per spatial axis, got " + Shape.render(shape) + " and " + Shape.render(answer))
+  }
+  if !answer.filter(|extent: Int| extent < 1).isEmpty() || !shape.slice(2, shape.length()).filter(|extent: Int| extent < 1).isEmpty() {
+    return Error.fail(Error.InvalidArgument, "resized extents must be positive, got " + Shape.render(shape) + " to " + Shape.render(answer))
+  }
+
+  Ok(())
+}
+
+/// The mixture that resizes `[N, C, *spatial]` to the extents of `answer`.
+fn mixture(shape: &Array[Int], answer: &Array[Int], alignment: Alignment) -> Mixture {
+  let rule = ruleOf(alignment)
+  var indices = [0]
+  var weights = [1.0]
+  var corners = 1
+
+  // Each axis replaces every answer position by its own, and every corner by a low and a high one.
+  for axis in 0..answer.length() {
+    let input = shape[axis + 2]
+    let taps = (0..answer[axis]).toArray().map(|index: Int| tapAt(rule.source(index, input, answer[axis]), input))
+    var nextIndices: Array[Int] = []
+    var nextWeights: Array[Float64] = []
+
+    for start in 0..indices.length() / corners {
+      for tap in taps {
+        for corner in start * corners..(start + 1) * corners {
+          nextIndices = nextIndices.push(indices[corner] * input + tap.low).push(indices[corner] * input + tap.high)
+          nextWeights = nextWeights.push(weights[corner] * (1.0 - tap.share)).push(weights[corner] * tap.share)
+        }
+      }
+    }
+
+    indices = nextIndices
+    weights = nextWeights
+    corners = corners * 2
+  }
+
+  Mixture{indices: indices, weights: weights, corners: corners}
+}
+
+/// The pixels around `position`, repeating the last one past the end.
+fn tapAt(position: Float64, input: Int) -> Tap {
+  let (low, share) = floored(position)
+
+  Tap{low: low, high: if low + 1 < input { low + 1 } else { low }, share: share}
+}
+
+/// `[N, C]` followed by `spatial`.
+fn planes(shape: &Array[Int], spatial: &Array[Int]) -> Array[Int] { shape.slice(0, 2).concat(*spatial) }
+
+/// `input` of `[N, C, *spatial]` resized linearly to the extents of `answer`.
+@since("0.1.0")
+export fn resize(input: &Tensor, answer: &Array[Int], alignment: Alignment) -> Fallible[Tensor] {
+  checked(&input.shape, answer)?
+
+  let mix = mixture(&input.shape, answer, alignment)
+  let values = Tensors.values(input)
+  let area = Shape.count(&input.shape.slice(2, input.shape.length()))
+  var out: Array[Float64] = []
+
+  for plane in 0..input.shape[0] * input.shape[1] {
+    for position in 0..mix.indices.length() / mix.corners {
+      var total = 0.0
+
+      for corner in position * mix.corners..(position + 1) * mix.corners {
+        total = total + values[plane * area + mix.indices[corner]] * mix.weights[corner]
+      }
+
+      out = out.push(total)
+    }
+  }
+
+  Tensors.fromValues(&out, &planes(&input.shape, answer), input.dtype)
+}
+
+/// A module that resizes `[N, C, *spatial]` to the extents of `answer` and passes gradients back.
+@since("0.1.0")
+export fn create(name: Str, answer: &Array[Int], alignment: Alignment) -> Fallible[Module] {
+  if answer.isEmpty() || !answer.filter(|extent: Int| extent < 1).isEmpty() {
+    return Error.fail(Error.InvalidArgument, "resized extents must be positive, got " + Shape.render(answer))
+  }
+
+  let extents = *answer
+
+  Ok(Modules.build(name, Stores.empty(), |call: Call| forward(&call, &extents, alignment)))
+}
+
+/// Gathers every mixed pixel, weighs it, and sums the corners of each answer position.
+fn forward(call: &Call, answer: &Array[Int], alignment: Alignment) -> Passed[Var] {
+  let shape = call.input.value.shape
+
+  checked(&shape, answer)?
+
+  let mix = mixture(&shape, answer, alignment)
+  let lanes = shape[0] * shape[1]
+  let positions = mix.indices.length() / mix.corners
+  let shares = Tensors.fromValues(&mix.weights, &[positions, mix.corners, 1], call.input.value.dtype)?
+  let (tape1, flat) = Structure.reshape(&call.pass.tape, &call.input, &[lanes, Shape.count(&shape.slice(2, shape.length()))])?
+  let (tape2, pixelsFirst) = Structure.transpose(&tape1, &flat)?
+  let (tape3, gathered) = Structure.gather(&tape2, &pixelsFirst, &mix.indices)?
+  let (tape4, corners) = Structure.reshape(&tape3, &gathered, &[positions, mix.corners, lanes])?
+  let (tape5, weights) = Tapes.constant(&tape4, shares)
+  let (tape6, weighed) = Arith.multiply(&tape5, &corners, &weights)?
+  let (tape7, summed) = Structure.sumAlong(&tape6, &weighed, 1, false)?
+  let (tape8, lanesFirst) = Structure.transpose(&tape7, &summed)?
+  let (tape9, output) = Structure.reshape(&tape8, &lanesFirst, &planes(&shape, answer))?
+
+  Ok((Modules.withTape(&call.pass, tape9), output))
+}
+
+/// The grid `[N, height, width, 2]` of `(x, y)` that `[N, 2, 3]` affine matrices send each answer pixel to.
+@since("0.1.0")
+export fn affineGrid(theta: &Tensor, height: Int, width: Int, alignment: Alignment) -> Fallible[Tensor] {
+  if Tensors.rank(theta) != 3 || theta.shape[1] != 2 || theta.shape[2] != 3 || height < 1 || width < 1 {
+    return Error.fail(Error.InvalidArgument, "an affine grid needs matrices [N, 2, 3] and positive extents")
+  }
+
+  let base = ruleOf(alignment).base
+  let m = Tensors.values(theta)
+  var out: Array[Float64] = []
+
+  for image in 0..theta.shape[0] {
+    let at = image * 6
+
+    for row in 0..height {
+      let y = base(row, height)
+
+      for column in 0..width {
+        let x = base(column, width)
+
+        out = out.push(m[at] * x + m[at + 1] * y + m[at + 2]).push(m[at + 3] * x + m[at + 4] * y + m[at + 5])
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &[theta.shape[0], height, width, 2], theta.dtype)
+}
+
+/// `input` of `[N, C, *spatial]` read linearly at each point of `grid`, of `[N, *answer, axes]`.
+/// The last grid axis names the input axes from the last to the first, so a plane is read at `(x, y)`.
+@since("0.1.0")
+export fn sample(input: &Tensor, grid: &Tensor, alignment: Alignment) -> Fallible[Tensor] {
+  let axes = Tensors.rank(input) - 2
+
+  if axes < 1 || Tensors.rank(grid) != axes + 2 || grid.shape[0] != input.shape[0] || grid.shape[axes + 1] != axes {
+    return Error.fail(Error.ShapeMismatch, "sampling needs [N, C, *spatial] and a grid [N, *answer, axes], got " + Shape.render(&input.shape) + " and " + Shape.render(&grid.shape))
+  }
+
+  let place = ruleOf(alignment).place
+  let extents = input.shape.slice(2, axes + 2)
+  let answer = grid.shape.slice(1, axes + 1)
+  let (values, points) = (Tensors.values(input), Tensors.values(grid))
+  let (area, positions, channels) = (Shape.count(&extents), Shape.count(&answer), input.shape[1])
+  var out: Array[Float64] = []
+
+  for image in 0..input.shape[0] {
+    var around: Array[Mixture] = []
+
+    for position in 0..positions {
+      let at = (image * positions + position) * axes
+
+      around = around.push(neighbours((0..axes).toArray().map(|axis: Int| place(points[at + axes - 1 - axis], extents[axis])), &extents))
+    }
+
+    for channel in 0..channels {
+      let base = (image * channels + channel) * area
+
+      for near in around {
+        var total = 0.0
+
+        for corner in 0..near.corners { total = total + values[base + near.indices[corner]] * near.weights[corner] }
+
+        out = out.push(total)
+      }
+    }
+  }
+
+  Tensors.fromValues(&out, &planes(&input.shape, &answer), input.dtype)
+}
+
+/// The pixels inside `extents` around a point, with their weights.
+fn neighbours(point: Array[Float64], extents: &Array[Int]) -> Mixture {
+  var indices = [0]
+  var weights = [1.0]
+
+  for axis in 0..extents.length() {
+    let (low, share) = floored(point[axis])
+    var nextIndices: Array[Int] = []
+    var nextWeights: Array[Float64] = []
+
+    for corner in 0..indices.length() {
+      for tap in [(low, 1.0 - share), (low + 1, share)] {
+        if tap[0] >= 0 && tap[0] < extents[axis] {
+          nextIndices = nextIndices.push(indices[corner] * extents[axis] + tap[0])
+          nextWeights = nextWeights.push(weights[corner] * tap[1])
+        }
+      }
+    }
+
+    indices = nextIndices
+    weights = nextWeights
+  }
+
+  Mixture{indices: indices, weights: weights, corners: indices.length()}
+}

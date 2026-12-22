@@ -3,7 +3,7 @@
 module Kit.Interop.Bundle.Loader
 
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Interop.Schemas.Bundle {BundleManifest}
 import Kit.Interop.Schemas.Bundle as BundleSchemas
 
@@ -16,7 +16,7 @@ import Kit.Interop.Schemas.Bundle as BundleSchemas
  */
 
 @since("0.1.0")
-export fn verifyBundle(manifest: BundleManifest, expectedChecksum: Str) -> Result[BundleManifest, KitError] {
+export fn verifyBundle(manifest: BundleManifest, expectedChecksum: Str) -> Fallible[BundleManifest] {
   let accepted = BundleSchemas.enforceBundle(manifest)?
 
   if accepted.checksum != expectedChecksum {

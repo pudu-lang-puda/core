@@ -5,7 +5,7 @@ module Kit.Optim.Engine.AdvancedOpt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -24,6 +24,19 @@ export type RpropState = { prevGrad: Tensor, stepSizes: Tensor }
 /** @Kit.Optim.Engine.AdvancedOpt.AdafactorState — factored row/column second-moment accumulators for 2D parameters */
 @since("0.1.0")
 export type AdafactorState = { rowVar: Tensor, colVar: Tensor, step: Int }
+
+/// Refuses the first setting that is outside its documented range, by name.
+fn within(step: Str, settings: Array[(Bool, Str)]) -> Fallible[()] {
+  for setting in settings {
+    if !setting[0] { return Error.fail(Error.InvalidArgument, step + " needs " + setting[1]) }
+  }
+
+  Ok(())
+}
+
+fn isRate(value: Float64) -> Bool { F.isFinite(value) && value > 0.0 }
+
+fn isDecay(value: Float64) -> Bool { value >= 0.0 && value < 1.0 }
 
 fn sqrtSafe(x: Float64) -> Float64 { Option.unwrapOr(F.sqrt(if x > 0.0 { x } else { 0.0 }), 0.0) }
 
@@ -47,10 +60,16 @@ export fn adadeltaStep(
   lr: Float64,
   rho: Float64,
   eps: Float64
-) -> Result[(Tensor, AdadeltaState), KitError] {
+) -> Fallible[(Tensor, AdadeltaState)] {
   if param.shape != grad.shape || param.shape != state.sqGrad.shape || param.shape != state.sqDelta.shape {
     return Error.fail(Error.ShapeMismatch, "adadeltaStep tensor shapes must match")
   }
+
+  within("adadeltaStep", [
+      (isRate(lr), "a finite lr above 0"),
+      (isDecay(rho), "rho in [0, 1)"),
+      (isRate(eps), "a finite eps above 0")
+    ])?
 
   let pv = Tensors.values(param)
   let gv = Tensors.values(grad)
@@ -102,10 +121,18 @@ export fn nadamStep(
   beta2: Float64,
   eps: Float64,
   weightDecay: Float64
-) -> Result[(Tensor, NAdamState), KitError] {
+) -> Fallible[(Tensor, NAdamState)] {
   if param.shape != grad.shape || param.shape != state.m.shape || param.shape != state.v.shape {
     return Error.fail(Error.ShapeMismatch, "nadamStep tensor shapes must match")
   }
+
+  within("nadamStep", [
+      (isRate(lr), "a finite lr above 0"),
+      (isDecay(beta1), "beta1 in [0, 1)"),
+      (isDecay(beta2), "beta2 in [0, 1)"),
+      (isRate(eps), "a finite eps above 0"),
+      (F.isFinite(weightDecay) && weightDecay >= 0.0, "a finite weightDecay of at least 0")
+    ])?
 
   let t = state.step + 1
   let b1Pow = Option.unwrapOr(F.powf(beta1, F.fromInt(t)), 0.0)
@@ -160,10 +187,16 @@ export fn rpropStep(
   etaPlus: Float64,
   minStep: Float64,
   maxStep: Float64
-) -> Result[(Tensor, RpropState), KitError] {
+) -> Fallible[(Tensor, RpropState)] {
   if param.shape != grad.shape || param.shape != state.prevGrad.shape || param.shape != state.stepSizes.shape {
     return Error.fail(Error.ShapeMismatch, "rpropStep tensor shapes must match")
   }
+
+  within("rpropStep", [
+      (etaMinus > 0.0 && etaMinus < 1.0, "etaMinus in (0, 1)"),
+      (F.isFinite(etaPlus) && etaPlus > 1.0, "a finite etaPlus above 1"),
+      (F.isFinite(maxStep) && minStep >= 0.0 && minStep <= maxStep, "0 <= minStep <= maxStep, both finite")
+    ])?
 
   let pv = Tensors.values(param)
   let gv = Tensors.values(grad)
@@ -213,7 +246,7 @@ export fn adafactorStep(
   lr: Float64,
   beta2: Float64,
   eps: Float64
-) -> Result[(Tensor, AdafactorState), KitError] {
+) -> Fallible[(Tensor, AdafactorState)] {
   if Tensors.rank(param) != 2 || param.shape != grad.shape {
     return Error.fail(Error.ShapeMismatch, "adafactorStep requires matching rank-2 param and grad")
   }
@@ -224,6 +257,12 @@ export fn adafactorStep(
   if state.rowVar.shape != [rows] || state.colVar.shape != [cols] {
     return Error.fail(Error.ShapeMismatch, "adafactorStep state shapes must match [rows] and [cols]")
   }
+
+  within("adafactorStep", [
+      (isRate(lr), "a finite lr above 0"),
+      (isDecay(beta2) && beta2 > 0.0, "beta2 in (0, 1)"),
+      (isRate(eps), "a finite eps above 0")
+    ])?
 
   let pv = Tensors.values(param)
   let gv = Tensors.values(grad)
@@ -289,7 +328,7 @@ export fn adafactorStep(
  */
 
 @since("0.1.0")
-export fn swaUpdate(averaged: &Tensor, model: &Tensor, nAveraged: Int) -> Result[Tensor, KitError] {
+export fn swaUpdate(averaged: &Tensor, model: &Tensor, nAveraged: Int) -> Fallible[Tensor] {
   if averaged.shape != model.shape { return Error.fail(Error.ShapeMismatch, "swaUpdate shapes must match") }
   if nAveraged < 0 { return Error.fail(Error.InvalidArgument, "swaUpdate nAveraged must be >= 0") }
 
@@ -314,9 +353,9 @@ export fn swaUpdate(averaged: &Tensor, model: &Tensor, nAveraged: Int) -> Result
  */
 
 @since("0.1.0")
-export fn emaUpdate(averaged: &Tensor, model: &Tensor, decay: Float64) -> Result[Tensor, KitError] {
+export fn emaUpdate(averaged: &Tensor, model: &Tensor, decay: Float64) -> Fallible[Tensor] {
   if averaged.shape != model.shape { return Error.fail(Error.ShapeMismatch, "emaUpdate shapes must match") }
-  if decay < 0.0 || decay > 1.0 { return Error.fail(Error.InvalidArgument, "emaUpdate decay must be in [0, 1]") }
+  if !(decay >= 0.0) || !(decay <= 1.0) { return Error.fail(Error.InvalidArgument, "emaUpdate decay must be in [0, 1]") }
 
   let av = Tensors.values(averaged)
   let mv = Tensors.values(model)

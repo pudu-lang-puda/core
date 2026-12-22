@@ -14,7 +14,7 @@ import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Host as Host
 import Kit.Core.Types.DType as Dtypes
 import Kit.Models.Checkpoint.Verify as CkptVerify
@@ -44,7 +44,7 @@ type AutogradRef = {
   refLnDb: Array[Float64]
 } derives Decode
 
-fn verifyConfigsAndChecksums() -> Result[Bool, KitError] {
+fn verifyConfigsAndChecksums() -> Fallible[Bool] {
   let rawBase = Env.variableOr("KIT_MODELS_DIR", "models")
   let base = Host.normalizePath(rawBase) + "/"
   let bertCfg = Parser.loadBertConfigFile(base + "bert_uncased_L-2_H-128_A-2/config.json")?
@@ -78,7 +78,7 @@ fn findEntry(entries: &Array[TensorEntry], name: Str) -> Option[TensorEntry] {
   None
 }
 
-fn verifyDirectSafetensors(base: Str) -> Result[Bool, KitError] {
+fn verifyDirectSafetensors(base: Str) -> Fallible[Bool] {
   let fBert = BinSt.openSafetensorsFile(base + "bert_uncased_L-2_H-128_A-2/model.safetensors")?
   let eBert = BinSt.parseHeaderEntries(fBert.headerJson)?
   let Some(bertLn) = findEntry(&eBert, "bert.embeddings.LayerNorm.weight") else { return Ok(false) }
@@ -97,7 +97,7 @@ fn verifyDirectSafetensors(base: Str) -> Result[Bool, KitError] {
   Ok(ok)
 }
 
-fn verifyAutogradParity(path: Str) -> Result[Bool, KitError] {
+fn verifyAutogradParity(path: Str) -> Fallible[Bool] {
   let Ok(raw) = Io.read(path) else { return Error.fail(Error.CorruptArtifact, "cannot read " + path) }
   let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON") }
   let Ok(ref) = AutogradRef.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid AutogradRef") }

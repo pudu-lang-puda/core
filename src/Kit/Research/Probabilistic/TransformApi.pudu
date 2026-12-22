@@ -6,7 +6,7 @@ import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Research.Probabilistic.Transforms {ConstraintKind, TransformKind}
 import Kit.Research.Probabilistic.Transforms as Transforms
 import Kit.Tensor.Compose.ShapeOps as ShapeOps
@@ -24,7 +24,7 @@ export type DependentConstraint = { eventDim: Int } derives Show, Ord, Encode, D
  */
 
 @since("0.1.0")
-export fn dependent(eventDim: Int) -> Result[DependentConstraint, KitError] {
+export fn dependent(eventDim: Int) -> Fallible[DependentConstraint] {
   if eventDim < 0 { return Error.fail(Error.InvalidArgument, "dependent eventDim must be >= 0") }
 
   Ok(DependentConstraint{eventDim: eventDim})
@@ -39,7 +39,7 @@ export fn dependent(eventDim: Int) -> Result[DependentConstraint, KitError] {
  */
 
 @since("0.1.0")
-export fn transformTo(constraint: ConstraintKind) -> Result[TransformKind, KitError] {
+export fn transformTo(constraint: ConstraintKind) -> Fallible[TransformKind] {
   Transforms.bijectTo(constraint)
 }
 
@@ -51,6 +51,6 @@ export fn transformTo(constraint: ConstraintKind) -> Result[TransformKind, KitEr
  */
 
 @since("0.1.0")
-export fn broadcastAll(tensors: &Array[Tensor]) -> Result[Array[Tensor], KitError] {
+export fn broadcastAll(tensors: &Array[Tensor]) -> Fallible[Array[Tensor]] {
   ShapeOps.broadcastTensors(tensors)
 }

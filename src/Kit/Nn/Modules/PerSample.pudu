@@ -1,0 +1,94 @@
+/** @Kit.Nn.Modules.PerSample — the gradient of every sample of a batch, kept apart
+ *
+ * Each sample runs alone as a batch of one with its own random stream, so its gradient never depends on
+ * its neighbours. Modules that update running statistics see one row at a time, and their updates are dropped.
+ */
+
+@since("0.1.0")
+module Kit.Nn.Modules.PerSample
+
+import Std.Concurrent as Concurrent
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error {Attempt, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Layout.Transform as Transform
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Nn.Modules.PerSample.Scored — a prediction and its target on one tape */
+@since("0.1.0")
+export type Scored = { tape: Tape, prediction: Var, target: Var }
+
+/** @Kit.Nn.Modules.PerSample.SampleLoss — the scalar loss of one sample */
+@since("0.1.0")
+export type SampleLoss = Attempt[Scored, (Tape, Var)]
+
+/** @Kit.Nn.Modules.PerSample.SampleGradients — what every sample found
+ *
+ * @field losses     loss of each sample
+ * @field gradients  for each trainable parameter, its gradients stacked as `[samples, *shape]`
+ */
+
+@since("0.1.0")
+export type SampleGradients = { losses: Array[Float64], gradients: Store }
+
+type Finding = { loss: Float64, gradients: Store }
+
+/**
+ * Differentiates the loss of every row of `inputs` on its own.
+ *
+ * @param model module to run in training mode
+ * @param store parameters and buffers of the module
+ * @param inputs rows to run, on the first axis
+ * @param targets one target per row
+ * @param lossFn scalar loss of a batch of one
+ * @param workers threads that run samples at once, without effect on the answer
+ * @param seed seed that every row forks its stream from
+ */
+
+@since("0.1.0")
+export fn gradients(model: &Module, store: &Store, inputs: &Tensor, targets: &Tensor, lossFn: SampleLoss, workers: Int, seed: Int) -> Fallible[SampleGradients] {
+  let rows = if inputs.shape.isEmpty() { 0 } else { inputs.shape[0] }
+
+  if rows < 1 || targets.shape.isEmpty() || targets.shape[0] != rows { return Error.fail(Error.ShapeMismatch, "sample gradients need a row and one target per row") }
+  if workers < 1 { return Error.fail(Error.InvalidArgument, "sample gradients need a worker, got " + workers.toText()) }
+
+  let (shared, values, given, wanted) = (*model, *store, *inputs, *targets)
+  let findings = match Concurrent.mapResultBounded(&(0..rows).toArray(), workers, |row: Int| sampleOf(&shared, &values, &given, &wanted, lossFn, seed, row)) {
+    case Ok(found) => found?
+    case Err(problem) => Error.fail(Error.ResourceExhausted, "a sample did not finish: " + show(problem))?
+  }
+  var stacked = Stores.empty()
+
+  for name in Stores.names(&findings[0].gradients) {
+    var parts: Array[Tensor] = []
+
+    for finding in findings { parts = parts.push(Stores.get(&finding.gradients, name)?) }
+
+    stacked = Stores.insert(&stacked, name, Join.stack(&parts, 0)?)?
+  }
+
+  Ok(SampleGradients{losses: findings.map(|finding: Finding| finding.loss), gradients: stacked})
+}
+
+fn sampleOf(model: &Module, store: &Store, inputs: &Tensor, targets: &Tensor, lossFn: SampleLoss, seed: Int, row: Int) -> Fallible[Finding] {
+  let (bare, bound) = Stores.bind(&Tapes.empty(), store)
+  let (fed, input) = Tapes.constant(&bare, Transform.narrow(inputs, 0, row, 1)?)
+  let (ready, target) = Tapes.constant(&fed, Transform.narrow(targets, 0, row, 1)?)
+  let (ran, prediction) = Modules.run(model, &Modules.begin(&ready, &bound, Modules.TRAINING, Streams.fork(&Streams.seeded(seed), row)), &input)?
+  let (scored, loss) = lossFn(Scored{tape: ran.tape, prediction: prediction, target: target})?
+
+  if Tensors.count(&loss.value) != 1 { return Error.fail(Error.ShapeMismatch, "a sample loss must be one number") }
+
+  let (_, found) = Backward.backward(&scored, &loss)?
+
+  Ok(Finding{loss: Tensors.values(&loss.value)[0], gradients: Stores.gradientsOf(&found, &bound, &Stores.trainable(store))?})
+}

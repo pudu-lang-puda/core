@@ -33,13 +33,13 @@ type Runtime = { backends: Array[dynamic Backend], fallback: Fallback }
 fn empty(fallback: Fallback) -> Runtime
 fn register(runtime: &Runtime, backend: dynamic Backend) -> Runtime
 fn capabilities(runtime: &Runtime) -> Array[Capability]
-fn select(runtime: &Runtime, operation: Operation, tensor: &Tensor) -> Result[dynamic Backend, KitError]
-fn binary(runtime: &Runtime, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-fn unary(runtime: &Runtime, op: Unary, tensor: &Tensor) -> Result[Tensor, KitError]
-fn compare(runtime: &Runtime, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-fn reduce(runtime: &Runtime, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError]
-fn matmul(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-fn softmax(runtime: &Runtime, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
+fn select(runtime: &Runtime, operation: Operation, tensor: &Tensor) -> Fallible[dynamic Backend]
+fn binary(runtime: &Runtime, op: Binary, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+fn unary(runtime: &Runtime, op: Unary, tensor: &Tensor) -> Fallible[Tensor]
+fn compare(runtime: &Runtime, op: Compare, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+fn reduce(runtime: &Runtime, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor]
+fn matmul(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+fn softmax(runtime: &Runtime, tensor: &Tensor, axis: Int) -> Fallible[Tensor]
 ```
 
 ### Governance

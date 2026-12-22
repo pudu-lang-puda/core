@@ -24,7 +24,7 @@ tags: [module, interop, schema-parser, graph-ir]
 - **Q:** How should nested generic or tuple types inside operator schemas and type comments be split?
   **A:** Use a depth-aware top-level scanner that tracks `(...)`, `[...]`, and `<...>` nesting so commas, arrows, and default-value `=` separators inside nested types are never mis-split. _Rationale:_ avoids fragile naive `.split(",")` corruption on composite types like `Tuple[Tensor, int]`. _Rejected:_ naive flat delimiter splitting. **RESOLVED**
 - **Q:** Should `getModelInfo` accept invalid `GraphSpec` values or enforce graph validity?
-  **A:** Enforce `Graph.validateGraph(graph)?` at the boundary and return `Result[ModelDumpInfo, KitError]`, while keeping `getInlineSkeleton` total for lightweight rendering. _Rationale:_ aligns with repository validation contracts that refuse corrupt artifacts at boundaries. _Rejected:_ silently reporting metadata for dangling graphs. **RESOLVED**
+  **A:** Enforce `Graph.validateGraph(graph)?` at the boundary and return `Fallible[ModelDumpInfo]`, while keeping `getInlineSkeleton` total for lightweight rendering. _Rationale:_ aligns with repository validation contracts that refuse corrupt artifacts at boundaries. _Rejected:_ silently reporting metadata for dangling graphs. **RESOLVED**
 - **Q:** How should `OpType` names be formatted in `getInlineSkeleton`?
   **A:** Dispatch through a module-level `const OP_NAMES: Map[OpType, Str]` factory table rather than a `match` chain. _Rationale:_ complies with the `Kind` factory-table law in `AGENTS.md`. _Rejected:_ per-call `match` expression. **RESOLVED**
 

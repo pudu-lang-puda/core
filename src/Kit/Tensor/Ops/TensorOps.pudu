@@ -5,8 +5,9 @@ module Kit.Tensor.Ops.TensorOps
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Combine}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Analytics as Analytics
@@ -46,7 +47,7 @@ fn minStep(a: Float64, b: Float64) -> Float64 { if b < a { b } else { a } }
  */
 
 @since("0.1.0")
-export fn aminmax(tensor: &Tensor) -> Result[(Float64, Float64), KitError] {
+export fn aminmax(tensor: &Tensor) -> Fallible[(Float64, Float64)] {
   let vals = Tensors.values(tensor)
 
   if vals.isEmpty() { return Error.fail(Error.InvalidArgument, "aminmax requires a non-empty tensor") }
@@ -71,7 +72,7 @@ export fn aminmax(tensor: &Tensor) -> Result[(Float64, Float64), KitError] {
  */
 
 @since("0.1.0")
-export fn varMean(tensor: &Tensor, unbiased: Bool) -> Result[(Float64, Float64), KitError] {
+export fn varMean(tensor: &Tensor, unbiased: Bool) -> Fallible[(Float64, Float64)] {
   let vals = Tensors.values(tensor)
   let n = vals.length()
 
@@ -104,10 +105,10 @@ export fn varMean(tensor: &Tensor, unbiased: Bool) -> Result[(Float64, Float64),
  */
 
 @since("0.1.0")
-export fn stdMean(tensor: &Tensor, unbiased: Bool) -> Result[(Float64, Float64), KitError] {
+export fn stdMean(tensor: &Tensor, unbiased: Bool) -> Fallible[(Float64, Float64)] {
   let (v, m) = varMean(tensor, unbiased)?
 
-  Ok((Option.unwrapOr(F.sqrt(v), 0.0), m))
+  Ok((Elementary.sqrt(v), m))
 }
 
 /**
@@ -119,8 +120,8 @@ export fn stdMean(tensor: &Tensor, unbiased: Bool) -> Result[(Float64, Float64),
  */
 
 @since("0.1.0")
-export fn nanquantile(tensor: &Tensor, q: Float64) -> Result[Float64, KitError] {
-  if q < 0.0 || q > 1.0 { return Error.fail(Error.InvalidArgument, "nanquantile q must be in [0, 1]") }
+export fn nanquantile(tensor: &Tensor, q: Float64) -> Fallible[Float64] {
+  if !(q >= 0.0) || !(q <= 1.0) { return Error.fail(Error.InvalidArgument, "nanquantile q must be in [0, 1]") }
 
   var clean: Array[Float64] = []
 
@@ -153,7 +154,7 @@ export fn nanquantile(tensor: &Tensor, q: Float64) -> Result[Float64, KitError] 
  */
 
 @since("0.1.0")
-export fn nanmedian(tensor: &Tensor) -> Result[Float64, KitError] { nanquantile(tensor, 0.5) }
+export fn nanmedian(tensor: &Tensor) -> Fallible[Float64] { nanquantile(tensor, 0.5) }
 
 /**
  * Removes consecutive duplicate elements from a rank-1 tensor.
@@ -163,7 +164,7 @@ export fn nanmedian(tensor: &Tensor) -> Result[Float64, KitError] { nanquantile(
  */
 
 @since("0.1.0")
-export fn uniqueConsecutive(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn uniqueConsecutive(tensor: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 1 { return Error.fail(Error.ShapeMismatch, "uniqueConsecutive requires a rank-1 tensor") }
 
   let vals = Tensors.values(tensor)
@@ -185,7 +186,7 @@ export fn uniqueConsecutive(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn repeatInterleave(tensor: &Tensor, repeats: Int) -> Result[Tensor, KitError] {
+export fn repeatInterleave(tensor: &Tensor, repeats: Int) -> Fallible[Tensor] {
   if Tensors.rank(tensor) != 1 { return Error.fail(Error.ShapeMismatch, "repeatInterleave requires a rank-1 tensor") }
   if repeats < 0 { return Error.fail(Error.InvalidArgument, "repeatInterleave repeats must be >= 0") }
 
@@ -208,7 +209,7 @@ export fn repeatInterleave(tensor: &Tensor, repeats: Int) -> Result[Tensor, KitE
  */
 
 @since("0.1.0")
-export fn indexCopy(target: &Tensor, indices: &Array[Int], src: &Tensor) -> Result[Tensor, KitError] {
+export fn indexCopy(target: &Tensor, indices: &Array[Int], src: &Tensor) -> Fallible[Tensor] {
   if Tensors.rank(target) != 2 || Tensors.rank(src) != 2 { return Error.fail(Error.ShapeMismatch, "indexCopy requires rank-2 tensors") }
 
   let rows = target.shape[0]
@@ -240,7 +241,7 @@ export fn indexCopy(target: &Tensor, indices: &Array[Int], src: &Tensor) -> Resu
  */
 
 @since("0.1.0")
-export fn segmentReduce(data: &Tensor, lengths: &Array[Int], mode: ReduceMode) -> Result[Tensor, KitError] {
+export fn segmentReduce(data: &Tensor, lengths: &Array[Int], mode: ReduceMode) -> Fallible[Tensor] {
   if Tensors.rank(data) != 1 { return Error.fail(Error.ShapeMismatch, "segmentReduce requires rank-1 data") }
 
   let Some(stepFn) = REDUCE_STEP.get(mode) else { return Error.fail(Error.UnsupportedOperation, "unknown reduce mode") }
@@ -273,7 +274,7 @@ export fn segmentReduce(data: &Tensor, lengths: &Array[Int], mode: ReduceMode) -
  */
 
 @since("0.1.0")
-export fn unravelIndex(flatIndex: Int, shape: &Array[Int]) -> Result[Array[Int], KitError] {
+export fn unravelIndex(flatIndex: Int, shape: &Array[Int]) -> Fallible[Array[Int]] {
   let total = Shape.validate(shape)?
 
   if flatIndex < 0 || flatIndex >= total { return Error.fail(Error.OutOfBounds, "unravelIndex out of bounds") }
@@ -298,7 +299,7 @@ export fn unravelIndex(flatIndex: Int, shape: &Array[Int]) -> Result[Array[Int],
  */
 
 @since("0.1.0")
-export fn argwhere(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn argwhere(tensor: &Tensor) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r < 1 { return Error.fail(Error.ShapeMismatch, "argwhere requires rank >= 1") }
@@ -334,7 +335,7 @@ export fn argwhere(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn diagonalScatter(matrix: &Tensor, src: &Tensor, diagonal: Int) -> Result[Tensor, KitError] {
+export fn diagonalScatter(matrix: &Tensor, src: &Tensor, diagonal: Int) -> Fallible[Tensor] {
   if Tensors.rank(matrix) != 2 || Tensors.rank(src) != 1 {
     return Error.fail(Error.ShapeMismatch, "diagonalScatter requires rank-2 matrix and rank-1 src")
   }

@@ -6,7 +6,7 @@ import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /** @Kit.Data.Table.Columnar.FloatColumn — contiguous float64 column paired with LSB-first validity bitmap */
 @since("0.1.0")
@@ -126,7 +126,7 @@ export fn nullCount(bitmap: &Array[Int], length: Int) -> Int {
  */
 
 @since("0.1.0")
-export fn stringAt(col: &StringColumn, index: Int) -> Result[Option[Str], KitError] {
+export fn stringAt(col: &StringColumn, index: Int) -> Fallible[Option[Str]] {
   let rows = col.offsets.length() - 1
 
   if index < 0 || index >= rows { return Error.fail(Error.OutOfBounds, "string column index " + index.toText() + " out of bounds") }
@@ -144,7 +144,7 @@ export fn stringAt(col: &StringColumn, index: Int) -> Result[Option[Str], KitErr
  */
 
 @since("0.1.0")
-export fn selectFloatRows(col: &FloatColumn, indices: &Array[Int]) -> Result[FloatColumn, KitError] {
+export fn selectFloatRows(col: &FloatColumn, indices: &Array[Int]) -> Fallible[FloatColumn] {
   var items: Array[Option[Float64]] = []
 
   for idx in *indices {

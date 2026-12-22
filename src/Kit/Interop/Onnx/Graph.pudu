@@ -6,7 +6,7 @@ import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /** @Kit.Interop.Onnx.Graph.OpType — closed set of portable graph operator kinds */
 @since("0.1.0")
@@ -36,7 +36,7 @@ export type GraphSpec = { name: Str, irVersion: Int, opsetVersion: Int, inputs: 
  */
 
 @since("0.1.0")
-export fn validateGraph(graph: &GraphSpec) -> Result[(), KitError] {
+export fn validateGraph(graph: &GraphSpec) -> Fallible[()] {
   if graph.irVersion < 1 || graph.opsetVersion < 1 {
     return Error.fail(Error.CorruptArtifact, "graph IR and opset versions must be positive")
   }

@@ -1,0 +1,46 @@
+/** @Kit.Distributed.Schemas.Group — dedicated validation schema for `GroupOptions` */
+@since("0.1.0")
+module Kit.Distributed.Schemas.Group
+
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Distributed.Config.Group {GroupOptions}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/// The rules every process checks before it opens or joins a group.
+@since("0.1.0")
+export fn groupOptionsSchema() -> Validator.Validator[GroupOptions] {
+  Rules.schema([
+      Rules.check("name", |o: GroupOptions| o.name.length(), |n: Int| n >= 1 && n <= 256, "DIST0201", "name must have 1 to 256 characters."),
+      Rules.check("host", |o: GroupOptions| o.host.length(), |n: Int| n >= 1, "DIST0202", "host must name an address."),
+      Rules.check("port", |o: GroupOptions| o.port, |n: Int| n >= 0 && n <= 65535, "DIST0203", "port must lie in 0 to 65535."),
+      Rules.check("size", |o: GroupOptions| o.size, |n: Int| n >= 1 && n <= 1024, "DIST0204", "size must lie in 1 to 1024."),
+      Rules.check("rank", rankFits, Rules.isTrue, "DIST0205", "rank must lie inside the size."),
+      Rules.check("patience", |o: GroupOptions| o.patience, |n: Int| n >= 1, "DIST0206", "patience must be at least one millisecond.")
+    ])
+}
+
+/// What is wrong with `options`, for inspection.
+@since("0.1.0")
+export fn validateGroupOptions(options: &GroupOptions) -> Validation.ValidationResult {
+  let schema = groupOptionsSchema()
+
+  Provider.run(&schema, *options)
+}
+
+/// `options`, or the package error that names every broken rule.
+@since("0.1.0")
+export fn enforceGroupOptions(options: GroupOptions) -> Fallible[GroupOptions] {
+  let schema = groupOptionsSchema()
+
+  Rules.enforce(&schema, options)
+}
+
+fn rankFits(options: GroupOptions) -> Bool {
+  match options.rank {
+    case Some(rank) => rank >= 0 && rank < options.size
+    case None => true
+  }
+}

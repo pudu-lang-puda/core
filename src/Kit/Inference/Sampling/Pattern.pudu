@@ -1,0 +1,293 @@
+/** @Kit.Inference.Sampling.Pattern — descriptions of a set of texts, built by hand or read from a regular expression */
+@since("0.1.0")
+module Kit.Inference.Sampling.Pattern
+
+import Std.Option as Option
+import Std.Text as Text
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+
+/** @Kit.Inference.Sampling.Pattern.Pattern — a set of texts
+ *
+ * `Empty` is the empty text alone. `Letters` is one character out of ranges of code points, each a first and
+ * a last one, and no ranges at all match nothing. `Repeat` takes a least and a most count, where a negative most has no limit.
+ */
+
+@since("0.1.0")
+export type Pattern =
+  | Empty
+  | Letters(Array[(Int, Int)])
+  | Follow(Array[Pattern])
+  | Either(Array[Pattern])
+  | Repeat(Pattern, Int, Int)
+
+/** @Kit.Inference.Sampling.Pattern.Ranges — first and last code points, in rising order and apart from each other */
+@since("0.1.0")
+export type Ranges = Array[(Int, Int)]
+
+/// What the parser has read, and where it goes on.
+type Read[T] = { found: T, at: Int }
+
+type Reading[T] = Fallible[Read[T]]
+
+/// The highest code point.
+@since("0.1.0")
+export const HIGHEST: Int = 1114111
+
+const DIGITS: Ranges = [(48, 57)]
+
+const WORDS: Ranges = [(48, 57), (65, 90), (95, 95), (97, 122)]
+
+const SPACES: Ranges = [(9, 13), (32, 32)]
+
+const LINE: Ranges = [(10, 10)]
+
+/// The characters behind a letter escape. An upper-case letter stands for all others.
+const CLASSES: Map[Char, Ranges] = mapOf([
+    ('d', DIGITS),
+    ('w', WORDS),
+    ('s', SPACES),
+    ('D', others(&DIGITS)),
+    ('W', others(&WORDS)),
+    ('S', others(&SPACES)),
+    ('n', LINE),
+    ('r', [(13, 13)]),
+    ('t', [(9, 9)]),
+    ('f', [(12, 12)]),
+    ('v', [(11, 11)])
+  ])
+
+/// The most copies that a counted repeat may ask for.
+const MOST_COPIES: Int = 10000
+
+/// Exactly `text`.
+@since("0.1.0")
+export fn exactly(text: Str) -> Pattern { Follow(text.chars().map(|letter: Char| Letters([(letter.code(), letter.code())]))) }
+
+/// `pattern` or nothing.
+@since("0.1.0")
+export fn maybe(pattern: Pattern) -> Pattern { Repeat(pattern, 0, 1) }
+
+/// Every character outside `ranges`.
+@since("0.1.0")
+export fn others(ranges: &Ranges) -> Ranges {
+  var out: Ranges = []
+  var next = 0
+
+  for range in tidy(ranges) {
+    if range[0] > next { out = out.push((next, range[0] - 1)) }
+    next = range[1] + 1
+  }
+
+  if next <= HIGHEST { out.push((next, HIGHEST)) } else { out }
+}
+
+/// `ranges` in rising order, with those that meet or overlap joined.
+@since("0.1.0")
+export fn tidy(ranges: &Ranges) -> Ranges {
+  var out: Ranges = []
+  var held = (0, -1)
+
+  for range in ranges.sortBy(|a: (Int, Int), b: (Int, Int)| a[0] < b[0]) {
+    if held[1] < 0 {
+      held = range
+    } else if range[0] <= held[1] + 1 {
+      if range[1] > held[1] { held = (held[0], range[1]) }
+    } else {
+      out = out.push(held)
+      held = range
+    }
+  }
+
+  if held[1] < 0 { out } else { out.push(held) }
+}
+
+/**
+ * Reads a regular expression that a whole text has to match. It knows characters, `.`, classes in brackets,
+ * the letter escapes, groups, `|`, and the repeats `*`, `+`, `?` and `{least,most}`. Anchors, look-around,
+ * back references, and lazy repeats are refused, because they have no meaning for a set of whole texts.
+ */
+
+@since("0.1.0")
+export fn parse(expression: Str) -> Fallible[Pattern] {
+  let letters = expression.chars()
+  let whole = readEither(&letters, 0)?
+
+  if whole.at < letters.length() { return wrong(&letters, whole.at, "a `)` that closes nothing") }
+
+  Ok(whole.found)
+}
+
+fn wrong[T](letters: &Array[Char], at: Int, what: Str) -> Fallible[T] {
+  Error.fail(Error.InvalidArgument, "the expression `" + Text.fromChars(letters) + "` has " + what + " at character " + (at + 1).toText())
+}
+
+fn isAt(letters: &Array[Char], at: Int, wanted: Char) -> Bool { at < letters.length() && letters[at] == wanted }
+
+fn readEither(letters: &Array[Char], start: Int) -> Reading[Pattern] {
+  let first = readFollow(letters, start)?
+  var choices = [first.found]
+  var at = first.at
+
+  while isAt(letters, at, '|') {
+    let next = readFollow(letters, at + 1)?
+
+    choices = choices.push(next.found)
+    at = next.at
+  }
+
+  Ok(Read{found: if choices.length() == 1 { choices[0] } else { Either(choices) }, at: at})
+}
+
+fn readFollow(letters: &Array[Char], start: Int) -> Reading[Pattern] {
+  var parts: Array[Pattern] = []
+  var at = start
+
+  while at < letters.length() && letters[at] != '|' && letters[at] != ')' {
+    let one = readOne(letters, at)?
+    let repeated = readRepeat(letters, one)?
+
+    parts = parts.push(repeated.found)
+    at = repeated.at
+  }
+
+  Ok(Read{found: if parts.length() == 1 { parts[0] } else { Follow(parts) }, at: at})
+}
+
+fn readOne(letters: &Array[Char], at: Int) -> Reading[Pattern] {
+  let letter = letters[at]
+
+  if letter == '(' { return readGroup(letters, at) }
+  if letter == '[' { return readClass(letters, at) }
+  if letter == '.' { return Ok(Read{found: Letters(others(&LINE)), at: at + 1}) }
+  if letter == '^' || letter == '$' { return wrong(letters, at, "an anchor, but it always has to match the whole text,") }
+  if "*+?\{".chars().contains(letter) { return wrong(letters, at, "a repeat of nothing") }
+  if letter == '\\' {
+    let escaped = readEscape(letters, at)?
+
+    return Ok(Read{found: Letters(escaped.found), at: escaped.at})
+  }
+
+  Ok(Read{found: Letters([(letter.code(), letter.code())]), at: at + 1})
+}
+
+fn readGroup(letters: &Array[Char], at: Int) -> Reading[Pattern] {
+  let plain = isAt(letters, at + 1, '?')
+
+  if plain && !isAt(letters, at + 2, ':') { return wrong(letters, at, "a kind of group that is not supported") }
+
+  let inner = readEither(letters, if plain { at + 3 } else { at + 1 })?
+
+  if !isAt(letters, inner.at, ')') { return wrong(letters, at, "a `(` that is never closed") }
+
+  Ok(Read{found: inner.found, at: inner.at + 1})
+}
+
+/// A repeat behind `one`, if there is any.
+fn readRepeat(letters: &Array[Char], one: Read[Pattern]) -> Reading[Pattern] {
+  let at = one.at
+
+  if at >= letters.length() { return Ok(one) }
+
+  let done = match letters[at] {
+    case '*' => Read{found: Repeat(one.found, 0, -1), at: at + 1}
+    case '+' => Read{found: Repeat(one.found, 1, -1), at: at + 1}
+    case '?' => Read{found: Repeat(one.found, 0, 1), at: at + 1}
+    case '{' => {
+      let least = readCount(letters, at + 1)
+      let open = isAt(letters, least.at, ',')
+      let most = if open { readCount(letters, least.at + 1) } else { least }
+
+      if least.found < 0 || !isAt(letters, most.at, '}') { return wrong(letters, at, "a count that cannot be read") }
+      if least.found > MOST_COPIES || most.found > MOST_COPIES { return wrong(letters, at, "a count above " + MOST_COPIES.toText()) }
+      if most.found >= 0 && most.found < least.found { return wrong(letters, at, "a count that ends before it starts") }
+
+      Read{found: Repeat(one.found, least.found, most.found), at: most.at + 1}
+    }
+    case _ => one
+  }
+
+  if done.at > at && done.at < letters.length() && "*+?\{".chars().contains(letters[done.at]) { return wrong(letters, done.at, "a repeat of a repeat") }
+
+  Ok(done)
+}
+
+/// Digits as a number, or minus one where there are none.
+fn readCount(letters: &Array[Char], start: Int) -> Read[Int] {
+  var at = start
+  var count = 0
+
+  while at < letters.length() && letters[at].code() >= 48 && letters[at].code() <= 57 {
+    if count <= MOST_COPIES { count = count * 10 + letters[at].code() - 48 }
+    at = at + 1
+  }
+
+  Read{found: if at == start { -1 } else { count }, at: at}
+}
+
+/// The characters that an escape stands for.
+fn readEscape(letters: &Array[Char], at: Int) -> Reading[Ranges] {
+  if at + 1 >= letters.length() { return wrong(letters, at, "a `\\` with nothing behind it") }
+
+  let letter = letters[at + 1]
+
+  if let Some(ranges) = CLASSES.get(letter) { return Ok(Read{found: ranges, at: at + 2}) }
+
+  let width = if letter == 'x' { 2 } else if letter == 'u' { 4 } else { 0 }
+
+  if width > 0 {
+    var code = 0
+
+    for step in 0..width {
+      let place = at + 2 + step
+      let digit = if place < letters.length() { "0123456789abcdef".chars().indexOf(Option.unwrapOr(Text.head(letters[place].toText().toLower()), ' ')) } else { -1 }
+
+      if digit < 0 { return wrong(letters, at, "a character code that cannot be read") }
+
+      code = code * 16 + digit
+    }
+
+    return Ok(Read{found: [(code, code)], at: at + 2 + width})
+  }
+
+  let known = letter.code()
+
+  if known >= 48 && known <= 57 || known >= 65 && known <= 90 || known >= 97 && known <= 122 { return wrong(letters, at, "the escape `\\" + letter.toText() + "`, which is not supported,") }
+
+  Ok(Read{found: [(known, known)], at: at + 2})
+}
+
+fn readClass(letters: &Array[Char], start: Int) -> Reading[Pattern] {
+  let inverted = isAt(letters, start + 1, '^')
+  let first = if inverted { start + 2 } else { start + 1 }
+  var ranges: Ranges = []
+  var at = first
+
+  while at < letters.length() && (letters[at] != ']' || at == first) {
+    let low = readMember(letters, at)?
+
+    if isAt(letters, low.at, '-') && low.at + 1 < letters.length() && letters[low.at + 1] != ']' {
+      let high = readMember(letters, low.at + 1)?
+
+      if !isSingle(&low.found) || !isSingle(&high.found) || high.found[0][0] < low.found[0][0] { return wrong(letters, at, "a range that cannot be read") }
+
+      ranges = ranges.push((low.found[0][0], high.found[0][0]))
+      at = high.at
+    } else {
+      ranges = ranges.concat(low.found)
+      at = low.at
+    }
+  }
+
+  if at >= letters.length() { return wrong(letters, start, "a `[` that is never closed") }
+
+  Ok(Read{found: Letters(if inverted { others(&ranges) } else { tidy(&ranges) }), at: at + 1})
+}
+
+fn readMember(letters: &Array[Char], at: Int) -> Reading[Ranges] {
+  if letters[at] == '\\' { return readEscape(letters, at) }
+
+  Ok(Read{found: [(letters[at].code(), letters[at].code())], at: at + 1})
+}
+
+fn isSingle(ranges: &Ranges) -> Bool { ranges.length() == 1 && ranges[0][0] == ranges[0][1] }

@@ -4,8 +4,9 @@ module Kit.Tensor.Ops.SpectralExt
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Direct as Direct
 import Kit.Tensor.Ops.Signal {ComplexPair}
 import Kit.Tensor.Ops.Signal as Signal
 import Kit.Tensor.Ops.Spectral as Spectral
@@ -22,7 +23,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn irfft(real: &Tensor, imag: &Tensor, n: Int) -> Result[Tensor, KitError] {
+export fn irfft(real: &Tensor, imag: &Tensor, n: Int) -> Fallible[Tensor] {
   if Tensors.rank(real) != 1 || real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "irfft requires matching rank-1 real and imag") }
 
   let half = n / 2 + 1
@@ -69,7 +70,7 @@ export fn irfft(real: &Tensor, imag: &Tensor, n: Int) -> Result[Tensor, KitError
  */
 
 @since("0.1.0")
-export fn rfft2(real: &Tensor) -> Result[ComplexPair, KitError] {
+export fn rfft2(real: &Tensor) -> Fallible[ComplexPair] {
   if Tensors.rank(real) != 2 { return Error.fail(Error.ShapeMismatch, "rfft2 requires a rank-2 matrix") }
 
   let rows = real.shape[0]
@@ -109,7 +110,7 @@ export fn rfft2(real: &Tensor) -> Result[ComplexPair, KitError] {
  */
 
 @since("0.1.0")
-export fn irfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Result[Tensor, KitError] {
+export fn irfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Fallible[Tensor] {
   if Tensors.rank(real) != 2 || real.shape != imag.shape { return Error.fail(Error.ShapeMismatch, "irfft2 requires matching rank-2 real and imag") }
 
   let rows = real.shape[0]
@@ -147,6 +148,7 @@ export fn irfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Result[Tensor, K
 
 /**
  * Hermitian FFT of a one-sided Hermitian-symmetric signal returning a real spectrum of length `n`.
+ * The forward transform turns the opposite way from the inverse, so the half is conjugated first.
  *
  * @param real rank-1 real half-spectrum `[n / 2 + 1]`
  * @param imag rank-1 imaginary half-spectrum `[n / 2 + 1]`
@@ -155,8 +157,8 @@ export fn irfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Result[Tensor, K
  */
 
 @since("0.1.0")
-export fn hfft(real: &Tensor, imag: &Tensor, n: Int) -> Result[Tensor, KitError] {
-  let inv = irfft(real, imag, n)?
+export fn hfft(real: &Tensor, imag: &Tensor, n: Int) -> Fallible[Tensor] {
+  let inv = irfft(real, &Direct.neg(imag)?, n)?
   let scale = F.fromInt(n)
   var out: Array[Float64] = []
 
@@ -173,7 +175,7 @@ export fn hfft(real: &Tensor, imag: &Tensor, n: Int) -> Result[Tensor, KitError]
  */
 
 @since("0.1.0")
-export fn hannWindow(n: Int) -> Result[Tensor, KitError] { Signal.window(Signal.Hann, n) }
+export fn hannWindow(n: Int) -> Fallible[Tensor] { Signal.window(Signal.Hann, n) }
 
 /**
  * Direct Hamming window of length `n`.
@@ -183,4 +185,4 @@ export fn hannWindow(n: Int) -> Result[Tensor, KitError] { Signal.window(Signal.
  */
 
 @since("0.1.0")
-export fn hammingWindow(n: Int) -> Result[Tensor, KitError] { Signal.window(Signal.Hamming, n) }
+export fn hammingWindow(n: Int) -> Fallible[Tensor] { Signal.window(Signal.Hamming, n) }

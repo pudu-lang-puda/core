@@ -1,0 +1,170 @@
+/** @Test.Kit.RecordedLossTest — each recorded loss answers its plain twin, and its gradient agrees with central differences */
+module RecordedLossTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error {Attempt, AttemptWith, Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Losses.Functional as Plain
+import Kit.Nn.Losses.Ranking as Ranking
+import Kit.Nn.Losses.Recorded as Recorded
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type OnTape = AttemptWith[Tape, Array[Var], (Tape, Var)]
+
+type OnValues = Attempt[Array[Tensor], Float64]
+
+/** @Test.Kit.RecordedLossTest.Pair — a recorded loss, its plain twin, and inputs of which the first `moving` are differentiated */
+type Pair = { name: Str, onTape: OnTape, onValues: OnValues, inputs: Array[Tensor], moving: Int }
+
+type LossFacts = { differing: Array[Str], accepted: Array[Str] }
+
+const STEP: Float64 = 1e-5
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Tensor {
+  match Tensors.fromValues(&values, &shape, Dtypes.Float64) {
+    case Ok(tensor) => tensor
+    case Err(problem) => panic(problem.message)
+  }
+}
+
+fn ramp(from: Int, shape: Array[Int], count: Int) -> Tensor {
+  t((0..count).toArray().map(|at: Int| 2.0 * F.sin(F.fromInt(3 * (from + at) + 1))), shape)
+}
+
+fn positive(from: Int) -> Tensor { t((0..6).toArray().map(|at: Int| 0.4 + F.abs(F.sin(F.fromInt(from + at)))), [2, 3]) }
+
+fn pairs() -> Array[Pair] {
+  let x = ramp(0, [2, 3], 6)
+  let y = ramp(9, [2, 3], 6)
+  let signs = t([1.0, -1.0, -1.0, 1.0, 1.0, -1.0], [2, 3])
+  let flags = t([1.0, 0.0, 0.0, 1.0, 1.0, 0.0], [2, 3])
+  let classes = t([2.0, 0.0], [2])
+  let sides = t([1.0, -1.0], [2])
+
+  [
+    Pair{name: "smoothL1", onTape: |g: Tape, v: Array[Var]| Recorded.smoothL1(&g, &v[0], &v[1], 0.7), onValues: |v: Array[Tensor]| Plain.smoothL1Loss(&v[0], &v[1], 0.7), inputs: [x, y], moving: 2},
+    Pair{name: "nll", onTape: |g: Tape, v: Array[Var]| Recorded.nll(&g, &v[0], &v[1]), onValues: |v: Array[Tensor]| Plain.nllLoss(&v[0], &v[1]), inputs: [x, classes], moving: 1},
+    Pair{name: "poissonNll of logs", onTape: |g: Tape, v: Array[Var]| Recorded.poissonNll(&g, &v[0], &v[1], true, 1e-8), onValues: |v: Array[Tensor]| Plain.poissonNllLoss(&v[0], &v[1], true, 1e-8), inputs: [x, positive(1)], moving: 2},
+    Pair{name: "poissonNll of rates", onTape: |g: Tape, v: Array[Var]| Recorded.poissonNll(&g, &v[0], &v[1], false, 0.01), onValues: |v: Array[Tensor]| Plain.poissonNllLoss(&v[0], &v[1], false, 0.01), inputs: [positive(5), positive(1)], moving: 2},
+    Pair{name: "gaussianNll", onTape: |g: Tape, v: Array[Var]| Recorded.gaussianNll(&g, &v[0], &v[1], &v[2], 0.6), onValues: |v: Array[Tensor]| Plain.gaussianNllLoss(&v[0], &v[1], &v[2], 0.6), inputs: [x, y, positive(2)], moving: 3},
+    Pair{name: "hingeEmbedding", onTape: |g: Tape, v: Array[Var]| Recorded.hingeEmbedding(&g, &v[0], &v[1], 1.0), onValues: |v: Array[Tensor]| Plain.hingeEmbeddingLoss(&v[0], &v[1], 1.0), inputs: [x, signs], moving: 1},
+    Pair{name: "marginRanking", onTape: |g: Tape, v: Array[Var]| Recorded.marginRanking(&g, &v[0], &v[1], &v[2], 0.3), onValues: |v: Array[Tensor]| Plain.marginRankingLoss(&v[0], &v[1], &v[2], 0.3), inputs: [x, y, signs], moving: 2},
+    Pair{name: "softMargin", onTape: |g: Tape, v: Array[Var]| Recorded.softMargin(&g, &v[0], &v[1]), onValues: |v: Array[Tensor]| Plain.softMarginLoss(&v[0], &v[1]), inputs: [x, signs], moving: 1},
+    Pair{name: "focal", onTape: |g: Tape, v: Array[Var]| Recorded.focal(&g, &v[0], &v[1], 0.25, 2.0), onValues: |v: Array[Tensor]| Plain.focalLoss(&v[0], &v[1], 0.25, 2.0), inputs: [x, flags], moving: 1},
+    Pair{name: "cosineEmbedding", onTape: |g: Tape, v: Array[Var]| Recorded.cosineEmbedding(&g, &v[0], &v[1], &v[2], -0.95), onValues: |v: Array[Tensor]| Ranking.cosineEmbeddingLoss(&v[0], &v[1], &v[2], -0.95), inputs: [x, y, sides], moving: 2},
+    Pair{name: "multiMargin", onTape: |g: Tape, v: Array[Var]| Recorded.multiMargin(&g, &v[0], &v[1], 1.0, 1.0), onValues: |v: Array[Tensor]| Ranking.multiMarginLoss(&v[0], &v[1], 1.0, 1.0), inputs: [x, classes], moving: 1},
+    Pair{name: "multiMargin squared", onTape: |g: Tape, v: Array[Var]| Recorded.multiMargin(&g, &v[0], &v[1], 2.0, 1.0), onValues: |v: Array[Tensor]| Ranking.multiMarginLoss(&v[0], &v[1], 2.0, 1.0), inputs: [x, classes], moving: 1}
+  ]
+}
+
+/// The plain loss after input `which` moved by `by` at element `at`.
+fn moved(pair: &Pair, which: Int, at: Int, by: Float64) -> Fallible[Float64] {
+  var inputs = pair.inputs
+  var values = Tensors.values(&inputs[which])
+
+  values[at] = values[at] + by
+  inputs[which] = t(values, inputs[which].shape)
+  pair.onValues(inputs)
+}
+
+/// Lines naming where the recorded loss differs from its plain twin, in value or in slope.
+fn compare(pair: &Pair) -> Fallible[Array[Str]] {
+  var tape = Tapes.empty()
+  var leaves: Array[Var] = []
+
+  for input in pair.inputs {
+    let (next, leaf) = Tapes.leaf(&tape, input)
+
+    tape = next
+    leaves = leaves.push(leaf)
+  }
+
+  let (recorded, loss) = pair.onTape(tape, leaves)?
+  let expected = pair.onValues(pair.inputs)?
+  let (_, grads) = Backward.backward(&recorded, &loss)?
+  var lines: Array[Str] = []
+
+  if loss.value.shape != [] || !(F.abs(Tensors.values(&loss.value)[0] - expected) < 1e-12) {
+    lines = lines.push(pair.name + " answers " + show(Tensors.values(&loss.value)) + ", expected " + expected.toText())
+  }
+
+  for which in 0..pair.moving {
+    let slopes = match Backward.gradOf(&grads, &leaves[which]) {
+      case Some(found) => Tensors.values(&found.value)
+      case None => []
+    }
+
+    for at in 0..slopes.length() {
+      let central = (moved(pair, which, at, STEP)? - moved(pair, which, at, -STEP)?) / (2.0 * STEP)
+
+      if !(F.abs(slopes[at] - central) < 1e-7) { lines = lines.push(pair.name + " input " + which.toText() + " slope " + slopes[at].toText() + ", expected " + central.toText()) }
+    }
+
+    if slopes.isEmpty() { lines = lines.push(pair.name + " draws no gradient on input " + which.toText()) }
+  }
+
+  Ok(lines)
+}
+
+fn differing() -> Array[Str] {
+  var lines: Array[Str] = []
+
+  for pair in pairs() {
+    match compare(&pair) {
+      case Ok(found) => { lines = lines.concat(found) }
+      case Err(problem) => { lines = lines.push(pair.name + " failed: " + problem.message) }
+    }
+  }
+
+  lines
+}
+
+fn accepted[T](name: Str, found: Fallible[T]) -> Array[Str] {
+  match found {
+    case Ok(_) => [name + " is accepted"]
+    case Err(_) => []
+  }
+}
+
+fn refusals() -> Array[Str] {
+  let (first, x) = Tapes.leaf(&Tapes.empty(), ramp(0, [2, 3], 6))
+  let (second, line) = Tapes.leaf(&first, t([0.0, 3.0], [2]))
+  let (g, halves) = Tapes.leaf(&second, t([0.5, 1.0], [2]))
+  let nan = 0.0 / 0.0
+
+  accepted("shapes that differ", Recorded.softMargin(&g, &x, &line))
+    .concat(accepted("a class past the last", Recorded.nll(&g, &x, &line)))
+    .concat(accepted("a class that is no integer", Recorded.multiMargin(&g, &x, &halves, 1.0, 1.0)))
+    .concat(accepted("an order of three", Recorded.multiMargin(&g, &x, &halves, 3.0, 1.0)))
+    .concat(accepted("an undefined beta", Recorded.smoothL1(&g, &x, &x, nan)))
+    .concat(accepted("an undefined gamma", Recorded.focal(&g, &x, &x, 0.25, nan)))
+    .concat(accepted("a negative rate", Recorded.poissonNll(&g, &x, &x, false, 1e-8)))
+    .concat(accepted("an undefined floor", Recorded.gaussianNll(&g, &x, &x, &x, nan)))
+}
+
+fn lossSchema() -> Validator.Validator[LossFacts] {
+  Rules.schema([
+      Rules.check("differing", |f: LossFacts| f.differing.isEmpty(), Rules.isTrue, "Differing", "Values and slopes agree with the plain loss."),
+      Rules.check("accepted", |f: LossFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Arguments outside the domain are refused.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = LossFacts{differing: differing(), accepted: refusals()}
+
+  for line in facts.differing.concat(facts.accepted) { let _reported = Io.writeErrorLine(line) }
+
+  let ran = Test.run(&Test.suite("RecordedLoss", &[Test.that("recorded losses train what they measure", Rules.holds(&lossSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

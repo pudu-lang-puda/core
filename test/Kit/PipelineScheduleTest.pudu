@@ -1,0 +1,86 @@
+/** @Test.Kit.PipelineScheduleTest — a pipeline schedule can run in order and bounds the activations it holds */
+module PipelineScheduleTest
+
+import Std.Io as Io
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Validation.Rules as Rules
+import Kit.Distributed.Parallel.Sharding {PipelineStep}
+import Kit.Distributed.Parallel.Sharding as Sharding
+import PuduLangValidator.Validator as Validator
+
+type ScheduleFacts = { repeated: Array[Str], early: Array[Str], overfull: Array[Str], countsRefused: Bool }
+
+fn step(stage: Int, microBatch: Int, isBackward: Bool) -> PipelineStep { PipelineStep{stage: stage, microBatch: microBatch, isBackward: isBackward} }
+
+/// The steps that must be finished before `item` can run on a pipeline of `stages`.
+fn needs(item: &PipelineStep, stages: Int) -> Array[PipelineStep] {
+  if !item.isBackward {
+    return if item.stage == 0 { [] } else { [step(item.stage - 1, item.microBatch, false)] }
+  }
+
+  let own = [step(item.stage, item.microBatch, false)]
+
+  if item.stage == stages - 1 { own } else { own.push(step(item.stage + 1, item.microBatch, true)) }
+}
+
+fn runSchedules() -> Fallible[ScheduleFacts] {
+  var repeated: Array[Str] = []
+  var early: Array[Str] = []
+  var overfull: Array[Str] = []
+
+  for stages in 1..5 {
+    for batches in 1..7 {
+      let label = stages.toText() + "x" + batches.toText()
+      let schedule = Sharding.schedule1F1B(stages, batches)?
+      var finished: Array[PipelineStep] = []
+      var held: Array[Int] = [0, 0, 0, 0]
+
+      if schedule.length() != 2 * stages * batches { repeated = repeated.push(label + " has " + schedule.length().toText() + " steps") }
+
+      for item in schedule {
+        if finished.contains(item) { repeated = repeated.push(label + " repeats " + show(item)) }
+
+        for needed in needs(&item, stages) {
+          if !finished.contains(needed) { early = early.push(label + " runs early " + show(item)) }
+        }
+
+        held[item.stage] = held[item.stage] + (if item.isBackward { -1 } else { 1 })
+
+        if held[item.stage] > stages - item.stage { overfull = overfull.push(label + " stage " + item.stage.toText() + " holds " + held[item.stage].toText()) }
+
+        finished = finished.push(item)
+      }
+    }
+  }
+
+  Ok(ScheduleFacts {
+      repeated: repeated,
+      early: early,
+      overfull: overfull,
+      countsRefused: Result.isErr(&Sharding.schedule1F1B(0, 3)) && Result.isErr(&Sharding.schedule1F1B(3, 0))
+    })
+}
+
+fn scheduleSchema() -> Validator.Validator[ScheduleFacts] {
+  Rules.schema([
+      Rules.check("once", |f: ScheduleFacts| f.repeated, |v: Array[Str]| v.isEmpty(), "Once", "Every step appears exactly once."),
+      Rules.check("order", |f: ScheduleFacts| f.early, |v: Array[Str]| v.isEmpty(), "Order", "Every step follows the steps it needs."),
+      Rules.check("bound", |f: ScheduleFacts| f.overfull, |v: Array[Str]| v.isEmpty(), "Bound", "Stage s holds at most stages minus s activations."),
+      Rules.check("counts", |f: ScheduleFacts| f.countsRefused, Rules.isTrue, "Counts", "Counts below one are refused.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runSchedules(), ScheduleFacts{repeated: ["scenario failed"], early: [], overfull: [], countsRefused: false})
+  let ran = Test.run(&Test.suite("PipelineSchedule", &[Test.that("schedules run in order within their bound", Rules.holds(&scheduleSchema(), facts))]))
+
+  for list in [facts.repeated, facts.early, facts.overfull] {
+    if !list.isEmpty() { let _first = Io.writeErrorLine(list.length().toText() + " found, first: " + list[0]) }
+  }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

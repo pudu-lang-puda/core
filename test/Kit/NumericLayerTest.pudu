@@ -1,0 +1,268 @@
+/** @Test.Kit.NumericLayerTest — layer results against a separate program, and undefined values that must stay visible */
+module NumericLayerTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Inference.Sampling.Sampler as Sampler
+import Kit.Nn.Layers.Compat as Compat
+import Kit.Nn.Layers.ConvExt as ConvExt
+import Kit.Nn.Layers.FunctionalFinal as Final
+import Kit.Nn.Layers.FunctionalSurface {LinearCrossEntropyOptions}
+import Kit.Nn.Layers.FunctionalSurface as Surface
+import Kit.Nn.Layers.GridAndPool as GridAndPool
+import Kit.Nn.Layers.Spatial as Spatial
+import Kit.Nn.Layers.Volumetric3d as Volumetric
+import Kit.Nn.Losses.Ranking as Ranking
+import Kit.Nn.Recurrent.RnnSurface as Recurrent
+import Kit.Nn.State.Utils as Utils
+import Kit.Quantization.Engine.Codec as Codec
+import Kit.Quantization.Schemes.Types {QuantConfig}
+import Kit.Quantization.Schemes.Types as QuantTypes
+import Kit.Tensor.Compose.Combine as Combine
+import Kit.Tensor.Ops.Access as Access
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.FinalCompat as FinalCompat
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.LinalgAdv as LinalgAdv
+import Kit.Tensor.Ops.LinalgExt as LinalgExt
+import Kit.Tensor.Ops.Stats as Stats
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type LayerFacts = { broken: Array[Str], accepted: Array[Str] }
+
+const NAN: Float64 = 0.0 / 0.0
+
+const ENDLESS: Float64 = 1.0 / 0.0
+
+/// Three rows of five logits and their classes.
+const LOGITS: Array[Float64] = [0.5, -1.0, 2.0, 0.25, 1.5, 1.0, 3.0, -0.5, 0.0, -2.0, -1.0, 0.5, 0.5, 2.5, 1.0]
+
+const FEATURES: Array[Float64] = [1.0, 2.0, 0.5, -1.0, -2.0, 0.25]
+
+const CLASSES: Array[Float64] = [0.5, -0.5, 1.0, 0.25, -1.0, 0.75, 0.0, 1.0]
+
+const ADAPTIVE: Float64 = 2.4470944881289753
+
+const FUSED: Float64 = 1.6383654535064396
+
+const SMOOTHED: Float64 = 2.135647324683226
+
+const SKIPPED: Float64 = 2.132522324683226
+
+const TANHCELL: Array[Float64] = [0.938462281285704, 0.6498274636719203]
+
+const RELUCELL: Array[Float64] = [1.725, 0.7749999999999999]
+
+const LSTMCELL: Array[Float64] = [0.06470815676009962, 0.1195948149193734]
+
+const FRACTIONAL: Array[Float64] = [3.0, 5.0, 9.0, 5.0]
+
+const LOGPROBS: Array[Float64] = [-2.2194101846493184, -3.7194101846493184, -0.7194101846493184, -2.4694101846493184, -1.2194101846493184]
+
+fn of(values: Array[Float64], dims: Array[Int], dtype: DType) -> Fallible[Tensor] { Tensors.fromValues(&values, &dims, dtype) }
+
+fn real(values: Array[Float64], dims: Array[Int]) -> Fallible[Tensor] { of(values, dims, Dtypes.Float64) }
+
+fn close(found: Array[Float64], expected: Array[Float64]) -> Bool {
+  found.length() == expected.length() && (0..found.length()).toArray().filter(|at: Int| !(F.abs(found[at] - expected[at]) <= 1e-12 * (1.0 + F.abs(expected[at])))).isEmpty()
+}
+
+fn equals(name: Str, expected: Array[Float64], seen: Fallible[Tensor]) -> Claim {
+  let good = match seen {
+    case Ok(tensor) => Ok(close(Tensors.values(&tensor), expected))
+    case Err(problem) => Err(problem)
+  }
+
+  Claim{name: name, seen: good}
+}
+
+fn number(name: Str, expected: Float64, seen: Fallible[Float64]) -> Claim {
+  let good = match seen {
+    case Ok(value) => Ok(close([value], [expected]))
+    case Err(problem) => Err(problem)
+  }
+
+  Claim{name: name, seen: good}
+}
+
+fn undefined(name: Str, seen: Fallible[Float64]) -> Claim {
+  let good = match seen {
+    case Ok(value) => Ok(F.isNan(value))
+    case Err(problem) => Err(problem)
+  }
+
+  Claim{name: "an undefined value in " + name, seen: good}
+}
+
+/// The first element of a tensor result.
+fn first(seen: Fallible[Tensor]) -> Fallible[Float64] { Ok(Tensors.values(&seen?)[0]) }
+
+fn losses() -> Fallible[Array[Claim]] {
+  let logits = real(LOGITS, [3, 5])?
+  let inputs = real(FEATURES, [3, 2])?
+  let weight = real(CLASSES, [4, 2])?
+  let marked = real([2.0, -100.0, 3.0], [3])?
+  let one = real([1.0], [1, 1])?
+
+  Ok([
+      number("the adaptive loss", ADAPTIVE, Compat.adaptiveLogSoftmaxWithLoss(&logits, &real([0.0, 3.0, 4.0], [3])?, &[1, 3])),
+      number("the fused linear loss", FUSED, Final.linearCrossEntropy(&inputs, &weight, &real([2.0, 0.0, 3.0], [3])?)),
+      number("the smoothed linear loss", SMOOTHED, Surface.linearCrossEntropyLoss(&inputs, &weight, &marked, &LinearCrossEntropyOptions{ignoreIndex: -100, labelSmoothing: 0.2})),
+      number("the linear loss with an ignored row", SKIPPED, Surface.linearCrossEntropyLoss(&inputs, &weight, &marked, &LinearCrossEntropyOptions{ignoreIndex: -100, labelSmoothing: 0.0})),
+      number("endless low logits before the target", F.ln2(), Final.linearCrossEntropy(&one, &real([-ENDLESS, -ENDLESS, 0.0, 0.0], [4, 1])?, &real([2.0], [1])?)),
+      Claim{name: "log-probabilities", seen: Ok(close(Sampler.logProbs(&LOGITS.slice(0, 5)), LOGPROBS))},
+      number("a summed exponential of an empty span", -1.0, Ok(if Elementary.logSumExp(&[1.0], 0, 0) == -ENDLESS { -1.0 } else { 0.0 })),
+      number("a summed exponential of endless low values", -1.0, Ok(if Elementary.logSumExp(&[-ENDLESS, -ENDLESS], 0, 2) == -ENDLESS { -1.0 } else { 0.0 }))
+    ])
+}
+
+fn layers() -> Fallible[Array[Claim]] {
+  let x = real([0.5, -1.5], [1, 2])?
+  let h = real([0.25, -0.75], [1, 2])?
+  let (wide, tall) = (of([12.0, -7.0, 30.0, 5.0], [2, 2], Dtypes.Int8)?, of([4.0, -8.0, 16.0, 2.0], [2, 2], Dtypes.Int8)?)
+  let (biasIn, biasBack) = (real([0.1, -0.2], [2])?, real([0.05, 0.3], [2])?)
+  let none = real([0.0, 0.0, 0.0, 0.0], [4])?
+  let (nextH, nextC) = Recurrent.quantizedLstmCell(&real([0.5], [1, 1])?, &real([0.25], [1, 1])?, &real([-0.5], [1, 1])?, &of([10.0, -20.0, 30.0, 5.0], [4, 1], Dtypes.Int8)?, &of([1.0, 2.0, -3.0, 4.0], [4, 1], Dtypes.Int8)?, &none, &none, 0.05, 1, 0.1, 1)?
+  let line = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0, 5.0, 3.0]
+  let left = real([1.0, 2.0, 3.0, 4.0], [2, 2])?
+  let right = real([0.0, 1.0, -1.0, 2.0], [2, 2])?
+  let kernel = real([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 2, 1, 3])?
+  let last = Surface.convertConv2dWeightMemoryFormat(&kernel, true)?
+  let deep = real([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 2, 1, 1, 3])?
+  let deepLast = Surface.convertConv3dWeightMemoryFormat(&deep, true)?
+  let (codes, scale) = Surface.quantizeTensor(&real([1.27, -0.635, 0.0], [3])?, 1.0, 0, Surface.TensorWise, Surface.Dynamic, Surface.NoSwizzle)?
+  let (coarse, fine) = Surface.quantizeTensorDual(&real([1.0, -2.0, 90.0], [3])?, 1.0, 0.5, 3, Surface.TensorWise, Surface.Static, Surface.NoSwizzle)?
+
+  Ok([
+      equals("a quantized tanh cell", TANHCELL, Recurrent.quantizedRnnTanhCell(&x, &h, &wide, &tall, &biasIn, &biasBack, 0.05, 3, 0.1, -2)),
+      equals("a quantized rectified cell", RELUCELL, Recurrent.quantizedRnnReluCell(&x, &h, &wide, &tall, &biasIn, &biasBack, 0.05, 3, 0.1, -2)),
+      Claim{name: "a quantized gated cell", seen: Ok(close([Tensors.values(&nextH)[0], Tensors.values(&nextC)[0]], LSTMCELL))},
+      equals("a fractional pool", FRACTIONAL, Compat.fractionalMaxPool2d(&real(line, [1, 1, 1, 10])?, 1, 2, 1, 4, 0.0, 0.6)),
+      equals("a fractional pool down the rows", FRACTIONAL, Compat.fractionalMaxPool2d(&real(line, [1, 1, 10, 1])?, 2, 1, 4, 1, 0.6, 0.0)),
+      equals("a volume pooled to two", [5.0, 9.0], Final.fractionalMaxPool3d(&real(line, [1, 1, 1, 1, 10])?, 1, 1, 2)),
+      equals("a scaled product added", [-6.0, 17.0, -11.0, 40.0], Final.scaledAddmm(&real([0.0, 1.0, 0.5, 3.5], [2, 2])?, &left, &right, 2.0, 1.5, 2.0, 1.0)),
+      equals("a grouped product", [-4.0, 11.0], Ok(Tensors.wrap(Tensors.lanes(&Final.groupedMm(&[left, real([3.0, 4.0], [1, 2])?], &[right, right])? [1]), [2], Dtypes.Float64))),
+      equals("a scaled grouped product", [-12.0, 33.0], Ok(Tensors.wrap(Tensors.lanes(&Surface.scaledGroupedMm(&[real([3.0, 4.0], [1, 2])?], &[right], &[2.0], &[1.5])? [0]), [2], Dtypes.Float64))),
+      equals("a kernel with channels last", [1.0, 4.0, 2.0, 5.0, 3.0, 6.0], Ok(last)),
+      equals("a kernel turned back", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], Surface.convertConv2dWeightMemoryFormat(&last, false)),
+      equals("a deep kernel with channels last", [1.0, 4.0, 2.0, 5.0, 3.0, 6.0], Ok(deepLast)),
+      equals("a deep kernel turned back", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], Surface.convertConv3dWeightMemoryFormat(&deepLast, false)),
+      equals("codes at a dynamic scale", [127.0, -64.0, 0.0], Ok(codes)),
+      number("the dynamic scale", 0.01, Ok(scale)),
+      equals("codes at a first scale", [4.0, 1.0, 93.0], Ok(coarse)),
+      equals("codes at a second scale", [5.0, -1.0, 127.0], Ok(fine))
+    ])
+}
+
+/// Every result here reads one undefined element that is neither first nor largest.
+fn hidden() -> Fallible[Array[Claim]] {
+  let row = real([1.0, NAN, 0.0], [1, 3])?
+  let flat = real([1.0, NAN, 0.0], [3])?
+  let whole = real([1.0, 2.0, 0.0], [1, 3])?
+  let target = real([0.0], [1])?
+  let one = real([1.0], [1, 1])?
+  let plane = real([1.0, NAN, 0.0], [1, 1, 1, 3])?
+
+  Ok([
+      undefined("log-softmax", first(Linalg.logSoftmax(&row, 1))),
+      undefined("log-probabilities", Ok(Sampler.logProbs(&[1.0, NAN, 0.0])[0])),
+      undefined("the adaptive loss", Compat.adaptiveLogSoftmaxWithLoss(&row, &target, &[2])),
+      undefined("the fused linear loss", Final.linearCrossEntropy(&one, &real([1.0, NAN, 0.0], [3, 1])?, &target)),
+      undefined("the divergence", Compat.klDiv(&real([-1.0, -1.0], [2])?, &real([0.5, NAN], [2])?, false)),
+      undefined("the sum norm", Decomp.norm(&flat, Decomp.L1)),
+      undefined("the length", Decomp.norm(&flat, Decomp.L2)),
+      undefined("the largest norm", Decomp.norm(&flat, Decomp.Inf)),
+      undefined("the column norm", LinalgAdv.matrixNorm(&row, LinalgAdv.OneNorm)),
+      undefined("the row norm", LinalgAdv.matrixNorm(&row, LinalgAdv.InfNorm)),
+      undefined("the vector length", LinalgExt.vectorNorm(&flat, 2.0)),
+      undefined("the cubic norm", LinalgExt.vectorNorm(&flat, 3.0)),
+      undefined("the endless vector norm", LinalgExt.vectorNorm(&flat, ENDLESS)),
+      undefined("the distance", Access.dist(&flat, &real([1.0, 2.0, 0.0], [3])?, 2.0)),
+      undefined("the cubic distance", Access.dist(&flat, &real([1.0, 2.0, 0.0], [3])?, 3.0)),
+      undefined("pairwise distances", first(Combine.cdist(&row, &whole, 2.0))),
+      undefined("norms along an axis", first(FinalCompat.normExceptDim(&row, 0))),
+      undefined("the deviation", Stats.std(&flat, true)),
+      undefined("the total norm", Utils.getTotalNorm(&[flat], 2.0)),
+      undefined("a triplet loss", Ranking.tripletMarginLoss(&row, &whole, &whole, 1.0)),
+      undefined("a pooled line", first(ConvExt.adaptiveMaxPool1d(&real([1.0, NAN, 0.0], [1, 1, 3])?, 1))),
+      undefined("a line pooled by powers", first(ConvExt.lpPool1d(&real([1.0, NAN, 0.0], [1, 1, 3])?, 3.0, 3, 1))),
+      undefined("a pooled plane", first(Spatial.adaptiveMaxPool2d(&plane, 1, 1))),
+      undefined("a plane pooled by powers", first(GridAndPool.lpPool2d(&plane, 3.0, 1, 3, 1, 1))),
+      undefined("a fractional pool", first(Compat.fractionalMaxPool2d(&plane, 1, 3, 1, 1, 0.0, 0.0))),
+      undefined("a pooled volume", first(Volumetric.adaptiveMaxPool3d(&real([1.0, NAN, 0.0], [1, 1, 1, 1, 3])?, 1, 1, 1))),
+      undefined("a fractional volume", first(Final.fractionalMaxPool3d(&real([1.0, NAN, 0.0], [1, 1, 1, 1, 3])?, 1, 1, 1)))
+    ])
+}
+
+fn refused[A](name: Str, seen: Fallible[A], word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn accepted() -> Fallible[Array[Str]] {
+  let good = real([1.0, 2.0], [1, 2])?
+  let bad = real([1.0, NAN], [1, 2])?
+  let far = real([1.0, ENDLESS], [1, 2])?
+
+  Ok(refused("an undefined value to quantize", Surface.quantizeTensor(&bad, 0.1, 0, Surface.TensorWise, Surface.Dynamic, Surface.NoSwizzle), "finite")
+      .concat(refused("a zero point without a code", Surface.quantizeTensor(&good, 0.1, 128, Surface.TensorWise, Surface.Static, Surface.NoSwizzle), "zeroPoint"))
+      .concat(refused("scales by row", Surface.quantizeTensor(&good, 0.1, 0, Surface.RowWise, Surface.Static, Surface.NoSwizzle), "tensor-wise"))
+      .concat(refused("scales by block", Surface.quantizeTensor(&good, 0.1, 0, Surface.BlockWise, Surface.Static, Surface.NoSwizzle), "tensor-wise"))
+      .concat(refused("a swizzled layout", Surface.quantizeTensor(&good, 0.1, 0, Surface.TensorWise, Surface.Static, Surface.Swizzle32x4), "swizzled"))
+      .concat(refused("an endless weight to encode", Codec.quantize(&far, QuantConfig{kind: QuantTypes.Nf4, groupSize: 16, doubleQuant: false}), "finite"))
+      .concat(refused("undefined gradients to clip", Utils.clipGradNorm(&[bad], 1.0), "finite"))
+      .concat(refused("an undefined weight to encode", Codec.quantize(&bad, QuantConfig{kind: QuantTypes.Nf4, groupSize: 16, doubleQuant: false}), "finite")))
+}
+
+fn listed(name: Str, seen: Fallible[Array[Claim]]) -> Array[Str] {
+  let claims = match seen {
+    case Ok(found) => found
+    case Err(problem) => { return [name + " did not run: " + problem.message] }
+  }
+  var found: Array[Str] = []
+
+  for claim in claims {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn layerSchema() -> Validator.Validator[LayerFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: LayerFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every result equals its reference, and an undefined value stays undefined."),
+      Rules.check("accepted", |f: LayerFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Settings and values without a code are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let tried = match accepted() {
+    case Ok(lines) => lines
+    case Err(problem) => ["no refusals were tried: " + problem.message]
+  }
+  let facts = LayerFacts{broken: listed("losses", losses()).concat(listed("layers", layers())).concat(listed("undefined values", hidden())), accepted: tried}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("NumericLayer", &[Test.that("layers equal a separate program and keep undefined values visible", Rules.holds(&layerSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

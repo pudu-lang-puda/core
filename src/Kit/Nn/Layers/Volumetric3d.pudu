@@ -5,7 +5,8 @@ module Kit.Nn.Layers.Volumetric3d
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -20,7 +21,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
  */
 
 @since("0.1.0")
-export fn adaptiveAvgPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn adaptiveAvgPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 5 || outD < 1 || outH < 1 || outW < 1 {
     return Error.fail(Error.InvalidArgument, "adaptiveAvgPool3d requires 5D NCDHW tensor and positive output dims")
   }
@@ -81,7 +82,7 @@ export fn adaptiveAvgPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Resu
  */
 
 @since("0.1.0")
-export fn adaptiveMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn adaptiveMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 5 || outD < 1 || outH < 1 || outW < 1 {
     return Error.fail(Error.InvalidArgument, "adaptiveMaxPool3d requires 5D NCDHW tensor and positive output dims")
   }
@@ -116,7 +117,7 @@ export fn adaptiveMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Resu
                 for iw in w0..w1 {
                   let v = vals[volOff + (id * inH + ih) * inW + iw]
 
-                  if v > best { best = v }
+                  best = Elementary.larger(best, v)
                 }
               }
             }
@@ -143,7 +144,7 @@ export fn adaptiveMaxPool3d(x: &Tensor, outD: Int, outH: Int, outW: Int) -> Resu
  */
 
 @since("0.1.0")
-export fn convTranspose3d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: Int, padding: Int) -> Result[Tensor, KitError] {
+export fn convTranspose3d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: Int, padding: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 5 || Tensors.rank(weight) != 5 || Tensors.rank(bias) != 1 || stride < 1 || padding < 0 {
     return Error.fail(Error.InvalidArgument, "invalid convTranspose3d arguments")
   }
@@ -228,7 +229,7 @@ export fn convTranspose3d(x: &Tensor, weight: &Tensor, bias: &Tensor, stride: In
  */
 
 @since("0.1.0")
-export fn maxUnpool2d(x: &Tensor, indices: &Tensor, outH: Int, outW: Int) -> Result[Tensor, KitError] {
+export fn maxUnpool2d(x: &Tensor, indices: &Tensor, outH: Int, outW: Int) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 || x.shape != indices.shape || outH < 1 || outW < 1 {
     return Error.fail(Error.InvalidArgument, "maxUnpool2d requires matching 4D x and indices and positive outH, outW")
   }

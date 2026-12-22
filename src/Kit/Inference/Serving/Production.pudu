@@ -8,10 +8,14 @@ import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Hash as Hash
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
+
+/// Routing buckets; one bucket is one percent of keys.
+const BUCKETS: UInt64 = 100u64
 
 /** @Kit.Inference.Serving.Production.PruneResult — pruned tensor and achieved zero fraction */
 @since("0.1.0")
@@ -39,7 +43,7 @@ export type RolloutConfig = { primaryVersion: Str, canaryVersion: Str, canaryPer
  */
 
 @since("0.1.0")
-export fn magnitudePrune(weight: &Tensor, targetSparsity: Float64) -> Result[PruneResult, KitError] {
+export fn magnitudePrune(weight: &Tensor, targetSparsity: Float64) -> Fallible[PruneResult] {
   if targetSparsity < 0.0 || targetSparsity >= 1.0 || !F.isFinite(targetSparsity) {
     return Error.fail(Error.InvalidArgument, "magnitudePrune targetSparsity must lie in [0.0, 1.0)")
   }
@@ -87,7 +91,7 @@ export fn distillationLoss(
   studentLogits: &Array[Float64],
   teacherLogits: &Array[Float64],
   temperature: Float64
-) -> Result[Float64, KitError] {
+) -> Fallible[Float64] {
   let n = studentLogits.length()
 
   if n == 0 || teacherLogits.length() != n || temperature <= 0.0 || !F.isFinite(temperature) {
@@ -118,7 +122,7 @@ export fn distillationLoss(
  */
 
 @since("0.1.0")
-export fn latencySummary(latenciesMs: &Array[Float64], totalTokens: Int) -> Result[LatencyStats, KitError] {
+export fn latencySummary(latenciesMs: &Array[Float64], totalTokens: Int) -> Fallible[LatencyStats] {
   if latenciesMs.isEmpty() || totalTokens < 0 {
     return Error.fail(Error.InvalidArgument, "latencySummary requires non-empty latenciesMs and totalTokens >= 0")
   }
@@ -148,10 +152,10 @@ export fn latencySummary(latenciesMs: &Array[Float64], totalTokens: Int) -> Resu
  */
 
 @since("0.1.0")
-export fn detectDrift(expected: &Array[Float64], actual: &Array[Float64], threshold: Float64) -> Result[DriftReport, KitError] {
+export fn detectDrift(expected: &Array[Float64], actual: &Array[Float64], threshold: Float64) -> Fallible[DriftReport] {
   let n = expected.length()
 
-  if n == 0 || actual.length() != n || threshold <= 0.0 {
+  if n == 0 || actual.length() != n || !(threshold > 0.0) {
     return Error.fail(Error.InvalidArgument, "detectDrift requires non-empty equal-length distributions and threshold > 0")
   }
 
@@ -176,16 +180,14 @@ export fn detectDrift(expected: &Array[Float64], actual: &Array[Float64], thresh
  */
 
 @since("0.1.0")
-export fn routeRequest(cfg: &RolloutConfig, requestKey: Str) -> Result[Str, KitError] {
+export fn routeRequest(cfg: &RolloutConfig, requestKey: Str) -> Fallible[Str] {
   if cfg.canaryPercent < 0 || cfg.canaryPercent > 100 || cfg.primaryVersion.isEmpty() {
     return Error.fail(Error.InvalidArgument, "RolloutConfig requires canaryPercent in [0, 100] and non-empty primaryVersion")
   }
 
-  var h = 17
-
-  for ch in requestKey.chars() { h = (h * 31 + ch.toText().length() + 7) % 10007 }
-
-  let bucket = h % 100
+  let Some(bucket) = convertInteger[Int](Hash.fnv64(requestKey) % BUCKETS) else {
+    return Error.fail(Error.InvalidArgument, "request key has no routing bucket")
+  }
 
   if bucket < cfg.canaryPercent && !cfg.canaryVersion.isEmpty() { return Ok(cfg.canaryVersion) }
 

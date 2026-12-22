@@ -5,7 +5,7 @@ module Kit.Cpu.Config.Options
 import Std.Json {Decode, Encode}
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Predicates as Predicates
 import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
@@ -52,6 +52,6 @@ export fn validateOptions(options: &Options) -> Validation.ValidationResult {
  */
 
 @since("0.1.0")
-export fn checked(options: Options) -> Result[Options, KitError] {
+export fn checked(options: Options) -> Fallible[Options] {
   enforce(&options)
 }

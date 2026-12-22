@@ -1,0 +1,25 @@
+/** @Kit.Serving.Config.Server — where a model server listens and how much it takes on at once */
+@since("0.1.0")
+module Kit.Serving.Config.Server
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+
+/** @Kit.Serving.Config.Server.ServerOptions — the address and the limits of one server
+ *
+ * @field host      address to listen on; the server knows neither logins nor encryption
+ * @field port      port to listen on; zero lets the system choose one
+ * @field workers   connections answered at the same time
+ * @field admitted  requests for text taken on at the same time, less than `workers`; further ones are refused
+ * @field bodyLimit largest request body in bytes
+ * @field patience  milliseconds to wait for a request to arrive or for one piece of an answer to be taken
+ * @field tokens    most tokens of an answer when the request names no limit
+ */
+
+@since("0.1.0")
+export type ServerOptions = { host: Str, port: Int, workers: Int, admitted: Int, bodyLimit: Int, patience: Int, tokens: Int } derives Show, Ord, Encode, Decode
+
+/// A server for this machine alone.
+@since("0.1.0")
+export const LOCAL: ServerOptions = ServerOptions{host: "127.0.0.1", port: 0, workers: 8, admitted: 4, bodyLimit: 1048576, patience: 30000, tokens: 256}

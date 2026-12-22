@@ -30,14 +30,15 @@ export type State = { step: Int, slots: Map[Str, Slot] }
 export type Config = { algorithm: Algorithm, hyper: Hyper, groups: Array[Group] }
 export type Request = { hyper: Hyper, param: Tensor, grad: Tensor, first: Tensor, second: Tensor, step: Int }
 export type Outcome = { param: Tensor, first: Tensor, second: Tensor }
-export type Update = Mapper[Request, Result[Outcome, KitError]]
+export type Update = Mapper[Request, Fallible[Outcome]]
 
 export const ALGORITHMS: Array[Algorithm]
 export fn info(algorithm: Algorithm) -> Info
 export fn emptyState() -> State
 export fn validateConfig(config: &Config) -> Validation.ValidationResult
-export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> Result[Config, KitError]
-export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -> Result[(Store, State), KitError]
+export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> Fallible[Config]
+export fn withRate(config: &Config, rate: Float64) -> Fallible[Config]
+export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -> Stored[State]
 ```
 
 ### Governance
@@ -46,6 +47,7 @@ export fn apply(config: &Config, params: &Store, grads: &Store, state: &State) -
 - `Info.decoupled` reports whether weight decay is applied outside the gradient: true for AdamW, RAdam, Lion, LAMB; false for SGD, Momentum, Adagrad, RMSProp, Adam, Adamax.
 - `configValidator` is private and builds a flat schema with two checks: `hyper` (`OPT0300`) accepts when `Parameters.validateHyper(&hyper).isValid`; `groups` (`OPT0310`) accepts when `Parameters.validateGroups(&groups).isValid`. `impl HasValidator for Config` returns it, `validateConfig` delegates to Provider `validate`, and `create` and `apply` enforce the configuration with `Rules.enforce` to `InvalidArgument`.
 - `apply` skips frozen parameters (leaving them unchanged), requires a gradient of the same shape for every trainable parameter (`InvalidArgument` for missing, `ShapeMismatch` for wrong shape), initializes missing slots as zero tensors shaped like the parameter, uses `step = state.step + 1`, and replaces tensors through `Store.replace` preserving order and frozen flags.
+- `withRate(config, rate)` sets the base learning rate to `rate` and multiplies every group's learning rate by `rate / base`, so each group keeps its ratio to the base. It refuses a rate that is not finite and non-negative (`OPT0301`), and refuses groups when the base rate is zero because no ratio exists.
 - Update formulas per element (`g` gradient, `w` parameter, `m` first slot, `v` second slot, `t` step, `b1`, `b2`, `lr`, `wd`, `eps`):
   - **Sgd** (decay coupled): `g' = g + wd w`; `w' = w - lr g'`.
   - **Momentum**: `g' = g + wd w`; `m' = momentum m + g'`; `w' = w - lr m'`.
@@ -97,6 +99,7 @@ DEPTH DEEP. Ten update formulas, slot lifecycle, validation, group assignment, a
 - **Q:** Why two slots per parameter for every algorithm? **A:** One slot layout keeps state construction, serialization, and tests uniform. _Rationale:_ unused slots cost only zero tensors in this unit and are clearly documented per algorithm. _Rejected:_ an algorithm-dependent state union, which would push dispatch into state access. **RESOLVED**
 - **Q:** Why are update rules table entries over a request record? **A:** The table needs one callback shape for all algorithms; a request record carries tensors, step, and hyperparameters without inline function types. _Rationale:_ `Mapper[Request, ...]` reuses the shared callback alias. _Rejected:_ algorithm-specific function signatures. **RESOLVED**
 - **Q:** Why compute the step inside `apply` from state? **A:** Callers should not be able to desynchronize moments and bias correction. _Rationale:_ one step counter owned by state. _Rejected:_ a separate step argument callers must increment. **RESOLVED**
+- **Q:** Why scale every group by the same factor instead of setting each group to the new rate? **A:** A group's rate is a configured multiple of the base, so one shared factor keeps those ratios through a schedule. _Rationale:_ the whole configuration moves together. _Rejected:_ overwriting group rates with the base rate, which erases per-group ratios. **RESOLVED**
 
 ## Variants
 
@@ -104,4 +107,4 @@ DEPTH DEEP. Ten update formulas, slot lifecycle, validation, group assignment, a
 
 ## Referenced by
 
-[[Rates]] · [[Gradients]] · [[Parameters]] · [[src/Kit/Core/Validation/Provider|Provider]] · [[Kit.OptimTest]]
+[[Rates]] · [[Gradients]] · [[Parameters]] · [[src/Kit/Core/Validation/Provider|Provider]] · [[Kit.OptimTest]] · [[test/Kit/ModuleHooksTest]]

@@ -1,0 +1,339 @@
+/** @Test.Kit.LayerFeatureTest — grouped convolution, rounded-up pooling, and stacked recurrence, against simpler layers and central differences */
+module LayerFeatureTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Layers.Conv as Conv
+import Kit.Nn.Layers.Conv {ConvSpec}
+import Kit.Nn.Layers.FunctionalSurface as Surface
+import Kit.Nn.Layers.Patches as Patches
+import Kit.Nn.Layers.Pool as Pool
+import Kit.Nn.Layers.Pool {PoolSpec}
+import Kit.Nn.Layers.Resample as Resample
+import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.Recurrent.Recurrent as Recurrent
+import Kit.Nn.Recurrent.Stack as Stack
+import Kit.Nn.Recurrent.Stack {StackSpec}
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.LayerFeatureTest.Claim — one behaviour, and whether it was seen */
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type FeatureFacts = { unseen: Array[Str], accepted: Array[Str] }
+
+const STEP: Float64 = 1e-5
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Tensor {
+  match Tensors.fromValues(&values, &shape, Dtypes.Float64) {
+    case Ok(tensor) => tensor
+    case Err(problem) => panic(problem.message)
+  }
+}
+
+fn ramp(shape: Array[Int]) -> Tensor {
+  var count = 1
+
+  for extent in shape { count = count * extent }
+
+  t((0..count).toArray().map(|at: Int| F.sin(F.fromInt(3 * at + 1))), shape)
+}
+
+fn close(left: &Tensor, right: &Tensor, tolerance: Float64) -> Bool {
+  let (a, b) = (Tensors.values(left), Tensors.values(right))
+
+  left.shape == right.shape && (0..a.length()).toArray().filter(|at: Int| !(F.abs(a[at] - b[at]) < tolerance)).isEmpty()
+}
+
+fn run(layer: &Module, store: &Store, input: &Tensor) -> Fallible[Tensor] {
+  let (bare, bound) = Stores.bind(&Tapes.empty(), store)
+  let (entered, source) = Tapes.leaf(&bare, *input)
+  let (_, out) = Modules.evaluate(layer, &entered, &bound, &source)?
+
+  Ok(out.value)
+}
+
+fn weighted(layer: &Module, store: &Store, input: &Tensor) -> Fallible[Float64] {
+  let out = run(layer, store, input)?
+  let (values, weights) = (Tensors.values(&out), Tensors.values(&ramp(out.shape)))
+  var total = 0.0
+
+  for at in 0..values.length() { total = total + values[at] * weights[at] }
+
+  Ok(total)
+}
+
+fn nudged(tensor: &Tensor, at: Int, by: Float64) -> Tensor {
+  var values = Tensors.values(tensor)
+
+  values[at] = values[at] + by
+  t(values, tensor.shape)
+}
+
+/// Whether the recorded gradient on the input and on every parameter is the central difference.
+fn slopesAgree(layer: &Module, input: &Tensor) -> Fallible[Bool] {
+  let store = Modules.assemble(layer)
+  let (bare, bound) = Stores.bind(&Tapes.empty(), &store)
+  let (entered, source) = Tapes.leaf(&bare, *input)
+  let (ran, out) = Modules.evaluate(layer, &entered, &bound, &source)?
+  let (held, weights) = Tapes.constant(&ran.tape, ramp(out.value.shape))
+  let (scaled, product) = Arith.multiply(&held, &out, &weights)?
+  let (summed, loss) = Structure.sum(&scaled, &product)?
+  let (_, grads) = Backward.backward(&summed, &loss)?
+  let found = Stores.gradientsOf(&grads, &bound, &store)?
+  let onInput = match Backward.gradOf(&grads, &source) {
+    case Some(slope) => slope.value
+    case None => t([], [0])
+  }
+  var central: Array[Float64] = []
+
+  for at in 0..Tensors.count(input) {
+    central = central.push((weighted(layer, &store, &nudged(input, at, STEP))? - weighted(layer, &store, &nudged(input, at, -STEP))?) / (2.0 * STEP))
+  }
+
+  var agree = close(&onInput, &t(central, input.shape), 1e-7)
+
+  for name in Stores.names(&store) {
+    let tensor = Stores.get(&store, name)?
+    var slopes: Array[Float64] = []
+
+    for at in 0..Tensors.count(&tensor) {
+      let up = weighted(layer, &Stores.replace(&store, name, nudged(&tensor, at, STEP))?, input)?
+      let down = weighted(layer, &Stores.replace(&store, name, nudged(&tensor, at, -STEP))?, input)?
+
+      slopes = slopes.push((up - down) / (2.0 * STEP))
+    }
+
+    if !close(&Stores.get(&found, name)?, &t(slopes, tensor.shape), 1e-7) { agree = false }
+  }
+
+  Ok(agree)
+}
+
+fn grouped() -> Fallible[Module] {
+  let spec = ConvSpec{kernel: [2, 2], stride: [1, 2], padding: [1, 0], dilation: [1, 1], groups: 2, useBias: true}
+  let (_, layer) = Conv.create(&Streams.seeded(1), "c", 4, 6, &spec, Dtypes.Float64)?
+
+  Ok(layer)
+}
+
+/// Each group is a plain convolution over its own channels.
+fn groupsStandApart() -> Fallible[Bool] {
+  let layer = grouped()?
+  let input = ramp([2, 4, 3, 4])
+  let weight = ramp([6, 2, 2, 2])
+  let bias = ramp([6])
+  let store = Stores.replace(&Stores.replace(&Modules.assemble(&layer), "c.weight", weight)?, "c.bias", bias)?
+  let whole = run(&layer, &store, &input)?
+  var parts: Array[Tensor] = []
+
+  for group in 0..2 {
+    let channels = View.slice(&input, 1, group * 2, group * 2 + 2, 1)?
+    let kernels = View.slice(&weight, 0, group * 3, group * 3 + 3, 1)?
+    let shifts = View.slice(&bias, 0, group * 3, group * 3 + 3, 1)?
+
+    parts = parts.push(Surface.conv2d(&channels, &kernels, &Some(shifts), &[1, 2], &[1, 0], &[1, 1])?)
+  }
+
+  Ok(close(&whole, &Join.concat(&parts, 1)?, 1e-12) && whole.shape == [2, 6, 4, 2])
+}
+
+fn depthwise() -> Fallible[Bool] {
+  let spec = ConvSpec{kernel: [2], stride: [1], padding: [0], dilation: [1], groups: 3, useBias: false}
+  let (_, layer) = Conv.create(&Streams.seeded(1), "d", 3, 3, &spec, Dtypes.Float64)?
+
+  Ok(Modules.parameters(&layer) == 6 && slopesAgree(&layer, &ramp([1, 3, 4]))? && slopesAgree(&grouped()?, &ramp([1, 4, 2, 3]))?)
+}
+
+fn pool(input: &Tensor, spec: &PoolSpec) -> Fallible[(Array[Float64], Array[Float64])] {
+  let highest = run(&Pool.maxPoolOf("m", spec), &Stores.empty(), input)?
+  let average = run(&Pool.avgPoolOf("a", spec), &Stores.empty(), input)?
+
+  Ok((Tensors.values(&highest), Tensors.values(&average)))
+}
+
+/// Rounding up keeps the window that starts inside the input and hangs over its end.
+fn overhang() -> Fallible[Bool] {
+  let line = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 1, 6])
+  let spec = PoolSpec{kernel: [3], stride: [2], padding: [0], rounding: Patches.Up}
+  let (highest, average) = pool(&line, &spec)?
+  let (fewer, _) = pool(&line, &PoolSpec{..spec, rounding: Patches.Down})?
+
+  Ok(highest == [3.0, 5.0, 6.0] && close(&t(average, [3]), &t([2.0, 4.0, 5.5], [3]), 1e-12) && fewer == [3.0, 5.0])
+}
+
+/// A window that would start in the padding past the end is not kept.
+fn noWindowInPadding() -> Fallible[Bool] {
+  let (highest, _) = pool(&t([1.0, 2.0, 3.0], [1, 1, 3]), &PoolSpec{kernel: [2], stride: [2], padding: [1], rounding: Patches.Up})?
+  let spec = PoolSpec{kernel: [2, 3], stride: [2, 2], padding: [0, 1], rounding: Patches.Up}
+
+  Ok(highest == [1.0, 3.0] && slopesAgree(&Pool.maxPoolOf("m", &spec), &ramp([1, 2, 3, 4]))? && slopesAgree(&Pool.avgPoolOf("a", &spec), &ramp([1, 2, 3, 4]))?)
+}
+
+/// Resizing where pixels are areas and their centers line up, against independent values.
+fn centersLineUp() -> Fallible[Bool] {
+  let plane = Resample.resize(&ramp([1, 2, 2, 3]), &[3, 2], Resample.Centers)?
+  let line = Resample.resize(&ramp([1, 1, 3]), &[5], Resample.Centers)?
+  let volume = Resample.resize(&ramp([1, 1, 2, 2, 2]), &[3, 1, 2], Resample.Centers)?
+
+  Ok(close(&plane, &t([0.4419026147789402, 0.3035393252121097, 0.0694642704092866, 0.09632679845998549, -0.30297407396036713, -0.11088572829213875, 0.11019507992461328, -0.10147663989593075, 0.10618250491237441, 0.09716298168166046, 0.10216992990013553, 0.2958026032592517], [1, 2, 3, 2]), 1e-12)
+      && close(&line, &t([0.8414709848078965, 0.20216159276156653, -0.7568024953079283, 0.09147096110810221, 0.6569865987187891], [1, 1, 5]), 1e-12)
+      && close(&volume, &t([0.7492287917633428, -0.650411803098649, 0.5171254575040697, -0.39939455803819185, 0.28502212324479664, -0.1483773129777346], [1, 1, 3, 1, 2]), 1e-12))
+}
+
+/// A grid and its samples under the same rule, and the identity transform reading every pixel back.
+fn gridsLineUp() -> Fallible[Bool] {
+  let image = ramp([1, 2, 3, 4])
+  let theta = t([0.8, 0.1, 0.2, -0.3, 0.9, -0.1], [1, 2, 3])
+  let grid = Resample.affineGrid(&theta, 2, 3, Resample.Centers)?
+  let sampled = Resample.sample(&image, &grid, Resample.Centers)?
+  var same = close(&grid, &t([-0.3833333333333334, -0.35, 0.15000000000000002, -0.55, 0.6833333333333333, -0.75, -0.28333333333333344, 0.55, 0.25, 0.35, 0.7833333333333334, 0.14999999999999997], [1, 2, 3, 2]), 1e-12) && close(&sampled, &t([-0.22062818679406992, 0.3196449366981285, -0.3359009059072467, 0.15919585111603185, -0.14092808920470698, 0.10470491703181278, 0.4196398366591384, -0.5314614172045717, 0.5868157769936772, 0.8053056311454856, -0.9240316963073886, 0.8806949252416383], [1, 2, 2, 3]), 1e-12)
+
+  for rule in [Resample.Corners, Resample.Centers] {
+    let still = Resample.affineGrid(&t([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [1, 2, 3]), 3, 4, rule)?
+
+    if !close(&Resample.sample(&image, &still, rule)?, &image, 1e-12) || !close(&Resample.resize(&image, &[3, 4], rule)?, &image, 1e-12) { same = false }
+  }
+
+  Ok(same)
+}
+
+/// The recorded resize answers the plain one and has the right slopes under both rules.
+fn resizeLearns() -> Fallible[Bool] {
+  let image = ramp([2, 2, 3, 2])
+  var learns = true
+
+  for rule in [Resample.Corners, Resample.Centers] {
+    let layer = Resample.create("r", &[2, 5], rule)?
+
+    if !close(&run(&layer, &Stores.empty(), &image)?, &Resample.resize(&image, &[2, 5], rule)?, 1e-12) || !slopesAgree(&layer, &image)? { learns = false }
+  }
+
+  Ok(learns)
+}
+
+fn stackOf(cell: Stack.CellKind, layers: Int, direction: Stack.Direction) -> Fallible[Module] {
+  let spec = StackSpec{cell: cell, inputSize: 3, hidden: 2, layers: layers, direction: direction, dropout: 0.0}
+  let (_, layer) = Stack.create(&Streams.seeded(4), "s", &spec, Dtypes.Float64)?
+
+  Ok(layer)
+}
+
+/// `cell` as a child of a module named `s`, so that it reads the parameters of the stack.
+fn within(cell: Module) -> Module { Modules.build("s", Stores.empty(), |call: Modules.Call| Modules.run(&cell, &call.pass, &call.input)) }
+
+/// `input` with its time steps in the opposite order.
+fn backwards(input: &Tensor) -> Fallible[Tensor] { Join.indexSelect(input, 1, &(0..input.shape[1]).toArray().map(|at: Int| input.shape[1] - 1 - at)) }
+
+/// A two-way layer is one cell over the sequence beside another over its reverse, turned back.
+fn twoWays() -> Fallible[Bool] {
+  let input = ramp([2, 4, 3])
+  let layer = stackOf(Stack.Lstm, 1, Stack.Bidirectional)?
+  let store = Modules.assemble(&layer)
+  let whole = run(&layer, &store, &input)?
+  let (_, there) = Recurrent.lstm(&Streams.seeded(9), "forward_0", 3, 2, Dtypes.Float64)?
+  let (_, back) = Recurrent.lstm(&Streams.seeded(9), "backward_0", 3, 2, Dtypes.Float64)?
+  let ahead = run(&within(there), &store, &input)?
+  let behind = backwards(&run(&within(back), &store, &backwards(&input)?)?)?
+
+  Ok(whole.shape == [2, 4, 4] && close(&whole, &Join.concat(&[ahead, behind], 2)?, 1e-12))
+}
+
+/// The second layer reads what the first one answers.
+fn layersFeedForward() -> Fallible[Bool] {
+  let input = ramp([1, 3, 3])
+  let layer = stackOf(Stack.Gru, 2, Stack.Forward)?
+  let store = Modules.assemble(&layer)
+  let (_, first) = Recurrent.gru(&Streams.seeded(9), "forward_0", 3, 2, Dtypes.Float64)?
+  let (_, second) = Recurrent.gru(&Streams.seeded(9), "forward_1", 2, 2, Dtypes.Float64)?
+  let expected = run(&within(second), &store, &run(&within(first), &store, &input)?)?
+
+  Ok(close(&run(&layer, &store, &input)?, &expected, 1e-12))
+}
+
+fn stackSlopes() -> Fallible[Bool] {
+  Ok(slopesAgree(&stackOf(Stack.Lstm, 2, Stack.Bidirectional)?, &ramp([1, 2, 3]))? && slopesAgree(&stackOf(Stack.Gru, 2, Stack.Bidirectional)?, &ramp([1, 2, 3]))?)
+}
+
+fn claims() -> Array[Claim] {
+  [
+    Claim{name: "groups convolve apart", seen: groupsStandApart()},
+    Claim{name: "grouped convolution has the right slopes", seen: depthwise()},
+    Claim{name: "rounding up keeps the overhanging window", seen: overhang()},
+    Claim{name: "no window starts in the far padding", seen: noWindowInPadding()},
+    Claim{name: "resizing lines up pixel centers", seen: centersLineUp()},
+    Claim{name: "grids and samples follow one rule", seen: gridsLineUp()},
+    Claim{name: "a resize layer learns", seen: resizeLearns()},
+    Claim{name: "two ways are two cells", seen: twoWays()},
+    Claim{name: "layers feed the next", seen: layersFeedForward()},
+    Claim{name: "stacked recurrence has the right slopes", seen: stackSlopes()}
+  ]
+}
+
+fn unseen(claim: Claim) -> Array[Str] {
+  match claim.seen {
+    case Err(problem) => [claim.name + " failed: " + problem.message]
+    case Ok(held) => if held { [] } else { [claim.name + ": not so"] }
+  }
+}
+
+fn accepted[T](name: Str, found: Fallible[T]) -> Array[Str] {
+  match found {
+    case Ok(_) => [name + " is accepted"]
+    case Err(_) => []
+  }
+}
+
+fn refusals() -> Array[Str] {
+  let s = Streams.seeded(1)
+  let conv = ConvSpec{kernel: [2], stride: [1], padding: [0], dilation: [1], groups: 2, useBias: true}
+  let stack = StackSpec{cell: Stack.Lstm, inputSize: 3, hidden: 2, layers: 1, direction: Stack.Forward, dropout: 0.0}
+
+  accepted("three channels in two groups", Conv.create(&s, "c", 3, 4, &conv, Dtypes.Float64))
+    .concat(accepted("three answers in two groups", Conv.create(&s, "c", 4, 3, &conv, Dtypes.Float64)))
+    .concat(accepted("no groups", Conv.create(&s, "c", 4, 4, &ConvSpec{..conv, groups: 0}, Dtypes.Float64)))
+    .concat(accepted("one extent for two axes", Resample.resize(&ramp([1, 1, 2, 2]), &[3], Resample.Centers)))
+    .concat(accepted("an empty answer", Resample.create("r", &[0], Resample.Centers)))
+    .concat(accepted("a grid of another width", Resample.sample(&ramp([1, 1, 2, 2]), &ramp([1, 2, 2, 3]), Resample.Centers)))
+    .concat(accepted("no layers", Stack.create(&s, "s", &StackSpec{..stack, layers: 0}, Dtypes.Float64)))
+    .concat(accepted("a dropout of one", Stack.create(&s, "s", &StackSpec{..stack, dropout: 1.0}, Dtypes.Float64)))
+    .concat(accepted("an undefined dropout", Stack.create(&s, "s", &StackSpec{..stack, dropout: 0.0 / 0.0}, Dtypes.Float64)))
+}
+
+fn featureSchema() -> Validator.Validator[FeatureFacts] {
+  Rules.schema([
+      Rules.check("unseen", |f: FeatureFacts| f.unseen.isEmpty(), Rules.isTrue, "Unseen", "Every claimed behaviour is seen."),
+      Rules.check("accepted", |f: FeatureFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Arguments outside the domain are refused.")
+    ])
+}
+
+fn main() -> Int {
+  var missing: Array[Str] = []
+
+  for claim in claims() { missing = missing.concat(unseen(claim)) }
+
+  let facts = FeatureFacts{unseen: missing, accepted: refusals()}
+
+  for line in facts.unseen.concat(facts.accepted) { let _reported = Io.writeErrorLine(line) }
+
+  let ran = Test.run(&Test.suite("LayerFeature", &[Test.that("layer features equal their simpler parts", Rules.holds(&featureSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

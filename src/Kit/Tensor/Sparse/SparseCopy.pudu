@@ -4,7 +4,7 @@ module Kit.Tensor.Sparse.SparseCopy
 
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Sparse.Csr {CsrMatrix}
 import Kit.Tensor.Sparse.Formats {CscMatrix}
@@ -14,7 +14,7 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// Materializes an integer index array as a contiguous rank-1 `Int64` tensor.
-fn intArrayToTensor(indices: &Array[Int]) -> Result[Tensor, KitError] {
+fn intArrayToTensor(indices: &Array[Int]) -> Fallible[Tensor] {
   var vals: Array[Float64] = []
 
   for idx in *indices { vals = vals.push(F.fromInt(idx)) }
@@ -23,7 +23,7 @@ fn intArrayToTensor(indices: &Array[Int]) -> Result[Tensor, KitError] {
 }
 
 /// Validates structural invariants of a `CscMatrix`.
-fn validateCsc(matrix: &CscMatrix) -> Result[Bool, KitError] {
+fn validateCsc(matrix: &CscMatrix) -> Fallible[Bool] {
   if matrix.rows < 0 || matrix.cols < 0 {
     return Error.fail(Error.InvalidArgument, "CSC matrix dimensions must be non-negative")
   }
@@ -54,7 +54,7 @@ fn validateCsc(matrix: &CscMatrix) -> Result[Bool, KitError] {
 }
 
 /// Validates structural invariants of a `CooMatrix`.
-fn validateCoo(matrix: &CooMatrix) -> Result[Bool, KitError] {
+fn validateCoo(matrix: &CooMatrix) -> Fallible[Bool] {
   if matrix.rows < 0 || matrix.cols < 0 {
     return Error.fail(Error.InvalidArgument, "COO matrix dimensions must be non-negative")
   }
@@ -79,7 +79,7 @@ fn validateCoo(matrix: &CooMatrix) -> Result[Bool, KitError] {
 
 /** Returns a contiguous rank-1 `Int64` tensor copy of a `CscMatrix`'s compressed column pointers. */
 @since("0.1.0")
-export fn ccolIndicesCopy(matrix: &CscMatrix) -> Result[Tensor, KitError] {
+export fn ccolIndicesCopy(matrix: &CscMatrix) -> Fallible[Tensor] {
   let _ = validateCsc(matrix)?
 
   intArrayToTensor(&matrix.colPtrs)
@@ -87,7 +87,7 @@ export fn ccolIndicesCopy(matrix: &CscMatrix) -> Result[Tensor, KitError] {
 
 /** Returns a contiguous rank-1 `Int64` tensor copy of a `CsrMatrix`'s column indices. */
 @since("0.1.0")
-export fn colIndicesCopy(matrix: &CsrMatrix) -> Result[Tensor, KitError] {
+export fn colIndicesCopy(matrix: &CsrMatrix) -> Fallible[Tensor] {
   let _ = Formats.checkSparseInvariants(matrix)?
 
   intArrayToTensor(&matrix.colIndices)
@@ -95,7 +95,7 @@ export fn colIndicesCopy(matrix: &CsrMatrix) -> Result[Tensor, KitError] {
 
 /** Returns a contiguous rank-1 `Int64` tensor copy of a `CsrMatrix`'s compressed row pointers. */
 @since("0.1.0")
-export fn crowIndicesCopy(matrix: &CsrMatrix) -> Result[Tensor, KitError] {
+export fn crowIndicesCopy(matrix: &CsrMatrix) -> Fallible[Tensor] {
   let _ = Formats.checkSparseInvariants(matrix)?
 
   intArrayToTensor(&matrix.rowPtrs)
@@ -103,7 +103,7 @@ export fn crowIndicesCopy(matrix: &CsrMatrix) -> Result[Tensor, KitError] {
 
 /** Returns a contiguous rank-2 `Int64` tensor `[2, nnz]` copying a `CooMatrix`'s row and column coordinates. */
 @since("0.1.0")
-export fn indicesCopy(matrix: &CooMatrix) -> Result[Tensor, KitError] {
+export fn indicesCopy(matrix: &CooMatrix) -> Fallible[Tensor] {
   let _ = validateCoo(matrix)?
 
   let nnz = matrix.values.length()
@@ -117,7 +117,7 @@ export fn indicesCopy(matrix: &CooMatrix) -> Result[Tensor, KitError] {
 
 /** Returns a contiguous rank-1 `Int64` tensor copy of a `CscMatrix`'s row indices. */
 @since("0.1.0")
-export fn rowIndicesCopy(matrix: &CscMatrix) -> Result[Tensor, KitError] {
+export fn rowIndicesCopy(matrix: &CscMatrix) -> Fallible[Tensor] {
   let _ = validateCsc(matrix)?
 
   intArrayToTensor(&matrix.rowIndices)
@@ -125,7 +125,7 @@ export fn rowIndicesCopy(matrix: &CscMatrix) -> Result[Tensor, KitError] {
 
 /** Returns a contiguous rank-1 tensor copy of a `CooMatrix`'s stored values in `matrix.dtype`. */
 @since("0.1.0")
-export fn valuesCopy(matrix: &CooMatrix) -> Result[Tensor, KitError] {
+export fn valuesCopy(matrix: &CooMatrix) -> Fallible[Tensor] {
   let _ = validateCoo(matrix)?
 
   Tensors.fromValues(&matrix.values, &[matrix.values.length()], matrix.dtype)
@@ -133,7 +133,7 @@ export fn valuesCopy(matrix: &CooMatrix) -> Result[Tensor, KitError] {
 
 /** Resizes `matrix` to match `template`'s `(rows, cols)`, preserving stored entries if all fit within bounds. */
 @since("0.1.0")
-export fn resizeAsSparse(matrix: &CooMatrix, template: &CooMatrix) -> Result[CooMatrix, KitError] {
+export fn resizeAsSparse(matrix: &CooMatrix, template: &CooMatrix) -> Fallible[CooMatrix] {
   let _ = validateCoo(template)?
 
   sparseResize(matrix, template.rows, template.cols)
@@ -141,7 +141,7 @@ export fn resizeAsSparse(matrix: &CooMatrix, template: &CooMatrix) -> Result[Coo
 
 /** Resizes a `CooMatrix` to `(rows, cols)`, preserving stored entries and rejecting shrinkage below existing coordinates. */
 @since("0.1.0")
-export fn sparseResize(matrix: &CooMatrix, rows: Int, cols: Int) -> Result[CooMatrix, KitError] {
+export fn sparseResize(matrix: &CooMatrix, rows: Int, cols: Int) -> Fallible[CooMatrix] {
   let _ = validateCoo(matrix)?
 
   if rows < 0 || cols < 0 {
@@ -159,7 +159,7 @@ export fn sparseResize(matrix: &CooMatrix, rows: Int, cols: Int) -> Result[CooMa
 
 /** Resizes a `CooMatrix` to `(rows, cols)` and clears all stored non-zero entries. */
 @since("0.1.0")
-export fn sparseResizeAndClear(matrix: &CooMatrix, rows: Int, cols: Int) -> Result[CooMatrix, KitError] {
+export fn sparseResizeAndClear(matrix: &CooMatrix, rows: Int, cols: Int) -> Fallible[CooMatrix] {
   let _ = validateCoo(matrix)?
 
   if rows < 0 || cols < 0 {

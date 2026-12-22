@@ -1,0 +1,150 @@
+/** @Test.Kit.RoundingReferenceTest — narrow floating formats equal the platform's own conversions */
+module RoundingReferenceTest
+
+import Std.Bytes as Bytes
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Storage.Codec as Codec
+import PuduLangValidator.Validator as Validator
+
+type Written = { dtype: DType, values: Array[Float64], hex: Str }
+
+type RoundingFacts = { rounded: Array[Str], written: Array[Str] }
+
+/// Bits before and after rounding: ties, underflow of both signs, and both sides of overflow.
+const ROUNDED: Array[(DType, Array[(UInt64, UInt64)])] = [
+  (DType.Float32, [
+      (0x3FB999999999999Au64, 0x3FB99999A0000000u64),
+      (0xBFB999999999999Au64, 0xBFB99999A0000000u64),
+      (0x3FF0000010000000u64, 0x3FF0000000000000u64),
+      (0x3FF0000030000000u64, 0x3FF0000040000000u64),
+      (0x3FF0000010000001u64, 0x3FF0000020000000u64),
+      (0x36A0000000000000u64, 0x36A0000000000000u64),
+      (0x3690000000000000u64, 0x0000000000000000u64),
+      (0xB690000000000000u64, 0x8000000000000000u64),
+      (0x3690000000000001u64, 0x36A0000000000000u64),
+      (0x36A8000000000000u64, 0x36B0000000000000u64),
+      (0x380FFFFFE0000000u64, 0x3810000000000000u64),
+      (0xB379B604AAACA626u64, 0x8000000000000000u64),
+      (0x8000000000000000u64, 0x8000000000000000u64),
+      (0x47EFFFFFF0000000u64, 0x7FF0000000000000u64),
+      (0x47EFFFFFEFFFFFFFu64, 0x47EFFFFFE0000000u64),
+      (0xC7EFFFFFF0000000u64, 0xFFF0000000000000u64),
+      (0x7E37E43C8800759Cu64, 0x7FF0000000000000u64),
+      (0xFE37E43C8800759Cu64, 0xFFF0000000000000u64),
+      (0x0000000000000001u64, 0x0000000000000000u64),
+      (0x4170000010000000u64, 0x4170000000000000u64),
+      (0x3FFFFFFFF0000000u64, 0x4000000000000000u64),
+      (0x7FF0000000000000u64, 0x7FF0000000000000u64),
+      (0xFFF0000000000000u64, 0xFFF0000000000000u64)
+    ]),
+  (DType.Float16, [
+      (0x3FB999999999999Au64, 0x3FB9980000000000u64),
+      (0x3FF0020000000000u64, 0x3FF0000000000000u64),
+      (0x3FF0060000000000u64, 0x3FF0080000000000u64),
+      (0x3E70000000000000u64, 0x3E70000000000000u64),
+      (0x3E60000000000000u64, 0x0000000000000000u64),
+      (0xBE60000000000000u64, 0x8000000000000000u64),
+      (0x3E78000000000000u64, 0x3E80000000000000u64),
+      (0x40EFFDFFAE147AE1u64, 0x40EFFC0000000000u64),
+      (0x40EFFE0000000000u64, 0x7FF0000000000000u64),
+      (0xC0EFFE0000000000u64, 0xFFF0000000000000u64),
+      (0x7E37E43C8800759Cu64, 0x7FF0000000000000u64),
+      (0xBE112E0BE826D695u64, 0x8000000000000000u64),
+      (0x3FFFFE0000000000u64, 0x4000000000000000u64),
+      (0x3F0FFC0000000000u64, 0x3F10000000000000u64)
+    ]),
+  (DType.BFloat16, [
+      (0x3FB999999999999Au64, 0x3FB9A00000000000u64),
+      (0x3FF0100000000000u64, 0x3FF0000000000000u64),
+      (0x3FF0300000000000u64, 0x3FF0400000000000u64),
+      (0x37A0000000000000u64, 0x37A0000000000000u64),
+      (0x3790000000000000u64, 0x0000000000000000u64),
+      (0xB790000000000000u64, 0x8000000000000000u64),
+      (0x37A8000000000000u64, 0x37B0000000000000u64),
+      (0x47EFF00000000000u64, 0x7FF0000000000000u64),
+      (0x47EFE120CDBD668Cu64, 0x47EFE00000000000u64),
+      (0xB379B604AAACA626u64, 0x8000000000000000u64),
+      (0xFE37E43C8800759Cu64, 0xFFF0000000000000u64),
+      (0x3FFFF00000000000u64, 0x4000000000000000u64)
+    ])
+]
+
+/// Members of each format as their bytes; the counts leave the last word of eight bytes partly filled.
+fn written() -> Array[Written] {
+  [
+    Written{dtype: Dtypes.Float32, values: [1.0, -0.0, 1.401298464324817e-45, -3.4028234663852886e+38, 1.0 / 0.0], hex: "0000803f0000008001000000ffff7fff0000807f"},
+    Written{dtype: Dtypes.Float16, values: [1.0, -0.0, 5.960464477539063e-08, -65504.0, 1.0 / 0.0], hex: "003c00800100fffb007c"},
+    Written{dtype: Dtypes.BFloat16, values: [1.0, -0.0, 9.183549615799121e-41], hex: "803f00800100"},
+    Written{dtype: Dtypes.Int8, values: [1.0, -1.0, -128.0], hex: "01ff80"},
+    Written{dtype: Dtypes.Int16, values: [1.0, -2.0, -32768.0], hex: "0100feff0080"},
+    Written{dtype: Dtypes.UInt32, values: [4294967295.0], hex: "ffffffff"},
+    Written{dtype: Dtypes.Int64, values: [-2.0, 3.0], hex: "feffffffffffffff0300000000000000"},
+    Written{dtype: Dtypes.Float32, values: [], hex: ""}
+  ]
+}
+
+fn roundingProblems() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for (dtype, pairs) in ROUNDED {
+    for (before, after) in pairs {
+      let seen = Precision.round(dtype, F.fromBits(before))
+
+      if F.toBits(seen) != after { found = found.push(Dtypes.name(dtype) + " rounds " + show(F.fromBits(before)) + " to " + show(seen) + ", not " + show(F.fromBits(after))) }
+    }
+
+    if !F.isNan(Precision.round(dtype, 0.0 / 0.0)) { found = found.push(Dtypes.name(dtype) + " loses NaN") }
+  }
+
+  found
+}
+
+fn bitsOf(values: &Array[Float64]) -> Array[UInt64] { values.map(|value: Float64| F.toBits(value)) }
+
+fn writtenProblems() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for item in written() {
+    let name = Dtypes.name(item.dtype)
+
+    match Codec.encode(&Lanes.fromArray(&item.values), item.dtype) {
+      case Ok(bytes) => {
+        if Bytes.encodeHex(&bytes) != item.hex { found = found.push(name + " is written as " + Bytes.encodeHex(&bytes)) }
+
+        match Codec.decode(&bytes, item.dtype) {
+          case Ok(lanes) => if bitsOf(&Lanes.toArray(&lanes)) != bitsOf(&item.values) { found = found.push(name + " is read as " + show(Lanes.toArray(&lanes))) }
+          case Err(problem) => found = found.push(name + " is not read: " + problem.message)
+        }
+      }
+      case Err(problem) => found = found.push(name + " is not written: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn roundingSchema() -> Validator.Validator[RoundingFacts] {
+  Rules.schema([
+      Rules.check("rounded", |f: RoundingFacts| f.rounded.isEmpty(), Rules.isTrue, "Rounded", "Every value rounds to the bits of the reference."),
+      Rules.check("written", |f: RoundingFacts| f.written.isEmpty(), Rules.isTrue, "Written", "Every value is written as the bytes of the reference and read back exactly.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = RoundingFacts{rounded: roundingProblems(), written: writtenProblems()}
+
+  for problem in facts.rounded.concat(facts.written) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("RoundingReference", &[Test.that("narrow formats equal the reference", Rules.holds(&roundingSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

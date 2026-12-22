@@ -7,7 +7,8 @@ import Std.Io as Io
 import Std.Lanes as Lanes
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Digest as Digest
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Safetensors.Format.Header as Headers
@@ -28,7 +29,7 @@ export type BinarySafetensors = { headerBytes: Int, headerJson: Str, payload: By
  */
 
 @since("0.1.0")
-export fn loadBinaryFile(path: Str) -> Result[Bytes, KitError] {
+export fn loadBinaryFile(path: Str) -> Fallible[Bytes] {
   if path.isEmpty() { return Error.fail(Error.InvalidArgument, "loadBinaryFile requires a non-empty path") }
 
   let Ok(buf) = Io.readAllBytes(path) else {
@@ -46,12 +47,7 @@ export fn loadBinaryFile(path: Str) -> Result[Bytes, KitError] {
  */
 
 @since("0.1.0")
-export fn sha256FileHex(path: Str) -> Result[Str, KitError] {
-  let buf = loadBinaryFile(path)?
-  let digest = sha256Of(buf)
-
-  Ok(Bytes.encodeHex(&digest))
-}
+export fn sha256FileHex(path: Str) -> Fallible[Str] { Digest.ofFile(path) }
 
 /**
  * Opens and validates a binary `.safetensors` file directly from disk, parsing the 8-byte
@@ -63,7 +59,7 @@ export fn sha256FileHex(path: Str) -> Result[Str, KitError] {
  */
 
 @since("0.1.0")
-export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError] {
+export fn openSafetensorsFile(path: Str) -> Fallible[BinarySafetensors] {
   openFrame(&loadBinaryFile(path)?)
 }
 
@@ -75,7 +71,7 @@ export fn openSafetensorsFile(path: Str) -> Result[BinarySafetensors, KitError] 
  */
 
 @since("0.1.0")
-export fn openFrame(source: &Bytes) -> Result[BinarySafetensors, KitError] {
+export fn openFrame(source: &Bytes) -> Fallible[BinarySafetensors] {
   let total = Bytes.length(source)
 
   if total < 10 { return Error.fail(Error.CorruptArtifact, "safetensors file shorter than 10 bytes") }
@@ -111,7 +107,7 @@ export fn openFrame(source: &Bytes) -> Result[BinarySafetensors, KitError] {
  */
 
 @since("0.1.0")
-export fn parseHeaderEntries(headerJson: Str) -> Result[Array[TensorEntry], KitError] {
+export fn parseHeaderEntries(headerJson: Str) -> Fallible[Array[TensorEntry]] {
   Ok(Headers.parseHeader(headerJson)?.entries)
 }
 
@@ -124,7 +120,7 @@ export fn parseHeaderEntries(headerJson: Str) -> Result[Array[TensorEntry], KitE
  */
 
 @since("0.1.0")
-export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) -> Result[Tensor, KitError] {
+export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) -> Fallible[Tensor] {
   decodeTensor(&frame.payload, entry)
 }
 
@@ -137,7 +133,7 @@ export fn decodeTensorFromFrame(frame: &BinarySafetensors, entry: &TensorEntry) 
  */
 
 @since("0.1.0")
-export fn decodeTensor(payload: &Bytes, entry: &TensorEntry) -> Result[Tensor, KitError] {
+export fn decodeTensor(payload: &Bytes, entry: &TensorEntry) -> Fallible[Tensor] {
   if entry.beginOffset < 0 || entry.endOffset < entry.beginOffset || entry.endOffset > Bytes.length(payload) {
     return Error.fail(Error.OutOfBounds, "tensor `" + entry.name + "` offsets exceed payload size")
   }
@@ -168,7 +164,7 @@ export fn decodeTensor(payload: &Bytes, entry: &TensorEntry) -> Result[Tensor, K
  */
 
 @since("0.1.0")
-export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Result[Array[(Str, Tensor)], KitError] {
+export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Fallible[Array[(Str, Tensor)]] {
   let frame = openSafetensorsFile(path)?
   let meta = Headers.parseHeader(frame.headerJson)?
   let entries = meta.entries
@@ -200,7 +196,7 @@ export fn loadSafetensorsFile(path: Str, skipDtypes: &Array[Str]) -> Result[Arra
  */
 
 @since("0.1.0")
-export fn decodeF16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
+export fn decodeF16Bytes(raw: &Bytes) -> Fallible[Lanes.Lanes] {
   Codec.decode(raw, Dtypes.Float16)
 }
 
@@ -214,14 +210,14 @@ export fn decodeF16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
  */
 
 @since("0.1.0")
-export fn loadLanesSlice(blob: &Bytes, byteOffset: Int, byteLength: Int) -> Result[Lanes.Lanes, KitError] {
+export fn loadLanesSlice(blob: &Bytes, byteOffset: Int, byteLength: Int) -> Fallible[Lanes.Lanes] {
   let total = Bytes.length(blob)
 
   if byteOffset < 0 || byteLength < 0 || byteOffset + byteLength > total {
     return Error.fail(Error.OutOfBounds, "lane slice [" + byteOffset.toText() + ".." + (byteOffset + byteLength).toText() + "] outside " + total.toText())
   }
-  if byteLength % 8 != 0 {
-    return Error.fail(Error.CorruptArtifact, "binary64 lane slice length must be a multiple of 8")
+  if byteLength % 8 != 0 || byteOffset % 8 != 0 {
+    return Error.fail(Error.CorruptArtifact, "binary64 lane slice offset and length must be multiples of 8")
   }
 
   let window = Bytes.slice(blob, byteOffset, byteOffset + byteLength)
@@ -240,7 +236,7 @@ export fn loadLanesSlice(blob: &Bytes, byteOffset: Int, byteLength: Int) -> Resu
  */
 
 @since("0.1.0")
-export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
+export fn decodeBf16Bytes(raw: &Bytes) -> Fallible[Lanes.Lanes] {
   Codec.decode(raw, Dtypes.BFloat16)
 }
 
@@ -252,6 +248,6 @@ export fn decodeBf16Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
  */
 
 @since("0.1.0")
-export fn decodeF32Bytes(raw: &Bytes) -> Result[Lanes.Lanes, KitError] {
+export fn decodeF32Bytes(raw: &Bytes) -> Fallible[Lanes.Lanes] {
   Codec.decode(raw, Dtypes.Float32)
 }

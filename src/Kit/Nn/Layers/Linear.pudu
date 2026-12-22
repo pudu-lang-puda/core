@@ -11,20 +11,20 @@ import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.Init.Schemes as Schemes
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store as Stores
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// A dense affine module over `inputs` to `outputs`, drawing its weight from `stream`.
 @since("0.1.0")
-export fn create(stream: &Stream, name: Str, inputs: Int, outputs: Int, useBias: Bool, dtype: DType) -> Result[(Stream, Module), KitError] {
+export fn create(stream: &Stream, name: Str, inputs: Int, outputs: Int, useBias: Bool, dtype: DType) -> Drawn[Module] {
   if inputs < 1 || outputs < 1 {
     return Error.fail(Error.InvalidArgument, "linear dimensions must be positive, got " + inputs.toText() + " to " + outputs.toText())
   }
@@ -48,7 +48,7 @@ export fn create(stream: &Stream, name: Str, inputs: Int, outputs: Int, useBias:
 }
 
 /// Runs the recorded product and optional bias addition, keeping rank-one inputs rank one.
-fn forward(call: Call, useBias: Bool) -> Result[(Pass, Var), KitError] {
+fn forward(call: Call, useBias: Bool) -> Passed[Var] {
   let pass = call.pass
   let weight = Stores.varOf(&pass.bound, pass.prefix + "weight")?
   let (productTape, product, rankOne) = productInput(&pass.tape, &call.input, &weight)?
@@ -75,7 +75,7 @@ fn forward(call: Call, useBias: Bool) -> Result[(Pass, Var), KitError] {
 }
 
 /// The matrix product, promoting a rank-one input to a single row.
-fn productInput(tape: &Tape, input: &Var, weight: &Var) -> Result[(Tape, Var, Bool), KitError] {
+fn productInput(tape: &Tape, input: &Var, weight: &Var) -> Fallible[(Tape, Var, Bool)] {
   if Tensors.rank(&input.value) == 1 {
     let (reshapedTape, row) = Structure.reshape(tape, input, &[1, input.value.shape[0]])?
     let (productTape, product) = Structure.matmul(&reshapedTape, &row, weight)?

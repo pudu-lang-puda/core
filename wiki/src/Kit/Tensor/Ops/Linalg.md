@@ -22,11 +22,11 @@ Provides the batched matrix product and the two normalized exponentials (softmax
 ### Signatures
 
 ```pudu
-export fn matmul(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
-export fn matmulT(left: &Tensor, right: &Tensor) -> Result[Tensor, KitError]
+export fn matmul(left: &Tensor, right: &Tensor) -> Fallible[Tensor]
+export fn matmulT(left: &Tensor, right: &Tensor) -> Fallible[Tensor]
 export fn concatAll(pieces: &Array[Lanes.Lanes]) -> Lanes.Lanes
-export fn softmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
-export fn logSoftmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
+export fn softmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
+export fn logSoftmax(tensor: &Tensor, axis: Int) -> Fallible[Tensor]
 ```
 
 ### Governance
@@ -37,6 +37,8 @@ export fn logSoftmax(tensor: &Tensor, axis: Int) -> Result[Tensor, KitError]
 - Softmax and log-softmax compose [[Elementwise]] and [[Reduce]] operations; they do not own exponential arithmetic.
 - The result dtype of `matmul` is the promotion of the two operand dtypes.
 - `concatAll` is the only pairwise-halving joiner. Its two callers are the row path of `matmul` (product row assembly) and the row gather of `Join.indexSelect` (row selection). `Join.concat` does not use it.
+
+- The logarithm of a total reads `Elementary.log`, so an undefined total gives an undefined result.
 
 ### Linkage
 

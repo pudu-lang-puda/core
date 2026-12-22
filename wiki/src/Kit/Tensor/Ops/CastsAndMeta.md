@@ -44,18 +44,18 @@ export fn shapeOf(x: &Tensor) -> Array[Int]
 export fn strideOf(x: &Tensor) -> Array[Int]
 
 export fn scalarTensor(value: Float64, dtype: DType) -> Tensor
-export fn emptyLike(like: &Tensor) -> Result[Tensor, KitError]
+export fn emptyLike(like: &Tensor) -> Fallible[Tensor]
 export fn positive(x: &Tensor) -> Tensor
-export fn negative(x: &Tensor) -> Result[Tensor, KitError]
-export fn sgn(x: &Tensor) -> Result[Tensor, KitError]
-export fn rand(stream: &Stream, shape: &Array[Int], dtype: DType) -> Result[(Stream, Tensor), KitError]
-export fn randn(stream: &Stream, shape: &Array[Int], dtype: DType) -> Result[(Stream, Tensor), KitError]
-export fn randintLike(stream: &Stream, like: &Tensor, low: Int, high: Int) -> Result[(Stream, Tensor), KitError]
-export fn takeAlongDim(x: &Tensor, indices: &Tensor, dim: Int) -> Result[Tensor, KitError]
-export fn selectScatter(x: &Tensor, src: &Tensor, dim: Int, index: Int) -> Result[Tensor, KitError]
-export fn sliceScatter(x: &Tensor, src: &Tensor, dim: Int, start: Int, end: Int, step: Int) -> Result[Tensor, KitError]
-export fn diagEmbed(x: &Tensor, offset: Int) -> Result[Tensor, KitError]
-export fn asStrided(x: &Tensor, size: &Array[Int], stride: &Array[Int], storageOffset: Int) -> Result[Tensor, KitError]
+export fn negative(x: &Tensor) -> Fallible[Tensor]
+export fn sgn(x: &Tensor) -> Fallible[Tensor]
+export fn rand(stream: &Stream, shape: &Array[Int], dtype: DType) -> Drawn[Tensor]
+export fn randn(stream: &Stream, shape: &Array[Int], dtype: DType) -> Drawn[Tensor]
+export fn randintLike(stream: &Stream, like: &Tensor, low: Int, high: Int) -> Drawn[Tensor]
+export fn takeAlongDim(x: &Tensor, indices: &Tensor, dim: Int) -> Fallible[Tensor]
+export fn selectScatter(x: &Tensor, src: &Tensor, dim: Int, index: Int) -> Fallible[Tensor]
+export fn sliceScatter(x: &Tensor, src: &Tensor, dim: Int, start: Int, end: Int, step: Int) -> Fallible[Tensor]
+export fn diagEmbed(x: &Tensor, offset: Int) -> Fallible[Tensor]
+export fn asStrided(x: &Tensor, size: &Array[Int], stride: &Array[Int], storageOffset: Int) -> Fallible[Tensor]
 ```
 
 ### Governance

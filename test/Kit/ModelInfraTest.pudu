@@ -6,7 +6,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Models.Checkpoint.State as Checkpoints
@@ -51,7 +51,7 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
   worst
 }
 
-fn runSafetensorsScenario() -> Result[SafetensorsFacts, KitError] {
+fn runSafetensorsScenario() -> Fallible[SafetensorsFacts] {
   let w = tensor([1.0, 2.0, 3.0, 4.0], [2, 2])
   let b = tensor([0.5, -0.5], [2])
   let arch = Archives.writeArchive(&[NamedTensor{name: "weight", tensor: w}, NamedTensor{name: "bias", tensor: b}], &[MetaPair{key: "format", value: "kit"}])?
@@ -68,7 +68,7 @@ fn runSafetensorsScenario() -> Result[SafetensorsFacts, KitError] {
   Ok(SafetensorsFacts{aligned8: arch.headerBytes % 8 == 0, roundTripExact: roundTripExact, gapRefused: gapRefused, oversizeRefused: oversizeRefused, wireRoundTripExact: wireRoundTripExact})
 }
 
-fn runQuantScenario() -> Result[QuantFacts, KitError] {
+fn runQuantScenario() -> Fallible[QuantFacts] {
   var vals: Array[Float64] = []
 
   for i in 0..64 { vals = vals.push(F.sin(0.2 * F.fromInt(i))) }
@@ -104,7 +104,7 @@ fn runQuantScenario() -> Result[QuantFacts, KitError] {
     })
 }
 
-fn runModelInfraScenario() -> Result[ModelInfraFacts, KitError] {
+fn runModelInfraScenario() -> Fallible[ModelInfraFacts] {
   let cat0 = Catalog.empty()
   let entry = ArtifactEntry{id: "small-lm", revision: "rev-1", family: ModelSpec.Llama, parameterCount: 135000000, checksum: "abc123", memoryMb: 270}
   let cat1 = Catalog.register(&cat0, entry)?

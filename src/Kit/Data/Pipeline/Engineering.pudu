@@ -8,7 +8,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Data.Formats.Parse as Parse
 
 /** @Kit.Data.Pipeline.Engineering.QualityReport — dataset hygiene statistics */
@@ -110,7 +110,7 @@ export fn recordLineage(
   transform: Str,
   parentDigest: Str,
   documents: &Array[Str]
-) -> Result[LineageRecord, KitError] {
+) -> Fallible[LineageRecord] {
   if datasetId.isEmpty() || transform.isEmpty() {
     return Error.fail(Error.InvalidArgument, "recordLineage requires non-empty datasetId and transform")
   }
@@ -149,7 +149,7 @@ export fn putFeatures(
   entityId: Str,
   version: Int,
   values: Array[Float64]
-) -> Result[FeatureStore, KitError] {
+) -> Fallible[FeatureStore] {
   if entityId.isEmpty() || version < 1 || values.isEmpty() {
     return Error.fail(Error.InvalidArgument, "putFeatures requires non-empty entityId, version >= 1, and non-empty values")
   }

@@ -12,20 +12,20 @@ import Std.Math.Float as F
 import Kit.Autograd.Graph.Tape {Var}
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.Init.Schemes as Schemes
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store as Stores
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /// An embedding module over `count` rows of width `dimension`, drawn from `stream`.
 @since("0.1.0")
-export fn create(stream: &Stream, name: Str, count: Int, dimension: Int, dtype: DType) -> Result[(Stream, Module), KitError] {
+export fn create(stream: &Stream, name: Str, count: Int, dimension: Int, dtype: DType) -> Drawn[Module] {
   if count < 1 || dimension < 1 {
     return Error.fail(Error.InvalidArgument, "embedding count and dimension must be positive, got " + count.toText() + " by " + dimension.toText())
   }
@@ -42,7 +42,7 @@ export fn create(stream: &Stream, name: Str, count: Int, dimension: Int, dtype: 
 }
 
 /// Looks up the rows selected by the integer-valued `call.input` and restores its shape.
-fn forward(call: Call) -> Result[(Pass, Var), KitError] {
+fn forward(call: Call) -> Passed[Var] {
   let pass = call.pass
   let table = Stores.varOf(&pass.bound, pass.prefix + "weight")?
   let count = table.value.shape[0]
@@ -56,7 +56,7 @@ fn forward(call: Call) -> Result[(Pass, Var), KitError] {
 }
 
 /// Every value of `input` as an integer index in `0..count`.
-fn checkedIndices(input: &Tensor, count: Int) -> Result[Array[Int], KitError] {
+fn checkedIndices(input: &Tensor, count: Int) -> Fallible[Array[Int]] {
   var indices: Array[Int] = []
 
   for value in Tensors.values(input) {

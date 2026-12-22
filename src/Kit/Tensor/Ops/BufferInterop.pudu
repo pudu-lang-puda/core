@@ -8,7 +8,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
@@ -51,7 +51,7 @@ const FNV_PRIME: UInt64 = 0x00000100000001B3u64
  */
 
 @since("0.1.0")
-export fn fromDlpack(capsule: &DlpackCapsule) -> Result[Tensor, KitError] {
+export fn fromDlpack(capsule: &DlpackCapsule) -> Fallible[Tensor] {
   let total = Shape.validate(&capsule.shape)?
   let axes = capsule.shape.length()
 
@@ -112,7 +112,7 @@ export fn fromDlpack(capsule: &DlpackCapsule) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn asSubclass(tensor: &Tensor, tag: Str) -> Result[TaggedTensor, KitError] {
+export fn asSubclass(tensor: &Tensor, tag: Str) -> Fallible[TaggedTensor] {
   if tag.length() == 0 {
     return Error.fail(Error.InvalidArgument, "asSubclass tag must be non-empty")
   }
@@ -133,7 +133,7 @@ export fn asSubclass(tensor: &Tensor, tag: Str) -> Result[TaggedTensor, KitError
  */
 
 @since("0.1.0")
-export fn moduleLoad(destination: &Tensor, source: &Tensor) -> Result[Tensor, KitError] {
+export fn moduleLoad(destination: &Tensor, source: &Tensor) -> Fallible[Tensor] {
   if destination.shape != source.shape {
     return Error.fail(
       Error.ShapeMismatch,

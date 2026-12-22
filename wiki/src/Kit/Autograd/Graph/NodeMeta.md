@@ -29,8 +29,8 @@ export type ThreadingPolicy = { multithreadingEnabled: Bool } derives Show, Ord,
 export fn metadata(node: &Node) -> NodeMetadata
 export fn nextFunctions(tape: &Tape, node: &Node) -> Array[NextFunction]
 export fn requiresGrad(node: &Node) -> Bool
-export fn inputGradBuffers(node: &Node) -> Result[Array[Option[Tensor]], KitError]
-export fn enforceGradLayoutPolicy(grad: &Tensor, reference: &Tensor) -> Result[Tensor, KitError]
+export fn inputGradBuffers(node: &Node) -> Fallible[Array[Option[Tensor]]]
+export fn enforceGradLayoutPolicy(grad: &Tensor, reference: &Tensor) -> Fallible[Tensor]
 export fn setMultithreadingEnabled(enabled: Bool) -> ThreadingPolicy
 ```
 

@@ -10,7 +10,7 @@ import Std.Option as Option
 import Std.Time as Time
 import Kit.Compute.Contracts.Backend {Backend}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Metal.Backend.Context {DeviceBuffer, MetalContext}
 import Kit.Metal.Backend.Context as MtlCtx
@@ -26,7 +26,7 @@ type KvCache = { keys: Tensor, values: Tensor, seqLen: Int }
 
 fn elapsedMs(startNs: Int) -> Float64 { F.fromInt(Time.monotonicNanos() - startNs) / 1000000.0 }
 
-fn addRowBias(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
+fn addRowBias(x: &Tensor, bias: &Tensor) -> Fallible[Tensor] {
   let rows = x.shape[0]
   let cols = x.shape[1]
   let xv = Tensors.values(x)
@@ -40,21 +40,21 @@ fn addRowBias(x: &Tensor, bias: &Tensor) -> Result[Tensor, KitError] {
   Tensors.fromValues(&out, &[rows, cols], Dtypes.Float32)
 }
 
-fn getBuf(bufs: &Map[Str, DeviceBuffer], name: Str) -> Result[DeviceBuffer, KitError] {
+fn getBuf(bufs: &Map[Str, DeviceBuffer], name: Str) -> Fallible[DeviceBuffer] {
   match bufs.get(name) {
     case Some(b) => Ok(b)
     case None => Error.fail(Error.InvalidArgument, "missing resident weight " + name)
   }
 }
 
-fn getHost(host: &Map[Str, Tensor], name: Str) -> Result[Tensor, KitError] {
+fn getHost(host: &Map[Str, Tensor], name: Str) -> Fallible[Tensor] {
   match host.get(name) {
     case Some(t) => Ok(t)
     case None => Error.fail(Error.InvalidArgument, "missing host weight " + name)
   }
 }
 
-fn concatKv(prev: &Tensor, cur: &Tensor) -> Result[Tensor, KitError] {
+fn concatKv(prev: &Tensor, cur: &Tensor) -> Fallible[Tensor] {
   let combined = Linalg.concatAll(&[Tensors.lanes(prev), Tensors.lanes(cur)])
 
   Ok(Tensors.wrap(combined, [prev.shape[0] + cur.shape[0], prev.shape[1], prev.shape[2]], Dtypes.Float32))
@@ -67,7 +67,7 @@ fn forwardStep(
   host1d: &Map[Str, Tensor],
   tokenIds: &Array[Int],
   pastCaches: &Array[KvCache]
-) -> Result[(Int, Array[KvCache]), KitError] {
+) -> Fallible[(Int, Array[KvCache])] {
   let seqLen = tokenIds.length()
   let pastLen = if pastCaches.isEmpty() { 0 } else { pastCaches[0].seqLen }
   let d = 896
@@ -171,7 +171,7 @@ fn forwardStep(
   Ok((nextTok, nextCaches))
 }
 
-fn runQwen() -> Result[Array[Str], KitError] {
+fn runQwen() -> Fallible[Array[Str]] {
   let metaPath = ".research/fixtures/qwen25_05b_meta.json"
   let Ok(raw) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }
   let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON") }

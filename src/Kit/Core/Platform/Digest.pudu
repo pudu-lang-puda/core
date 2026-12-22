@@ -1,0 +1,95 @@
+/** @Kit.Core.Platform.Digest — SHA-256 of a file in memory that does not grow with the file */
+@since("0.1.0")
+module Kit.Core.Platform.Digest
+
+import Std.Bytes as Bytes
+import Std.Fs as Fs
+import Std.Io as Io
+import Std.Option as Option
+import Std.Path as Path
+import Std.Process as Process
+import Std.Text as Text
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Host as Host
+import Kit.Core.Platform.Host {HostOs}
+
+/// A program that digests a file: what stands before and after the path, and which output line starts with the digest.
+type DigestTool = { program: Str, before: Array[Str], after: Array[Str], line: Int }
+
+/// The largest file digested in the process. The runtime takes the whole content at once, at several times its size.
+const IN_PROCESS_BYTES: Int = 16777216
+
+const DIGEST_LETTERS: Int = 64
+
+/// Const factory table of the digest programs of every system, in the order they are tried.
+const TOOLS: Map[HostOs, Array[DigestTool]] = mapOf([
+    (Host.Darwin, [
+        DigestTool{program: "/sbin/sha256sum", before: [], after: [], line: 0},
+        DigestTool{program: "/usr/bin/shasum", before: ["-a", "256"], after: [], line: 0}
+      ]),
+    (Host.Linux, [
+        DigestTool{program: "/usr/bin/sha256sum", before: [], after: [], line: 0},
+        DigestTool{program: "/bin/sha256sum", before: [], after: [], line: 0}
+      ]),
+    (Host.Windows, [DigestTool{program: "C:\\Windows\\System32\\certutil.exe", before: ["-hashfile"], after: ["SHA256"], line: 1}]),
+    (Host.FreeBsd, [DigestTool{program: "/sbin/sha256", before: ["-q"], after: [], line: 0}]),
+    (Host.OpenBsd, [DigestTool{program: "/bin/sha256", before: ["-q"], after: [], line: 0}]),
+    (Host.NetBsd, []),
+    (Host.Unknown, [])
+  ])
+
+/**
+ * Digests the content of a file, whatever its size.
+ *
+ * @param path the file
+ * @returns 64 lowercase hexadecimal digits, `IoFailure` for a file that cannot be read, or
+ *   `UnsupportedOperation` for a large file on a system without a digest program
+ */
+
+@since("0.1.0")
+export fn ofFile(path: Str) -> Fallible[Str] {
+  if path.isEmpty() { return Error.fail(Error.InvalidArgument, "a digest needs the path of a file") }
+
+  // A link has a size of its own, which says nothing about the file behind it.
+  let Ok(real) = Fs.canonical(path) else { return Error.fail(Error.IoFailure, "cannot read `" + path + "`") }
+  let Ok(known) = Fs.metadata(real) else { return Error.fail(Error.IoFailure, "cannot read `" + path + "`") }
+
+  if known.isDirectory { return Error.fail(Error.IoFailure, "`" + path + "` is a folder, not a file") }
+
+  if known.size <= IN_PROCESS_BYTES {
+    let Ok(content) = Io.readAllBytes(real) else { return Error.fail(Error.IoFailure, "cannot read `" + path + "`") }
+
+    return Ok(Bytes.encodeHex(&sha256Of(content)))
+  }
+
+  // A program must not read the name of a file as an option.
+  let named = if Path.isAbsolute(real) { real } else { "./" + real }
+
+  for tool in Option.unwrapOr(TOOLS.get(Host.currentOs()), []) {
+    if let Some(digest) = askedOf(&tool, named) { return Ok(digest) }
+  }
+
+  Error.fail(Error.UnsupportedOperation, "no program on this system can digest `" + path + "`, which is too large to digest in memory")
+}
+
+/// Whether `text` is a SHA-256 digest in lowercase hexadecimal digits.
+@since("0.1.0")
+export fn isDigest(text: Str) -> Bool {
+  text.length() == DIGEST_LETTERS && text.chars().filter(|letter: Char| !"0123456789abcdef".contains(letter.toText())).isEmpty()
+}
+
+/// The digest that `tool` answers, or none when it is absent, fails, or answers anything else.
+fn askedOf(tool: &DigestTool, path: Str) -> Option[Str] {
+  if !Io.exists(tool.program) { return None }
+
+  let Ok(finished) = Process.run(tool.program, &tool.before.push(path).concat(tool.after)) else { return None }
+  let lines = finished.output.split("\n")
+
+  if !Process.isSuccess(&finished) || lines.length() <= tool.line { return None }
+
+  // A leading backslash marks a file name that the program had to escape.
+  let digest = Text.stripPrefix(lines[tool.line].trim().split(" ")[0], "\\").toLower()
+
+  if isDigest(digest) { Some(digest) } else { None }
+}

@@ -11,7 +11,7 @@ module Kit.Compute.Dispatch.Runtime
 import Kit.Compute.Contracts.Backend {Backend, Capability, Operation}
 import Kit.Compute.Contracts.Backend as Backends
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
@@ -45,7 +45,7 @@ export fn capabilities(runtime: &Runtime) -> Array[Capability] { runtime.backend
 
 /// The backend that runs `operation` on `tensor`.
 @since("0.1.0")
-export fn select(runtime: &Runtime, operation: Operation, tensor: &Tensor) -> Result[dynamic Backend, KitError] {
+export fn select(runtime: &Runtime, operation: Operation, tensor: &Tensor) -> Fallible[dynamic Backend] {
   for backend in runtime.backends {
     let capability = backend.capability()
 
@@ -59,7 +59,7 @@ export fn select(runtime: &Runtime, operation: Operation, tensor: &Tensor) -> Re
 }
 
 /// The first backend on any device that accepts `operation` and `dtype`.
-fn anyCapable(runtime: &Runtime, operation: Operation, dtype: DType) -> Result[dynamic Backend, KitError] {
+fn anyCapable(runtime: &Runtime, operation: Operation, dtype: DType) -> Fallible[dynamic Backend] {
   for backend in runtime.backends {
     let capability = backend.capability()
 
@@ -76,7 +76,7 @@ fn refusal(operation: Operation, dtype: DType, place: Str) -> Str {
 
 /// Validates that both operands of a binary operation reside on the same device and that the
 /// selected backend supports `right.dtype`.
-fn validateBinaryOperands(runtime: &Runtime, operation: Operation, left: &Tensor, right: &Tensor) -> Result[dynamic Backend, KitError] {
+fn validateBinaryOperands(runtime: &Runtime, operation: Operation, left: &Tensor, right: &Tensor) -> Fallible[dynamic Backend] {
   if left.device != right.device {
     return Error.fail(Error.InvalidArgument, "cross-device " + operation.toText() + ": " + Devices.render(&left.device) + " vs " + Devices.render(&right.device))
   }
@@ -93,7 +93,7 @@ fn validateBinaryOperands(runtime: &Runtime, operation: Operation, left: &Tensor
 
 /// Pairwise `op` on the backend selected for `left` and `right`.
 @since("0.1.0")
-export fn binary(runtime: &Runtime, op: Binary, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn binary(runtime: &Runtime, op: Binary, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let backend = validateBinaryOperands(runtime, Backends.Elementwise, left, right)?
 
   backend.binary(op, left, right)
@@ -101,7 +101,7 @@ export fn binary(runtime: &Runtime, op: Binary, left: &Tensor, right: &Tensor) -
 
 /// `op` on every element, on the backend selected for `tensor`.
 @since("0.1.0")
-export fn unary(runtime: &Runtime, op: Unary, tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn unary(runtime: &Runtime, op: Unary, tensor: &Tensor) -> Fallible[Tensor] {
   let backend = select(runtime, Backends.Elementwise, tensor)?
 
   backend.unary(op, tensor)
@@ -109,7 +109,7 @@ export fn unary(runtime: &Runtime, op: Unary, tensor: &Tensor) -> Result[Tensor,
 
 /// Comparison `op`, on the backend selected for `left` and `right`.
 @since("0.1.0")
-export fn compare(runtime: &Runtime, op: Compare, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn compare(runtime: &Runtime, op: Compare, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let backend = validateBinaryOperands(runtime, Backends.Comparison, left, right)?
 
   backend.compare(op, left, right)
@@ -117,7 +117,7 @@ export fn compare(runtime: &Runtime, op: Compare, left: &Tensor, right: &Tensor)
 
 /// Reduction `op` along `axis`, on the backend selected for `tensor`.
 @since("0.1.0")
-export fn reduce(runtime: &Runtime, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Result[Tensor, KitError] {
+export fn reduce(runtime: &Runtime, op: Reduction, tensor: &Tensor, axis: Int, keep: Bool) -> Fallible[Tensor] {
   let backend = select(runtime, Backends.Reductions, tensor)?
 
   backend.reduce(op, tensor, axis, keep)
@@ -125,7 +125,7 @@ export fn reduce(runtime: &Runtime, op: Reduction, tensor: &Tensor, axis: Int, k
 
 /// The matrix product, on the backend selected for `left` and `right`.
 @since("0.1.0")
-export fn matmul(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn matmul(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let backend = validateBinaryOperands(runtime, Backends.MatrixProduct, left, right)?
 
   backend.matmul(left, right)
@@ -133,7 +133,7 @@ export fn matmul(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Result[Ten
 
 /// The transposed matrix product `left @ right^T`, on the backend selected for `left` and `right`.
 @since("0.1.0")
-export fn matmulT(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Result[Tensor, KitError] {
+export fn matmulT(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Fallible[Tensor] {
   let backend = validateBinaryOperands(runtime, Backends.MatrixProduct, left, right)?
 
   backend.matmulT(left, right)
@@ -141,7 +141,7 @@ export fn matmulT(runtime: &Runtime, left: &Tensor, right: &Tensor) -> Result[Te
 
 /// The normalized exponential along `axis`, on the backend selected for `tensor`.
 @since("0.1.0")
-export fn softmax(runtime: &Runtime, tensor: &Tensor, axis: Int) -> Result[Tensor, KitError] {
+export fn softmax(runtime: &Runtime, tensor: &Tensor, axis: Int) -> Fallible[Tensor] {
   let backend = select(runtime, Backends.Normalization, tensor)?
 
   backend.softmax(tensor, axis)
@@ -149,7 +149,7 @@ export fn softmax(runtime: &Runtime, tensor: &Tensor, axis: Int) -> Result[Tenso
 
 /// Row-wise RMSNorm on `[rows, cols]`, on the backend selected for `input` and `weight`.
 @since("0.1.0")
-export fn rmsNorm(runtime: &Runtime, input: &Tensor, weight: &Tensor, eps: Float64) -> Result[Tensor, KitError] {
+export fn rmsNorm(runtime: &Runtime, input: &Tensor, weight: &Tensor, eps: Float64) -> Fallible[Tensor] {
   let backend = validateBinaryOperands(runtime, Backends.Normalization, input, weight)?
 
   backend.rmsNorm(input, weight, eps)
@@ -157,7 +157,7 @@ export fn rmsNorm(runtime: &Runtime, input: &Tensor, weight: &Tensor, eps: Float
 
 /// Fused SwiGLU `silu(gate) * up`, on the backend selected for `gate` and `up`.
 @since("0.1.0")
-export fn swiglu(runtime: &Runtime, gate: &Tensor, up: &Tensor) -> Result[Tensor, KitError] {
+export fn swiglu(runtime: &Runtime, gate: &Tensor, up: &Tensor) -> Fallible[Tensor] {
   let backend = validateBinaryOperands(runtime, Backends.Elementwise, gate, up)?
 
   backend.swiglu(gate, up)
@@ -165,7 +165,7 @@ export fn swiglu(runtime: &Runtime, gate: &Tensor, up: &Tensor) -> Result[Tensor
 
 /// Split-half rotary position embedding on `[seqLen, heads, headDim]`.
 @since("0.1.0")
-export fn rope(runtime: &Runtime, input: &Tensor, posOffset: Int, theta: Float64) -> Result[Tensor, KitError] {
+export fn rope(runtime: &Runtime, input: &Tensor, posOffset: Int, theta: Float64) -> Fallible[Tensor] {
   let backend = select(runtime, Backends.Elementwise, input)?
 
   backend.rope(input, posOffset, theta)
@@ -173,7 +173,7 @@ export fn rope(runtime: &Runtime, input: &Tensor, posOffset: Int, theta: Float64
 
 /// Online-softmax causal Grouped-Query Attention on `q [qLen, heads, headDim]`, `k/v [kvLen, kvHeads, headDim]`.
 @since("0.1.0")
-export fn sdpaCausal(runtime: &Runtime, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Result[Tensor, KitError] {
+export fn sdpaCausal(runtime: &Runtime, q: &Tensor, k: &Tensor, v: &Tensor, pastLen: Int, causal: Bool) -> Fallible[Tensor] {
   let backend = validateBinaryOperands(runtime, Backends.MatrixProduct, q, k)?
 
   if v.device != q.device {
@@ -185,7 +185,7 @@ export fn sdpaCausal(runtime: &Runtime, q: &Tensor, k: &Tensor, v: &Tensor, past
 
 /// Transfers `tensor` onto the first registered backend whose device matches `target`.
 @since("0.1.0")
-export fn uploadTo(runtime: &Runtime, tensor: &Tensor, target: Devices.Device) -> Result[Tensor, KitError] {
+export fn uploadTo(runtime: &Runtime, tensor: &Tensor, target: Devices.Device) -> Fallible[Tensor] {
   for backend in runtime.backends {
     let cap = backend.capability()
 

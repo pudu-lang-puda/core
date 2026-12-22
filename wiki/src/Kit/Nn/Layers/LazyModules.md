@@ -7,7 +7,7 @@ source: src/Kit/Nn/Layers/LazyModules.pudu
 
 # `Kit.Nn.Layers.LazyModules`
 
-Deferred-initialization layer descriptors and materializers (`LazyModuleMixin`, `LazyLinear`, `LazyConv1d`..`3d`, `LazyConvTranspose1d`..`3d`, `LazyBatchNorm1d`..`3d`, `LazyInstanceNorm1d`..`3d`), dimension-specific normalization and classification loss facades (`BatchNorm1d`..`3d`, `SyncBatchNorm`, `BCELoss`, `CrossEntropyLoss`, `KLDivLoss`), and module-level helpers (`factoryKwargs`, `BasePruningMethod`, `DataParallel`, `DistributedDataParallel`).
+Deferred-initialization layer descriptors and materializers (`LazyModuleMixin`, `LazyLinear`, `LazyConv1d`..`3d`, `LazyConvTranspose1d`..`3d`, `LazyBatchNorm1d`..`3d`, `LazyInstanceNorm1d`..`3d`), dimension-specific normalization and classification loss facades (`BatchNorm1d`..`3d`, `SyncBatchNorm`, `BCELoss`, `CrossEntropyLoss`, `KLDivLoss`), and module-level helpers (`factoryKwargs`, `BasePruningMethod`).
 
 ## Exports
 
@@ -22,7 +22,10 @@ Deferred-initialization layer descriptors and materializers (`LazyModuleMixin`, 
 - `SyncBatchNorm`, `createSyncBatchNorm`, `syncBatchNormForward`
 - `BCELoss`, `CrossEntropyLoss`, `KLDivLoss`, `bceLossForward`, `crossEntropyLossForward`, `klDivLossForward`
 - `BasePruningMethod`, `applyPruningMethod`
-- `DataParallel`, `createDataParallel`, `DistributedDataParallel`, `createDistributedDataParallel`
+
+## Governance
+
+- `syncBatchNormForward` refuses gathered means without gathered deviations, and gathered deviations without gathered means.
 
 ## Grill Log
 
@@ -32,6 +35,8 @@ Deferred-initialization layer descriptors and materializers (`LazyModuleMixin`, 
   **A**: Dimension-specific batch-norm facades validate expected tensor geometry and delegate to `Kit.Nn.Layers.Norm.batchNorm`; `SyncBatchNorm` delegates cross-worker moment aggregation to `Kit.Nn.Layers.BatchNormOps`; and `BCELoss`, `CrossEntropyLoss`, and `KLDivLoss` delegate directly to `Kit.Nn.Losses.Classification`. **RESOLVED**
 - **Q**: Why does `LazyModules` live in the `Layers` tier?
   **A**: It depends on `Init.Schemes`, `State.Pruning`, `Losses.Classification`, `Modules.Module`, and peer `Layers` modules (`Linear`, `Conv`, `Norm`, `BatchNormOps`, `Compat`), all of which are permitted in `Layers` without crossing into `Attention` or `Recurrent`. **RESOLVED**
+- **Q**: Why is there no data-parallel wrapper in this unit?
+  **A**: Averaging replica gradients belongs to `Kit.Distributed.Parallel.Sharding`. A record of device ids in this unit would place nothing on a device, so it would only look like parallelism. _Rationale:_ one owner for replica placement and gradient averaging. _Rejected:_ `DataParallel` and `DistributedDataParallel` wrappers here. **RESOLVED**
 
 ## Referenced by
 

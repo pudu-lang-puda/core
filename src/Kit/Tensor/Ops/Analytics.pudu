@@ -5,9 +5,10 @@ module Kit.Tensor.Ops.Analytics
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Indexing {TopKResult}
+import Kit.Tensor.Ops.Order as Order
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -85,7 +86,7 @@ export fn nansum(tensor: &Tensor) -> Float64 {
  */
 
 @since("0.1.0")
-export fn nanmean(tensor: &Tensor) -> Result[Float64, KitError] {
+export fn nanmean(tensor: &Tensor) -> Fallible[Float64] {
   var acc = 0.0
   var n = 0
 
@@ -109,7 +110,7 @@ export fn nanmean(tensor: &Tensor) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn logsumexp(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn logsumexp(tensor: &Tensor) -> Fallible[Tensor] {
   let r = Tensors.rank(tensor)
 
   if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "logsumexp requires rank 1 or 2") }
@@ -129,7 +130,14 @@ export fn logsumexp(tensor: &Tensor) -> Result[Tensor, KitError] {
     for c in 1..cols {
       let v = vals[base + c]
 
-      if v > mx { mx = v }
+      if v > mx || F.isNan(v) { mx = v }
+    }
+
+    // Shifting by an infinite or undefined maximum has no meaning; that maximum is the answer.
+    if !F.isFinite(mx) {
+      out = out.push(mx)
+
+      continue
     }
 
     var sumExp = 0.0
@@ -152,7 +160,7 @@ export fn logsumexp(tensor: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn cummax(tensor: &Tensor) -> Result[TopKResult, KitError] { cumExtremum(tensor, true) }
+export fn cummax(tensor: &Tensor) -> Fallible[TopKResult] { cumExtremum(tensor, true) }
 
 /**
  * Running minimum and 0-based argmin along the last axis of a rank-1 or rank-2 tensor.
@@ -162,9 +170,9 @@ export fn cummax(tensor: &Tensor) -> Result[TopKResult, KitError] { cumExtremum(
  */
 
 @since("0.1.0")
-export fn cummin(tensor: &Tensor) -> Result[TopKResult, KitError] { cumExtremum(tensor, false) }
+export fn cummin(tensor: &Tensor) -> Fallible[TopKResult] { cumExtremum(tensor, false) }
 
-fn cumExtremum(tensor: &Tensor, isMax: Bool) -> Result[TopKResult, KitError] {
+fn cumExtremum(tensor: &Tensor, isMax: Bool) -> Fallible[TopKResult] {
   let r = Tensors.rank(tensor)
 
   if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "cummax/cummin requires rank 1 or 2") }
@@ -182,7 +190,8 @@ fn cumExtremum(tensor: &Tensor, isMax: Bool) -> Result[TopKResult, KitError] {
 
     for c in 0..cols {
       let v = vals[base + c]
-      let take = if c == 0 { true } else if isMax { v >= bestVal } else { v <= bestVal }
+      let ahead = if isMax { v >= bestVal } else { v <= bestVal }
+      let take = c == 0 || F.isNan(v) || (!F.isNan(bestVal) && ahead)
 
       if take {
         bestVal = v
@@ -209,7 +218,7 @@ fn cumExtremum(tensor: &Tensor, isMax: Bool) -> Result[TopKResult, KitError] {
  */
 
 @since("0.1.0")
-export fn diff(tensor: &Tensor, n: Int) -> Result[Tensor, KitError] {
+export fn diff(tensor: &Tensor, n: Int) -> Fallible[Tensor] {
   if n < 1 { return Error.fail(Error.InvalidArgument, "diff order n must be >= 1") }
 
   let r = Tensors.rank(tensor)
@@ -250,7 +259,7 @@ export fn diff(tensor: &Tensor, n: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn sort(tensor: &Tensor, descending: Bool) -> Result[TopKResult, KitError] {
+export fn sort(tensor: &Tensor, descending: Bool) -> Fallible[TopKResult] {
   let r = Tensors.rank(tensor)
 
   if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "sort requires rank 1 or 2") }
@@ -262,36 +271,11 @@ export fn sort(tensor: &Tensor, descending: Bool) -> Result[TopKResult, KitError
   var outIdxs: Array[Float64] = []
 
   for row in 0..rows {
-    var rowVals: Array[Float64] = []
-    var rowIdxs: Array[Int] = []
+    let rowVals = vals.slice(row * cols, (row + 1) * cols)
 
-    for c in 0..cols {
-      rowVals = rowVals.push(vals[row * cols + c])
-      rowIdxs = rowIdxs.push(c)
-    }
-
-    for i in 1..cols {
-      let keyVal = rowVals[i]
-      let keyIdx = rowIdxs[i]
-      var j = i - 1
-
-      while j >= 0 {
-        let move = if descending { rowVals[j] < keyVal } else { rowVals[j] > keyVal }
-
-        if !move { break }
-
-        rowVals[j + 1] = rowVals[j]
-        rowIdxs[j + 1] = rowIdxs[j]
-        j = j - 1
-      }
-
-      rowVals[j + 1] = keyVal
-      rowIdxs[j + 1] = keyIdx
-    }
-
-    for c in 0..cols {
-      outVals = outVals.push(rowVals[c])
-      outIdxs = outIdxs.push(F.fromInt(rowIdxs[c]))
+    for position in Order.ranked(&rowVals, descending) {
+      outVals = outVals.push(rowVals[position])
+      outIdxs = outIdxs.push(F.fromInt(position))
     }
   }
 
@@ -310,7 +294,7 @@ export fn sort(tensor: &Tensor, descending: Bool) -> Result[TopKResult, KitError
  */
 
 @since("0.1.0")
-export fn argsort(tensor: &Tensor, descending: Bool) -> Result[Tensor, KitError] {
+export fn argsort(tensor: &Tensor, descending: Bool) -> Fallible[Tensor] {
   let res = sort(tensor, descending)?
 
   Ok(res.indices)
@@ -325,7 +309,7 @@ export fn argsort(tensor: &Tensor, descending: Bool) -> Result[Tensor, KitError]
  */
 
 @since("0.1.0")
-export fn kthvalue(tensor: &Tensor, k: Int) -> Result[TopKResult, KitError] {
+export fn kthvalue(tensor: &Tensor, k: Int) -> Fallible[TopKResult] {
   let r = Tensors.rank(tensor)
 
   if r < 1 || r > 2 { return Error.fail(Error.ShapeMismatch, "kthvalue requires rank 1 or 2") }
@@ -361,7 +345,7 @@ export fn kthvalue(tensor: &Tensor, k: Int) -> Result[TopKResult, KitError] {
  */
 
 @since("0.1.0")
-export fn unique(tensor: &Tensor) -> Result[Tensor, KitError] {
+export fn unique(tensor: &Tensor) -> Fallible[Tensor] {
   let flat = Tensors.fromValues(&Tensors.values(tensor), &[Tensors.count(tensor)], tensor.dtype)?
   let sorted = sort(&flat, false)?
   let sv = Tensors.values(&sorted.values)

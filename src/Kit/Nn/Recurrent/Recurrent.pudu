@@ -8,26 +8,26 @@
 @since("0.1.0")
 module Kit.Nn.Recurrent.Recurrent
 
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Init.Schemes as Schemes
-import Kit.Nn.Modules.Module {Call, Module, Pass}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
 import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
-import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Tensor.Construct.Create as Create
 
 /// A single-layer LSTM over `[batch, time, inputSize]` sequences.
 @since("0.1.0")
-export fn lstm(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Stream, Module), KitError] {
+export fn lstm(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Drawn[Module] {
   validateSizes(inputSize, hidden, dtype)?
 
   let gates = ["input", "forget", "output", "cell"]
@@ -48,7 +48,7 @@ export fn lstm(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: D
 
 /// A single-layer GRU over `[batch, time, inputSize]` sequences.
 @since("0.1.0")
-export fn gru(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Stream, Module), KitError] {
+export fn gru(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DType) -> Drawn[Module] {
   validateSizes(inputSize, hidden, dtype)?
 
   let gates = ["reset", "update", "candidate"]
@@ -68,7 +68,7 @@ export fn gru(stream: &Stream, name: Str, inputSize: Int, hidden: Int, dtype: DT
 }
 
 /// Draws one gate's input weights, hidden weights, and zero bias into `params`.
-fn addGate(stream: &Stream, params: &Store, gate: Str, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Stream, Store), KitError] {
+fn addGate(stream: &Stream, params: &Store, gate: Str, inputSize: Int, hidden: Int, dtype: DType) -> Drawn[Store] {
   let inputShape = [inputSize, hidden]
   let inputRequest = Schemes.Draw{stream: *stream, shape: inputShape, fanIn: inputSize, fanOut: hidden, dtype: dtype}
   let (afterInput, inputWeight) = Schemes.draw(Schemes.FanInUniform, inputRequest)?
@@ -84,7 +84,7 @@ fn addGate(stream: &Stream, params: &Store, gate: Str, inputSize: Int, hidden: I
 }
 
 /// LSTM recurrence over gathered timestep inputs.
-fn lstmForward(pass: &Pass, input: &Var, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Pass, Var), KitError] {
+fn lstmForward(pass: &Pass, input: &Var, inputSize: Int, hidden: Int, dtype: DType) -> Passed[Var] {
   let shape = input.value.shape
 
   if shape.length() != 3 || shape[2] != inputSize {
@@ -136,7 +136,7 @@ fn lstmForward(pass: &Pass, input: &Var, inputSize: Int, hidden: Int, dtype: DTy
 }
 
 /// GRU recurrence over gathered timestep inputs.
-fn gruForward(pass: &Pass, input: &Var, inputSize: Int, hidden: Int, dtype: DType) -> Result[(Pass, Var), KitError] {
+fn gruForward(pass: &Pass, input: &Var, inputSize: Int, hidden: Int, dtype: DType) -> Passed[Var] {
   let shape = input.value.shape
 
   if shape.length() != 3 || shape[2] != inputSize {
@@ -186,7 +186,7 @@ fn gruForward(pass: &Pass, input: &Var, inputSize: Int, hidden: Int, dtype: DTyp
 }
 
 /// `input @ inputWeight + hidden @ hiddenWeight + bias`.
-fn combinedGate(tape: &Tape, pass: &Pass, gate: Str, input: &Var, hidden: &Var) -> Result[(Tape, Var), KitError] {
+fn combinedGate(tape: &Tape, pass: &Pass, gate: Str, input: &Var, hidden: &Var) -> Taped[Var] {
   let inputWeight = Stores.varOf(&pass.bound, pass.prefix + "input_" + gate)?
   let hiddenWeight = Stores.varOf(&pass.bound, pass.prefix + "hidden_" + gate)?
   let bias = Stores.varOf(&pass.bound, pass.prefix + "bias_" + gate)?
@@ -198,7 +198,7 @@ fn combinedGate(tape: &Tape, pass: &Pass, gate: Str, input: &Var, hidden: &Var) 
 }
 
 /// The biased input projection of the GRU candidate gate.
-fn candidateInputProjection(tape: &Tape, pass: &Pass, input: &Var) -> Result[(Tape, Var), KitError] {
+fn candidateInputProjection(tape: &Tape, pass: &Pass, input: &Var) -> Taped[Var] {
   let weight = Stores.varOf(&pass.bound, pass.prefix + "input_candidate")?
   let bias = Stores.varOf(&pass.bound, pass.prefix + "bias_candidate")?
   let (tape1, projected) = Structure.matmul(tape, input, &weight)?
@@ -207,14 +207,14 @@ fn candidateInputProjection(tape: &Tape, pass: &Pass, input: &Var) -> Result[(Ta
 }
 
 /// The hidden projection of the GRU candidate gate, scaled later by the reset gate.
-fn candidateHiddenProjection(tape: &Tape, pass: &Pass, hidden: &Var) -> Result[(Tape, Var), KitError] {
+fn candidateHiddenProjection(tape: &Tape, pass: &Pass, hidden: &Var) -> Taped[Var] {
   let weight = Stores.varOf(&pass.bound, pass.prefix + "hidden_candidate")?
 
   Structure.matmul(tape, hidden, &weight)
 }
 
 /// Sums per-timestep scattered rows into `[T, B, H]` and returns `[B, T, H]`.
-fn finishSequence(tape: &Tape, rows: &Array[Var], time: Int, batch: Int, hidden: Int) -> Result[(Tape, Var), KitError] {
+fn finishSequence(tape: &Tape, rows: &Array[Var], time: Int, batch: Int, hidden: Int) -> Taped[Var] {
   var currentTape = *tape
   var total = rows[0]
 
@@ -231,7 +231,7 @@ fn finishSequence(tape: &Tape, rows: &Array[Var], time: Int, batch: Int, hidden:
 }
 
 /// Refuses non-positive sizes and non-floating dtypes.
-fn validateSizes(inputSize: Int, hidden: Int, dtype: DType) -> Result[(), KitError] {
+fn validateSizes(inputSize: Int, hidden: Int, dtype: DType) -> Fallible[()] {
   if inputSize < 1 || hidden < 1 {
     return Error.fail(Error.InvalidArgument, "recurrent input and hidden sizes must be positive, got " + inputSize.toText() + " and " + hidden.toText())
   }

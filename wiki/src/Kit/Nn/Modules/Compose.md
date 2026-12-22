@@ -22,9 +22,9 @@ Builds composite modules from existing ones. Each child keeps its own parameter 
 ### Signatures
 
 ```pudu
-export fn sequential(name: Str, children: &Array[Module]) -> Result[Module, KitError]
-export fn residual(name: Str, child: Module) -> Result[Module, KitError]
-export fn prefixed(prefix: Str, store: &Store) -> Result[Store, KitError]
+export fn sequential(name: Str, children: &Array[Module]) -> Fallible[Module]
+export fn residual(name: Str, child: Module) -> Fallible[Module]
+export fn prefixed(prefix: Str, store: &Store) -> Fallible[Store]
 ```
 
 ### Governance

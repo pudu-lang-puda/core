@@ -7,7 +7,7 @@ import Std.Math.Float as F
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 
 /// GGUF v3 format version constant.
 @since("0.1.0")
@@ -24,6 +24,12 @@ export type GgufTensorType =
   | F16
   | Q4_0
   | Q8_0
+  | F64
+  | BF16
+  | I8
+  | I16
+  | I32
+  | I64
 derives Show, Ord, Encode, Decode
 
 /** @Kit.Interop.Gguf.Format.GgufHeader — validated binary GGUF header metadata */
@@ -39,7 +45,7 @@ export type GgufHeader = { version: Int, tensorCount: Int, metadataKvCount: Int,
  */
 
 @since("0.1.0")
-export fn inspectHeader(bytes: &Array[Int]) -> Result[GgufHeader, KitError] {
+export fn inspectHeader(bytes: &Array[Int]) -> Fallible[GgufHeader] {
   if bytes.length() < 24 { return Error.fail(Error.CorruptArtifact, "GGUF header shorter than 24 bytes") }
 
   for i in 0..24 {
@@ -74,7 +80,7 @@ export fn inspectHeader(bytes: &Array[Int]) -> Result[GgufHeader, KitError] {
  */
 
 @since("0.1.0")
-export fn dequantizeQ4_0(scale: Float64, packedBytes: &Array[Int]) -> Result[Array[Float64], KitError] {
+export fn dequantizeQ4_0(scale: Float64, packedBytes: &Array[Int]) -> Fallible[Array[Float64]] {
   if packedBytes.length() != 16 {
     return Error.fail(Error.InvalidArgument, "Q4_0 block requires exactly 16 packed bytes, got " + packedBytes.length().toText())
   }
@@ -102,7 +108,7 @@ fn readU32Le(bytes: &Array[Int], offset: Int) -> Int {
 }
 
 /// Reads an 8-byte little-endian unsigned 64-bit count, refusing high-bit values that overflow signed 64-bit `Int`.
-fn readU64Le(bytes: &Array[Int], offset: Int) -> Result[Int, KitError] {
+fn readU64Le(bytes: &Array[Int], offset: Int) -> Fallible[Int] {
   if bytes[offset + 7] >= 128 {
     return Error.fail(Error.CorruptArtifact, "GGUF u64 count overflows signed 64-bit Int")
   }

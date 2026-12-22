@@ -1,0 +1,165 @@
+/** @Test.Kit.SurfaceReferenceTest — layouts, copies, low-discrepancy points, and spectra answer independently computed values */
+module SurfaceReferenceTest
+
+import Std.Bytes as Bytes
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.CopyViews as Copies
+import Kit.Tensor.Ops.FinalCompat as Compat
+import Kit.Tensor.Ops.LinalgComplete as Complete
+import Kit.Tensor.Ops.Signal {ComplexPair}
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Ops.SpecialExt as More
+import Kit.Tensor.Ops.TensorMeta as Meta
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.SurfaceReferenceTest.Case — one call, and the shape and values it must answer */
+type Case = { name: Str, found: Fallible[Tensor], shape: Array[Int], values: Array[Float64] }
+
+type ReferenceFacts = { mismatches: Array[Str], refusals: Array[Str] }
+
+const NAN: Float64 = 0.0 / 0.0
+
+const INFINITE: Float64 = 1.0 / 0.0
+
+fn like(values: Array[Float64], shape: Array[Int], dtype: DType) -> Tensor { Tensors.wrapRounded(Lanes.fromArray(&values), shape, dtype) }
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Tensor { like(values, shape, Dtypes.Float64) }
+
+fn v(values: Array[Float64]) -> Tensor { t(values, [values.length()]) }
+
+/// Whole numbers as a vector.
+fn whole(values: Array[Int]) -> Fallible[Tensor] { Ok(v(values.map(|value: Int| F.fromInt(value)))) }
+
+/// A tensor of shape `[2, 3, 4]` whose last axis was moved to the front.
+fn turned() -> Tensor {
+  match View.permute(&t((0..24).toArray().map(|step: Int| F.fromInt(step)), [2, 3, 4]), &[1, 2, 0]) {
+    case Ok(found) => found
+    case Err(error) => panic(error.message)
+  }
+}
+
+fn pair() -> ComplexPair { ComplexPair{real: t([-1.5, 0.5, -3.5, 1.5, 2.5, -1.0], [2, 3]), imag: t([-1.5, 0.5, -3.5, 1.5, 2.5, -1.0], [2, 3])} }
+
+fn drawn(dimension: Int, count: Int) -> Fallible[Tensor] {
+  let (_, points) = Meta.sobolDraw(&Meta.sobolEngine(dimension, false, 0)?, count)?
+
+  Ok(points)
+}
+
+fn imagOf(found: Fallible[ComplexPair]) -> Fallible[Tensor] { Ok((found?).imag) }
+
+/// Whether two values agree within `1e-12` of the largest reference value, the error that sums of products carry.
+fn agrees(found: Float64, expected: Float64, scale: Float64) -> Bool {
+  if F.isNan(expected) { return F.isNan(found) }
+
+  found == expected || F.abs(found - expected) <= 1e-12 * scale
+}
+
+/// Empty when the call answered its reference, else a line naming the difference.
+fn mismatch(entry: Case) -> Array[Str] {
+  match entry.found {
+    case Err(problem) => [entry.name + " failed: " + problem.message]
+    case Ok(tensor) => {
+      let found = Tensors.values(&tensor)
+      var scale = 1.0
+
+      for value in entry.values { if F.abs(value) > scale { scale = F.abs(value) } }
+
+      var agree = tensor.shape == entry.shape && found.length() == entry.values.length()
+
+      if agree {
+        for i in 0..found.length() {
+          if !agrees(found[i], entry.values[i], scale) { agree = false }
+        }
+      }
+
+      if agree { [] } else { [entry.name + " answers " + show(tensor.shape) + show(found) + ", expected " + show(entry.shape) + show(entry.values)] }
+    }
+  }
+}
+
+/// Empty when the call was refused, else a line saying what it answered.
+fn accepted(name: Str, found: Fallible[Tensor]) -> Array[Str] {
+  match found {
+    case Err(_) => []
+    case Ok(tensor) => [name + " answers " + show(Tensors.values(&tensor)) + " instead of a refusal"]
+  }
+}
+
+/// Layouts, copies, and points.
+fn surfaces() -> Array[Case] {
+  let m = t([-1.5, 0.5, -3.5, 1.5, 2.5, -1.0], [2, 3])
+  let s1 = t([-0.5, 1.0, -2.0, -0.0, 1.0, 2.0, -0.5, 0.5, 2.5, 0.5, -3.5, 0.5, 0.5, -1.0], [1, 2, 7])
+  let holes = t([0.0, 2.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0], [3, 3])
+  let row = v([1.0, 2.0, 3.0])
+  let table = t([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [3, 2])
+  let specRe = t([0.5, -2.5, 4.5, -2.5, 3.0, 3.5, 0.0, 3.5, -1.5, -1.5, 0.5, -1.5], [3, 4])
+  let specIm = t([0.0, 4.0, 0.0, -4.0, 0.0, -0.5, 0.0, 0.5, 0.0, -2.0, 0.0, 2.0], [3, 4])
+
+  [
+    Case{name: "sobolDraw", found: drawn(16, 7), shape: [7, 16], values: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.75, 0.25, 0.25, 0.25, 0.75, 0.75, 0.25, 0.75, 0.75, 0.75, 0.75, 0.75, 0.25, 0.25, 0.75, 0.25, 0.25, 0.75, 0.75, 0.75, 0.25, 0.25, 0.75, 0.25, 0.25, 0.25, 0.25, 0.25, 0.75, 0.75, 0.25, 0.75, 0.375, 0.375, 0.625, 0.875, 0.375, 0.125, 0.375, 0.875, 0.875, 0.625, 0.875, 0.375, 0.375, 0.625, 0.375, 0.875, 0.875, 0.875, 0.125, 0.375, 0.875, 0.625, 0.875, 0.375, 0.375, 0.125, 0.375, 0.875, 0.875, 0.125, 0.875, 0.375, 0.625, 0.125, 0.875, 0.625, 0.625, 0.875, 0.125, 0.125, 0.125, 0.375, 0.125, 0.625, 0.125, 0.875, 0.625, 0.625, 0.125, 0.625, 0.375, 0.125, 0.125, 0.375, 0.625, 0.625, 0.625, 0.875, 0.625, 0.125, 0.625, 0.375, 0.125, 0.125]},
+    Case{name: "emptyStrided", found: Meta.emptyStrided(&[2, 3], &[1, 0], Dtypes.Float32), shape: [2, 3], values: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "emptyPermuted", found: Meta.emptyPermuted(&[2, 3], &[1, 0], Dtypes.Float32), shape: [2, 3], values: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "order of permuted axes", found: whole(Meta.dimOrder(&turned())), shape: [3], values: [2.0, 0.0, 1.0]},
+    Case{name: "indices of the filled entries", found: Meta.indices(&holes), shape: [2, 3], values: [0.0, 1.0, 2.0, 1.0, 2.0, 0.0]},
+    Case{name: "conjPhysical", found: imagOf(Meta.conjPhysical(&pair())), shape: [2, 3], values: [1.5, -0.5, 3.5, -1.5, -2.5, 1.0]},
+    Case{name: "squeezeCopy", found: Ok(Copies.squeezeCopy(&s1)), shape: [2, 7], values: [-0.5, 1.0, -2.0, -0.0, 1.0, 2.0, -0.5, 0.5, 2.5, 0.5, -3.5, 0.5, 0.5, -1.0]},
+    Case{name: "unsqueezeCopy", found: Copies.unsqueezeCopy(&m, 1), shape: [2, 1, 3], values: [-1.5, 0.5, -3.5, 1.5, 2.5, -1.0]},
+    Case{name: "viewAsRealCopy", found: Copies.viewAsRealCopy(&pair()), shape: [2, 3, 2], values: [-1.5, -1.5, 0.5, 0.5, -3.5, -3.5, 1.5, 1.5, 2.5, 2.5, -1.0, -1.0]},
+    Case{name: "map of two tensors", found: Copies.map(&m, &row, |left: Float64, right: Float64| left * 2.0 - right), shape: [2, 3], values: [-4.0, -1.0, -10.0, 2.0, 3.0, -5.0]},
+    Case{name: "embeddingRenorm", found: Copies.embeddingRenorm(&table, &[1, 2, 1], 2.0, 2.0), shape: [3, 2], values: [0.0, 1.0, 1.1094003616812285, 1.6641005425218427, 1.2493900755966536, 1.561737594495817]},
+    Case{name: "fromBuffer", found: Copies.fromBuffer(&Bytes.fromArray(&[1u8, 0u8, 255u8, 255u8, 7u8, 0u8]), Dtypes.Int16, 2, 2), shape: [2], values: [-1.0, 7.0]},
+    Case{name: "melFilterbank", found: Signal.melFilterbank(16000, 16, 4, 100.0, 7000.0), shape: [4, 9], values: [0.0, 0.38711913743986287, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6128808625601372, 0.3640083664744123, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6359916335255877, 0.6705841147962909, 0.10973206787980384, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3294158852037091, 0.8902679321201962, 0.7131783606200767, 0.3565891803100385, 3.2431597020153113e-16, 0.0]},
+    Case{name: "istft", found: More.istft(&specRe, &specIm, 2), shape: [8], values: [0.0, -3.0, 2.5, 1.0, -1.0, 0.5, 0.5, -1.5]},
+    Case{name: "indexPut", found: Complete.indexPut(&m, &[0, 0, 1], &[1, 1, 2], &[2.0, 3.0, 4.0], true), shape: [2, 3], values: [-1.5, 5.5, -3.5, 1.5, 2.5, 3.0]},
+    Case{name: "vmap", found: Compat.vmap(|line: &Tensor| Copies.sliceCopy(line, 0, 0, 2, 1), &m), shape: [2, 2], values: [-1.5, 0.5, 1.5, 2.5]}
+  ]
+}
+
+/// Calls outside the domain of their operation.
+fn refusals() -> Array[Str] {
+  var lines: Array[Str] = []
+
+  let m = t([-1.5, 0.5, -3.5, 1.5, 2.5, -1.0], [2, 3])
+
+  lines = lines.concat(accepted("a stride below zero", Meta.emptyStrided(&[2], &[-1], Dtypes.Float32)))
+  lines = lines.concat(accepted("an axis named twice", Meta.emptyPermuted(&[2, 3], &[0, 0], Dtypes.Float32)))
+  lines = lines.concat(accepted("more dimensions than direction numbers", drawn(17, 1)))
+  lines = lines.concat(accepted("a buffer that ends early", Copies.fromBuffer(&Bytes.fromArray(&[1u8]), Dtypes.Int16, 1, 0)))
+  lines = lines.concat(accepted("a file that is absent", Copies.fromFile("absent.bin", Dtypes.Int16, -1)))
+  lines = lines.concat(accepted("a coordinate past the edge", Complete.indexPut(&m, &[2], &[0], &[1.0], false)))
+
+  lines
+}
+
+fn referenceSchema() -> Validator.Validator[ReferenceFacts] {
+  Rules.schema([
+      Rules.check("mismatches", |f: ReferenceFacts| f.mismatches, |lines: Array[Str]| lines.isEmpty(), "Mismatches", "Every call answers its reference values and shape."),
+      Rules.check("refusals", |f: ReferenceFacts| f.refusals, |lines: Array[Str]| lines.isEmpty(), "Refusals", "Calls outside the domain of an operation are refused.")
+    ])
+}
+
+fn main() -> Int {
+  var mismatches: Array[Str] = []
+
+  for entry in surfaces() { mismatches = mismatches.concat(mismatch(entry)) }
+
+  let facts = ReferenceFacts{mismatches: mismatches, refusals: refusals()}
+  let ran = Test.run(&Test.suite("SurfaceReference", &[Test.that("layouts, copies, and points answer independent references", Rules.holds(&referenceSchema(), facts))]))
+
+  for line in facts.mismatches.concat(facts.refusals) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

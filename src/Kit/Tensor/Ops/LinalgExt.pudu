@@ -5,7 +5,8 @@ module Kit.Tensor.Ops.LinalgExt
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Layout.View as View
@@ -27,7 +28,7 @@ export type SlogdetResult = { sign: Float64, logabsdet: Float64 }
  */
 
 @since("0.1.0")
-export fn svdvals(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn svdvals(matrix: &Tensor) -> Fallible[Tensor] {
   let factor = Eigen.svd(matrix)?
 
   Ok(factor.s)
@@ -41,7 +42,7 @@ export fn svdvals(matrix: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn eigvalsh(matrix: &Tensor) -> Result[Tensor, KitError] {
+export fn eigvalsh(matrix: &Tensor) -> Fallible[Tensor] {
   let factor = Eigen.eigh(matrix)?
 
   Ok(factor.values)
@@ -56,8 +57,8 @@ export fn eigvalsh(matrix: &Tensor) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn matrixRank(matrix: &Tensor, tol: Float64) -> Result[Int, KitError] {
-  if tol < 0.0 { return Error.fail(Error.InvalidArgument, "matrixRank tolerance must be non-negative") }
+export fn matrixRank(matrix: &Tensor, tol: Float64) -> Fallible[Int] {
+  if !(tol >= 0.0) { return Error.fail(Error.InvalidArgument, "matrixRank tolerance must be non-negative") }
 
   let s = svdvals(matrix)?
   var rank = 0
@@ -77,7 +78,7 @@ export fn matrixRank(matrix: &Tensor, tol: Float64) -> Result[Int, KitError] {
  */
 
 @since("0.1.0")
-export fn cond(matrix: &Tensor) -> Result[Float64, KitError] {
+export fn cond(matrix: &Tensor) -> Fallible[Float64] {
   let s = svdvals(matrix)?
   let sv = Tensors.values(&s)
 
@@ -100,8 +101,8 @@ export fn cond(matrix: &Tensor) -> Result[Float64, KitError] {
  */
 
 @since("0.1.0")
-export fn pinv(matrix: &Tensor, rcond: Float64) -> Result[Tensor, KitError] {
-  if rcond < 0.0 { return Error.fail(Error.InvalidArgument, "pinv rcond must be non-negative") }
+export fn pinv(matrix: &Tensor, rcond: Float64) -> Fallible[Tensor] {
+  if !(rcond >= 0.0) { return Error.fail(Error.InvalidArgument, "pinv rcond must be non-negative") }
 
   let factor = Eigen.svd(matrix)?
   let sv = Tensors.values(&factor.s)
@@ -140,7 +141,7 @@ export fn pinv(matrix: &Tensor, rcond: Float64) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn lstsq(a: &Tensor, b: &Tensor, rcond: Float64) -> Result[Tensor, KitError] {
+export fn lstsq(a: &Tensor, b: &Tensor, rcond: Float64) -> Fallible[Tensor] {
   let aPinv = pinv(a, rcond)?
 
   Linalg.matmul(&aPinv, b)
@@ -155,7 +156,7 @@ export fn lstsq(a: &Tensor, b: &Tensor, rcond: Float64) -> Result[Tensor, KitErr
  */
 
 @since("0.1.0")
-export fn matrixPower(matrix: &Tensor, n: Int) -> Result[Tensor, KitError] {
+export fn matrixPower(matrix: &Tensor, n: Int) -> Fallible[Tensor] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] {
     return Error.fail(Error.ShapeMismatch, "matrixPower requires a square rank-2 matrix")
   }
@@ -187,7 +188,7 @@ export fn matrixPower(matrix: &Tensor, n: Int) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn slogdet(matrix: &Tensor) -> Result[SlogdetResult, KitError] {
+export fn slogdet(matrix: &Tensor) -> Fallible[SlogdetResult] {
   let d = Decomp.det(matrix)?
 
   if d == 0.0 { return Ok(SlogdetResult{sign: 0.0, logabsdet: -1.0 / 0.0}) }
@@ -208,7 +209,7 @@ export fn slogdet(matrix: &Tensor) -> Result[SlogdetResult, KitError] {
  */
 
 @since("0.1.0")
-export fn solveTriangular(a: &Tensor, b: &Tensor, upper: Bool) -> Result[Tensor, KitError] {
+export fn solveTriangular(a: &Tensor, b: &Tensor, upper: Bool) -> Fallible[Tensor] {
   if Tensors.rank(a) != 2 || a.shape[0] != a.shape[1] {
     return Error.fail(Error.ShapeMismatch, "solveTriangular requires a square matrix A")
   }
@@ -254,7 +255,7 @@ export fn solveTriangular(a: &Tensor, b: &Tensor, upper: Bool) -> Result[Tensor,
  */
 
 @since("0.1.0")
-export fn multiDot(matrices: &Array[Tensor]) -> Result[Tensor, KitError] {
+export fn multiDot(matrices: &Array[Tensor]) -> Fallible[Tensor] {
   if matrices.isEmpty() { return Error.fail(Error.InvalidArgument, "multiDot requires at least one matrix") }
 
   var acc = matrices[0]
@@ -273,8 +274,8 @@ export fn multiDot(matrices: &Array[Tensor]) -> Result[Tensor, KitError] {
  */
 
 @since("0.1.0")
-export fn vectorNorm(tensor: &Tensor, ord: Float64) -> Result[Float64, KitError] {
-  if ord < 0.0 { return Error.fail(Error.InvalidArgument, "vectorNorm ord must be >= 0.0") }
+export fn vectorNorm(tensor: &Tensor, ord: Float64) -> Fallible[Float64] {
+  if !(ord >= 0.0) { return Error.fail(Error.InvalidArgument, "vectorNorm ord must be >= 0.0") }
 
   let vals = Tensors.values(tensor)
 
@@ -294,7 +295,7 @@ export fn vectorNorm(tensor: &Tensor, ord: Float64) -> Result[Float64, KitError]
     for v in vals {
       let a = F.abs(v)
 
-      if a > mx { mx = a }
+      mx = Elementary.larger(mx, a)
     }
 
     return Ok(mx)
@@ -305,11 +306,11 @@ export fn vectorNorm(tensor: &Tensor, ord: Float64) -> Result[Float64, KitError]
   for v in vals {
     let a = F.abs(v)
 
-    acc = acc + if ord == 2.0 { a * a } else if ord == 1.0 { a } else { Option.unwrapOr(F.powf(a, ord), 0.0) }
+    acc = acc + if ord == 2.0 { a * a } else if ord == 1.0 { a } else { Elementary.power(a, ord) }
   }
 
-  if ord == 2.0 { return Ok(Option.unwrapOr(F.sqrt(acc), 0.0)) }
+  if ord == 2.0 { return Ok(Elementary.sqrt(acc)) }
   if ord == 1.0 { return Ok(acc) }
 
-  Ok(Option.unwrapOr(F.powf(acc, 1.0 / ord), 0.0))
+  Ok(Elementary.power(acc, 1.0 / ord))
 }

@@ -22,6 +22,9 @@ Stateless ReLU and Tanh Elman RNN cells, multi-step sequence rollouts (`rnnRelu`
 - **Q**: What validation applies to quantized cell scales?
   **A**: Both `scaleIh` and `scaleHh` must be finite and strictly positive, refusing invalid scales with `Error.InvalidArgument`. **RESOLVED**
 
+- **Q**: What dtype does a dequantized weight take?
+  **A**: A weight stored in a floating dtype keeps it. A weight stored as whole numbers takes the floating dtype of the cell's input `x`, because `(q - zeroPoint) * scale` is a fraction that whole-number storage cannot hold. _Rationale:_ the cell computes in the dtype of its input, so its weights match it. _Rejected:_ the whole-number dtype of the stored weights. **RESOLVED**
+
 ## Referenced by
 
 - [[src/Kit/Nn/README]]

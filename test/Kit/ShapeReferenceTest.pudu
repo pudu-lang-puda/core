@@ -1,0 +1,345 @@
+/** @Test.Kit.ShapeReferenceTest — joining, indexing, layout, and construction answer independently computed shapes and values */
+module ShapeReferenceTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Compose.Combine as Combine
+import Kit.Tensor.Compose.CompareLogic as Logic
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Compose.ShapeOps as Shapes
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Construct.Factories as Factories
+import Kit.Tensor.Layout.Transform as Transform
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Access as Access
+import Kit.Tensor.Ops.Analytics as Analytics
+import Kit.Tensor.Ops.CastsAndMeta as Casts
+import Kit.Tensor.Ops.CopyViews as Views
+import Kit.Tensor.Ops.FinalCompat as Compat
+import Kit.Tensor.Ops.Indexing as Indexing
+import Kit.Tensor.Ops.Indexing {TopKResult}
+import Kit.Tensor.Ops.LinalgComplete as Complete
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Ops.TensorMeta as Meta
+import Kit.Tensor.Ops.TensorOps as Ops
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.ShapeReferenceTest.Case — one call, and the shape and values it must answer */
+type Case = { name: Str, found: Fallible[Tensor], shape: Array[Int], values: Array[Float64] }
+
+type ReferenceFacts = { mismatches: Array[Str], refusals: Array[Str] }
+
+const NAN: Float64 = 0.0 / 0.0
+
+const INFINITE: Float64 = 1.0 / 0.0
+
+fn like(values: Array[Float64], shape: Array[Int], dtype: DType) -> Tensor { Tensors.wrapRounded(Lanes.fromArray(&values), shape, dtype) }
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Tensor { like(values, shape, Dtypes.Float64) }
+
+fn v(values: Array[Float64]) -> Tensor { t(values, [values.length()]) }
+
+/// Whole numbers as a vector.
+fn whole(values: Array[Int]) -> Fallible[Tensor] { Ok(v(values.map(|value: Int| F.fromInt(value)))) }
+
+/// A plain number as a tensor without axes.
+fn one(value: Float64) -> Fallible[Tensor] { Ok(t([value], [])) }
+
+/// A number that may be refused, as a tensor without axes.
+fn oneOf(value: Fallible[Float64]) -> Fallible[Tensor] { Ok(t([value?], [])) }
+
+/// A truth value as one or zero.
+fn flag(value: Bool) -> Fallible[Tensor] { Ok(t([if value { 1.0 } else { 0.0 }], [])) }
+
+/// Whole numbers that may be refused, as a vector.
+fn wholeOf(values: Fallible[Array[Int]]) -> Fallible[Tensor] { whole(values?) }
+
+/// Two numbers as a vector.
+fn pairOf(pair: Fallible[(Float64, Float64)]) -> Fallible[Tensor] {
+  let (first, second) = pair?
+
+  Ok(v([first, second]))
+}
+
+/// Several tensors flattened one after the other, each led by its extents.
+fn joined(parts: Fallible[Array[Tensor]]) -> Fallible[Tensor] {
+  var values: Array[Float64] = []
+
+  for tensor in parts? { values = values.concat(tensor.shape.map(|extent: Int| F.fromInt(extent))).concat(Tensors.values(&tensor)) }
+
+  Ok(v(values))
+}
+
+/// The first list of a pair.
+fn firstOf(pair: Fallible[(Array[Int], Array[Int])]) -> Fallible[Array[Int]] {
+  let (first, _) = pair?
+
+  Ok(first)
+}
+
+/// The second list of a pair.
+fn secondOf(pair: Fallible[(Array[Int], Array[Int])]) -> Fallible[Array[Int]] {
+  let (_, second) = pair?
+
+  Ok(second)
+}
+
+/// The values of a selection, without their positions.
+fn valuesOf(found: Fallible[TopKResult]) -> Fallible[Tensor] { Ok((found?).values) }
+
+/// Whether two values agree within `1e-12` of the reference's own magnitude; NaN agrees with NaN.
+fn agrees(found: Float64, expected: Float64) -> Bool {
+  if F.isNan(expected) { return F.isNan(found) }
+
+  found == expected || F.abs(found - expected) <= 1e-12 * F.abs(expected) + 1e-20
+}
+
+/// Empty when the call answered its reference, else a line naming the difference.
+fn mismatch(entry: Case) -> Array[Str] {
+  match entry.found {
+    case Err(problem) => [entry.name + " failed: " + problem.message]
+    case Ok(tensor) => {
+      let found = Tensors.values(&tensor)
+      var agree = tensor.shape == entry.shape && found.length() == entry.values.length()
+
+      if agree {
+        for i in 0..found.length() {
+          if !agrees(found[i], entry.values[i]) { agree = false }
+        }
+      }
+
+      if agree { [] } else { [entry.name + " answers " + show(tensor.shape) + show(found) + ", expected " + show(entry.shape) + show(entry.values)] }
+    }
+  }
+}
+
+/// Empty when the call was refused, else a line saying what it answered.
+fn accepted(name: Str, found: Fallible[Tensor]) -> Array[Str] {
+  match found {
+    case Err(_) => []
+    case Ok(tensor) => [name + " answers " + show(Tensors.values(&tensor)) + " instead of a refusal"]
+  }
+}
+
+/// Joining, splitting, and repeating.
+fn joins() -> Array[Case] {
+  let m = t([3.0, -1.0, 2.0, 0.0, 7.0, -5.0], [2, 3])
+  let w = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+  let c = t([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0], [2, 3, 4])
+  let u = v([4.0, 1.0, 3.0])
+  let k = v([1.0, 0.0, 2.0])
+  let p = t([9.0, 8.0, 7.0, 6.0, 5.0, 4.0], [2, 3])
+
+  [
+    Case{name: "vstack", found: Combine.vstack(&[m, p]), shape: [4, 3], values: [3.0, -1.0, 2.0, 0.0, 7.0, -5.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0]},
+    Case{name: "vstack of vectors", found: Combine.vstack(&[u, k]), shape: [2, 3], values: [4.0, 1.0, 3.0, 1.0, 0.0, 2.0]},
+    Case{name: "hstack", found: Combine.hstack(&[m, p]), shape: [2, 6], values: [3.0, -1.0, 2.0, 9.0, 8.0, 7.0, 0.0, 7.0, -5.0, 6.0, 5.0, 4.0]},
+    Case{name: "hstack of vectors", found: Combine.hstack(&[u, k]), shape: [6], values: [4.0, 1.0, 3.0, 1.0, 0.0, 2.0]},
+    Case{name: "dstack", found: Combine.dstack(&[m, p]), shape: [2, 3, 2], values: [3.0, 9.0, -1.0, 8.0, 2.0, 7.0, 0.0, 6.0, 7.0, 5.0, -5.0, 4.0]},
+    Case{name: "dstack of vectors", found: Combine.dstack(&[u, k]), shape: [1, 3, 2], values: [4.0, 1.0, 1.0, 0.0, 3.0, 2.0]},
+    Case{name: "rowStack", found: Shapes.rowStack(&[u, k]), shape: [2, 3], values: [4.0, 1.0, 3.0, 1.0, 0.0, 2.0]},
+    Case{name: "tensorSplit uneven", found: joined(Shapes.tensorSplit(&c, 3, 2)), shape: [33], values: [2.0, 3.0, 2.0, 0.0, 1.0, 4.0, 5.0, 8.0, 9.0, 12.0, 13.0, 16.0, 17.0, 20.0, 21.0, 2.0, 3.0, 1.0, 2.0, 6.0, 10.0, 14.0, 18.0, 22.0, 2.0, 3.0, 1.0, 3.0, 7.0, 11.0, 15.0, 19.0, 23.0]},
+    Case{name: "vsplit", found: joined(Shapes.vsplit(&c, 2)), shape: [30], values: [1.0, 3.0, 4.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 1.0, 3.0, 4.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0]},
+    Case{name: "dsplit", found: joined(Shapes.dsplit(&c, 2)), shape: [30], values: [2.0, 3.0, 2.0, 0.0, 1.0, 4.0, 5.0, 8.0, 9.0, 12.0, 13.0, 16.0, 17.0, 20.0, 21.0, 2.0, 3.0, 2.0, 2.0, 3.0, 6.0, 7.0, 10.0, 11.0, 14.0, 15.0, 18.0, 19.0, 22.0, 23.0]},
+    Case{name: "broadcastTensors", found: joined(Shapes.broadcastTensors(&[m, u])), shape: [16], values: [2.0, 3.0, 3.0, -1.0, 2.0, 0.0, 7.0, -5.0, 2.0, 3.0, 4.0, 1.0, 3.0, 4.0, 1.0, 3.0]},
+    Case{name: "diagflat", found: Shapes.diagflat(&m, 1), shape: [7, 7], values: [0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "diagflat below", found: Shapes.diagflat(&u, -1), shape: [4, 4], values: [0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0]},
+    Case{name: "tile", found: Shapes.tile(&m, &[2, 2]), shape: [4, 6], values: [3.0, -1.0, 2.0, 3.0, -1.0, 2.0, 0.0, 7.0, -5.0, 0.0, 7.0, -5.0, 3.0, -1.0, 2.0, 3.0, -1.0, 2.0, 0.0, 7.0, -5.0, 0.0, 7.0, -5.0]},
+    Case{name: "tile of fewer axes", found: Shapes.tile(&m, &[2]), shape: [2, 6], values: [3.0, -1.0, 2.0, 3.0, -1.0, 2.0, 0.0, 7.0, -5.0, 0.0, 7.0, -5.0]},
+    Case{name: "tile of more axes", found: Shapes.tile(&u, &[2, 1]), shape: [2, 3], values: [4.0, 1.0, 3.0, 4.0, 1.0, 3.0]},
+    Case{name: "ravel", found: Shapes.ravel(&c), shape: [24], values: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0]},
+    Case{name: "concatenate", found: Logic.concatenate(&[m, p], -1), shape: [2, 6], values: [3.0, -1.0, 2.0, 9.0, 8.0, 7.0, 0.0, 7.0, -5.0, 6.0, 5.0, 4.0]},
+    Case{name: "indexAdd", found: Join.indexAdd(&w, &[2, 0, 2], 4), shape: [4, 2], values: [3.0, 4.0, 0.0, 0.0, 6.0, 8.0, 0.0, 0.0]}
+  ]
+}
+
+/// Reading and writing by index.
+fn indexed() -> Array[Case] {
+  let m = t([3.0, -1.0, 2.0, 0.0, 7.0, -5.0], [2, 3])
+  let w = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+  let u = v([4.0, 1.0, 3.0])
+  let q = t([2.0, 0.0, 1.0, 1.0, 1.0, 0.0], [2, 3])
+  let p = t([9.0, 8.0, 7.0, 6.0, 5.0, 4.0], [2, 3])
+  let mask = t([1.0, 0.0, 1.0, 0.0, 1.0, 0.0], [2, 3])
+  let r = t([1.0, 0.0, 0.0], [1, 3])
+  let w2 = t([10.0, 20.0, 30.0, 40.0], [2, 2])
+  let u6 = v([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+
+  [
+    Case{name: "maskedSelect", found: Combine.maskedSelect(&m, &mask), shape: [3], values: [3.0, 2.0, 7.0]},
+    Case{name: "gather", found: Combine.gather(&m, 1, &q), shape: [2, 3], values: [2.0, 3.0, -1.0, 7.0, 7.0, 0.0]},
+    Case{name: "gather rows", found: Combine.gather(&m, 0, &r), shape: [1, 3], values: [0.0, -1.0, 2.0]},
+    Case{name: "scatter", found: Combine.scatter(&m, 1, &q, &p), shape: [2, 3], values: [8.0, 7.0, 9.0, 4.0, 5.0, -5.0]},
+    Case{name: "takeAlongDim", found: Casts.takeAlongDim(&m, &q, 1), shape: [2, 3], values: [2.0, 3.0, -1.0, 7.0, 7.0, 0.0]},
+    Case{name: "selectScatter", found: Casts.selectScatter(&m, &u, 0, 1), shape: [2, 3], values: [3.0, -1.0, 2.0, 4.0, 1.0, 3.0]},
+    Case{name: "sliceScatter", found: Casts.sliceScatter(&m, &w2, 1, 0, 3, 2), shape: [2, 3], values: [10.0, -1.0, 20.0, 30.0, 7.0, 40.0]},
+    Case{name: "asStrided", found: Casts.asStrided(&u6, &[2, 2], &[2, 1], 1), shape: [2, 2], values: [1.0, 2.0, 3.0, 4.0]},
+    Case{name: "asStridedScatter", found: Logic.asStridedScatter(&u6, &w2, &[2, 2], &[2, 1], 1), shape: [6], values: [0.0, 10.0, 20.0, 30.0, 40.0, 5.0]},
+    Case{name: "indexCopy", found: Ops.indexCopy(&w, &[2, 0], &w2), shape: [3, 2], values: [30.0, 40.0, 3.0, 4.0, 10.0, 20.0]},
+    Case{name: "unravelIndex", found: wholeOf(Ops.unravelIndex(17, &[2, 3, 4])), shape: [3], values: [1.0, 1.0, 1.0]},
+    Case{name: "put", found: Complete.put(&m, &[1, 5], &[50.0, 60.0]), shape: [2, 3], values: [3.0, 50.0, 2.0, 0.0, 7.0, 60.0]},
+    Case{name: "indexFill", found: Complete.indexFill(&m, 1, &[0, 2], 9.0), shape: [2, 3], values: [9.0, -1.0, 9.0, 9.0, 7.0, 9.0]},
+    Case{name: "take", found: Complete.take(&m, &[5, 0]), shape: [2], values: [-5.0, 3.0]},
+    Case{name: "nonzero positions", found: Indexing.nonzero(&m), shape: [5], values: [0.0, 1.0, 2.0, 4.0, 5.0]},
+    Case{name: "nonzeroStatic", found: Logic.nonzeroStatic(&m, 7, -1), shape: [7, 2], values: [0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 1.0, 1.0, 1.0, 2.0, -1.0, -1.0, -1.0, -1.0]},
+    Case{name: "isin", found: Indexing.isin(&m, &u), shape: [2, 3], values: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "sliceInverse", found: Compat.sliceInverse(&m, &w2, 1, 0, 3, 2), shape: [2, 3], values: [10.0, -1.0, 20.0, 30.0, 7.0, 40.0]},
+    Case{name: "indexReduce", found: Compat.indexReduce(&w, &[0, 2], &w2, Ops.MaxMode), shape: [3, 2], values: [10.0, 20.0, 3.0, 4.0, 30.0, 40.0]},
+    Case{name: "emptyLike shape", found: Ok(v([F.fromInt(Tensors.count(&Result.unwrapOr(Casts.emptyLike(&m), u)))])), shape: [1], values: [6.0]}
+  ]
+}
+
+/// Rearranged axes and copies of views.
+fn layouts() -> Array[Case] {
+  let m = t([3.0, -1.0, 2.0, 0.0, 7.0, -5.0], [2, 3])
+  let w = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+  let c = t([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0], [2, 3, 4])
+  let u = v([4.0, 1.0, 3.0])
+  let u6 = v([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+  let point = t([5.0], [])
+
+  [
+    Case{name: "flattenRange", found: Transform.flattenRange(&c, 0, 1), shape: [6, 4], values: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0]},
+    Case{name: "flattenRange from the end", found: Transform.flattenRange(&c, -2, -1), shape: [2, 12], values: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0]},
+    Case{name: "unflatten", found: Transform.unflatten(&u6, 0, &[2, 3]), shape: [2, 3], values: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]},
+    Case{name: "moveaxis", found: Transform.moveaxis(&c, 2, 0), shape: [4, 2, 3], values: [0.0, 4.0, 8.0, 12.0, 16.0, 20.0, 1.0, 5.0, 9.0, 13.0, 17.0, 21.0, 2.0, 6.0, 10.0, 14.0, 18.0, 22.0, 3.0, 7.0, 11.0, 15.0, 19.0, 23.0]},
+    Case{name: "swapaxes", found: Transform.swapaxes(&c, 0, 1), shape: [3, 2, 4], values: [0.0, 1.0, 2.0, 3.0, 12.0, 13.0, 14.0, 15.0, 4.0, 5.0, 6.0, 7.0, 16.0, 17.0, 18.0, 19.0, 8.0, 9.0, 10.0, 11.0, 20.0, 21.0, 22.0, 23.0]},
+    Case{name: "narrow", found: Transform.narrow(&c, 2, 1, 2), shape: [2, 3, 2], values: [1.0, 2.0, 5.0, 6.0, 9.0, 10.0, 13.0, 14.0, 17.0, 18.0, 21.0, 22.0]},
+    Case{name: "unbind", found: joined(Transform.unbind(&m, 1)), shape: [9], values: [2.0, 3.0, 0.0, 2.0, -1.0, 7.0, 2.0, 2.0, -5.0]},
+    Case{name: "flip", found: Transform.flip(&c, &[0, 2]), shape: [2, 3, 4], values: [15.0, 14.0, 13.0, 12.0, 19.0, 18.0, 17.0, 16.0, 23.0, 22.0, 21.0, 20.0, 3.0, 2.0, 1.0, 0.0, 7.0, 6.0, 5.0, 4.0, 11.0, 10.0, 9.0, 8.0]},
+    Case{name: "flipud", found: Transform.flipud(&m), shape: [2, 3], values: [0.0, 7.0, -5.0, 3.0, -1.0, 2.0]},
+    Case{name: "permute", found: View.permute(&c, &[2, 0, 1]), shape: [4, 2, 3], values: [0.0, 4.0, 8.0, 12.0, 16.0, 20.0, 1.0, 5.0, 9.0, 13.0, 17.0, 21.0, 2.0, 6.0, 10.0, 14.0, 18.0, 22.0, 3.0, 7.0, 11.0, 15.0, 19.0, 23.0]},
+    Case{name: "unsqueeze at the end", found: View.unsqueeze(&m, -1), shape: [2, 3, 1], values: [3.0, -1.0, 2.0, 0.0, 7.0, -5.0]},
+    Case{name: "expandAs", found: Access.expandAs(&u, &m), shape: [2, 3], values: [4.0, 1.0, 3.0, 4.0, 1.0, 3.0]},
+    Case{name: "broadcastShapes", found: wholeOf(Access.broadcastShapes(&[[3, 1], [1, 4], [2, 1, 1]])), shape: [3], values: [2.0, 3.0, 4.0]},
+    Case{name: "atleast1d", found: Factories.atleast1d(&point), shape: [1], values: [5.0]},
+    Case{name: "atleast2d", found: Factories.atleast2d(&u), shape: [1, 3], values: [4.0, 1.0, 3.0]},
+    Case{name: "atleast3d", found: Factories.atleast3d(&u), shape: [1, 3, 1], values: [4.0, 1.0, 3.0]},
+    Case{name: "atleast3d of a matrix", found: Factories.atleast3d(&m), shape: [2, 3, 1], values: [3.0, -1.0, 2.0, 0.0, 7.0, -5.0]},
+    Case{name: "adjoint", found: Compat.adjoint(&m), shape: [3, 2], values: [3.0, 0.0, -1.0, 7.0, 2.0, -5.0]},
+    Case{name: "normExceptDim", found: Compat.normExceptDim(&m, 0), shape: [2], values: [3.7416573867739413, 8.602325267042627]},
+    Case{name: "unfoldCopy", found: Views.unfoldCopy(&u6, 0, 3, 2), shape: [2, 3], values: [0.0, 1.0, 2.0, 2.0, 3.0, 4.0]},
+    Case{name: "diagonalCopy", found: Views.diagonalCopy(&c, 1, 1, 2), shape: [2, 3], values: [1.0, 6.0, 11.0, 13.0, 18.0, 23.0]},
+    Case{name: "asStridedCopy", found: Views.asStridedCopy(&u6, &[2, 2], &[2, 1], 0), shape: [2, 2], values: [0.0, 1.0, 2.0, 3.0]},
+    Case{name: "expandCopy", found: Views.expandCopy(&u, &[2, 3]), shape: [2, 3], values: [4.0, 1.0, 3.0, 4.0, 1.0, 3.0]},
+    Case{name: "narrowCopy", found: Views.narrowCopy(&m, 1, 1, 2), shape: [2, 2], values: [-1.0, 2.0, 7.0, -5.0]},
+    Case{name: "permuteCopy", found: Views.permuteCopy(&c, &[1, 2, 0]), shape: [3, 4, 2], values: [0.0, 12.0, 1.0, 13.0, 2.0, 14.0, 3.0, 15.0, 4.0, 16.0, 5.0, 17.0, 6.0, 18.0, 7.0, 19.0, 8.0, 20.0, 9.0, 21.0, 10.0, 22.0, 11.0, 23.0]},
+    Case{name: "selectCopy", found: Views.selectCopy(&c, 1, -1), shape: [2, 4], values: [8.0, 9.0, 10.0, 11.0, 20.0, 21.0, 22.0, 23.0]},
+    Case{name: "sliceCopy", found: Views.sliceCopy(&c, 2, 1, 4, 2), shape: [2, 3, 2], values: [1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0, 19.0, 21.0, 23.0]},
+    Case{name: "splitCopy", found: joined(Views.splitCopy(&u6, 4, 0)), shape: [8], values: [4.0, 0.0, 1.0, 2.0, 3.0, 2.0, 4.0, 5.0]},
+    Case{name: "splitWithSizesCopy", found: joined(Views.splitWithSizesCopy(&u6, &[1, 5], 0)), shape: [8], values: [1.0, 0.0, 5.0, 1.0, 2.0, 3.0, 4.0, 5.0]},
+    Case{name: "transposeCopy", found: Views.transposeCopy(&c, 0, 2), shape: [4, 3, 2], values: [0.0, 12.0, 4.0, 16.0, 8.0, 20.0, 1.0, 13.0, 5.0, 17.0, 9.0, 21.0, 2.0, 14.0, 6.0, 18.0, 10.0, 22.0, 3.0, 15.0, 7.0, 19.0, 11.0, 23.0]},
+    Case{name: "unbindCopy", found: joined(Views.unbindCopy(&m, 0)), shape: [8], values: [3.0, 3.0, -1.0, 2.0, 3.0, 0.0, 7.0, -5.0]},
+    Case{name: "viewCopy", found: Views.viewCopy(&m, &[3, -1]), shape: [3, 2], values: [3.0, -1.0, 2.0, 0.0, 7.0, -5.0]},
+    Case{name: "copy broadcast", found: Views.copy(&m, &u), shape: [2, 3], values: [4.0, 1.0, 3.0, 4.0, 1.0, 3.0]},
+    Case{name: "resize smaller", found: Views.resize(&m, &[2, 2]), shape: [2, 2], values: [3.0, -1.0, 2.0, 0.0]},
+    Case{name: "resizeAs", found: Views.resizeAs(&m, &w), shape: [3, 2], values: [3.0, -1.0, 2.0, 0.0, 7.0, -5.0]},
+    Case{name: "set", found: Views.set(&m, &u), shape: [3], values: [4.0, 1.0, 3.0]}
+  ]
+}
+
+/// Construction, order, counting, and casts.
+fn summaries() -> Array[Case] {
+  let m = t([3.0, -1.0, 2.0, 0.0, 7.0, -5.0], [2, 3])
+  let w = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+  let c = t([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0], [2, 3, 4])
+  let u = v([4.0, 1.0, 3.0])
+  let h = v([3.0, NAN, 1.0, 2.0, NAN, 8.0])
+  let sq = t([4.0, 2.0, 1.0, 0.0, 3.0, 5.0, 7.0, 1.0, 2.0], [3, 3])
+
+  [
+    Case{name: "trilIndices rows", found: wholeOf(firstOf(Factories.trilIndices(3, 4, 1))), shape: [9], values: [0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0]},
+    Case{name: "trilIndices columns", found: wholeOf(secondOf(Factories.trilIndices(3, 4, 1))), shape: [9], values: [0.0, 1.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 3.0]},
+    Case{name: "triuIndices rows", found: wholeOf(firstOf(Factories.triuIndices(3, 4, -1))), shape: [11], values: [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0]},
+    Case{name: "triuIndices columns", found: wholeOf(secondOf(Factories.triuIndices(3, 4, -1))), shape: [11], values: [0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0]},
+    Case{name: "eyeRect", found: Factories.eyeRect(2, 3, Dtypes.Float64), shape: [2, 3], values: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]},
+    Case{name: "zerosLike", found: Factories.zerosLike(&m), shape: [2, 3], values: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "onesLike", found: Factories.onesLike(&m), shape: [2, 3], values: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]},
+    Case{name: "arange", found: Create.arange(1.0, 2.0, 0.25, Dtypes.Float64), shape: [4], values: [1.0, 1.25, 1.5, 1.75]},
+    Case{name: "arange downwards", found: Create.arange(3.0, 0.0, -1.0, Dtypes.Float64), shape: [3], values: [3.0, 2.0, 1.0]},
+    Case{name: "arange away from its end", found: Create.arange(0.0, 1.0, -0.5, Dtypes.Float64), shape: [0], values: []},
+    Case{name: "arange of tenths", found: Create.arange(0.0, 1.0, 0.1, Dtypes.Float64), shape: [10], values: [0.0, 0.1, 0.2, 0.30000000000000004, 0.4, 0.5, 0.6000000000000001, 0.7000000000000001, 0.8, 0.9]},
+    Case{name: "range includes its end", found: Compat.range(1.0, 2.0, 0.25, Dtypes.Float64), shape: [5], values: [1.0, 1.25, 1.5, 1.75, 2.0]},
+    Case{name: "range of tenths", found: Compat.range(0.0, 1.0, 0.1, Dtypes.Float64), shape: [11], values: [0.0, 0.1, 0.2, 0.30000000000000004, 0.4, 0.5, 0.6000000000000001, 0.7000000000000001, 0.8, 0.9, 1.0]},
+    Case{name: "argsort", found: Analytics.argsort(&u, false), shape: [3], values: [1.0, 2.0, 0.0]},
+    Case{name: "argsort of rows", found: Analytics.argsort(&m, true), shape: [2, 3], values: [0.0, 2.0, 1.0, 1.0, 0.0, 2.0]},
+    Case{name: "unique", found: Analytics.unique(&t([3.0, 1.0, 3.0, 2.0], [2, 2])), shape: [3], values: [1.0, 2.0, 3.0]},
+    Case{name: "kthvalue", found: valuesOf(Analytics.kthvalue(&u, 2)), shape: [1], values: [3.0]},
+    Case{name: "nansum", found: one(Analytics.nansum(&h)), shape: [], values: [14.0]},
+    Case{name: "nanmean", found: oneOf(Analytics.nanmean(&h)), shape: [], values: [3.5]},
+    Case{name: "nanquantile", found: oneOf(Ops.nanquantile(&h, 0.3)), shape: [], values: [1.9]},
+    Case{name: "nanmedian", found: oneOf(Ops.nanmedian(&h)), shape: [], values: [2.5]},
+    Case{name: "stdMean", found: pairOf(Ops.stdMean(&u, true)), shape: [2], values: [1.5275252316519468, 2.6666666666666665]},
+    Case{name: "anyAll", found: flag(Analytics.anyAll(&m)), shape: [], values: [1.0]},
+    Case{name: "allAll", found: flag(Analytics.allAll(&m)), shape: [], values: [0.0]},
+    Case{name: "histc", found: Indexing.histc(&t([0.0, 0.5, 1.0, 2.0, 3.0, 9.0], [6]), 3, 0.0, 3.0), shape: [3], values: [2.0, 1.0, 2.0]},
+    Case{name: "gradient of a matrix", found: joined(Logic.gradient(&sq, 0.5)), shape: [22], values: [3.0, 3.0, -8.0, 2.0, 8.0, 3.0, -1.0, 1.0, 14.0, -4.0, -6.0, 3.0, 3.0, -4.0, -3.0, -2.0, 6.0, 5.0, 4.0, -12.0, -5.0, 2.0]},
+    Case{name: "histogramdd", found: Logic.histogramdd(&w, &[2, 2]), shape: [2, 2], values: [1.0, 0.0, 0.0, 2.0]},
+    Case{name: "argmin", found: Reduce.argmin(&m, 1, false), shape: [2], values: [1.0, 2.0]},
+    Case{name: "sumTo", found: Reduce.sumTo(&c, &[3, 1]), shape: [3, 1], values: [60.0, 92.0, 124.0]},
+    Case{name: "short cast saturates", found: Ok(Casts.short(&t([40000.0, -1.5], [2]))), shape: [2], values: [32767.0, -1.0]},
+    Case{name: "byte cast saturates", found: Ok(Casts.byte(&t([300.0, 7.9], [2]))), shape: [2], values: [255.0, 7.0]},
+    Case{name: "char cast saturates", found: Ok(Casts.char(&t([200.0, -7.9], [2]))), shape: [2], values: [127.0, -7.0]},
+    Case{name: "int32 cast", found: Ok(Casts.int32(&t([2.9, -2.9], [2]))), shape: [2], values: [2.0, -2.0]},
+    Case{name: "long cast", found: Ok(Casts.long(&t([2.9, -2.9], [2]))), shape: [2], values: [2.0, -2.0]},
+    Case{name: "float32 cast", found: Ok(Casts.float32(&t([0.1, 1e300], [2]))), shape: [2], values: [0.10000000149011612, INFINITE]},
+    Case{name: "toBool", found: Ok(Meta.toBool(&t([0.0, 0.5, -3.0], [3]))), shape: [3], values: [0.0, 1.0, 1.0]},
+    Case{name: "negative", found: Casts.negative(&m), shape: [2, 3], values: [-3.0, 1.0, -2.0, -0.0, -7.0, 5.0]}
+  ]
+}
+
+/// Calls outside the domain of their operation.
+fn refusals() -> Array[Str] {
+  var lines: Array[Str] = []
+
+  let m = t([3.0, -1.0, 2.0, 0.0, 7.0, -5.0], [2, 3])
+  let w = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+  let u = v([4.0, 1.0, 3.0])
+  let w2 = t([10.0, 20.0, 30.0, 40.0], [2, 2])
+  let u6 = v([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+
+  lines = lines.concat(accepted("a gather past the axis", Combine.gather(&m, 1, &t([3.0], [1, 1]))))
+  lines = lines.concat(accepted("a take past the end", Complete.take(&m, &[6])))
+  lines = lines.concat(accepted("a put past the end", Complete.put(&m, &[9], &[1.0])))
+  lines = lines.concat(accepted("an unflatten to another count", Transform.unflatten(&u6, 0, &[4, 2])))
+  lines = lines.concat(accepted("a narrow past the end", Transform.narrow(&m, 1, 2, 2)))
+  lines = lines.concat(accepted("shapes that do not broadcast", joined(Shapes.broadcastTensors(&[m, w]))))
+  lines = lines.concat(accepted("a stride past the storage", Casts.asStrided(&u, &[4], &[1], 0)))
+  lines = lines.concat(accepted("an index copy past the end", Ops.indexCopy(&w, &[3, 0], &w2)))
+  lines = lines.concat(accepted("a flat index past the end", wholeOf(Ops.unravelIndex(24, &[2, 3, 4]))))
+  lines = lines.concat(accepted("an arange with no step", Create.arange(0.0, 1.0, 0.0, Dtypes.Float64)))
+  lines = lines.concat(accepted("an arange with an undefined end", Create.arange(0.0, 0.0 / 0.0, 1.0, Dtypes.Float64)))
+
+  lines
+}
+
+fn referenceSchema() -> Validator.Validator[ReferenceFacts] {
+  Rules.schema([
+      Rules.check("mismatches", |f: ReferenceFacts| f.mismatches, |lines: Array[Str]| lines.isEmpty(), "Mismatches", "Every call answers its reference values and shape."),
+      Rules.check("refusals", |f: ReferenceFacts| f.refusals, |lines: Array[Str]| lines.isEmpty(), "Refusals", "Calls outside the domain of an operation are refused.")
+    ])
+}
+
+fn main() -> Int {
+  var mismatches: Array[Str] = []
+
+  for entry in joins().concat(indexed()).concat(layouts()).concat(summaries()) { mismatches = mismatches.concat(mismatch(entry)) }
+
+  let facts = ReferenceFacts{mismatches: mismatches, refusals: refusals()}
+  let ran = Test.run(&Test.suite("ShapeReference", &[Test.that("shapes and values follow independent references", Rules.holds(&referenceSchema(), facts))]))
+
+  for line in facts.mismatches.concat(facts.refusals) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

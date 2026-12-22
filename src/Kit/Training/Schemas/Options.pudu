@@ -3,7 +3,7 @@
 module Kit.Training.Schemas.Options
 
 import Std.Math.Float as F
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
 import Kit.Training.Config.Options {TrainerConfig}
@@ -48,7 +48,7 @@ export fn validateConfig(config: &TrainerConfig) -> Validation.ValidationResult 
  */
 
 @since("0.1.0")
-export fn enforceConfig(config: TrainerConfig) -> Result[TrainerConfig, KitError] {
+export fn enforceConfig(config: TrainerConfig) -> Fallible[TrainerConfig] {
   let schema = trainerConfigSchema()
 
   Rules.enforce(&schema, config)

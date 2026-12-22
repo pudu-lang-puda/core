@@ -15,7 +15,7 @@ import Kit.Arch.Modalities.Vision as Vision
 import Kit.Autograd.Engine.Backward as Backward
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Structure as Structure
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Models.Config.Spec {ModelConfig}
@@ -53,7 +53,7 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
   worst
 }
 
-fn runLangScenario() -> Result[LangFacts, KitError] {
+fn runLangScenario() -> Fallible[LangFacts] {
   let cfg = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
   let weights = Transformer.initWeights(cfg, 42)?
   let fullOut = Transformer.forward(&cfg, &weights, &[1, 3, 5], &[])?
@@ -65,7 +65,7 @@ fn runLangScenario() -> Result[LangFacts, KitError] {
   let gemmaCfg = ModelConfig{..cfg, family: Spec.Gemma}
   let gemmaOut = Transformer.forward(&gemmaCfg, &weights, &[1, 2], &[])?
   let bertCfg = ModelConfig{..cfg, family: Spec.Bert}
-  let bertOut = Transformer.forward(&bertCfg, &weights, &[1, 2], &[])?
+  let bertOut = Transformer.forward(&bertCfg, &Transformer.initWeights(bertCfg, 42)?, &[1, 2], &[])?
   let qwenCfg = ModelConfig{..cfg, family: Spec.Qwen2}
   let qwenWeights = Transformer.initWeights(qwenCfg, 43)?
   let qwenOut = Transformer.forward(&qwenCfg, &qwenWeights, &[1, 2], &[])?
@@ -77,13 +77,13 @@ fn runLangScenario() -> Result[LangFacts, KitError] {
       cacheParityErr: maxDiff(&lastFull, &stepVals),
       gemmaOk: gemmaOut.logits.shape == [2, 16],
       bertOk: bertOut.logits.shape == [2, 16],
-      qwen2Ok: qwenOut.logits.shape == [2, 16] && Transformer.familySpec(Spec.Qwen2).qkvBias,
+      qwen2Ok: qwenOut.logits.shape == [2, 16] && Transformer.familySpec(Spec.Qwen2)?.qkvBias,
       t5BucketOk: t5BucketOk,
       yarnOk: yarn.seqLen == 8 && yarn.halfDim == 2
     })
 }
 
-fn runModalityScenario() -> Result[ModalityFacts, KitError] {
+fn runModalityScenario() -> Fallible[ModalityFacts] {
   var pixels: Array[Float64] = []
 
   for i in 0..16 { pixels = pixels.push(F.fromInt(i) * 0.1) }
@@ -163,7 +163,7 @@ fn modalitySchema() -> Validator.Validator[ModalityFacts] {
     ])
 }
 
-fn runTrainableScenario() -> Result[TrainableFacts, KitError] {
+fn runTrainableScenario() -> Fallible[TrainableFacts] {
   let cfg = ModelConfig{family: Spec.Llama, vocabSize: 8, hiddenSize: 8, numLayers: 2, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 16, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
   let stream = Streams.seeded(7)
   let (_, model) = Trainable.create(&stream, "lm", cfg)?
@@ -181,7 +181,7 @@ fn runTrainableScenario() -> Result[TrainableFacts, KitError] {
     let (tape0, bound) = Stores.bind(&Tapes.empty(), &store)
     let (tape1, xVar) = Tapes.constant(&tape0, inputIds)
     let (tape2, yVar) = Tapes.constant(&tape1, targets)
-    let pass0 = Modules.Pass{tape: tape2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(step + 1), prefix: "", updates: []}
+    let pass0 = Modules.begin(&tape2, &bound, Modules.TRAINING, Streams.seeded(step + 1))
     let (pass1, logitsVar) = Modules.run(&model, &pass0, &xVar)?
 
     outShape = logitsVar.value.shape

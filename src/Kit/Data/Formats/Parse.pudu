@@ -2,13 +2,13 @@
 @since("0.1.0")
 module Kit.Data.Formats.Parse
 
-import Std.Bytes as Bytes
 import Std.Json {Decode, Encode}
 import Std.Json as Json
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Hash as Hash
 
 /** @Kit.Data.Formats.Parse.CsvTable — parsed CSV headers and rows */
 @since("0.1.0")
@@ -17,12 +17,6 @@ export type CsvTable = { headers: Array[Str], rows: Array[Array[Str]] } derives 
 /** @Kit.Data.Formats.Parse.ParquetHeader — validated Parquet magic and footer metadata */
 @since("0.1.0")
 export type ParquetHeader = { validMagic: Bool, footerLength: Int, totalBytes: Int } derives Show, Ord, Encode, Decode
-
-/// FNV-1a 64-bit offset basis.
-const FNV_OFFSET: UInt64 = 0xcbf29ce484222325u64
-
-/// FNV-1a 64-bit prime.
-const FNV_PRIME: UInt64 = 0x100000001b3u64
 
 /**
  * Parses comma-separated text into headers and row arrays.
@@ -115,7 +109,7 @@ fn parseCsvRecords(text: Str) -> Array[Array[Str]] {
  */
 
 @since("0.1.0")
-export fn parseJsonl(text: Str) -> Result[Array[Json.Json], KitError] {
+export fn parseJsonl(text: Str) -> Fallible[Array[Json.Json]] {
   let rawLines = text.replace("\r\n", "\n").split("\n")
   var out: Array[Json.Json] = []
 
@@ -141,21 +135,7 @@ export fn parseJsonl(text: Str) -> Result[Array[Json.Json], KitError] {
  */
 
 @since("0.1.0")
-export fn checksumFnv64(text: Str) -> UInt64 {
-  let raw = Bytes.fromText(text)
-  var hash = FNV_OFFSET
-
-  for b in Bytes.toArray(&raw) {
-    let val = match convertInteger[UInt64](b) {
-      case Some(u) => u
-      case None => 0u64
-    }
-
-    hash = (hash ^ val) &* FNV_PRIME
-  }
-
-  hash
-}
+export fn checksumFnv64(text: Str) -> UInt64 { Hash.fnv64(text) }
 
 /**
  * Validates leading/trailing `PAR1` magic bytes and little-endian footer length of a Parquet buffer.
@@ -165,7 +145,7 @@ export fn checksumFnv64(text: Str) -> UInt64 {
  */
 
 @since("0.1.0")
-export fn inspectParquetBytes(bytes: &Array[Int]) -> Result[ParquetHeader, KitError] {
+export fn inspectParquetBytes(bytes: &Array[Int]) -> Fallible[ParquetHeader] {
   let n = bytes.length()
 
   if n < 12 { return Error.fail(Error.CorruptArtifact, "parquet buffer shorter than 12 bytes") }

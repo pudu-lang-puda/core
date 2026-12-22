@@ -24,18 +24,18 @@ Implements the complete 4D `[N, C, H, W]` MobileNetV2 convolutional image classi
 ```pudu
 export type MobileNetOutput = { stemOut: Tensor, stageFeatures: Array[Tensor], pooled: Tensor, logits: Tensor, top1Class: Int, top5Classes: Array[Int] }
 
-export fn preprocessRgb(rgbU8: &Array[Float64], height: Int, width: Int, rescaleFactor: Float64, mean: &Array[Float64], std: &Array[Float64]) -> Result[Tensor, KitError]
-export fn conv2dNchw(input: &Tensor, weight: &Tensor, stride: Int, groups: Int, tfPadding: Bool) -> Result[Tensor, KitError]
-export fn batchNorm2dEval(input: &Tensor, weight: &Tensor, bias: &Tensor, runningMean: &Tensor, runningVar: &Tensor, eps: Float64) -> Result[Tensor, KitError]
-export fn relu6Tensor(input: &Tensor) -> Result[Tensor, KitError]
-export fn globalAvgPool2d(input: &Tensor) -> Result[Tensor, KitError]
-export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Result[MobileNetOutput, KitError]
+export fn preprocessRgb(rgbU8: &Array[Float64], height: Int, width: Int, rescaleFactor: Float64, mean: &Array[Float64], std: &Array[Float64]) -> Fallible[Tensor]
+export fn conv2dNchw(input: &Tensor, weight: &Tensor, stride: Int, groups: Int, tfPadding: Bool) -> Fallible[Tensor]
+export fn batchNorm2dEval(input: &Tensor, weight: &Tensor, bias: &Tensor, runningMean: &Tensor, runningVar: &Tensor, eps: Float64) -> Fallible[Tensor]
+export fn relu6Tensor(input: &Tensor) -> Fallible[Tensor]
+export fn globalAvgPool2d(input: &Tensor) -> Fallible[Tensor]
+export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Fallible[MobileNetOutput]
 ```
 
 ### Governance
 
 - `conv2dNchw` supports `groups = 1` (standard & pointwise `1x1` convolutions) and `groups = inChannels` (depthwise `3x3` convolutions), with exact `tf_padding` asymmetric `SAME` padding for `stride = 2` (`padTop = (k - 1) / 2` adjusted by `(out - 1) * stride + k - in`, placing extra pixel on bottom/right).
-- `batchNorm2dEval` applies per-channel `(x - mean) / sqrt(var + eps) * weight + bias` in evaluation mode.
+- `batchNorm2dEval` applies per-channel `(x - mean) / sqrt(var + eps) * weight + bias` in evaluation mode. It refuses an input that is not shaped `[1, C, H, W]`, and any of the four parameters that does not have `C` elements, with `ShapeMismatch`.
 - `forward` validates rank-4 `[1, 3, H, W]` inputs and executes the exact stem, 16 inverted residual layers (`layer.0`..`layer.15`), `conv_1x1`, global average pooling, and linear classifier.
 
 ### Linkage

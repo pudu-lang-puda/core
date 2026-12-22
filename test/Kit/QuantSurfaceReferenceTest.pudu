@@ -1,0 +1,172 @@
+/** @Test.Kit.QuantSurfaceReferenceTest — quantized codes, observers, and pools answer independently computed values */
+module QuantSurfaceReferenceTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Ops.QuantSurface as Quant
+import Kit.Tensor.Ops.QuantSurface {QuantizedTensor}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.QuantSurfaceReferenceTest.Case — one call, and the shape and values it must answer */
+type Case = { name: Str, found: Fallible[Tensor], shape: Array[Int], values: Array[Float64] }
+
+type ReferenceFacts = { mismatches: Array[Str], refusals: Array[Str] }
+
+const NAN: Float64 = 0.0 / 0.0
+
+const INFINITE: Float64 = 1.0 / 0.0
+
+fn like(values: Array[Float64], shape: Array[Int], dtype: DType) -> Tensor { Tensors.wrapRounded(Lanes.fromArray(&values), shape, dtype) }
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Tensor { like(values, shape, Dtypes.Float64) }
+
+fn v(values: Array[Float64]) -> Tensor { t(values, [values.length()]) }
+
+/// The codes of a tensor quantized with a scale of a quarter and a zero point of three.
+fn quantized(tensor: &Tensor) -> QuantizedTensor {
+  match Quant.quantizePerTensor(tensor, 0.25, 3, Dtypes.Int8) {
+    case Ok(found) => found
+    case Err(error) => panic(error.message)
+  }
+}
+
+fn codes(found: Fallible[QuantizedTensor]) -> Fallible[Tensor] { Ok(Quant.intRepr(&found?)) }
+
+fn scaleOf(found: Fallible[QuantizedTensor]) -> Fallible[Tensor] { Ok(t([Quant.qScale(&found?)], [])) }
+
+fn observed(found: Fallible[(Tensor, Float64, Float64)]) -> Fallible[Tensor] {
+  let (tensor, _, _) = found?
+
+  Ok(tensor)
+}
+
+fn chosen(found: Fallible[(Float64, Int)]) -> Fallible[Tensor] {
+  let (scale, zeroPoint) = found?
+
+  Ok(v([scale, F.fromInt(zeroPoint)]))
+}
+
+fn perChannel() -> QuantizedTensor {
+  match Quant.quantizePerChannel(&t([1.0, 2.0, 3.0, 4.0], [2, 2]), &[0.5, 0.25], &[1, -2], 1, Dtypes.Int8) {
+    case Ok(found) => found
+    case Err(error) => panic(error.message)
+  }
+}
+
+fn channelScales() -> Fallible[Tensor] { Ok(v(Quant.qPerChannelScales(&perChannel()))) }
+
+fn channelPoints() -> Fallible[Tensor] {
+  Ok(v(Quant.qPerChannelZeroPoints(&perChannel()).map(|point: Int| F.fromInt(point))))
+}
+
+/// Whether two values agree within `1e-12` of the largest reference value, the error that sums of products carry.
+fn agrees(found: Float64, expected: Float64, scale: Float64) -> Bool {
+  if F.isNan(expected) { return F.isNan(found) }
+
+  found == expected || F.abs(found - expected) <= 1e-12 * scale
+}
+
+/// Empty when the call answered its reference, else a line naming the difference.
+fn mismatch(entry: Case) -> Array[Str] {
+  match entry.found {
+    case Err(problem) => [entry.name + " failed: " + problem.message]
+    case Ok(tensor) => {
+      let found = Tensors.values(&tensor)
+      var scale = 1.0
+
+      for value in entry.values { if F.abs(value) > scale { scale = F.abs(value) } }
+
+      var agree = tensor.shape == entry.shape && found.length() == entry.values.length()
+
+      if agree {
+        for i in 0..found.length() {
+          if !agrees(found[i], entry.values[i], scale) { agree = false }
+        }
+      }
+
+      if agree { [] } else { [entry.name + " answers " + show(tensor.shape) + show(found) + ", expected " + show(entry.shape) + show(entry.values)] }
+    }
+  }
+}
+
+/// Empty when the call was refused, else a line saying what it answered.
+fn accepted(name: Str, found: Fallible[Tensor]) -> Array[Str] {
+  match found {
+    case Err(_) => []
+    case Ok(tensor) => [name + " answers " + show(Tensors.values(&tensor)) + " instead of a refusal"]
+  }
+}
+
+/// Affine codes, their parameters, and pools over codes.
+fn quantizers() -> Array[Case] {
+  let x = v([-3.5, -1.0, -0.4, 0.0, 0.3, 0.5, 1.0, 2.5, 7.0])
+  let im = t([1.0, 0.5, -1.0, -1.5, -4.0, 3.0, -0.0, 5.0, 1.5, 0.5, -1.5, 3.0, -1.0, 3.0, -1.0, 0.5, -3.0, 4.5, -0.0, -1.0, 1.5, -2.0, 1.5, -2.5, 1.0, -2.0, -3.5, -1.0, -3.0, 1.0, 0.0, 1.0, 0.0, -0.5, 0.0, 2.0, -0.5, -1.5, -2.0, -0.5, -1.5, 4.0, -2.5, -2.0, -0.5, 1.5, -0.5, -2.0, -1.5, -0.5, 2.0, -2.0, -0.0, -1.0, 0.5, 1.0, -3.0, 5.0, 0.5, -1.0, -2.0, -0.5, 0.0, 1.0, 0.0, 1.0, -3.0, -1.5, -2.0, 0.5, 1.0, -3.0, -0.5, 1.5, 2.0, -2.0, 1.0, 0.5, -1.0, 4.0], [2, 2, 4, 5])
+  let vol = t([-2.0, -0.5, 1.0, 0.5, -0.5, 3.0, 3.0, 2.0, 2.0, -0.0, -2.5, 4.5, -2.0, 4.5, -0.5, 0.5, -0.5, 2.0, -1.0, 3.5, 1.0, 0.5, -1.0, 0.5, -0.0, 4.0, 2.0, -3.0, 3.0, -4.5, 3.0, -4.0, 0.0, 1.5, -0.0, -2.0, 2.5, -3.5, -3.0, 3.0, -1.5, 0.5, 1.5, -0.0, 0.5, 0.0, 0.5, 2.5, 2.0, 0.5, 2.0, -1.0, -1.5, -2.0, 1.5, 3.0, 0.0, -4.0, -1.0, 1.0, 0.5, 0.0, 2.0, 2.0, -2.5, 1.0, -1.5, 0.5, 2.5, 3.5, 1.5, -1.0], [1, 2, 3, 3, 4])
+  let s1 = t([-0.5, 1.0, -2.0, -0.0, 1.0, 2.0, -0.5, 0.5, 2.5, 0.5, -3.5, 0.5, 0.5, -1.0], [1, 2, 7])
+  let w = v([1.5, -0.5])
+  let b = v([0.25, 1.0])
+  let mu = v([0.5, -1.0])
+  let va = v([2.0, 0.5])
+
+  [
+    Case{name: "quantizePerTensor clamps infinities", found: codes(Quant.quantizePerTensor(&v([-1.0 / 0.0, 1.0 / 0.0, 1e30]), 0.25, 3, Dtypes.Int8)), shape: [3], values: [-128.0, 127.0, 127.0]},
+    Case{name: "quantizePerTensorDynamic", found: codes(Quant.quantizePerTensorDynamic(&x, Dtypes.Int8, true)), shape: [9], values: [-64.0, -34.0, -27.0, -22.0, -18.0, -16.0, -10.0, 8.0, 63.0]},
+    Case{name: "dynamic scale", found: scaleOf(Quant.quantizePerTensorDynamic(&x, Dtypes.Int8, true)), shape: [], values: [0.08267716535433071]},
+    Case{name: "quantizedMaxPool1d", found: codes(Quant.quantizedMaxPool1d(&quantized(&s1), 3, 2, 1)), shape: [1, 2, 4], values: [7.0, 7.0, 11.0, 11.0, 13.0, 13.0, 5.0, 5.0]},
+    Case{name: "quantizedMaxPool2d", found: codes(Quant.quantizedMaxPool2d(&quantized(&im), 2, 3, 1, 2, 1, 0)), shape: [2, 2, 5, 2], values: [7.0, -1.0, 23.0, 23.0, 23.0, 23.0, 21.0, 21.0, 21.0, 21.0, 9.0, 9.0, 9.0, 9.0, 7.0, 7.0, 11.0, 3.0, 11.0, 1.0, 19.0, 1.0, 19.0, 1.0, 11.0, 5.0, 23.0, 23.0, 23.0, 23.0, 3.0, 7.0, 7.0, 7.0, 7.0, 11.0, 7.0, 19.0, 7.0, 19.0]},
+    Case{name: "quantizedMaxPool3d", found: codes(Quant.quantizedMaxPool3d(&quantized(&vol), 2, 2, 3, 1, 1, 2, 0, 1, 1)), shape: [1, 2, 2, 4, 2], values: [21.0, 21.0, 21.0, 21.0, 15.0, 21.0, 11.0, 21.0, 21.0, 21.0, 21.0, 21.0, 15.0, 17.0, 9.0, 9.0, 13.0, 15.0, 13.0, 15.0, 5.0, 15.0, 5.0, 13.0, 11.0, 11.0, 11.0, 15.0, 17.0, 17.0, 17.0, 17.0]},
+    Case{name: "quantizedBatchNorm", found: codes(Quant.quantizedBatchNorm(&quantized(&im), &w, &b, &mu, &va, 0.00001, 0.1, -4)), shape: [2, 2, 4, 5], values: [4.0, -2.0, -17.0, -23.0, -49.0, 25.0, -7.0, 46.0, 9.0, -2.0, -23.0, 25.0, -17.0, 25.0, -17.0, -2.0, -39.0, 41.0, -7.0, -17.0, -12.0, 13.0, -12.0, 17.0, -8.0, 13.0, 24.0, 6.0, 20.0, -8.0, -1.0, -8.0, -1.0, 2.0, -1.0, -15.0, 2.0, 10.0, 13.0, 2.0, -23.0, 36.0, -33.0, -28.0, -12.0, 9.0, -12.0, -28.0, -23.0, -12.0, 14.0, -28.0, -7.0, -17.0, -2.0, 4.0, -39.0, 46.0, -2.0, -17.0, 13.0, 2.0, -1.0, -8.0, -1.0, -8.0, 20.0, 10.0, 13.0, -5.0, -8.0, 20.0, 2.0, -12.0, -15.0, 13.0, -8.0, -5.0, 6.0, -29.0]},
+    Case{name: "fusedMovingAvgObsFakeQuant", found: observed(Quant.fusedMovingAvgObsFakeQuant(&x, -2.0, 3.0, 0.1, 0, 255)), shape: [9], values: [-2.1547058823529412, -1.0011764705882353, -0.39176470588235296, 0.0, 0.3047058823529412, 0.5005882352941177, 1.0011764705882353, 2.5029411764705882, 3.395294117647059]},
+    Case{name: "chooseQparamsOptimized", found: chosen(Quant.chooseQparamsOptimized(&x, 0, 16, 0.8, 8)), shape: [2], values: [0.03294117647058824, 74.0]},
+    Case{name: "per channel scales", found: channelScales(), shape: [2], values: [0.5, 0.25]},
+    Case{name: "per channel zero points", found: channelPoints(), shape: [2], values: [1.0, -2.0]},
+    Case{name: "emptyQuantized", found: codes(Quant.emptyQuantized(&[2, 2], 0.5, 1, Dtypes.UInt8)), shape: [2, 2], values: [0.0, 0.0, 0.0, 0.0]}
+  ]
+}
+
+/// Calls outside the domain of their operation.
+fn refusals() -> Array[Str] {
+  var lines: Array[Str] = []
+
+  let x = v([-3.5, -1.0, -0.4, 0.0, 0.3, 0.5, 1.0, 2.5, 7.0])
+  let s1 = t([-0.5, 1.0, -2.0, -0.0, 1.0, 2.0, -0.5, 0.5, 2.5, 0.5, -3.5, 0.5, 0.5, -1.0], [1, 2, 7])
+
+  lines = lines.concat(accepted("codes for a value that is not a number", codes(Quant.quantizePerTensor(&v([0.0 / 0.0]), 0.25, 3, Dtypes.Int8))))
+  lines = lines.concat(accepted("a zero point outside the codes", codes(Quant.quantizePerTensor(&x, 0.25, 300, Dtypes.Int8))))
+  lines = lines.concat(accepted("a simulated zero point outside the codes", Quant.fakeQuantizePerTensorAffine(&x, 0.25, 300, 0, 255)))
+  lines = lines.concat(accepted("a pool wider than its input", codes(Quant.quantizedMaxPool1d(&quantized(&s1), 9, 2, 0))))
+  lines = lines.concat(accepted("a pool of padding alone", codes(Quant.quantizedMaxPool1d(&quantized(&s1), 2, 1, 2))))
+  lines = lines.concat(accepted("a fractional code type", codes(Quant.quantizePerTensor(&x, 0.25, 3, Dtypes.Float32))))
+
+  lines
+}
+
+fn referenceSchema() -> Validator.Validator[ReferenceFacts] {
+  Rules.schema([
+      Rules.check("mismatches", |f: ReferenceFacts| f.mismatches, |lines: Array[Str]| lines.isEmpty(), "Mismatches", "Every call answers its reference values and shape."),
+      Rules.check("refusals", |f: ReferenceFacts| f.refusals, |lines: Array[Str]| lines.isEmpty(), "Refusals", "Calls outside the domain of an operation are refused.")
+    ])
+}
+
+fn main() -> Int {
+  var mismatches: Array[Str] = []
+
+  for entry in quantizers() { mismatches = mismatches.concat(mismatch(entry)) }
+
+  let facts = ReferenceFacts{mismatches: mismatches, refusals: refusals()}
+  let ran = Test.run(&Test.suite("QuantSurfaceReference", &[Test.that("quantized codes answer independent references", Rules.holds(&referenceSchema(), facts))]))
+
+  for line in facts.mismatches.concat(facts.refusals) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

@@ -9,7 +9,7 @@ import Kit.Arch.Language.Transformer as Transformer
 import Kit.Autograd.Engine.Backward as Backward
 import Kit.Autograd.Graph.Tape as Tape
 import Kit.Autograd.Ops.Arith as AgArith
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Data.Formats.Parse as Parse
@@ -60,7 +60,7 @@ type Batch1Facts = {
   csvQuotedCorrect: Bool
 }
 
-fn runBatch1() -> Result[Batch1Facts, KitError] {
+fn runBatch1() -> Fallible[Batch1Facts] {
   // #5: EOS stopping parity across generate, beamSearch, and speculativeDecode.
   let cfg = ModelConfig{family: Spec.Llama, vocabSize: 12, hiddenSize: 8, numLayers: 2, numHeads: 4, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: true}
   let weights = Transformer.initWeights(cfg, 99)?
@@ -213,7 +213,7 @@ fn relClose(actual: Float64, expected: Float64, tol: Float64) -> Bool {
   F.abs(actual - expected) <= tol * F.abs(expected)
 }
 
-fn runBatch2() -> Result[Batch2Facts, KitError] {
+fn runBatch2() -> Fallible[Batch2Facts] {
   // #12: Special kernels within 1e-12 relative error, plus overflow-safe & -0.0-preserving Math.
   let t01 = Tensors.fromValues(&[0.0, 1.0], &[2], Dtypes.Float64)?
   let erfOut = Tensors.values(&Special.specialUnary(Special.Erf, &t01)?)

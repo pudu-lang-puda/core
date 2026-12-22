@@ -1,0 +1,89 @@
+/** @Kit.Classical.Geometry.Components — the directions in which rows vary most
+ *
+ * The directions come from the singular values of the centred matrix. Its covariance matrix would
+ * square them and lose the small ones to rounding.
+ */
+
+@since("0.1.0")
+module Kit.Classical.Geometry.Components
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table as Tables
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Tensor.Ops.Eigen as Eigen
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Classical.Geometry.Components.Components — the mean row, unit directions by falling variance, and the variance along each */
+@since("0.1.0")
+export type Components = { mean: Array[Float64], directions: Array[Array[Float64]], variances: Array[Float64] } derives Show, Ord, Encode, Decode
+
+/// The first `count` directions. The entry of largest magnitude in each is positive, which settles its sign.
+@since("0.1.0")
+export fn fitComponents(features: &Tensor, count: Int) -> Fallible[Components] {
+  let rows = Tables.matrixOf(features)?
+  let columns = features.shape[1]
+  let most = if rows.length() - 1 < columns { rows.length() - 1 } else { columns }
+
+  if count < 1 || count > most { return Error.fail(Error.InvalidArgument, "count must lie in 1 to " + most.toText() + ", not " + count.toText()) }
+
+  let mean = (0..columns).toArray().map(|column: Int| {
+      var sum = 0.0
+
+      for row in rows { sum = sum + (row[column] - rows[0][column]) }
+
+      rows[0][column] + sum / F.fromInt(rows.length())
+    })
+  let centred = Tables.tensorOf(&rows.map(|row: Array[Float64]| (0..columns).toArray().map(|at: Int| row[at] - mean[at])))?
+  let factor = Eigen.svd(&centred)?
+  let sizes = Tensors.values(&factor.s)
+  let turned = Tensors.values(&factor.vt)
+
+  Ok(Components {
+      mean: mean,
+      directions: (0..count).toArray().map(|at: Int| signed(turned.slice(at * columns, (at + 1) * columns))),
+      variances: sizes.slice(0, count).map(|size: Float64| size * size / F.fromInt(rows.length() - 1))
+    })
+}
+
+/// Every row less the mean, measured along the directions.
+@since("0.1.0")
+export fn project(components: &Components, features: &Tensor) -> Fallible[Tensor] {
+  Tables.tensorOf(&Tables.rowsOf(features, components.mean.length())?.map(|row: Array[Float64]| {
+        components.directions.map(|direction: Array[Float64]| {
+            var sum = 0.0
+
+            for at in 0..row.length() { sum = sum + (row[at] - components.mean[at]) * direction[at] }
+
+            sum
+          })
+      }))
+}
+
+/// The rows that lie at the `projected` places, back in the original columns.
+@since("0.1.0")
+export fn reconstruct(components: &Components, projected: &Tensor) -> Fallible[Tensor] {
+  let count = components.directions.length()
+
+  Tables.tensorOf(&Tables.rowsOf(projected, count)?.map(|place: Array[Float64]| {
+        (0..components.mean.length()).toArray().map(|at: Int| {
+            var sum = components.mean[at]
+
+            for along in 0..count { sum = sum + place[along] * components.directions[along][at] }
+
+            sum
+          })
+      }))
+}
+
+fn signed(direction: Array[Float64]) -> Array[Float64] {
+  var peak = 0.0
+
+  for part in direction { if F.abs(part) > F.abs(peak) { peak = part } }
+
+  if peak < 0.0 { direction.map(|part: Float64| -part) } else { direction }
+}

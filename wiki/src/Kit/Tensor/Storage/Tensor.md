@@ -24,13 +24,13 @@ Defines the tensor value: a record of shared packed lanes plus shape, strides, o
 ```pudu
 export type Tensor = { data: Lanes.Lanes, dtype: DType, shape: Array[Int], strides: Array[Int], offset: Int, device: Device }
 
-export fn fromValues(elements: &Array[Float64], shape: &Array[Int], dtype: DType) -> Result[Tensor, KitError]
+export fn fromValues(elements: &Array[Float64], shape: &Array[Int], dtype: DType) -> Fallible[Tensor]
 export fn wrap(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Tensor
 export fn wrapRounded(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Tensor
 export fn rounded(elements: &Array[Float64], dtype: DType) -> Array[Float64]
 export fn rank(tensor: &Tensor) -> Int
 export fn count(tensor: &Tensor) -> Int
-export fn extent(tensor: &Tensor, axis: Int) -> Result[Int, KitError]
+export fn extent(tensor: &Tensor, axis: Int) -> Fallible[Int]
 export fn byteSize(tensor: &Tensor) -> Int
 export fn isContiguous(tensor: &Tensor) -> Bool
 export fn isDense(tensor: &Tensor) -> Bool
@@ -39,8 +39,8 @@ export fn positionsOf(shape: &Array[Int], strides: &Array[Int], offset: Int) -> 
 export fn lanes(tensor: &Tensor) -> Lanes.Lanes
 export fn values(tensor: &Tensor) -> Array[Float64]
 export fn contiguous(tensor: &Tensor) -> Tensor
-export fn item(tensor: &Tensor) -> Result[Float64, KitError]
-export fn at(tensor: &Tensor, index: &Array[Int]) -> Result[Float64, KitError]
+export fn item(tensor: &Tensor) -> Fallible[Float64]
+export fn at(tensor: &Tensor, index: &Array[Int]) -> Fallible[Float64]
 export fn cast(tensor: &Tensor, dtype: DType) -> Tensor
 export fn describe(tensor: &Tensor) -> Str
 export fn physicalByteSize(tensor: &Tensor) -> Int
@@ -48,8 +48,8 @@ export fn storageOverheadRatio(tensor: &Tensor) -> Float64
 export fn allFinite(tensor: &Tensor) -> Bool
 export fn allBounded(tensor: &Tensor, limit: Float64) -> Bool
 export type ComplexTensor = { real: Tensor, imag: Tensor }
-export fn complexFromParts(real: Tensor, imag: Tensor) -> Result[ComplexTensor, KitError]
-export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Result[ComplexTensor, KitError]
+export fn complexFromParts(real: Tensor, imag: Tensor) -> Fallible[ComplexTensor]
+export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Fallible[ComplexTensor]
 ```
 
 `wrap` trusts its caller: the lanes must already be rounded onto `dtype`. `wrapRounded` performs that rounding. `fromValues` is the only entry that accepts caller-supplied `Float64` values and rounds them.
@@ -59,12 +59,14 @@ export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Result[Comp
 - The record fields are the complete tensor state. No other module stores data outside them.
 - `wrap` and `wrapRounded` set `offset` to zero and `strides` to row-major for the given shape. A view with other strides is built only by the Layout tier.
 - `device` is always `Devices.CPU` for tensors built here.
-- Errors flow through `Result[_, KitError]` using the error kinds `ShapeMismatch`, `InvalidArgument`, `OutOfBounds`.
+- Errors flow through `Fallible[_]` using the error kinds `ShapeMismatch`, `InvalidArgument`, `OutOfBounds`.
 
 ### Linkage
 
 - **Requires:** `Std.Lanes` (packed storage), [[Device]], [[DType]], [[Error]], [[Precision]] (rounding on write), [[Shape]] (validation, row-major strides, rendering)
 - **Consumed by:** [[View]], [[Create]], [[Elementwise]], [[Reduce]], [[Linalg]], [[Join]]
+
+- `complexMul` refuses real and imaginary parts of differing shapes.
 
 ## Algorithm
 
@@ -120,4 +122,4 @@ DEPTH status DEEP. The record exposes six fields and about twenty operations. Ca
 
 ## Referenced by
 
-[[View]] · [[Create]] · [[Elementwise]] · [[Reduce]] · [[Linalg]] · [[Join]]
+[[View]] · [[Create]] · [[Elementwise]] · [[Reduce]] · [[Linalg]] · [[Join]] · [[src/Kit/Classical/_MOC]]

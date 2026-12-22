@@ -13,7 +13,7 @@ import Kit.Arch.Language.Transformer as Transformer
 import Kit.Arch.Modalities.AudioClip as AudioClip
 import Kit.Arch.Modalities.Vision as Vision
 import Kit.Compute.Memory.Pool as Pool
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
 import Kit.Data.Formats.Parse as Parse
@@ -41,6 +41,7 @@ import Kit.Optim.Schedule.Rates as Rates
 import Kit.Peft.Adapters.Lora as Lora
 import Kit.Peft.Adapters.Lora {LoraAdapter}
 import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Peft.Config.Lora as LoraConfigs
 import Kit.Random.Sources.Stream as Streams
 import Kit.Safetensors.Codec.Archive as Archives
 import Kit.Safetensors.Codec.Archive {NamedTensor}
@@ -72,7 +73,7 @@ fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
   Result.unwrapOr(Tensors.fromValues(&vals, &shape, Dtypes.Float64), Tensors.wrap(Lanes.fromArray(&[]), [0], Dtypes.Float64))
 }
 
-fn runQualification() -> Result[QualFacts, KitError] {
+fn runQualification() -> Fallible[QualFacts] {
   // Scenario A: Train -> Checkpoint -> Restore
   let (_, layer) = Linear.create(&Streams.seeded(3), "lm", 2, 1, true, Dtypes.Float64)?
   let initParams = Modules.assemble(&layer)
@@ -101,7 +102,7 @@ fn runQualification() -> Result[QualFacts, KitError] {
   let scenarioB = loadedArchive.length() == 1 && genRes.tokens.length() == 4
 
   // Scenario C: PEFT LoRA Freeze -> Attach -> Reload -> Merge Parity
-  let (frozenW, bundle) = Lora.attach(&weights, LoraConfig{rank: 2, alpha: 4.0, targetSuffixes: ["wq"], freezeBase: true, seed: 4})?
+  let (frozenW, bundle) = Lora.attach(&weights, LoraConfig{rank: 2, alpha: 4.0, rule: LoraConfigs.PerRank, targetSuffixes: ["wq"], freezeBase: true, seed: 4})?
   let ad0 = bundle.adapters[0]
   let wq = Stores.get(&frozenW, ad0.name)?
   let updatedB = tensor([0.1, 0.2, 0.3, 0.4, -0.1, -0.2, 0.1, 0.2, 0.2, 0.1, -0.2, 0.3, 0.1, -0.1, 0.2, 0.1], [2, 8])

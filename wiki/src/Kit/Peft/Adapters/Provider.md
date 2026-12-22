@@ -26,19 +26,19 @@ export template AdapterResults[T, E = KitError] { ResultFields[T, E] }
 export trait ParameterAdapter {
   fn adapterName(self: &Self) -> Str
   fn parameterCount(self: &Self) -> Int
-  fn applyForward(self: &Self, x: &Tensor, baseWeight: &Tensor) -> Result[Tensor, KitError]
-  fn mergeInto(self: &Self, baseWeight: &Tensor) -> Result[Tensor, KitError]
-  fn unmergeFrom(self: &Self, mergedWeight: &Tensor) -> Result[Tensor, KitError]
+  fn applyForward(self: &Self, x: &Tensor, baseWeight: &Tensor) -> Fallible[Tensor]
+  fn mergeInto(self: &Self, baseWeight: &Tensor) -> Fallible[Tensor]
+  fn unmergeFrom(self: &Self, mergedWeight: &Tensor) -> Fallible[Tensor]
   fn exportRecord(self: &Self) -> AdapterRecord
 }
 
-export fn apply[A: ParameterAdapter](adapter: &A, x: &Tensor, baseWeight: &Tensor) -> Result[Tensor, KitError]
-export fn merge[A: ParameterAdapter](adapter: &A, baseWeight: &Tensor) -> Result[Tensor, KitError]
-export fn unmerge[A: ParameterAdapter](adapter: &A, mergedWeight: &Tensor) -> Result[Tensor, KitError]
-export fn mergeAll[A: ParameterAdapter](adapters: &Array[A], baseStore: &Store) -> Result[Store, KitError]
-export fn unmergeAll[A: ParameterAdapter](adapters: &Array[A], mergedStore: &Store) -> Result[Store, KitError]
+export fn apply[A: ParameterAdapter](adapter: &A, x: &Tensor, baseWeight: &Tensor) -> Fallible[Tensor]
+export fn merge[A: ParameterAdapter](adapter: &A, baseWeight: &Tensor) -> Fallible[Tensor]
+export fn unmerge[A: ParameterAdapter](adapter: &A, mergedWeight: &Tensor) -> Fallible[Tensor]
+export fn mergeAll[A: ParameterAdapter](adapters: &Array[A], baseStore: &Store) -> Fallible[Store]
+export fn unmergeAll[A: ParameterAdapter](adapters: &Array[A], mergedStore: &Store) -> Fallible[Store]
 export fn exportAll[A: ParameterAdapter](adapters: &Array[A]) -> Array[AdapterRecord]
-export fn verifyMergeParity[A: ParameterAdapter](adapter: &A, x: &Tensor, baseWeight: &Tensor, tol: Float64) -> Result[Float64, KitError]
+export fn verifyMergeParity[A: ParameterAdapter](adapter: &A, x: &Tensor, baseWeight: &Tensor, tol: Float64) -> Fallible[Float64]
 export fn statsFor[A: ParameterAdapter](baseStore: &Store, adapters: &Array[A]) -> ParameterStats
 ```
 

@@ -10,12 +10,12 @@ module Kit.Nn.Losses.Classification
 
 import Std.Math.Float as F
 import Kit.Autograd.Composite.Functions as Functions
-import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Select as Select
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Elementwise as Elementwise
@@ -23,7 +23,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 /// Cross-entropy against soft targets of the same shape as the logits.
 @since("0.1.0")
-export fn crossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result[(Tape, Var), KitError] {
+export fn crossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Taped[Var] {
   if logits.value.shape.isEmpty() { return Error.fail(Error.InvalidArgument, "cross entropy needs at least one axis") }
   if logits.value.shape != targets.value.shape {
     return Error.fail(Error.ShapeMismatch, "cross entropy logits " + Shape.render(&logits.value.shape) + " and targets " + Shape.render(&targets.value.shape) + " differ")
@@ -39,7 +39,7 @@ export fn crossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result[(Tape
 
 /// Cross-entropy against integer class indices shaped like the logits without their last axis.
 @since("0.1.0")
-export fn crossEntropyIndices(tape: &Tape, logits: &Var, indices: &Var) -> Result[(Tape, Var), KitError] {
+export fn crossEntropyIndices(tape: &Tape, logits: &Var, indices: &Var) -> Taped[Var] {
   let shape = logits.value.shape
   let rank = shape.length()
 
@@ -90,7 +90,7 @@ export fn crossEntropyIndices(tape: &Tape, logits: &Var, indices: &Var) -> Resul
 
 /// Binary cross-entropy from logits in the stable softplus form.
 @since("0.1.0")
-export fn binaryCrossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result[(Tape, Var), KitError] {
+export fn binaryCrossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Taped[Var] {
   if logits.value.shape != targets.value.shape {
     return Error.fail(Error.ShapeMismatch, "binary cross entropy logits " + Shape.render(&logits.value.shape) + " and targets " + Shape.render(&targets.value.shape) + " differ")
   }
@@ -117,16 +117,28 @@ export fn binaryCrossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Result
   Structure.mean(&eleventh, &loss)
 }
 
-/// KL divergence between target probabilities and log-probabilities of the same shape.
+/// KL divergence between target probabilities and log-probabilities of the same shape; a zero target contributes nothing.
 @since("0.1.0")
-export fn klDivergence(tape: &Tape, logProbabilities: &Var, targets: &Var) -> Result[(Tape, Var), KitError] {
+export fn klDivergence(tape: &Tape, logProbabilities: &Var, targets: &Var) -> Taped[Var] {
   if logProbabilities.value.shape != targets.value.shape {
     return Error.fail(Error.ShapeMismatch, "KL divergence inputs " + Shape.render(&logProbabilities.value.shape) + " and " + Shape.render(&targets.value.shape) + " differ")
   }
 
-  let (first, targetLog) = Arith.log(tape, targets)?
-  let (second, difference) = Arith.subtract(&first, &targetLog, logProbabilities)?
-  let (third, product) = Arith.multiply(&second, targets, &difference)?
+  for target in Tensors.values(&targets.value) {
+    if !(target >= 0.0) { return Error.fail(Error.InvalidArgument, "KL divergence needs target probabilities of at least zero, got " + show(target)) }
+  }
 
-  Structure.mean(&third, &product)
+  let dtype = targets.value.dtype
+  let none = Create.scalar(0.0, dtype)
+  let (tape1, impossible) = Tapes.constant(tape, Elementwise.compare(Elementwise.Equal, &targets.value, &none)?)
+  let (tape2, one) = Tapes.constant(&tape1, Create.scalar(1.0, dtype))
+  let (tape3, zero) = Tapes.constant(&tape2, none)
+  // Impossible classes read log(1) - 0, so neither infinity reaches the product or its gradient.
+  let (tape4, safeTargets) = Select.choose(&tape3, &impossible, &one, targets)?
+  let (tape5, safeLogs) = Select.choose(&tape4, &impossible, &zero, logProbabilities)?
+  let (tape6, targetLog) = Arith.log(&tape5, &safeTargets)?
+  let (tape7, difference) = Arith.subtract(&tape6, &targetLog, &safeLogs)?
+  let (tape8, product) = Arith.multiply(&tape7, targets, &difference)?
+
+  Structure.mean(&tape8, &product)
 }

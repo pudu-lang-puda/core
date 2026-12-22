@@ -1,12 +1,19 @@
-/** @Kit.Tensor.Ops.Eigen — symmetric eigendecomposition (`eigh`) via cyclic Jacobi rotations */
+/** @Kit.Tensor.Ops.Eigen — symmetric eigendecomposition and thin singular values via cyclic Jacobi rotations */
 @since("0.1.0")
 module Kit.Tensor.Ops.Eigen
 
 import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Order as Order
+import Kit.Tensor.Ops.Scale as Scale
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -21,10 +28,13 @@ export type SvdFactor = { u: Tensor, s: Tensor, vt: Tensor }
 /// Maximum number of cyclic Jacobi sweeps before stopping.
 const MAX_SWEEPS: Int = 64
 
-/// Off-diagonal convergence tolerance for Jacobi rotations.
-const JACOBI_TOL: Float64 = 1e-13
+/// Off-diagonal size at which rotations stop, relative to the length of the matrix or of the two columns.
+const JACOBI_TOL: Float64 = 1e-15
 
-/// Symmetry tolerance when validating input matrices.
+/// Column length, relative to the longest, below which a direction is rounding noise.
+const NEGLIGIBLE: Float64 = 1e-15
+
+/// Largest accepted asymmetry, relative to the scaled matrix.
 const SYMMETRY_TOL: Float64 = 1e-9
 
 /**
@@ -38,13 +48,14 @@ const SYMMETRY_TOL: Float64 = 1e-9
  */
 
 @since("0.1.0")
-export fn eigh(matrix: &Tensor) -> Result[EigenFactor, KitError] {
+export fn eigh(matrix: &Tensor) -> Fallible[EigenFactor] {
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
     return Error.fail(Error.ShapeMismatch, "eigh requires a non-empty square matrix, got " + Shape.render(&matrix.shape))
   }
 
   let n = matrix.shape[0]
-  var a = Tensors.values(matrix)
+  let scale = Scale.binaryScale(matrix, "eigh")?
+  var a = Tensors.values(matrix).map(|x: Float64| x / scale)
 
   for i in 0..n {
     for j in i + 1..n {
@@ -60,6 +71,8 @@ export fn eigh(matrix: &Tensor) -> Result[EigenFactor, KitError] {
   }
 
   var v = identityFlat(n)
+  var converged = false
+  let floor = JACOBI_TOL * lengthOf(&a) * F.fromInt(n)
 
   for _ in 0..MAX_SWEEPS {
     var maxOff = 0.0
@@ -72,13 +85,17 @@ export fn eigh(matrix: &Tensor) -> Result[EigenFactor, KitError] {
       }
     }
 
-    if maxOff < JACOBI_TOL { break }
+    if maxOff <= floor {
+      converged = true
+
+      break
+    }
 
     for p in 0..n {
       for q in p + 1..n {
         let apq = a[p * n + q]
 
-        if F.abs(apq) >= JACOBI_TOL {
+        if F.abs(apq) > floor {
           let app = a[p * n + p]
           let aqq = a[q * n + q]
           let tau = (aqq - app) / (2.0 * apq)
@@ -118,9 +135,11 @@ export fn eigh(matrix: &Tensor) -> Result[EigenFactor, KitError] {
     }
   }
 
+  if !converged { return Error.fail(Error.ResourceExhausted, "eigh did not converge in " + MAX_SWEEPS.toText() + " sweeps") }
+
   var evals: Array[Float64] = []
 
-  for i in 0..n { evals = evals.push(a[i * n + i]) }
+  for i in 0..n { evals = evals.push(a[i * n + i] * scale) }
 
   // Selection sort eigenvalues ascending and permute eigenvector columns identically.
   for i in 0..n {
@@ -152,71 +171,169 @@ export fn eigh(matrix: &Tensor) -> Result[EigenFactor, KitError] {
 }
 
 /**
- * Computes the thin Singular Value Decomposition `A = U * diag(s) * V^T` for a rank-2 matrix `[m, n]`
- * with `m >= n > 0`, returning singular values in descending order.
+ * Computes the thin Singular Value Decomposition `A = U * diag(s) * V^T` for a non-empty rank-2 matrix `[m, n]`,
+ * returning the `k = min(m, n)` singular values in descending order.
  *
- * @param matrix rank-2 tensor `[m, n]` (`m >= n`)
- * @returns `SvdFactor` holding `u` `[m, n]`, `s` `[n]`, and `vt` `[n, n]`
+ * @param matrix rank-2 tensor `[m, n]`
+ * @returns `SvdFactor` holding `u` `[m, k]`, `s` `[k]`, and `vt` `[k, n]`
  */
 
 @since("0.1.0")
-export fn svd(matrix: &Tensor) -> Result[SvdFactor, KitError] {
-  if Tensors.rank(matrix) != 2 || matrix.shape[0] < matrix.shape[1] || matrix.shape[1] < 1 {
-    return Error.fail(Error.ShapeMismatch, "svd requires rank-2 [m, n] with m >= n > 0, got " + Shape.render(&matrix.shape))
+export fn svd(matrix: &Tensor) -> Fallible[SvdFactor] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] < 1 || matrix.shape[1] < 1 {
+    return Error.fail(Error.ShapeMismatch, "svd requires a non-empty rank-2 [m, n], got " + Shape.render(&matrix.shape))
+  }
+  if matrix.shape[0] < matrix.shape[1] {
+    let flipped = svd(&View.transpose(matrix, 0, 1)?)?
+
+    return Ok(SvdFactor{u: View.transpose(&flipped.vt, 0, 1)?, s: flipped.s, vt: View.transpose(&flipped.u, 0, 1)?})
   }
 
   let m = matrix.shape[0]
   let n = matrix.shape[1]
-  let a = Tensors.values(matrix)
-  var gram: Array[Float64] = []
+  let scale = Scale.binaryScale(matrix, "svd")?
+  let (work, basis) = orthogonalized(Tensors.values(matrix).map(|x: Float64| x / scale), m, n)?
+  var lengths: Array[Float64] = []
 
-  for i in 0..n {
-    for j in 0..n {
-      var dot = 0.0
+  for k in 0..n { lengths = lengths.push(lengthOf(&columnOf(&work, n, k))) }
 
-      for r in 0..m { dot = dot + a[r * n + i] * a[r * n + j] }
+  let order = Order.ranked(&lengths, true)
+  let least = NEGLIGIBLE * F.fromInt(m) * lengths[order[0]]
+  var columns: Array[Array[Float64]] = []
+  var s: Array[Float64] = []
+  var vt: Array[Float64] = []
 
-      gram = gram.push(dot)
+  for source in order {
+    let length = lengths[source]
+    let direction = if length > least {
+      columnOf(&work, n, source).map(|x: Float64| x / length)
+    } else {
+      completing(&columns, m)
     }
+
+    columns = columns.push(direction)
+    s = s.push(length * scale)
+    vt = vt.concat(columnOf(&basis, n, source))
   }
 
-  let gramT = Tensors.fromValues(&gram, &[n, n], matrix.dtype)?
-  let eig = eigh(&gramT)?
-  let evAsc = Tensors.values(&eig.values)
-  let vvAsc = Tensors.values(&eig.vectors)
-  var sDesc: Array[Float64] = []
-  var vt: Array[Float64] = []
   var u: Array[Float64] = []
 
-  for _ in 0..m * n { u = u.push(0.0) }
-
-  for k in 0..n {
-    let srcCol = n - 1 - k
-    let lam = if evAsc[srcCol] > 0.0 { evAsc[srcCol] } else { 0.0 }
-    let sigma = Option.unwrapOr(F.sqrt(lam), 0.0)
-
-    sDesc = sDesc.push(sigma)
-
-    for j in 0..n { vt = vt.push(vvAsc[j * n + srcCol]) }
-
-    if sigma > 1e-12 {
-      for r in 0..m {
-        var acc = 0.0
-
-        for j in 0..n { acc = acc + a[r * n + j] * vvAsc[j * n + srcCol] }
-
-        u[r * n + k] = acc / sigma
-      }
-    }
+  for row in 0..m {
+    for column in columns { u = u.push(column[row]) }
   }
 
-  let uT = Tensors.fromValues(&u, &[m, n], matrix.dtype)?
-  let sT = Tensors.fromValues(&sDesc, &[n], matrix.dtype)?
-  let vtT = Tensors.fromValues(&vt, &[n, n], matrix.dtype)?
-
-  Ok(SvdFactor{u: uT, s: sT, vt: vtT})
+  Ok(SvdFactor {
+      u: Tensors.fromValues(&u, &[m, n], matrix.dtype)?,
+      s: Tensors.fromValues(&s, &[n], matrix.dtype)?,
+      vt: Tensors.fromValues(&vt, &[n, n], matrix.dtype)?
+    })
 }
 
+/// Rotates the columns of an `[m, n]` matrix until they are mutually orthogonal; answers them with the rotation.
+fn orthogonalized(values: Array[Float64], m: Int, n: Int) -> Fallible[(Array[Float64], Array[Float64])] {
+  var a = values
+  var v = identityFlat(n)
+  let least = NEGLIGIBLE * F.fromInt(m) * lengthOf(&a)
+
+  for _ in 0..MAX_SWEEPS {
+    var rotated = false
+
+    for p in 0..n {
+      for q in p + 1..n {
+        let left = columnOf(&a, n, p)
+        let right = columnOf(&a, n, q)
+        let leftSize = lengthOf(&left)
+        let rightSize = lengthOf(&right)
+        let overlap = dotOf(&left, &right)
+
+        // A column of rounding noise has no direction of its own to separate.
+        if leftSize > least && rightSize > least && F.abs(overlap) > JACOBI_TOL * F.fromInt(m) * leftSize * rightSize {
+          let tau = (rightSize * rightSize - leftSize * leftSize) / (2.0 * overlap)
+          let root = Option.unwrapOr(F.sqrt(1.0 + tau * tau), 1.0)
+          let t = if tau >= 0.0 { 1.0 / (tau + root) } else { -1.0 / (-tau + root) }
+          let c = 1.0 / Option.unwrapOr(F.sqrt(1.0 + t * t), 1.0)
+
+          a = turned(&a, n, p, q, c, t * c)
+          v = turned(&v, n, p, q, c, t * c)
+          rotated = true
+        }
+      }
+    }
+
+    if !rotated { return Ok((a, v)) }
+  }
+
+  Error.fail(Error.ResourceExhausted, "svd did not converge in " + MAX_SWEEPS.toText() + " sweeps")
+}
+
+/// Columns `p` and `q` of a row-major matrix turned by the rotation with cosine `c` and sine `s`.
+fn turned(a: &Array[Float64], n: Int, p: Int, q: Int, c: Float64, s: Float64) -> Array[Float64] {
+  var out = *a
+
+  for row in 0..a.length() / n {
+    let left = a[row * n + p]
+    let right = a[row * n + q]
+
+    out[row * n + p] = c * left - s * right
+    out[row * n + q] = s * left + c * right
+  }
+
+  out
+}
+
+/// A unit vector orthogonal to every one of fewer than `m` orthonormal `columns`.
+fn completing(columns: &Array[Array[Float64]], m: Int) -> Array[Float64] {
+  var best = columnOf(&identityFlat(m), m, 0)
+  var bestSize = 0.0
+
+  for axis in 0..m {
+    var candidate = columnOf(&identityFlat(m), m, axis)
+
+    // The second pass removes what rounding left of the first.
+    for _ in 0..2 {
+      for column in *columns {
+        let overlap = dotOf(&candidate, &column)
+
+        for i in 0..m { candidate[i] = candidate[i] - overlap * column[i] }
+      }
+    }
+
+    let size = lengthOf(&candidate)
+
+    if size > bestSize {
+      best = candidate.map(|x: Float64| x / size)
+      bestSize = size
+    }
+
+    // Some axis always keeps at least 1/m of its squared length, so a candidate this long is accurate.
+    if size * size * F.fromInt(m) >= 0.5 { return best }
+  }
+
+  best
+}
+
+/// Column `k` of a row-major matrix with `n` columns.
+fn columnOf(a: &Array[Float64], n: Int, k: Int) -> Array[Float64] {
+  var out: Array[Float64] = []
+
+  for row in 0..a.length() / n { out = out.push(a[row * n + k]) }
+
+  out
+}
+
+/// Inner product.
+fn dotOf(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
+  var total = 0.0
+
+  for i in 0..a.length() { total = total + a[i] * b[i] }
+
+  total
+}
+
+/// Euclidean length.
+fn lengthOf(v: &Array[Float64]) -> Float64 { Elementary.sqrt(dotOf(v, v)) }
+
+/// The `n` by `n` identity, row-major.
 fn identityFlat(n: Int) -> Array[Float64] {
   var out: Array[Float64] = []
 
@@ -225,4 +342,72 @@ fn identityFlat(n: Int) -> Array[Float64] {
   }
 
   out
+}
+
+/// Entry below the diagonal, relative to the largest entry, at which the triangular form is reached.
+const SCHUR_TOL: Float64 = 1e-9
+
+/// Whether the matrix equals its transpose.
+fn isSymmetric(values: &Array[Float64], n: Int) -> Bool {
+  for row in 0..n {
+    for col in 0..row {
+      if values[row * n + col] != values[col * n + row] { return false }
+    }
+  }
+
+  true
+}
+
+/// Largest magnitude among the entries, or among those below the diagonal only.
+fn largest(values: &Array[Float64], n: Int, belowOnly: Bool) -> Float64 {
+  var most = 0.0
+
+  for i in 0..values.length() {
+    if (!belowOnly || i / n > i % n) && F.abs(values[i]) > most { most = F.abs(values[i]) }
+  }
+
+  most
+}
+
+/**
+ * Real eigenvalues of a square matrix with the orthogonal basis of its triangular form.
+ * A symmetric matrix goes to `eigh`; any other is reduced by QR steps `A <- R * Q`.
+ * Complex eigenvalues never leave a triangle, so a matrix that keeps an entry below its diagonal is refused.
+ *
+ * @param matrix square rank-2 matrix `[n, n]`
+ * @param maxIter positive QR step count
+ * @returns `EigenFactor` holding `values` `[n]` and the basis `vectors` `[n, n]`
+ */
+
+@since("0.1.0")
+export fn realSchur(matrix: &Tensor, maxIter: Int) -> Fallible[EigenFactor] {
+  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 || maxIter < 1 {
+    return Error.fail(Error.InvalidArgument, "eigenvalues require a non-empty square matrix and maxIter >= 1")
+  }
+
+  let n = matrix.shape[0]
+
+  if isSymmetric(&Tensors.values(matrix), n) { return eigh(matrix) }
+
+  var form = Tensors.cast(matrix, Dtypes.Float64)
+  var basis = Tensors.fromValues(&identityFlat(n), &[n, n], Dtypes.Float64)?
+
+  for _ in 0..maxIter {
+    let factor = Decomp.qr(&form)?
+
+    form = Linalg.matmul(&factor.r, &factor.q)?
+    basis = Linalg.matmul(&basis, &factor.q)?
+  }
+
+  let values = Tensors.values(&form)
+
+  if !(largest(&values, n, true) <= SCHUR_TOL * largest(&values, n, false)) {
+    return Error.fail(Error.UnsupportedOperation, "no triangular form after " + maxIter.toText() + " steps: the eigenvalues are complex, or close in magnitude")
+  }
+
+  var diagonal: Array[Float64] = []
+
+  for i in 0..n { diagonal = diagonal.push(values[i * n + i]) }
+
+  Ok(EigenFactor{values: Tensors.fromValues(&diagonal, &[n], Dtypes.Float64)?, vectors: basis})
 }

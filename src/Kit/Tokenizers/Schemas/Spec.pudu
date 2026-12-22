@@ -2,7 +2,7 @@
 @since("0.1.0")
 module Kit.Tokenizers.Schemas.Spec
 
-import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Validation.Provider as Provider
 import Kit.Core.Validation.Rules as Rules
 import Kit.Tokenizers.Models.Subword as Subword
@@ -47,7 +47,7 @@ export fn validateSpec(spec: &VocabSpec) -> Validation.ValidationResult {
  */
 
 @since("0.1.0")
-export fn enforceSpec(spec: VocabSpec) -> Result[VocabSpec, KitError] {
+export fn enforceSpec(spec: VocabSpec) -> Fallible[VocabSpec] {
   let schema = vocabSpecSchema()
 
   Rules.enforce(&schema, spec)

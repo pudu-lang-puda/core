@@ -1,0 +1,277 @@
+/** @Test.Kit.ModuleSurfaceTest — pruning counts, containers, packed sequences, deferred layers, parametrizations, and transformer stacks */
+module ModuleSurfaceTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Layers.Activation as Activation
+import Kit.Nn.Layers.GradClipExt as Global
+import Kit.Nn.Layers.LazyModules as Lazy
+import Kit.Nn.Modules.Containers as Containers
+import Kit.Nn.Modules.Hooks as Hooks
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.Recurrent.TransformerModules as Stacks
+import Kit.Nn.State.Parametrize {ParametrizationList}
+import Kit.Nn.State.Parametrize as Parametrize
+import Kit.Nn.State.Pruning as Pruning
+import Kit.Nn.State.Store as Stores
+import Kit.Nn.State.Utils as Utils
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.ModuleSurfaceTest.Claim — one behaviour, and whether it was seen */
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type SurfaceFacts = { unseen: Array[Str], accepted: Array[Str] }
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Tensor {
+  match Tensors.fromValues(&values, &shape, Dtypes.Float64) {
+    case Ok(tensor) => tensor
+    case Err(problem) => panic(problem.message)
+  }
+}
+
+/// `count` distinct values of alternating sign.
+fn ramp(shape: Array[Int], count: Int) -> Tensor {
+  t((0..count).toArray().map(|step: Int| F.sin(F.fromInt(3 * step + 1)) + 0.01 * F.fromInt(step)), shape)
+}
+
+fn zeros(tensor: &Tensor) -> Int { Tensors.values(tensor).filter(|value: Float64| value == 0.0).length() }
+
+/// A fraction such as `0.29` of a hundred is stored just below 29, and still prunes 29.
+fn pruneCounts() -> Fallible[Bool] {
+  let s = Streams.seeded(4)
+  let line = ramp([100], 100)
+  let table = ramp([10, 4], 40)
+  let smallest = Pruning.l1Unstructured(&line, 0.29)?
+  let (_, drawn) = Pruning.randomUnstructured(&s, &line, 0.29)?
+  let rows = Pruning.lnStructured(&table, 0.7, 2.0)?
+  let (_, drawnRows) = Utils.randomStructured(&s, &table, 0.7)?
+  let together = Global.globalUnstructured(&[line, table], 0.55)?
+
+  Ok(zeros(&smallest.pruned) == 29 && zeros(&drawn.pruned) == 29 && zeros(&rows.pruned) == 28 && zeros(&drawnRows.pruned) == 28
+      && zeros(&together[0]) + zeros(&together[1]) == 77)
+}
+
+fn pruneSmallest() -> Fallible[Bool] {
+  let kept = Pruning.l1Unstructured(&t([0.1, -5.0, 0.2, 3.0], [4]), 0.5)?
+  let method = Lazy.BasePruningMethod{name: "rows", amount: 0.5, structured: true, normP: 1.0}
+  let (_, rows) = Lazy.applyPruningMethod(&Streams.seeded(1), &method, &t([1.0, 1.0, 3.0, -4.0], [2, 2]))?
+
+  Ok(Tensors.values(&kept.pruned) == [0.0, -5.0, 0.0, 3.0] && Tensors.values(&kept.mask) == [0.0, 1.0, 0.0, 1.0]
+      && Tensors.values(&rows.pruned) == [0.0, 0.0, 3.0, -4.0])
+}
+
+fn prunedState() -> Fallible[Bool] {
+  let original = t([1.0, 2.0], [2])
+  let first = Stores.insert(&Stores.empty(), "w", t([1.0, 0.0], [2]))?
+  let second = Stores.insert(&first, "w_orig", original)?
+  let store = Stores.insert(&second, "w_mask", t([1.0, 0.0], [2]))?
+  let cleared = Hooks.remove(&store, "w")?
+
+  Ok(Parametrize.isPruned(&store, "w") && !Parametrize.isPruned(&cleared, "w") && Stores.names(&cleared) == ["w"]
+      && Tensors.values(&Stores.get(&cleared, "w")?) == [1.0, 0.0])
+}
+
+fn containers() -> Fallible[Bool] {
+  let gelu = Activation.gelu("a")
+  let relu = Activation.relu("b")
+  let list = Containers.appendModule(&Containers.moduleList(&[gelu]), relu)
+  let dict = Containers.putModule(&Containers.putModule(&Containers.putModule(&Containers.moduleDict(), "y", gelu), "x", relu), "y", relu)
+  let params = Containers.appendParam(&Containers.parameterList(&[t([1.0], [1])]), t([2.0], [1]))
+  let named = Containers.putParam(&Containers.putParam(&Containers.parameterDict(), "q", t([1.0], [1])), "p", t([3.0], [1]))
+
+  Ok((Containers.moduleAt(&list, 1)?).name == "b" && Containers.moduleKeys(&dict) == ["y", "x"] && (Containers.getModule(&dict, "y")?).name == "b"
+      && Tensors.values(&Containers.paramAt(&params, 1)?) == [2.0] && Containers.paramKeys(&named) == ["q", "p"]
+      && Tensors.values(&Containers.getParam(&named, "p")?) == [3.0])
+}
+
+/// Packing orders by length and time, and unpacking restores the batch order and the padding.
+fn packing() -> Fallible[Bool] {
+  let padded = t([1.0, 2.0, 0.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0], [3, 3])
+  let packed = Containers.packPaddedSequence(&padded, &[2, 3, 1], true, false)?
+  let (restored, lengths) = Containers.padPackedSequence(&packed, true, -1.0)?
+  let (timeFirst, _) = Containers.padPackedSequence(&packed, false, 0.0)?
+  let pieces = Utils.unpadSequence(&padded, &[2, 3, 1])?
+
+  Ok(packed.batchSizes == [3, 2, 1] && Tensors.values(&packed.data) == [3.0, 1.0, 6.0, 4.0, 2.0, 5.0] && lengths == [2, 3, 1]
+      && Tensors.values(&restored) == [1.0, 2.0, -1.0, 3.0, 4.0, 5.0, 6.0, -1.0, -1.0]
+      && Tensors.values(&timeFirst) == [1.0, 3.0, 6.0, 2.0, 4.0, 0.0, 0.0, 5.0, 0.0] && Tensors.values(&pieces[1]) == [3.0, 4.0, 5.0])
+}
+
+fn parametrizations() -> Fallible[Bool] {
+  let store = Stores.insert(&Stores.empty(), "w", t([1.0, -2.0], [2]))?
+  let none = ParametrizationList{original: t([0.0], [1]), transforms: []}
+  let double = |x: Tensor| Elementwise.binary(Elementwise.Add, &x, &x)
+  let negate = |x: Tensor| Elementwise.unary(Elementwise.Negate, &x)
+  let (once, first) = Parametrize.registerParametrization(&store, "w", &none, double)?
+  let (twice, both) = Parametrize.registerParametrization(&once, "w", &first, negate)?
+  let plain = Parametrize.removeParametrizations(&twice, "w", &both, false)?
+  let baked = Parametrize.removeParametrizations(&twice, "w", &both, true)?
+  let (moved, _) = Parametrize.transferParametrizationsAndParams(&twice, &Stores.empty(), "w", &both)?
+  let (warm, value) = Hooks.cached(&Hooks.ParametrizationCache{active: true, entries: mapOf([])}, "w", &both)?
+  let (_, cold) = Hooks.cached(&Hooks.emptyCache(), "w", &both)?
+
+  Ok(Parametrize.isParametrized(&twice, "w") && !Parametrize.isParametrized(&plain, "w")
+      && Tensors.values(&Stores.get(&twice, "w")?) == [-2.0, 4.0] && Tensors.values(&Stores.get(&plain, "w")?) == [1.0, -2.0]
+      && Tensors.values(&Stores.get(&baked, "w")?) == [-2.0, 4.0] && Tensors.values(&Stores.get(&moved, "w")?) == [-2.0, 4.0]
+      && Tensors.values(&value) == [-2.0, 4.0] && Tensors.values(&cold) == [-2.0, 4.0] && warm.entries.containsKey("w"))
+}
+
+fn normalizedWeights() -> Fallible[Bool] {
+  let weight = t([3.0, 4.0, 0.0, 5.0], [2, 2])
+  let scaled = Parametrize.removeWeightNorm(&weight, &t([10.0, 1.0], [2]))?
+  let q = Utils.orthogonal(&weight)?
+  let v = Tensors.values(&q)
+  let (_, _, sigma) = Parametrize.spectralNorm(&t([3.0, 0.0, 0.0, 1.0], [2, 2]), &t([1.0, 1.0], [2]), 40, 1e-12)?
+  let fixed = Parametrize.removeSpectralNorm(&t([3.0, 0.0, 0.0, 1.0], [2, 2]), &t([1.0, 0.0], [2]), &t([1.0, 0.0], [2]), 1e-12)?
+
+  Ok(Tensors.values(&scaled) == [6.0, 8.0, 0.0, 1.0] && F.abs(v[0] * v[1] + v[2] * v[3]) < 1e-12 && F.abs(v[0] * v[0] + v[2] * v[2] - 1.0) < 1e-12
+      && F.abs(sigma - 3.0) < 1e-9 && Tensors.values(&fixed) == [1.0, 0.0, 0.0, 1.0 / 3.0])
+}
+
+fn deferred(name: Str) -> Lazy.LazyModuleMixin {
+  Lazy.LazyModuleMixin{name: name, dtype: Dtypes.Float64, initialized: false, materialized: None}
+}
+
+/// A deferred layer takes its input width from the first input.
+fn deferredLayers() -> Fallible[Bool] {
+  let s = Streams.seeded(2)
+  let (_, line, linear) = Lazy.materializeLazyLinear(&s, &Lazy.LazyLinear{mixin: deferred("l"), outFeatures: 4, useBias: false}, &ramp([2, 3], 6))?
+  let (_, _, one) = Lazy.materializeLazyConv1d(&s, &Lazy.LazyConv1d{mixin: deferred("c"), outChannels: 4, kernel: 2, stride: 1, padding: 0, dilation: 1, useBias: false}, &ramp([1, 3, 5], 15))?
+  let (_, _, two) = Lazy.materializeLazyConv2d(&s, &Lazy.LazyConv2d{mixin: deferred("c"), outChannels: 4, kernel: [2, 3], stride: [1, 1], padding: [0, 0], dilation: [1, 1], useBias: false}, &ramp([1, 3, 4, 4], 48))?
+  let (_, _, three) = Lazy.materializeLazyConv3d(&s, &Lazy.LazyConv3d{mixin: deferred("c"), outChannels: 4, kernel: [1, 2, 3], stride: [1, 1, 1], padding: [0, 0, 0], dilation: [1, 1, 1], useBias: false}, &ramp([1, 2, 3, 3, 3], 54))?
+  let (_, turned) = Lazy.materializeLazyConvTranspose2d(&s, &Lazy.LazyConvTranspose2d{mixin: deferred("t"), outChannels: 4, kernel: [2, 3], stride: [1, 1], padding: [0, 0], useBias: true, weight: None, bias: None}, &ramp([1, 3, 4, 4], 48))?
+  let (_, norm) = Lazy.materializeLazyBatchNorm2d(&Lazy.LazyBatchNorm2d{mixin: deferred("n"), momentum: 0.1, eps: 1e-5}, &ramp([1, 3, 4, 4], 48))?
+  let (channels, _) = Lazy.applyLazyInstanceNorm(&ramp([1, 3, 4, 4], 48), 2, 1e-5)?
+  let turnedShape = match turned.weight {
+    case Some(weight) => weight.shape
+    case None => []
+  }
+
+  Ok(Lazy.isLazyInitialized(&line.mixin) && Modules.parameters(&linear) == 12 && Modules.parameters(&one) == 24 && Modules.parameters(&two) == 72
+      && Modules.parameters(&three) == 48 && turnedShape == [3, 4, 2, 3] && norm.channels == 3 && channels == 3)
+}
+
+/// The answer of a two-layer encoder and decoder for `source` and `target`, and the parameters without a gradient.
+fn translate(source: &Tensor, target: &Tensor) -> Fallible[(Array[Float64], Int, Int)] {
+  let (_, model) = Stacks.createTransformer(&Streams.seeded(3), "m", 4, 2, 2, 2, 6, 0.0, true, Dtypes.Float64)?
+  let store = Stacks.transformerParams(&model)?
+  let (bare, bound) = Stores.bind(&Tapes.empty(), &store)
+  let (withSource, src) = Tapes.leaf(&bare, *source)
+  let (withTarget, tgt) = Tapes.leaf(&withSource, *target)
+  let pass = Modules.begin(&withTarget, &bound, Modules.TRAINING, Streams.seeded(1))
+  let (ran, out) = Stacks.transformerForward(&model, &pass, &src, &tgt)?
+  let (weighed, weights) = Tapes.constant(&ran.tape, ramp(out.value.shape, Tensors.count(&out.value)))
+  let (scaled, product) = Arith.multiply(&weighed, &out, &weights)?
+  let (summed, loss) = Structure.sum(&scaled, &product)?
+  let (_, grads) = Backward.backward(&summed, &loss)?
+  let found = Stores.gradientsOf(&grads, &bound, &store)?
+  var silent = 0
+
+  for name in Stores.names(&found) {
+    if zeros(&Stores.get(&found, name)?) == Tensors.count(&Stores.get(&found, name)?) { silent = silent + 1 }
+  }
+
+  Ok((Tensors.values(&out.value), Stores.count(&store) - Stores.count(&found) + silent, Stores.count(&store)))
+}
+
+/// Every one of the 316 encoder and 492 decoder weights learns, and the first target step reads the whole source.
+fn transformers() -> Fallible[Bool] {
+  let source = ramp([1, 3, 4], 12)
+  let target = ramp([1, 3, 4], 12)
+  var lateSource = Tensors.values(&source)
+
+  lateSource[9] = lateSource[9] + 1.0
+
+  let (base, silent, count) = translate(&source, &target)?
+  let (other, _, _) = translate(&t(lateSource, [1, 3, 4]), &target)?
+
+  Ok(silent == 0 && count == 808 && base.slice(0, 4) != other.slice(0, 4))
+}
+
+fn recurrentStack() -> Fallible[Bool] {
+  let base = Stacks.RNNBase{name: "r", inputSize: 3, hiddenSize: 2, numLayers: 2, nonlinearity: Stacks.RnnTanh, useBias: true, dtype: Dtypes.Float64}
+  let (_, rnn) = Stacks.createRnn(&Streams.seeded(5), &base)?
+  let (outputs, last) = Stacks.rnnForward(&rnn, &ramp([4, 2, 3], 24), &None)?
+
+  Ok(outputs.shape == [4, 2, 2] && last.shape == [2, 2, 2] && Tensors.values(&outputs).slice(12, 16) == Tensors.values(&last).slice(4, 8))
+}
+
+fn claims() -> Array[Claim] {
+  [
+    Claim{name: "a fraction prunes that many entries", seen: pruneCounts()},
+    Claim{name: "the smallest entries are pruned", seen: pruneSmallest()},
+    Claim{name: "removing a mask keeps the masked weight", seen: prunedState()},
+    Claim{name: "containers keep order and answer by key", seen: containers()},
+    Claim{name: "packed sequences unpack to the same batch", seen: packing()},
+    Claim{name: "parametrizations compose, bake, and move", seen: parametrizations()},
+    Claim{name: "normalized weights have their norms", seen: normalizedWeights()},
+    Claim{name: "deferred layers infer their width", seen: deferredLayers()},
+    Claim{name: "a transformer learns in every weight", seen: transformers()},
+    Claim{name: "stacked recurrence feeds each layer the one below", seen: recurrentStack()}
+  ]
+}
+
+fn unseen(claim: Claim) -> Array[Str] {
+  match claim.seen {
+    case Err(problem) => [claim.name + " failed: " + problem.message]
+    case Ok(held) => if held { [] } else { [claim.name + ": not so"] }
+  }
+}
+
+fn accepted[T](name: Str, found: Fallible[T]) -> Array[Str] {
+  match found {
+    case Ok(_) => [name + " is accepted"]
+    case Err(_) => []
+  }
+}
+
+fn refusals() -> Array[Str] {
+  let w = ramp([2, 2], 4)
+  let two = t([1.0, 1.0], [2])
+  let short = t([1.0], [1])
+  let empty = Containers.moduleDict()
+
+  accepted("a fusion with too few running means", Pruning.fuseLinearBnWeights(&w, &two, &short, &two, &two, &two, 1e-5))
+    .concat(accepted("a convolution fusion with too few scales", Utils.fuseConvBnWeights(&ramp([2, 1, 1, 1], 2), &two, &two, &two, &short, &two, 1e-5)))
+    .concat(accepted("an absent module", Containers.getModule(&empty, "x")))
+    .concat(accepted("unsorted lengths called sorted", Containers.packPaddedSequence(&w, &[1, 2], true, true)))
+    .concat(accepted("a mask that was never set", Hooks.remove(&Stores.empty(), "w")))
+    .concat(accepted("a deferred layer over the wrong rank", Lazy.applyLazyInstanceNorm(&w, 2, 1e-5)))
+    .concat(accepted("integer weights", Parametrize.skipInit(&[2], Dtypes.Int32)))
+}
+
+fn surfaceSchema() -> Validator.Validator[SurfaceFacts] {
+  Rules.schema([
+      Rules.check("unseen", |f: SurfaceFacts| f.unseen.isEmpty(), Rules.isTrue, "Unseen", "Every claimed behaviour is seen."),
+      Rules.check("accepted", |f: SurfaceFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Malformed calls are refused.")
+    ])
+}
+
+fn main() -> Int {
+  var missing: Array[Str] = []
+
+  for claim in claims() { missing = missing.concat(unseen(claim)) }
+
+  let facts = SurfaceFacts{unseen: missing, accepted: refusals()}
+
+  for line in facts.unseen.concat(facts.accepted) { let _reported = Io.writeErrorLine(line) }
+
+  let checks = Test.suite("ModuleSurface", &[Test.that("module surfaces behave as described", Rules.holds(&surfaceSchema(), facts))])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

@@ -1,0 +1,148 @@
+/** @Kit.Distributed.Process.Collective — collectives between the processes of a group
+ *
+ * Rank zero combines the shares with the collectives that work inside one process, in the order of
+ * the ranks, so both kinds answer the same bits. Every rank of a group makes the same calls in the
+ * same order.
+ */
+
+@since("0.1.0")
+module Kit.Distributed.Process.Collective
+
+import Std.Sort as Sort
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Distributed.Collectives.Comm as Comm
+import Kit.Distributed.Config.Topology {ReduceOp}
+import Kit.Distributed.Config.Topology as Topology
+import Kit.Distributed.Process.Frame {Call, Collective}
+import Kit.Distributed.Process.Frame as Frames
+import Kit.Distributed.Process.Group {Group}
+import Kit.Distributed.Process.Group as Groups
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/// The shares of an exchange in the order of the ranks.
+type Shares = Array[Option[Tensor]]
+
+/// How rank zero makes one answer of the shares of each collective.
+const COMBINERS: Map[Collective, fn(Call, Shares) -> Fallible[Option[Tensor]]] = mapOf([
+    (Frames.AllReduce, combineReduce),
+    (Frames.Broadcast, combineBroadcast),
+    (Frames.AllGather, combineGather),
+    (Frames.Barrier, |_call: Call, _shares: Shares| Ok(None))
+  ])
+
+/// The tensors of all ranks combined with `op`; their shapes and dtypes are equal.
+@since("0.1.0")
+export fn allReduce(group: &Group, op: ReduceOp, tensor: &Tensor) -> Fallible[Tensor] { reduceNamed(group, op, tensor, "") }
+
+/// The tensor of rank `source` at every rank; only that rank gives one.
+@since("0.1.0")
+export fn broadcast(group: &Group, source: Int, tensor: Option[Tensor]) -> Fallible[Tensor] {
+  if source < 0 || source >= group.size {
+    return Error.fail(Error.OutOfBounds, "rank " + source.toText() + " is not in a group of " + group.size.toText())
+  }
+
+  answered(run(group, Call{..callOf(Frames.Broadcast), source: source}, tensor)?)
+}
+
+/// The tensors of all ranks joined along `axis` in the order of the ranks.
+@since("0.1.0")
+export fn allGather(group: &Group, tensor: &Tensor, axis: Int) -> Fallible[Tensor] {
+  answered(run(group, Call{..callOf(Frames.AllGather), axis: axis}, Some(*tensor))?)
+}
+
+/// Answers once every rank has come to its barrier.
+@since("0.1.0")
+export fn barrier(group: &Group) -> Fallible[()] {
+  let _none = run(group, callOf(Frames.Barrier), None)?
+
+  Ok(())
+}
+
+/// `store` with every tensor combined with those of the same name at the other ranks.
+@since("0.1.0")
+export fn reduceStore(group: &Group, op: ReduceOp, store: &Store) -> Fallible[Store] {
+  var next = *store
+
+  for name in Sort.qsort(&Stores.names(store)) {
+    next = Stores.replace(&next, name, reduceNamed(group, op, &Stores.get(store, name)?, name)?)?
+  }
+
+  Ok(next)
+}
+
+fn reduceNamed(group: &Group, op: ReduceOp, tensor: &Tensor, label: Str) -> Fallible[Tensor] {
+  answered(run(group, Call{..callOf(Frames.AllReduce), op: op, label: label}, Some(*tensor))?)
+}
+
+fn callOf(collective: Collective) -> Call { Call{collective: collective, op: Topology.Sum, source: 0, axis: 0, label: ""} }
+
+fn run(group: &Group, call: Call, share: Option[Tensor]) -> Fallible[Option[Tensor]] {
+  let Some(combine) = COMBINERS.get(call.collective) else {
+    return Error.fail(Error.UnsupportedOperation, Frames.describe(&call) + " has no implementation")
+  }
+
+  Groups.exchange(group, call, share, |shares: Shares| combine(call, shares))
+}
+
+fn answered(tensor: Option[Tensor]) -> Fallible[Tensor] {
+  match tensor {
+    case Some(held) => Ok(held)
+    case None => Error.fail(Error.CorruptArtifact, "the answer of rank 0 has no tensor")
+  }
+}
+
+fn combineReduce(call: Call, shares: Shares) -> Fallible[Option[Tensor]] {
+  let tensors = present(&shares)?
+
+  for rank in 1..tensors.length() {
+    if tensors[rank].shape != tensors[0].shape || tensors[rank].dtype != tensors[0].dtype {
+      return Error.fail(Error.ShapeMismatch, "rank " + rank.toText() + " shares " + kindOf(&tensors[rank]) + " while rank 0 shares " + kindOf(&tensors[0]))
+    }
+  }
+
+  Ok(Some(Comm.allReduce(call.op, &tensors)? [0]))
+}
+
+fn combineBroadcast(call: Call, shares: Shares) -> Fallible[Option[Tensor]] {
+  for rank in 0..shares.length() {
+    if shares[rank] != None && rank != call.source {
+      return Error.fail(Error.InvalidArgument, "rank " + rank.toText() + " gives a tensor to a broadcast from rank " + call.source.toText())
+    }
+  }
+
+  if shares[call.source] == None { return Error.fail(Error.InvalidArgument, "rank " + call.source.toText() + " broadcasts no tensor") }
+
+  Ok(shares[call.source])
+}
+
+fn combineGather(call: Call, shares: Shares) -> Fallible[Option[Tensor]] {
+  let tensors = present(&shares)?
+
+  for rank in 1..tensors.length() {
+    if tensors[rank].dtype != tensors[0].dtype {
+      return Error.fail(Error.ShapeMismatch, "rank " + rank.toText() + " shares " + kindOf(&tensors[rank]) + " while rank 0 shares " + kindOf(&tensors[0]))
+    }
+  }
+
+  Ok(Some(Comm.allGather(&tensors, call.axis)?))
+}
+
+fn present(shares: &Shares) -> Fallible[Array[Tensor]] {
+  var tensors: Array[Tensor] = []
+
+  for rank in 0..shares.length() {
+    match shares[rank] {
+      case Some(tensor) => tensors = tensors.push(tensor)
+      case None => { return Error.fail(Error.InvalidArgument, "rank " + rank.toText() + " shares no tensor") }
+    }
+  }
+
+  Ok(tensors)
+}
+
+fn kindOf(tensor: &Tensor) -> Str { Dtypes.name(tensor.dtype) + Shape.render(&tensor.shape) }
