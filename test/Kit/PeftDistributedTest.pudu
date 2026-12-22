@@ -96,7 +96,7 @@ fn runDistScenario() -> Result[DistFacts, KitError] {
   let refMean = Comm.allReduce(Topo.Mean, &ringInputs)?
   let ringMean = Comm.ringAllReduce(Topo.Mean, &ringInputs)?
   let ringParityErr = maxDiff(&Tensors.values(&refMean[0]), &Tensors.values(&ringMean[3]))
-  let sched = Sharding.schedule1F1B(2, 4)
+  let sched = Sharding.schedule1F1B(2, 4)?
 
   Ok(DistFacts {
       tpParityErr: maxDiff(&Tensors.values(&denseOut), &Tensors.values(&tpOut)),

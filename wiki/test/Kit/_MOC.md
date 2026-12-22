@@ -16,5 +16,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/BoundaryRefusalTest|BoundaryRefusalTest]] | Shape, extent, and finite-value refusals at the MoE bias, MobileNet batch norm, shortest-edge preprocessing, and parity boundaries, each with an accepted and a refused case. |
 | [[test/Kit/FailureStateTest|FailureStateTest]] | Failed workflows stay failed and completed workflows stay completed when stepped again, NaN probabilities are refused, and valid probabilities are accepted. |
 | [[test/Kit/GraphPlanTest|GraphPlanTest]] | Fusion keeps every value that another group reads, a node that reads a value twice still fuses, and the peak buffer bytes follow the live values, including an empty graph. |
+| [[test/Kit/PipelineScheduleTest|PipelineScheduleTest]] | Every 1F1B pipeline step appears once, after the steps it needs, with at most `numStages - s` waiting activations per stage, and zero stages or micro-batches are refused with `InvalidArgument`. |
 
 Source map: [[src/_MOC|Src]]
