@@ -56,6 +56,7 @@ fn linkSchema() -> Validator.Validator[LinkFacts] {
 
 fn seoSchema() -> Validator.Validator[SeoFacts] {
   Rules.schema([
+      Rules.check("preview", |f: SeoFacts| f.known, |v: Str| v.split("https://example.org/public/cover.png").length() == 3 && v.contains("name=\"twitter:image\""), "SeoPreview", "Shared links show one picture, named for every service."),
       Rules.check("known", |f: SeoFacts| f.known, |v: Str| v.contains("rel=\"canonical\" href=\"https://example.org/learn/tensors\"") && !v.contains("About \"tensors\""), "SeoCanonical", "A known address gives a canonical link, and descriptions are escaped."),
       Rules.check("unknown", |f: SeoFacts| f.unknown, |v: Str| !v.contains("canonical") && v.contains("Tensors | "), "SeoUnknown", "Without an address no link is invented."),
       Rules.check("hidden", |f: SeoFacts| f.hidden, |v: Str| v.contains("noindex"), "SeoHidden", "A page can be kept out of search."),

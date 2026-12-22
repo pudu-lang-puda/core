@@ -44,7 +44,7 @@ export fn head(siteUrl: Str, facts: &Facts) -> Array[H.Node] {
 
   if facts.indexable { nodes = nodes.concat([H.link().rel("canonical").href(siteUrl + facts.path), property("og:url", siteUrl + facts.path)]) }
 
-  nodes = nodes.concat([property("og:image", image), property("og:image:width", "1200"), property("og:image:height", "630"), property("og:image:alt", "The PUDA Foundation logo")])
+  nodes = nodes.concat([property("og:image", image), property("og:image:width", "1200"), property("og:image:height", "630"), property("og:image:alt", Constants.SOCIAL_IMAGE_ALT), H.meta().name("twitter:image").at("content", image), H.meta().name("twitter:image:alt").at("content", Constants.SOCIAL_IMAGE_ALT)])
 
   match facts.structured {
     case Some(value) => nodes.push(H.script().kind("application/ld+json").raw(JsonText.encode(&value).replace("</", "<\\/")))
