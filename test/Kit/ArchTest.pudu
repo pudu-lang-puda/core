@@ -65,7 +65,7 @@ fn runLangScenario() -> Result[LangFacts, KitError] {
   let gemmaCfg = ModelConfig{..cfg, family: Spec.Gemma}
   let gemmaOut = Transformer.forward(&gemmaCfg, &weights, &[1, 2], &[])?
   let bertCfg = ModelConfig{..cfg, family: Spec.Bert}
-  let bertOut = Transformer.forward(&bertCfg, &weights, &[1, 2], &[])?
+  let bertOut = Transformer.forward(&bertCfg, &Transformer.initWeights(bertCfg, 42)?, &[1, 2], &[])?
   let qwenCfg = ModelConfig{..cfg, family: Spec.Qwen2}
   let qwenWeights = Transformer.initWeights(qwenCfg, 43)?
   let qwenOut = Transformer.forward(&qwenCfg, &qwenWeights, &[1, 2], &[])?

@@ -1,4 +1,4 @@
-/** @Kit.Arch.Language.Transformer — unified Transformer family (GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5) */
+/** @Kit.Arch.Language.Transformer — unified Transformer family (GPT, Llama, Mistral, Qwen2, Gemma, BERT) */
 @since("0.1.0")
 module Kit.Arch.Language.Transformer
 
@@ -26,7 +26,11 @@ import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
-/** @Kit.Arch.Language.Transformer.FamilySpec — architectural switches per language model family */
+/** @Kit.Arch.Language.Transformer.FamilySpec — architectural switches per language model family
+ *
+ * A family without rotary positions adds the learned table `pos_embed.weight` to its embeddings.
+ */
+
 @since("0.1.0")
 export type FamilySpec = {
   causal: Bool,
@@ -38,7 +42,6 @@ export type FamilySpec = {
   useGeluGate: Bool,
   qkvBias: Bool,
   parallelResidual: Bool,
-  relativePosBias: Bool,
   slidingWindow: Int
 } derives Show, Ord, Encode, Decode
 
@@ -52,13 +55,12 @@ export type ForwardOutput = { logits: Tensor, caches: Array[LayerCache] }
 
 /// Const factory table mapping each language `ArchFamily` to its architectural specification.
 const FAMILY_SPECS: Map[ArchFamily, FamilySpec] = mapOf([
-    (Spec.Gpt, FamilySpec{causal: true, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.Llama, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.Mistral, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 4096}),
-    (Spec.Qwen2, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: true, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.Gemma, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: true, scaleEmbeddings: true, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.Bert, FamilySpec{causal: false, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, relativePosBias: false, slidingWindow: 0}),
-    (Spec.T5, FamilySpec{causal: true, useRope: false, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, relativePosBias: true, slidingWindow: 0})
+    (Spec.Gpt, FamilySpec{causal: true, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, slidingWindow: 0}),
+    (Spec.Llama, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, slidingWindow: 0}),
+    (Spec.Mistral, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: false, parallelResidual: false, slidingWindow: 4096}),
+    (Spec.Qwen2, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: true, useGeluGate: false, qkvBias: true, parallelResidual: false, slidingWindow: 0}),
+    (Spec.Gemma, FamilySpec{causal: true, useRope: true, useRmsNorm: true, gemmaNormShift: true, scaleEmbeddings: true, gatedMlp: true, useGeluGate: true, qkvBias: false, parallelResidual: false, slidingWindow: 0}),
+    (Spec.Bert, FamilySpec{causal: false, useRope: false, useRmsNorm: false, gemmaNormShift: false, scaleEmbeddings: false, gatedMlp: false, useGeluGate: false, qkvBias: false, parallelResidual: false, slidingWindow: 0})
   ])
 
 /**
@@ -160,6 +162,13 @@ export fn initWeights(config: ModelConfig, seed: Int) -> Result[Store, KitError]
 
   stream = s0
   store = Stores.insert(&store, "embed.weight", embed)?
+
+  if !fSpec.useRope {
+    let (afterPositions, positions) = drawWeight(&stream, &[cfg.maxSeqLen, d], cfg.maxSeqLen, d)?
+
+    stream = afterPositions
+    store = Stores.insert(&store, "pos_embed.weight", positions)?
+  }
 
   for layer in 0..cfg.numLayers {
     let prefix = "layers." + layer.toText() + "."
@@ -294,6 +303,16 @@ export fn forwardHidden(
     let scale = Option.unwrapOr(F.sqrt(F.fromInt(d)), 1.0)
 
     hidden = Elementwise.withScalar(Elementwise.Multiply, &hidden, scale)?
+  }
+
+  if !fSpec.useRope {
+    var positions: Array[Int] = []
+
+    for position in pastLen..totalLen { positions = positions.push(position) }
+
+    let table = Stores.get(weights, "pos_embed.weight")?
+
+    hidden = Elementwise.binary(Elementwise.Add, &hidden, &gatherRows(&table, &positions)?)?
   }
 
   let ropeTable = Rope.buildTable(Rope.RopeConfig{kind: Rope.Default, headDim: hDim, theta: cfg.ropeTheta, factor: 1.0, maxSeqLen: cfg.maxSeqLen}, totalLen)?

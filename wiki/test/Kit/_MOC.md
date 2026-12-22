@@ -18,5 +18,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/GraphPlanTest|GraphPlanTest]] | Fusion keeps every value that another group reads, a node that reads a value twice still fuses, and the peak buffer bytes follow the live values, including an empty graph. |
 | [[test/Kit/PipelineScheduleTest|PipelineScheduleTest]] | Every 1F1B pipeline step appears once, after the steps it needs, with at most `numStages - s` waiting activations per stage, and zero stages or micro-batches are refused with `InvalidArgument`. |
 | [[test/Kit/FamilyRulesTest|FamilyRulesTest]] | A vision family is refused by `familySpec`, `initWeights`, and `forward`, a missing bias is refused, a context past `maxSeqLen` is refused in one call and through caches, the device path refuses Gemma and agrees with the host path for Llama and Mistral, and a Mistral context past its window is refused. |
+| [[test/Kit/PositionTest|PositionTest]] | A repeated token gets different Gpt logits at different positions, cached decoding matches the full pass within `1e-12`, a store without `pos_embed.weight` is refused, and T5 is refused. |
 
 Source map: [[src/_MOC|Src]]
