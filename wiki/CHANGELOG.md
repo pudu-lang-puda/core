@@ -8,6 +8,10 @@ aliases: [Changelog, Ledger]
 
 Dated ledger of logic deltas. Newest first. Each entry names the units it touches and the decision it follows, if any.
 
+## 2026-12-22
+
+- **Artifact digests and resumable fetch (`Kit.Core.Platform.Digest`, `Kit.Models.Registry.Fetch`, `Kit.Safetensors.Codec.Binary`):** the SHA-256 of a file is computed by the host's digest program above 16 MiB, so the file is never held whole; `Kit.Safetensors.Codec.Binary.sha256FileHex` no longer holds the file in memory. Published files are downloaded in 8 MiB spans, resumed from the unfinished file, and used only after their digest matches. Checked by [[test/Kit/ArtifactFetchTest]].
+
 ## 2026-12-21
 
 - **Guided generation (`Kit.Inference.Sampling.Pattern`, `Kit.Inference.Sampling.Automaton`, `Kit.Inference.Sampling.Guide`, `Kit.Inference.Sampling.Shape`, `Kit.Inference.Engine.Generator`, `Kit.Inference.Sampling.Sampler`):** expressions and JSON schemas become byte tables, the guide permits only tokens that keep the text within its pattern, the end token is permitted exactly where the text is complete, unsupported schema keywords are refused by name, and the sampler's linear mask refuses when no permitted token has probability. Checked by [[test/Kit/GuidedGenerationTest]].

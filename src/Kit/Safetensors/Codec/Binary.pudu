@@ -8,6 +8,7 @@ import Std.Lanes as Lanes
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Digest as Digest
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Safetensors.Format.Header as Headers
@@ -46,12 +47,7 @@ export fn loadBinaryFile(path: Str) -> Fallible[Bytes] {
  */
 
 @since("0.1.0")
-export fn sha256FileHex(path: Str) -> Fallible[Str] {
-  let buf = loadBinaryFile(path)?
-  let digest = sha256Of(buf)
-
-  Ok(Bytes.encodeHex(&digest))
-}
+export fn sha256FileHex(path: Str) -> Fallible[Str] { Digest.ofFile(path) }
 
 /**
  * Opens and validates a binary `.safetensors` file directly from disk, parsing the 8-byte

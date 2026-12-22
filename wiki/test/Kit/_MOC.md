@@ -47,5 +47,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/FunctionTransformTest|FunctionTransformTest]] | A mapped product is the batched product, any axis is mapped and joined, and per-sample gradients average to the batch gradient and stand alone. |
 | [[test/Kit/TokenizerFileTest|TokenizerFileTest]] | Published tokenizer files reproduce their tokens, unknown components are refused by name, and typed conversation markers stay text. |
 | [[test/Kit/GuidedGenerationTest|GuidedGenerationTest]] | Guided generation stays within expressions and JSON schemas, the end token is permitted only where a text is complete, unsupported forms are refused by name, and the sampler refuses when no permitted token has probability. |
+| [[test/Kit/ArtifactFetchTest|ArtifactFetchTest]] | Digests match published references on both sides of the in-process limit, downloads resume where they stopped, whole answers, missing offsets and changing totals are handled, cached files need no transport, and bad digests, names, and addresses are refused by name. |
 
 Source map: [[src/_MOC|Src]]

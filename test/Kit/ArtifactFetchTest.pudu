@@ -1,0 +1,214 @@
+/** @Test.Kit.ArtifactFetchTest — downloads continue where they stopped, and only checked content is answered */
+module ArtifactFetchTest
+
+import Std.Bytes as Bytes
+import Std.Fs as Fs
+import Std.Http as Http
+import Std.Http {Response}
+import Std.Io as Io
+import Std.Path as Path
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.Digest as Digest
+import Kit.Core.Validation.Rules as Rules
+import Kit.Models.Registry.Fetch {Artifact, Part, Span, Transport}
+import Kit.Models.Registry.Fetch as Fetch
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type FetchFacts = { broken: Array[Str], accepted: Array[Str] }
+
+const CONTENT: Str = "0123456789"
+
+const DIGEST: Str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882"
+
+const EMPTY_DIGEST: Str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// Of `pudu` repeated to 20 MiB, which is above the limit for digests in the process.
+const LARGE_DIGEST: Str = "0208f1009f0fdb563dd82583f5bb30fc2b3fe974136281f999ab1be836fc7c14"
+
+fn wanted() -> Artifact { Artifact{url: "https://files.test/weights.bin", name: "weights.bin", sha256: DIGEST} }
+
+/// Serves `text` in pieces of at most `most` bytes, and nothing beyond its end.
+fn serving(text: Str, most: Int) -> Transport {
+  let all = Bytes.fromText(text)
+
+  |span: Span| if span.from >= all.length() && span.from > 0 { Ok(None) } else { Ok(Some(Part{from: span.from, total: all.length(), body: all.slice(span.from, span.from + most)})) }
+}
+
+/// Serves like `serving` until byte `end`, where the connection fails.
+fn failingAt(end: Int, inner: Transport) -> Transport { |span: Span| if span.from >= end { Error.fail(Error.IoFailure, "connection lost") } else { inner(span) } }
+
+fn silent() -> Transport { |_span: Span| Error.fail(Error.IoFailure, "the network was used") }
+
+fn contentOf(path: Str) -> Fallible[Str] {
+  match Io.read(path) {
+    case Ok(text) => Ok(text)
+    case Err(problem) => Error.fail(Error.IoFailure, problem)
+  }
+}
+
+fn restOf(folder: Str) -> Str { Path.joinAll(&[folder, DIGEST, "weights.bin.part"]) }
+
+/// Puts `text` where an unfinished download lies.
+fn begun(folder: Str, text: Str) -> Fallible[()] {
+  let _folder = Io.makeDirectory(Path.join(folder, DIGEST))
+
+  if Result.isOk(&Io.write(restOf(folder), text)) { Ok(()) } else { Error.fail(Error.IoFailure, "cannot prepare the test") }
+}
+
+fn arrives(folder: Str, transport: Transport) -> Fallible[Bool] {
+  let path = Fetch.fetchWith(&wanted(), folder, transport)?
+
+  Ok(contentOf(path)? == CONTENT && !Io.exists(restOf(folder)))
+}
+
+fn continues(folder: Str) -> Fallible[Bool] {
+  let stopped = Fetch.fetchWith(&wanted(), folder, failingAt(6, serving(CONTENT, 3)))
+  let kept = contentOf(restOf(folder))?
+  // The first six bytes are not asked for again.
+  let onward = serving(CONTENT, 3)
+  let rest: Transport = |span: Span| if span.from < 6 { Error.fail(Error.IoFailure, "asked again") } else { onward(span) }
+
+  Ok(Result.isErr(&stopped) && kept == "012345" && arrives(folder, rest)?)
+}
+
+fn cachedAlone(folder: Str) -> Fallible[Bool] {
+  let absent = Fetch.cached(&wanted(), folder)? == None
+  let path = Fetch.fetchWith(&wanted(), folder, serving(CONTENT, 10))?
+  let again = Fetch.fetchWith(&wanted(), folder, silent())?
+  let _damaged = Io.write(path, "0123456780")
+
+  Ok(absent && again == path && Fetch.cached(&wanted(), folder)? == None && !Io.exists(path))
+}
+
+fn prepared(folder: Str, text: Str, transport: Transport) -> Fallible[Bool] {
+  begun(folder, text)?
+
+  arrives(folder, transport)
+}
+
+fn emptyFile(folder: Str) -> Fallible[Bool] { Ok(contentOf(Fetch.fetchWith(&Artifact{..wanted(), sha256: EMPTY_DIGEST}, folder, serving("", 3))?)? == "") }
+
+fn digests(folder: Str) -> Fallible[Bool] {
+  let small = Path.join(folder, "small")
+  let large = Path.join(folder, "large")
+  let _small = Io.write(small, CONTENT)
+  let _large = Io.write(large, "pudu".repeat(5242880))
+
+  Ok(Digest.ofFile(small)? == DIGEST && Digest.ofFile(large)? == LARGE_DIGEST)
+}
+
+fn answer(code: Int, range: Str) -> Response {
+  Response{status: Http.status(code), headers: if range.isEmpty() { [] } else { [("Content-Range", range)] }, body: "345", binaryBody: None}
+}
+
+fn read(code: Int, range: Str) -> Fallible[Option[(Int, Int, Int)]] {
+  match Fetch.partOf(&Span{url: "https://files.test/w", from: 3, count: 3}, &answer(code, range))? {
+    case Some(part) => Ok(Some((part.from, part.total, part.body.length())))
+    case None => Ok(None)
+  }
+}
+
+/// Runs `action` in a folder of its own.
+fn within(name: Str, action: fn(Str) -> Fallible[Bool]) -> Claim {
+  let ran = Fs.withTemporaryDirectory("kit-fetch-", |folder: Str| Ok(action(folder)))
+
+  Claim{name: name, seen: Result.unwrapOr(ran, Error.fail(Error.IoFailure, "no temporary folder"))}
+}
+
+fn claims() -> Array[Claim] {
+  [
+    within("digests match reference values on both sides of the limit", digests),
+    within("a file arrives in one piece", |folder: Str| arrives(folder, serving(CONTENT, 10))),
+    within("a file arrives in many pieces", |folder: Str| arrives(folder, serving(CONTENT, 3))),
+    within("a download continues where it stopped", continues),
+    within("a complete unfinished file needs no network", |folder: Str| prepared(folder, CONTENT, silent())),
+    within("a whole answer replaces what had arrived", |folder: Str| prepared(folder, "012", |_span: Span| Ok(Some(Part{from: 0, total: 10, body: Bytes.fromText(CONTENT)})))),
+    within("an unfinished file that is too long starts again", |folder: Str| prepared(folder, "012345678901234", serving(CONTENT, 4))),
+    within("a cached file needs no network, and a damaged one is removed", cachedAlone),
+    within("an empty file is complete at once", emptyFile),
+    Claim{name: "a span says where it belongs", seen: Ok(read(206, "bytes 3-5/10") == Ok(Some((3, 10, 3))))},
+    Claim{name: "a whole answer starts at zero", seen: Ok(read(200, "") == Ok(Some((0, 3, 3))))},
+    Claim{name: "an offset past the end is nothing", seen: Ok(read(416, "bytes */3") == Ok(None))}
+  ]
+}
+
+/// The refusal of `seen`, checked for its kind and a word.
+fn refused[T](name: Str, seen: Fallible[T], kind: Error.ErrorKind, word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.kind == kind && problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+/// Fetches in a folder of its own and tells whether anything of a refused file stayed behind.
+fn turnedAway(name: Str, artifact: Artifact, transport: Transport, kind: Error.ErrorKind, word: Str) -> Array[Str] {
+  let ran = Fs.withTemporaryDirectory("kit-fetch-", |folder: Str| {
+      let problems = refused(name, Fetch.fetchWith(&artifact, folder, transport), kind, word)
+      let own = Path.join(folder, DIGEST)
+
+      Ok(if Io.exists(Path.join(own, "weights.bin")) { problems.push(name + " left a file in place") } else { problems })
+    })
+
+  Result.unwrapOr(ran, ["no temporary folder"])
+}
+
+fn accepted() -> Array[Str] {
+  let good = serving(CONTENT, 10)
+  let growing: Transport = |span: Span| Ok(Some(Part{from: span.from, total: 10 + span.from, body: Bytes.fromText("012")}))
+  let misplaced: Transport = |_span: Span| Ok(Some(Part{from: 5, total: 10, body: Bytes.fromText("5")}))
+  let stuck: Transport = |span: Span| Ok(Some(Part{from: span.from, total: 10, body: Bytes.empty()}))
+  let repeating: Transport = |_span: Span| Ok(Some(Part{from: 0, total: 10, body: Bytes.fromText("012")}))
+
+  turnedAway("other content", wanted(), serving("0123456780", 4), Error.IntegrityFailure, "sha256")
+    .concat(turnedAway("a size that changes", wanted(), growing, Error.CorruptArtifact, "changed its size"))
+    .concat(turnedAway("a span from elsewhere", wanted(), misplaced, Error.CorruptArtifact, "instead of 0"))
+    .concat(turnedAway("an answer without bytes", wanted(), stuck, Error.CorruptArtifact, "0 bytes"))
+    .concat(turnedAway("the same span again and again", wanted(), repeating, Error.CorruptArtifact, "instead of 3"))
+    .concat(turnedAway("a file that is not there", wanted(), |_span: Span| Ok(None), Error.CorruptArtifact, "nothing at byte 0"))
+    .concat(turnedAway("plain http", Artifact{..wanted(), url: "http://files.test/w"}, good, Error.InvalidArgument, "https"))
+    .concat(turnedAway("a short digest", Artifact{..wanted(), sha256: "7fb69ad9f6866d89"}, good, Error.InvalidArgument, "sha256"))
+    .concat(turnedAway("a name that leaves the folder", Artifact{..wanted(), name: "../w"}, good, Error.InvalidArgument, "name"))
+    .concat(refused("no folder", Fetch.cached(&wanted(), ""), Error.InvalidArgument, "folder"))
+    .concat(refused("a span without its place", read(206, ""), Error.CorruptArtifact, "where it belongs"))
+    .concat(refused("a span of unknown length", read(206, "bytes 3-5/*"), Error.CorruptArtifact, "where it belongs"))
+    .concat(refused("another status", read(404, ""), Error.IoFailure, "404"))
+    .concat(refused("a digest of nothing", Digest.ofFile(""), Error.InvalidArgument, "path"))
+    .concat(refused("a digest of an absent file", Digest.ofFile("no/such/file"), Error.IoFailure, "no/such/file"))
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn fetchSchema() -> Validator.Validator[FetchFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: FetchFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every claim about downloads holds."),
+      Rules.check("accepted", |f: FetchFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Wrong content, answers, and settings are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = FetchFacts{broken: broken(), accepted: accepted()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("ArtifactFetch", &[Test.that("only checked files are answered", Rules.holds(&fetchSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

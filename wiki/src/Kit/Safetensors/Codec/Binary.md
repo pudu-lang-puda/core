@@ -81,6 +81,9 @@ DEPTH status DEEP. Eliminates JSON numeric parsing overhead for multi-million-pa
 - **Q:** How does `loadLanesSlice` avoid copying float arrays for large models?
   **A:** `Std.Bytes.slice` + `Std.Lanes.fromBytes` wraps raw host-order binary64 bytes directly into `Lanes` without creating an intermediate `Array[Float64]`. **Status:** RESOLVED
 
+- **Q:** How does archive verification avoid holding a large file in memory?
+  **A:** `sha256FileHex` delegates to [[src/Kit/Core/Platform/Digest|Digest]], so verifying a large archive does not hold it in memory. **Status:** RESOLVED
+
 ## Referenced by
 
 [[Safetensors]]
