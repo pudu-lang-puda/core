@@ -6,13 +6,16 @@ import Std.Json {Decode, Encode}
 import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Autograd.Graph.Tape {Var}
+import Kit.Autograd.Graph.Tape {CustomRule, Node, Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Core.Errors.Error {Attempt, AttemptWith, Fallible}
 import Kit.Core.Functions.Callback {BiMapper}
-import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
+import Kit.Nn.Modules.Module as Modules
 import Kit.Nn.State.Parametrize {ParametrizationList}
 import Kit.Nn.State.Parametrize as Parametrize
 import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
 import Kit.Tensor.Storage.Tensor {Tensor}
 
 /** Closed set of module lifecycle hook points supported by `ModuleHookRegistry`. */
@@ -20,12 +23,10 @@ import Kit.Tensor.Storage.Tensor {Tensor}
 export type HookKind =
   | ForwardPre
   | Forward
-  | Backward
   | FullBackwardPre
   | FullBackward
   | BufferRegistration
   | ParameterRegistration
-  | ModuleRegistration
 derives Show, Ord, Encode, Decode
 
 /** Static metadata describing a `HookKind` variant (`name` and lifecycle `phase`). */
@@ -40,33 +41,33 @@ export type HookHandle = { id: Int, kind: HookKind } derives Show, Ord, Encode, 
 @since("0.1.0")
 export type HookEntry[H] = { id: Int, hook: H }
 
-/** Payload passed to a forward hook after a module produces its output. */
+/** What a forward pre-hook sees: the module, the pass that its work must continue, and the input. */
 @since("0.1.0")
-export type ForwardHookContext = { target: Module, input: Var, output: Var }
+export type ForwardPreHookContext = { target: Module, pass: Pass, input: Var }
 
-/** Payload passed to a full backward hook with both input and output gradients. */
+/** What a forward hook sees: the module, the pass that its work must continue, the input, and the output. */
 @since("0.1.0")
-export type BackwardHookContext = { target: Module, gradInputs: Array[Tensor], gradOutputs: Array[Tensor] }
+export type ForwardHookContext = { target: Module, pass: Pass, input: Var, output: Var }
 
-/** Forward pre-hook mapping `(target, input)` to a possibly transformed input variable. */
+/** What a gradient hook sees: the module, the tape that its work must continue, and the gradient. */
 @since("0.1.0")
-export type ForwardPreHook = AttemptWith[Module, Var]
+export type GradientHookContext = { target: Module, tape: Tape, grad: Var }
 
-/** Forward hook mapping `ForwardHookContext` to a possibly transformed output variable. */
+/** Forward pre-hook answering the input that the module, or the next hook, receives. */
 @since("0.1.0")
-export type ForwardHook = Attempt[ForwardHookContext, Var]
+export type ForwardPreHook = Attempt[ForwardPreHookContext, (Pass, Var)]
 
-/** Backward hook mapping `(target, gradOutput)` to a possibly transformed gradient tensor. */
+/** Forward hook answering the output that the caller, or the next hook, receives. */
 @since("0.1.0")
-export type BackwardHook = AttemptWith[Module, Tensor]
+export type ForwardHook = Attempt[ForwardHookContext, (Pass, Var)]
 
-/** Full backward pre-hook mapping `(target, gradOutputs)` to possibly transformed output gradients. */
+/** Full backward pre-hook answering the output gradient that the module is differentiated with. */
 @since("0.1.0")
-export type FullBackwardPreHook = AttemptWith[Module, Array[Tensor]]
+export type FullBackwardPreHook = Attempt[GradientHookContext, (Tape, Var)]
 
-/** Full backward hook mapping `BackwardHookContext` to possibly transformed input gradients. */
+/** Full backward hook answering the gradient that the module passes on to its input. */
 @since("0.1.0")
-export type FullBackwardHook = Attempt[BackwardHookContext, Array[Tensor]]
+export type FullBackwardHook = Attempt[GradientHookContext, (Tape, Var)]
 
 /** Buffer-registration hook intercepting `(name, buffer)` before insertion into a module store. */
 @since("0.1.0")
@@ -76,22 +77,16 @@ export type BufferRegistrationHook = AttemptWith[Str, Tensor]
 @since("0.1.0")
 export type ParameterRegistrationHook = AttemptWith[Str, Tensor]
 
-/** Submodule-registration hook intercepting `(name, submodule)` before attachment to a parent module. */
-@since("0.1.0")
-export type ModuleRegistrationHook = AttemptWith[Str, Module]
-
 /** Immutable registry of module lifecycle hooks partitioned by `HookKind`. */
 @since("0.1.0")
 export type ModuleHookRegistry = {
   nextId: Int,
   forwardPre: Array[HookEntry[ForwardPreHook]],
   forward: Array[HookEntry[ForwardHook]],
-  backward: Array[HookEntry[BackwardHook]],
   fullBackwardPre: Array[HookEntry[FullBackwardPreHook]],
   fullBackward: Array[HookEntry[FullBackwardHook]],
   bufferRegistration: Array[HookEntry[BufferRegistrationHook]],
-  parameterRegistration: Array[HookEntry[ParameterRegistrationHook]],
-  moduleRegistration: Array[HookEntry[ModuleRegistrationHook]]
+  parameterRegistration: Array[HookEntry[ParameterRegistrationHook]]
 }
 
 /** Pass-scoped memoization cache for evaluated parametrized tensors. */
@@ -103,24 +98,20 @@ export type ParametrizationCache = { active: Bool, entries: Map[Str, Tensor] }
 export const ALL_HOOK_KINDS: Array[HookKind] = [
   ForwardPre,
   Forward,
-  Backward,
   FullBackwardPre,
   FullBackward,
   BufferRegistration,
-  ParameterRegistration,
-  ModuleRegistration
+  ParameterRegistration
 ]
 
 /// Factory table mapping each `HookKind` to its static metadata.
 const HOOK_KINDS: Map[HookKind, HookKindInfo] = mapOf([
     (ForwardPre, HookKindInfo{name: "forward_pre", phase: "forward"}),
     (Forward, HookKindInfo{name: "forward", phase: "forward"}),
-    (Backward, HookKindInfo{name: "backward", phase: "backward"}),
     (FullBackwardPre, HookKindInfo{name: "full_backward_pre", phase: "backward"}),
     (FullBackward, HookKindInfo{name: "full_backward", phase: "backward"}),
     (BufferRegistration, HookKindInfo{name: "buffer_registration", phase: "registration"}),
-    (ParameterRegistration, HookKindInfo{name: "parameter_registration", phase: "registration"}),
-    (ModuleRegistration, HookKindInfo{name: "module_registration", phase: "registration"})
+    (ParameterRegistration, HookKindInfo{name: "parameter_registration", phase: "registration"})
   ])
 
 /// Fallback metadata for an unknown `HookKind`; unreachable while `HOOK_KINDS` is complete.
@@ -130,12 +121,10 @@ const UNKNOWN_HOOK_KIND: HookKindInfo = HookKindInfo{name: "unknown", phase: "un
 const HOOK_REMOVERS: Map[HookKind, BiMapper[ModuleHookRegistry, Int, ModuleHookRegistry]] = mapOf([
     (ForwardPre, removeForwardPre),
     (Forward, removeForward),
-    (Backward, removeBackward),
     (FullBackwardPre, removeFullBackwardPre),
     (FullBackward, removeFullBackward),
     (BufferRegistration, removeBufferRegistration),
-    (ParameterRegistration, removeParameterRegistration),
-    (ModuleRegistration, removeModuleRegistration)
+    (ParameterRegistration, removeParameterRegistration)
   ])
 
 /// Filters `entries`, dropping any hook whose `id` equals `targetId`.
@@ -159,11 +148,6 @@ fn removeForward(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegis
   ModuleHookRegistry{..registry, forward: dropById(&registry.forward, targetId)}
 }
 
-/// Removes a backward hook with `targetId` from `registry`.
-fn removeBackward(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
-  ModuleHookRegistry{..registry, backward: dropById(&registry.backward, targetId)}
-}
-
 /// Removes a full backward pre-hook with `targetId` from `registry`.
 fn removeFullBackwardPre(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
   ModuleHookRegistry{..registry, fullBackwardPre: dropById(&registry.fullBackwardPre, targetId)}
@@ -182,11 +166,6 @@ fn removeBufferRegistration(registry: ModuleHookRegistry, targetId: Int) -> Modu
 /// Removes a parameter-registration hook with `targetId` from `registry`.
 fn removeParameterRegistration(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
   ModuleHookRegistry{..registry, parameterRegistration: dropById(&registry.parameterRegistration, targetId)}
-}
-
-/// Removes a submodule-registration hook with `targetId` from `registry`.
-fn removeModuleRegistration(registry: ModuleHookRegistry, targetId: Int) -> ModuleHookRegistry {
-  ModuleHookRegistry{..registry, moduleRegistration: dropById(&registry.moduleRegistration, targetId)}
 }
 
 /// Identity remover used as fallback when a `HookKind` lookup misses.
@@ -216,12 +195,10 @@ export fn emptyRegistry() -> ModuleHookRegistry {
     nextId: 1,
     forwardPre: [],
     forward: [],
-    backward: [],
     fullBackwardPre: [],
     fullBackward: [],
     bufferRegistration: [],
-    parameterRegistration: [],
-    moduleRegistration: []
+    parameterRegistration: []
   }
 }
 
@@ -230,12 +207,10 @@ export fn emptyRegistry() -> ModuleHookRegistry {
 export fn hookCount(registry: &ModuleHookRegistry) -> Int {
   registry.forwardPre.length()
     + registry.forward.length()
-    + registry.backward.length()
     + registry.fullBackwardPre.length()
     + registry.fullBackward.length()
     + registry.bufferRegistration.length()
     + registry.parameterRegistration.length()
-    + registry.moduleRegistration.length()
 }
 
 /** Registers a forward pre-hook on `registry`, returning `(updatedRegistry, handle)`. */
@@ -254,15 +229,6 @@ export fn registerModuleForwardHook(registry: &ModuleHookRegistry, hook: Forward
   let next = ModuleHookRegistry{..*registry, nextId: id + 1, forward: registry.forward.push(HookEntry{id: id, hook: hook})}
 
   (next, HookHandle{id: id, kind: Forward})
-}
-
-/** Registers a backward hook on `registry`, returning `(updatedRegistry, handle)`. */
-@since("0.1.0")
-export fn registerModuleBackwardHook(registry: &ModuleHookRegistry, hook: BackwardHook) -> (ModuleHookRegistry, HookHandle) {
-  let id = registry.nextId
-  let next = ModuleHookRegistry{..*registry, nextId: id + 1, backward: registry.backward.push(HookEntry{id: id, hook: hook})}
-
-  (next, HookHandle{id: id, kind: Backward})
 }
 
 /** Registers a full backward pre-hook on `registry`, returning `(updatedRegistry, handle)`. */
@@ -301,21 +267,131 @@ export fn registerModuleParameterRegistrationHook(registry: &ModuleHookRegistry,
   (next, HookHandle{id: id, kind: ParameterRegistration})
 }
 
-/** Registers a submodule-registration hook on `registry`, returning `(updatedRegistry, handle)`. */
-@since("0.1.0")
-export fn registerModuleModuleRegistrationHook(registry: &ModuleHookRegistry, hook: ModuleRegistrationHook) -> (ModuleHookRegistry, HookHandle) {
-  let id = registry.nextId
-  let next = ModuleHookRegistry{..*registry, nextId: id + 1, moduleRegistration: registry.moduleRegistration.push(HookEntry{id: id, hook: hook})}
-
-  (next, HookHandle{id: id, kind: ModuleRegistration})
-}
-
 /** Removes the hook identified by `handle` from `registry`, preserving the order of remaining hooks. */
 @since("0.1.0")
 export fn removeHook(registry: &ModuleHookRegistry, handle: &HookHandle) -> ModuleHookRegistry {
   let remover = Option.unwrapOr(HOOK_REMOVERS.get(handle.kind), noopRemover)
 
   remover(*registry, handle.id)
+}
+
+/**
+ * `target` with the hooks of `registry` around its step, under the same name and parameters.
+ *
+ * Hooks of one kind run in registration order, each on the answer of the one before. Gradient hooks
+ * run inside the backward walk, and only where a gradient flows.
+ *
+ * @param registry hooks to attach
+ * @param target   module that the hooks watch
+ * @returns the watched module
+ */
+
+@since("0.1.0")
+export fn hooked(registry: &ModuleHookRegistry, target: &Module) -> Module {
+  let hooks = *registry
+  let inner = *target
+
+  Modules.build(target.name, target.params, |call: Call| hookedStep(&hooks, &inner, &call))
+}
+
+/// Runs `target` once: pre-hooks, the input boundary, the step, forward hooks, then the output boundary.
+fn hookedStep(registry: &ModuleHookRegistry, target: &Module, call: &Call) -> Passed[Var] {
+  var pass = call.pass
+  var input = call.input
+
+  for entry in registry.forwardPre {
+    let (next, answer) = entry.hook(ForwardPreHookContext{target: *target, pass: pass, input: input})?
+
+    pass = next
+    input = answer
+  }
+
+  let (entered, watched) = boundary(&pass, target, &input, &registry.fullBackward)
+  let (ran, produced) = target.step(Call{pass: entered, input: watched})?
+
+  pass = ran
+
+  var output = produced
+
+  for entry in registry.forward {
+    let (next, answer) = entry.hook(ForwardHookContext{target: *target, pass: pass, input: watched, output: output})?
+
+    pass = next
+    output = answer
+  }
+
+  Ok(boundary(&pass, target, &output, &registry.fullBackwardPre))
+}
+
+/// `variable` behind an identity node whose gradient passes through `hooks`, or unchanged when there are none.
+fn boundary(pass: &Pass, target: &Module, variable: &Var, hooks: &Array[HookEntry[FullBackwardHook]]) -> (Pass, Var) {
+  if hooks.isEmpty() { return (*pass, *variable) }
+
+  let entries = *hooks
+  let owner = *target
+  let rule = CustomRule{pull: |call: (Tape, Node, Var)| throughHooks(&entries, &owner, &call[0], &call[2])}
+  let (tape, crossed) = Tapes.recordCustom(&pass.tape, [*variable], variable.value, rule)
+
+  (Modules.withTape(pass, tape), crossed)
+}
+
+/// `grad` after every hook in order, as the gradient list of a node with one input.
+fn throughHooks(hooks: &Array[HookEntry[FullBackwardHook]], target: &Module, tape: &Tape, grad: &Var) -> Taped[Array[Var]] {
+  var current = *tape
+  var answer = *grad
+
+  for entry in hooks {
+    let (next, found) = entry.hook(GradientHookContext{target: *target, tape: current, grad: answer})?
+
+    current = next
+    answer = found
+  }
+
+  Ok((current, [answer]))
+}
+
+/**
+ * `target` with parameter `name` added after its registration hooks have seen the tensor.
+ *
+ * @param registry hooks to run
+ * @param target   module that gains the parameter
+ * @param name     local parameter name, unused so far
+ * @param tensor   initial value
+ * @returns the module with the parameter that the last hook answered
+ */
+
+@since("0.1.0")
+export fn registerParameter(registry: &ModuleHookRegistry, target: &Module, name: Str, tensor: &Tensor) -> Fallible[Module] {
+  let accepted = registered(&registry.parameterRegistration, name, tensor)?
+
+  Ok(Module{..*target, params: Stores.insert(&target.params, name, accepted)?})
+}
+
+/**
+ * `target` with frozen buffer `name` added after its registration hooks have seen the tensor.
+ *
+ * @param registry hooks to run
+ * @param target   module that gains the buffer
+ * @param name     local buffer name, unused so far
+ * @param tensor   initial value
+ * @returns the module with the buffer that the last hook answered
+ */
+
+@since("0.1.0")
+export fn registerBuffer(registry: &ModuleHookRegistry, target: &Module, name: Str, tensor: &Tensor) -> Fallible[Module] {
+  let accepted = registered(&registry.bufferRegistration, name, tensor)?
+  let inserted = Stores.insert(&target.params, name, accepted)?
+
+  Ok(Module{..*target, params: Stores.freeze(&inserted, name)?})
+}
+
+/// `tensor` after every registration hook in order.
+fn registered(hooks: &Array[HookEntry[ParameterRegistrationHook]], name: Str, tensor: &Tensor) -> Fallible[Tensor] {
+  var current = *tensor
+
+  for entry in hooks { current = entry.hook(name, current)? }
+
+  Ok(current)
 }
 
 /** Creates an active, empty `ParametrizationCache` ready to thread through a forward pass. */

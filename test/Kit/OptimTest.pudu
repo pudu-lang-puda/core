@@ -386,7 +386,7 @@ fn firstRate(result: Fallible[Array[Parameters.Assignment]]) -> Float64 {
 
 /// Every hyperparameter rule breach across one invalid fixture each.
 fn hyperValidation() -> Array[Str] {
-  let badRate = Hyper{learningRate: 0.0, weightDecay: 0.0, momentum: 0.9, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}
+  let badRate = Hyper{learningRate: -0.1, weightDecay: 0.0, momentum: 0.9, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}
   let badDecay = Hyper{learningRate: 0.001, weightDecay: -0.1, momentum: 0.9, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}
   let badMomentum = Hyper{learningRate: 0.001, weightDecay: 0.0, momentum: 1.0, beta1: 0.9, beta2: 0.999, epsilon: 1e-8}
   let badBeta1 = Hyper{learningRate: 0.001, weightDecay: 0.0, momentum: 0.9, beta1: 1.0, beta2: 0.999, epsilon: 1e-8}
@@ -405,7 +405,7 @@ fn hyperValidation() -> Array[Str] {
 fn groupValidation() -> Array[Str] {
   let nameless = [groupOf("", [], Parameters.DEFAULT)]
   let duplicate = [groupOf("g", [], Parameters.DEFAULT), groupOf("g", [], Parameters.DEFAULT)]
-  let badHyper = [groupOf("g", [], hyperOf(0.0))]
+  let badHyper = [groupOf("g", [], hyperOf(-0.1))]
 
   errorCodes(&Parameters.validateGroups(&nameless))
     .concat(errorCodes(&Parameters.validateGroups(&duplicate)))
@@ -424,8 +424,8 @@ fn parameterFacts() -> ParametersFacts {
   let assigned = Parameters.assign(&names, defaults, &groups)
   let noGroups: Array[Group] = []
   let fallback = Parameters.assign(&["unmatched"], hyperOf(0.013), &noGroups)
-  let badBase = Parameters.assign(&["x"], hyperOf(0.0), &noGroups)
-  let badGroups = Parameters.assign(&["x"], defaults, &[groupOf("g", [], hyperOf(0.0))])
+  let badBase = Parameters.assign(&["x"], hyperOf(-0.1), &noGroups)
+  let badGroups = Parameters.assign(&["x"], defaults, &[groupOf("g", [], hyperOf(-0.1))])
 
   ParametersFacts {
     defaults: [defaults.learningRate, defaults.weightDecay, defaults.momentum, defaults.beta1, defaults.beta2, defaults.epsilon],
@@ -602,8 +602,8 @@ fn optimizerFacts() -> OptimizerFacts {
   let missing = step(Optimizers.Sgd, hyper, &params, &Stores.empty(), &empty)
   let shapeGrads = tensorStore("w", tensor([4.0, 4.0], [2]))
   let wrongShape = step(Optimizers.Sgd, hyper, &params, &shapeGrads, &empty)
-  let badHyper = Hyper{learningRate: 0.0, weightDecay: 0.1, momentum: 0.5, beta1: 0.5, beta2: 0.5, epsilon: 0.1}
-  let badGroups = [groupOf("g", [], hyperOf(0.0))]
+  let badHyper = Hyper{learningRate: -0.1, weightDecay: 0.1, momentum: 0.5, beta1: 0.5, beta2: 0.5, epsilon: 0.1}
+  let badGroups = [groupOf("g", [], hyperOf(-0.1))]
   let hyperConfig = Optimizers.Config{algorithm: Optimizers.Sgd, hyper: badHyper, groups: []}
   let groupConfig = Optimizers.Config{algorithm: Optimizers.Sgd, hyper: Parameters.DEFAULT, groups: badGroups}
   let validCreate = Optimizers.create(Optimizers.Sgd, Parameters.DEFAULT, &[])

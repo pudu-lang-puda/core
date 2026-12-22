@@ -14,6 +14,10 @@ Stateless tensor-level loss functions covering smooth L1, negative log-likelihoo
 - `smoothL1Loss`, `nllLoss`, `poissonNllLoss`, `gaussianNllLoss`
 - `hingeEmbeddingLoss`, `marginRankingLoss`, `softMarginLoss`, `focalLoss`
 
+## Governance
+
+- `nllLoss` refuses a class target that is not an integer, or is NaN, with `InvalidArgument`; an integer outside the classes stays `OutOfBounds`.
+
 ## Grill Log
 
 - **Q**: Why expose stateless tensor losses alongside tape-recorded `Autograd` losses?
@@ -22,3 +26,4 @@ Stateless tensor-level loss functions covering smooth L1, negative log-likelihoo
 ## Referenced by
 
 - [[src/Kit/Nn/README]]
+- [[test/Kit/TrainingSemanticsTest]]

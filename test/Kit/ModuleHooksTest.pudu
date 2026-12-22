@@ -1,0 +1,172 @@
+/** @Test.Kit.ModuleHooksTest — module hooks run in the pass and in the walk, and schedules reach every parameter group */
+module ModuleHooksTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Graph.Tape {Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Modules.Hooks as Hooks
+import Kit.Nn.Modules.Module {Call, Module, Pass, Passed}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store as Stores
+import Kit.Optim.Engine.FunctionalOptim as FunctionalOptim
+import Kit.Optim.Engine.Optimizers {Config}
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Groups.Parameters {Group, Hyper}
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Optim.Schedule.Rates as Rates
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type HookFacts = { passes: Array[Str], registrations: Array[Str], schedules: Array[Str] }
+
+fn row(values: Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(&values, &[values.length()], Dtypes.Float64) }
+
+/// Empty when the values agree within `1e-12`, else a line naming the difference.
+fn unlike(label: Str, values: Array[Float64], expected: Array[Float64]) -> Array[Str] {
+  var agree = values.length() == expected.length()
+
+  if agree {
+    for i in 0..values.length() {
+      if !(F.abs(values[i] - expected[i]) <= 1e-12) { agree = false }
+    }
+  }
+
+  if agree { [] } else { [label + " is " + show(values)] }
+}
+
+/// Empty when `attempt` was refused with `code`, else a line naming what happened.
+fn unrefused[T](label: Str, attempt: Fallible[T], code: Str) -> Array[Str] {
+  match attempt {
+    case Ok(_) => [label + " was accepted"]
+    case Err(found) => if Error.code(&found) == code { [] } else { [label + " failed with " + Error.code(&found)] }
+  }
+}
+
+/// `x` squared, so that the slope depends on what the hooks made of the input.
+fn squareStep(call: Call) -> Passed[Var] {
+  let (tape, output) = Arith.multiply(&call.pass.tape, &call.input, &call.input)?
+
+  Ok((Modules.withTape(&call.pass, tape), output))
+}
+
+/// `variable` scaled by `factor` on the pass's tape.
+fn scaledPass(pass: &Pass, variable: &Var, factor: Float64) -> Passed[Var] {
+  let (tape, output) = Arith.scale(&pass.tape, variable, factor)?
+
+  Ok((Modules.withTape(pass, tape), output))
+}
+
+fn tripledGradient(context: Hooks.GradientHookContext) -> Taped[Var] { Arith.scale(&context.tape, &context.grad, 3.0) }
+
+fn shiftedGradient(context: Hooks.GradientHookContext) -> Taped[Var] { Arith.shift(&context.tape, &context.grad, 1.0) }
+
+fn flattened(context: Hooks.GradientHookContext) -> Taped[Var] { Structure.sum(&context.tape, &context.grad) }
+
+/// The summed output of `target` at `[1, 2]` and its gradient there.
+fn measured(target: &Module) -> Fallible[(Array[Float64], Array[Float64])] {
+  let (bound, params) = Stores.bind(&Tapes.empty(), &Modules.assemble(target))
+  let (tape, x) = Tapes.leaf(&bound, row([1.0, 2.0])?)
+  let (pass, output) = Modules.forward(target, &tape, &params, Modules.TRAINING, 0, &x)?
+  let (summed, total) = Structure.sum(&pass.tape, &output)?
+  let (_, grads) = Engine.grad(&summed, &total, &[x])?
+
+  Ok((Tensors.values(&output.value), Tensors.values(&grads[0].value)))
+}
+
+fn passFailures() -> Fallible[Array[Str]] {
+  let plain = Modules.build("square", Stores.empty(), squareStep)
+  let empty = Hooks.emptyRegistry()
+  let (before, first) = Hooks.registerModuleForwardPreHook(&empty, |context: Hooks.ForwardPreHookContext| scaledPass(&context.pass, &context.input, 2.0))
+  let (after, _) = Hooks.registerModuleForwardHook(&before, |context: Hooks.ForwardHookContext| scaledPass(&context.pass, &context.output, 10.0))
+  let (forwardValue, forwardSlope) = measured(&Hooks.hooked(&after, &plain))?
+  let (remaining, _) = measured(&Hooks.hooked(&Hooks.removeHook(&after, &first), &plain))?
+  let (outer, _) = Hooks.registerModuleFullBackwardPreHook(&empty, tripledGradient)
+  let (both, _) = Hooks.registerModuleFullBackwardHook(&outer, shiftedGradient)
+  let (backwardValue, backwardSlope) = measured(&Hooks.hooked(&both, &plain))?
+  let (bad, _) = Hooks.registerModuleFullBackwardHook(&empty, flattened)
+
+  // With hooks, x becomes 2x, then (2x)^2, then ten times that: 40 x^2 with slope 80 x.
+  Ok(unlike("value under forward hooks", forwardValue, [40.0, 160.0])
+      .concat(unlike("slope under forward hooks", forwardSlope, [80.0, 160.0]))
+      .concat(unlike("value after removing one hook", remaining, [10.0, 40.0]))
+      .concat(unlike("value under backward hooks", backwardValue, [1.0, 4.0]))
+      .concat(unlike("slope under backward hooks", backwardSlope, [7.0, 13.0]))
+      .concat(unrefused("a hook that changes a gradient's shape", measured(&Hooks.hooked(&bad, &plain)), "AI0101")))
+}
+
+fn registrationFailures() -> Fallible[Array[Str]] {
+  let plain = Modules.build("square", Stores.empty(), squareStep)
+  let (watched, _) = Hooks.registerModuleParameterRegistrationHook(&Hooks.emptyRegistry(), |name: Str, value: Tensor| if name == "bad" { Error.fail(Error.InvalidArgument, "bad name") } else { Tensors.fromValues(&[7.0], &value.shape, value.dtype) })
+  let (all, _) = Hooks.registerModuleBufferRegistrationHook(&watched, |_name: Str, value: Tensor| Ok(value))
+  let weighted = Hooks.registerParameter(&all, &plain, "w", &row([1.0])?)?
+  let complete = Hooks.registerBuffer(&all, &weighted, "count", &row([2.0])?)?
+  let frozen = Stores.isFrozen(&complete.params, "count") && !Stores.isFrozen(&complete.params, "w")
+
+  Ok(unlike("a registered parameter", Tensors.values(&Stores.get(&complete.params, "w")?), [7.0])
+      .concat(unlike("a registered buffer", Tensors.values(&Stores.get(&complete.params, "count")?), [2.0]))
+      .concat(if frozen { [] } else { ["only the buffer must be frozen"] })
+      .concat(unrefused("a parameter that its hook refuses", Hooks.registerParameter(&all, &plain, "bad", &row([1.0])?), "AI0102"))
+      .concat(unrefused("a second parameter of one name", Hooks.registerParameter(&all, &weighted, "w", &row([1.0])?), "AI0102")))
+}
+
+/// The base rate followed by every group's rate.
+fn ratesOf(config: &Config) -> Array[Float64] {
+  [config.hyper.learningRate].concat(config.groups.map(|group: Group| group.hyper.learningRate))
+}
+
+fn scheduleFailures() -> Fallible[Array[Str]] {
+  let slow = Group{name: "slow", prefixes: ["body"], hyper: Hyper{..Parameters.DEFAULT, learningRate: 0.1}}
+  let base = Optimizers.create(Optimizers.Sgd, Hyper{..Parameters.DEFAULT, learningRate: 1.0}, &[slow])?
+  let scheduler = FunctionalOptim.lrScheduler(Rates.cosine(1.0, 2, 0.0))?
+  let (half, middle) = FunctionalOptim.schedulerStep(&scheduler, &base)?
+  let (_, last) = FunctionalOptim.schedulerStep(&half, &base)?
+  let params = Stores.insert(&Stores.empty(), "head", row([1.0])?)?
+  let (still, _) = Optimizers.apply(&last, &params, &params, &Optimizers.emptyState())?
+  let dict = FunctionalOptim.stateDict(&middle, &Optimizers.emptyState())?
+  let (restored, _) = FunctionalOptim.loadStateDict(&base, &dict)?
+  let unscaled = Optimizers.create(Optimizers.Sgd, Hyper{..Parameters.DEFAULT, learningRate: 0.0}, &[slow])?
+
+  Ok(unlike("rates halfway", ratesOf(&middle), [0.5, 0.05])
+      .concat(unlike("rates at the end", ratesOf(&last), [0.0, 0.0]))
+      .concat(unlike("a parameter stepped at rate zero", Tensors.values(&Stores.get(&still, "head")?), [1.0]))
+      .concat(unlike("restored rates", ratesOf(&restored), [0.5, 0.05]))
+      .concat(unrefused("a schedule over groups of a zero rate", Optimizers.withRate(&unscaled, 0.5), "AI0102"))
+      .concat(unrefused("a NaN rate", Optimizers.withRate(&base, 0.0 / 0.0), "AI0102")))
+}
+
+/// The failures of one part, or the reason that it could not run.
+fn linesOf(part: Fallible[Array[Str]]) -> Array[Str] {
+  match part {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn hookSchema() -> Validator.Validator[HookFacts] {
+  Rules.schema([
+      Rules.check("passes", |f: HookFacts| f.passes, |v: Array[Str]| v.isEmpty(), "Passes", "Hooks change values in the pass and gradients in the walk."),
+      Rules.check("registrations", |f: HookFacts| f.registrations, |v: Array[Str]| v.isEmpty(), "Registrations", "Registration hooks see and may replace or refuse each tensor."),
+      Rules.check("schedules", |f: HookFacts| f.schedules, |v: Array[Str]| v.isEmpty(), "Schedules", "A schedule scales every group and its state restores.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = HookFacts{passes: linesOf(passFailures()), registrations: linesOf(registrationFailures()), schedules: linesOf(scheduleFailures())}
+  let ran = Test.run(&Test.suite("ModuleHooks", &[Test.that("hooks and schedules act where they are attached", Rules.holds(&hookSchema(), facts))]))
+
+  for line in facts.passes.concat(facts.registrations).concat(facts.schedules) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

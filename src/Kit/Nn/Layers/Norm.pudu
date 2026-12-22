@@ -198,7 +198,7 @@ fn batchStep(call: Call, channels: Int, momentum: Float64, epsilon: Float64, dty
     let (tape7, variance) = Structure.meanAlong(&tape6, &squared, 1, true)?
     let (tape8, normalized) = normalizeCentered(&tape7, &centered, &variance, epsilon)?
     let (tape9, output) = finishBatch(&tape8, &normalized, &pass, channels, &shape, batch, spatial)?
-    let updated = runningUpdates(&pass, &mean, &variance, momentum, channels, dtype)?
+    let updated = runningUpdates(&pass, &mean, &variance, momentum, channels, columns, dtype)?
     var updates = pass.updates
 
     for update in updated { updates = updates.push(update) }
@@ -239,8 +239,8 @@ fn finishBatch(tape: &Tape, normalized: &Var, pass: &Pass, channels: Int, shape:
   Structure.reshape(&tape6, &back, shape)
 }
 
-/// Running-buffer updates `(1 - momentum) * running + momentum * batch` for mean and variance.
-fn runningUpdates(pass: &Pass, mean: &Var, variance: &Var, momentum: Float64, channels: Int, dtype: DType) -> Fallible[Array[Update]] {
+/// Running-buffer updates `(1 - momentum) * running + momentum * batch` for the mean and the unbiased variance of `count` values.
+fn runningUpdates(pass: &Pass, mean: &Var, variance: &Var, momentum: Float64, channels: Int, count: Int, dtype: DType) -> Fallible[Array[Update]] {
   let runningMean = Stores.varOf(&pass.bound, pass.prefix + "running_mean")?
   let runningVar = Stores.varOf(&pass.bound, pass.prefix + "running_var")?
   let oldMean = Tensors.values(&runningMean.value)
@@ -250,10 +250,12 @@ fn runningUpdates(pass: &Pass, mean: &Var, variance: &Var, momentum: Float64, ch
   var nextMean: Array[Float64] = []
   var nextVar: Array[Float64] = []
   let keep = 1.0 - momentum
+  // One value has no unbiased variance, so its biased variance of zero stands.
+  let unbiased = if count > 1 { F.fromInt(count) / F.fromInt(count - 1) } else { 1.0 }
 
   for channel in 0..channels {
     nextMean = nextMean.push(keep * oldMean[channel] + momentum * batchMean[channel])
-    nextVar = nextVar.push(keep * oldVar[channel] + momentum * batchVar[channel])
+    nextVar = nextVar.push(keep * oldVar[channel] + momentum * unbiased * batchVar[channel])
   }
 
   let shape = [channels]

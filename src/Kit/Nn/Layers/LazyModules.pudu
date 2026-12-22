@@ -130,14 +130,6 @@ export type KLDivLoss = { logTarget: Bool }
 @since("0.1.0")
 export type BasePruningMethod = { name: Str, amount: Float64, structured: Bool, normP: Float64 }
 
-/** Single-node data-parallel wrapper pairing a module with device placement metadata. */
-@since("0.1.0")
-export type DataParallel = { inner: Module, deviceIds: Array[Int], outputDevice: Int }
-
-/** Multi-process distributed data-parallel wrapper pairing a module with bucket synchronization settings. */
-@since("0.1.0")
-export type DistributedDataParallel = { inner: Module, deviceIds: Array[Int], bucketCapMb: Int, findUnusedParameters: Bool }
-
 /// Extracts channel count from an `[N, C, *spatial]` tensor requiring rank in `[minRank, maxRank]`.
 fn inferChannels(input: &Tensor, minRank: Int, maxRank: Int, op: Str) -> Fallible[Int] {
   let rank = Tensors.rank(input)
@@ -420,32 +412,4 @@ export fn applyPruningMethod(stream: &Stream, method: &BasePruningMethod, param:
   }
 
   Ok((*stream, result))
-}
-
-/** Wraps `inner` in a `DataParallel` configuration after validating non-empty device ids. */
-@since("0.1.0")
-export fn createDataParallel(inner: Module, deviceIds: &Array[Int], outputDevice: Int) -> Fallible[DataParallel] {
-  if deviceIds.isEmpty() { return Error.fail(Error.InvalidArgument, "DataParallel requires at least one deviceId") }
-
-  Ok(DataParallel{inner: inner, deviceIds: *deviceIds, outputDevice: outputDevice})
-}
-
-/** Wraps `inner` in a `DistributedDataParallel` configuration after validating bucket capacity. */
-@since("0.1.0")
-export fn createDistributedDataParallel(
-  inner: Module,
-  deviceIds: &Array[Int],
-  bucketCapMb: Int,
-  findUnusedParameters: Bool
-) -> Fallible[DistributedDataParallel] {
-  if bucketCapMb < 1 {
-    return Error.fail(Error.InvalidArgument, "DistributedDataParallel bucketCapMb must be >= 1")
-  }
-
-  Ok(DistributedDataParallel {
-      inner: inner,
-      deviceIds: *deviceIds,
-      bucketCapMb: bucketCapMb,
-      findUnusedParameters: findUnusedParameters
-    })
 }

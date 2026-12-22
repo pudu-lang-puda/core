@@ -38,7 +38,7 @@ export fn customBackward(tape: &Tape, input: &Var, value: Tensor, vjp: CustomVjp
 ### Governance
 
 - `Hook` is the `VarHook` of [[Backward engine]]: it takes the tape and a variable and returns the tape and the variable. Its arithmetic is recorded, so second derivatives through a hooked gradient stay correct.
-- `backward` runs the walk of [[Backward engine]] with the hooks in `hooks.byId`. It replaces `applyHooks`, which rewrote finished gradients and never reached upstream variables.
+- `backward` runs the walk of [[Backward engine]] with the hooks in `hooks.byId`. Hooks run when their variable's gradient is complete, so a hook on an intermediate variable reaches the nodes upstream of it.
 - `checkpoint` records one `Custom` node whose inputs are `inputs`. The forward pass runs with recording off, so the block's intermediate values are not kept.
 - `customBackward` records a `Custom` node with output `value` and input `input`. Its backward rule is `vjp`, which maps the output gradient to the input gradient.
 

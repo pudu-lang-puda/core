@@ -32,7 +32,7 @@ export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int,
 - `create` builds four linear projections named `query`, `key`, `value`, and `output`; their parameter stores are merged under those child names. Each projection uses `embed` inputs and outputs, except feed-forward layers which map `embed -> hidden -> embed`.
 - Forward requires input rank three with last extent `embed` (`ShapeMismatch` otherwise) and produces `[batch, time, embed]`.
 - Head dimension is `embed / heads`; scores are scaled by `1 / sqrt(headDimension)`.
-- Attention dropout applies to the score matrix only when the pass is in training; the feed-forward block uses the pass through [[Compose]] and [[Activation]].
+- Attention dropout applies to the softmax probabilities only when the pass is in training, after softmax and before the product with values, so a dropped weight is exactly zero. The feed-forward block uses the pass through [[Compose]] and [[Activation]].
 - The block is two residual pre-norm stages: `x + attention(norm1(x))` then `x + feedForward(norm2(x))` with layer norm epsilon `1e-5` and GELU between the two feed-forward linears.
 
 ### Linkage
@@ -44,7 +44,7 @@ export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int,
 
 1. `create` constructs the four projection modules via `Linear.create`, threading the stream; merges their stores under child names; builds a step that captures the projections and head configuration.
 2. Forward runs the three input projections, reshapes each to `[B, T, H, D]`, and permutes to `[B, H, T, D]`.
-3. Records `scores = (queries @ transpose(keys)) * scale`; optionally runs `Dropout.apply` on scores in training; records softmax over the last axis.
+3. Records `scores = (queries @ transpose(keys)) * scale`; records softmax over the last axis; optionally runs `Dropout.apply` on the probabilities in training.
 4. Records `context = probabilities @ values`; permutes back to `[B, T, H, D]`, reshapes to `[B, T, E]`, runs the output projection, and returns the pass with output.
 5. `block` creates layer norms, attention, and two feed-forward linears with a GELU module, composes each stage with `Compose.residual` and `Compose.sequential`, and returns the sequential block module.
 
@@ -52,6 +52,7 @@ export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int,
 
 - Do NOT normalize scores with an unshifted exponential; `Composite functions` owns stabilized softmax.
 - Do NOT omit the scale factor; unscaled dot products saturate softmax as head dimension grows.
+- Do NOT drop scores before softmax; a masked score becomes an ordinary score that softmax still weights.
 - Do NOT return rank-four context; reshape after the head merge.
 - Do NOT let dropout run during evaluation; `Dropout.apply` checks the pass settings.
 
@@ -59,7 +60,7 @@ export fn block(stream: &Stream, name: Str, embed: Int, heads: Int, hidden: Int,
 
 - A batch or sequence extent of zero yields empty projections and softmax over empty rows; callers normally avoid empty sequences.
 - `heads == 1` degenerates to single-head attention; `heads == embed` gives head dimension one and scale one.
-- Dropout rate zero leaves scores unchanged and consumes no random draws.
+- Dropout rate zero leaves probabilities unchanged and consumes no random draws.
 - The block requires a feed-forward hidden size distinct from the embed size is allowed; equal is ordinary.
 
 ## Depth
@@ -70,6 +71,7 @@ DEPTH DEEP. Multi-head reshaping, scaled scoring, dropout threading, output proj
 
 - **Q:** Why self-attention only in this module? **A:** Cross-attention and caching belong to later inference and architecture units. _Rationale:_ keys and values from the same input cover the pre-norm transformer block the unit promises. _Rejected:_ a general query/key/value API with external keys before those units exist. **RESOLVED**
 - **Q:** Why compose the block through `Compose` rather than writing one closure? **A:** Residual semantics and prefixed store merging already exist and stay consistent. _Rationale:_ one prefix rule and one residual rule across custom and built-in models. _Rejected:_ a bespoke block step duplicating residual addition. **RESOLVED**
+- **Q:** Why is dropout applied after softmax rather than to the scores? **A:** A dropped weight must be exactly zero. Masking a score to zero only sets it to an ordinary score, which softmax still gives weight. _Rationale:_ dropping the probabilities makes a dropped weight zero in the context. _Rejected:_ dropout on scores before softmax. **RESOLVED**
 
 ## Variants
 
@@ -77,4 +79,4 @@ DEPTH DEEP. Multi-head reshaping, scaled scoring, dropout threading, output proj
 
 ## Referenced by
 
-[[Kit.NnTest]]
+[[Kit.NnTest]] · [[test/Kit/TrainingSemanticsTest]]

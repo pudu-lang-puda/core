@@ -1,0 +1,201 @@
+/** @Test.Kit.TrainingSemanticsTest — layers, losses, clipping, and optimizer steps follow their definitions at the edges */
+module TrainingSemanticsTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Engine
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Attention.Attention as Attention
+import Kit.Nn.Layers.Norm as Norm
+import Kit.Nn.Losses.Classification as Classification
+import Kit.Nn.Losses.Functional as Functional
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Nn.State.Utils as Utils
+import Kit.Optim.Clipping.Gradients as Clipping
+import Kit.Optim.Engine.FunctionalOptim as FunctionalOptim
+import Kit.Optim.Engine.Muon as Muon
+import Kit.Optim.Engine.Optimizers as Optimizers
+import Kit.Optim.Engine.SecondOrder as SecondOrder
+import Kit.Optim.Groups.Parameters as Parameters
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// Positive infinity.
+const INFINITE: Float64 = 1.0 / 0.0
+
+/// Not a number.
+const UNDEFINED: Float64 = 0.0 / 0.0
+
+type SemanticsFacts = { layers: Array[Str], losses: Array[Str], clipping: Array[Str], steps: Array[Str] }
+
+fn shaped(values: Array[Float64], shape: Array[Int]) -> Fallible[Tensor] { Tensors.fromValues(&values, &shape, Dtypes.Float64) }
+
+fn row(values: Array[Float64]) -> Fallible[Tensor] { shaped(values, [values.length()]) }
+
+fn single(name: Str, value: Tensor) -> Fallible[Store] { Stores.insert(&Stores.empty(), name, value) }
+
+/// Empty when the values agree within a relative `1e-12`, else a line naming the difference.
+fn unlike(label: Str, actual: &Tensor, expected: Array[Float64]) -> Array[Str] {
+  let values = Tensors.values(actual)
+  var agree = values.length() == expected.length()
+
+  if agree {
+    for i in 0..values.length() {
+      if !(F.abs(values[i] - expected[i]) <= 1e-12 * (1.0 + F.abs(expected[i]))) { agree = false }
+    }
+  }
+
+  if agree { [] } else { [label + " is " + show(values)] }
+}
+
+/// Empty when `attempt` was refused with `code`, else a line naming what happened.
+fn unrefused[T](label: Str, attempt: Fallible[T], code: Str) -> Array[Str] {
+  match attempt {
+    case Ok(_) => [label + " was accepted"]
+    case Err(found) => if Error.code(&found) == code { [] } else { [label + " failed with " + Error.code(&found)] }
+  }
+}
+
+/// Attention whose scores are all equal and whose values are all one, so each output is the sum of its row of weights.
+fn attentionSums() -> Fallible[Array[Str]] {
+  let (_, attention) = Attention.create(&Streams.seeded(1), "attn", 1, 1, 0.5, true, Dtypes.Float64)?
+  var store = Modules.assemble(&attention)
+
+  for name in Stores.names(&store) { store = Stores.replace(&store, name, Create.fullLike(&Stores.get(&store, name)?, 0.0)?)? }
+
+  store = Stores.replace(&store, "attn.value.bias", Create.fullLike(&Stores.get(&store, "attn.value.bias")?, 1.0)?)?
+  store = Stores.replace(&store, "attn.output.weight", Create.fullLike(&Stores.get(&store, "attn.output.weight")?, 1.0)?)?
+
+  let (bound, params) = Stores.bind(&Tapes.empty(), &store)
+  let (tape, input) = Tapes.constant(&bound, Create.zeros(&[4, 4, 1], Dtypes.Float64)?)
+  let (_, output) = Modules.forward(&attention, &tape, &params, Modules.TRAINING, 7, &input)?
+  let sums = Tensors.values(&output.value)
+  let whole = sums.filter(|sum: Float64| sum * 2.0 == F.floor(sum * 2.0))
+  let changed = sums.filter(|sum: Float64| sum != 1.0)
+
+  Ok(if whole.length() == 16 && !changed.isEmpty() { [] } else { ["attention weights sum to " + show(sums)] })
+}
+
+/// Running statistics after one training batch at momentum one, so they hold that batch's own statistics.
+fn runningVariance(input: Tensor) -> Fallible[Tensor] {
+  let norm = Norm.batchNorm("bn", 1, 1.0, 1e-5, Dtypes.Float64)?
+  let store = Modules.assemble(&norm)
+  let (bound, params) = Stores.bind(&Tapes.empty(), &store)
+  let (tape, x) = Tapes.constant(&bound, input)
+  let (pass, _) = Modules.forward(&norm, &tape, &params, Modules.TRAINING, 0, &x)?
+
+  Stores.get(&Modules.commit(&pass, &store)?, "bn.running_var")
+}
+
+fn layerFacts() -> Fallible[Array[Str]] {
+  Ok(attentionSums()?
+      .concat(unlike("running variance of 1 and 3", &runningVariance(shaped([1.0, 3.0], [2, 1])?)?, [2.0]))
+      .concat(unlike("running variance of one value", &runningVariance(shaped([4.0], [1, 1])?)?, [0.0])))
+}
+
+/// The divergence and its gradient by the log-probabilities.
+fn divergence(logs: Array[Float64], targets: Array[Float64]) -> Fallible[(Tensor, Tensor)] {
+  let (first, logVar) = Tapes.leaf(&Tapes.empty(), row(logs)?)
+  let (second, targetVar) = Tapes.constant(&first, row(targets)?)
+  let (tape, loss) = Classification.klDivergence(&second, &logVar, &targetVar)?
+  let (_, grads) = Engine.grad(&tape, &loss, &[logVar])?
+
+  Ok((loss.value, grads[0].value))
+}
+
+fn lossFacts() -> Fallible[Array[Str]] {
+  let (value, slope) = divergence([-2.0, -1.0], [1.0, 0.0])?
+  let (impossible, _) = divergence([0.0, -INFINITE], [1.0, 0.0])?
+  let logs = shaped([-1.0, -2.0], [1, 2])?
+
+  Ok(unlike("divergence with a zero target", &value, [1.0])
+      .concat(unlike("its gradient", &slope, [-0.5, 0.0]))
+      .concat(unlike("divergence where both sides are impossible", &impossible, [0.0]))
+      .concat(unrefused("a negative target probability", divergence([-1.0, -1.0], [1.5, -0.5]), "AI0102"))
+      .concat(unrefused("class 0.5", Functional.nllLoss(&logs, &row([0.5])?), "AI0102"))
+      .concat(unrefused("class NaN", Functional.nllLoss(&logs, &row([UNDEFINED])?), "AI0102")))
+}
+
+fn clippingFacts() -> Fallible[Array[Str]] {
+  let huge = single("w", row([3e200, 4e200])?)?
+  let infinite = single("w", row([1.0, INFINITE])?)?
+  let undefined = single("w", row([1.0, UNDEFINED])?)?
+  let (global, _) = Clipping.clip(&huge, &Clipping.globalNorm(5.0))?
+  let (each, _) = Clipping.clip(&huge, &Clipping.perTensorNorm(5.0))?
+  let (listed, norm) = Utils.clipGradNorm(&[row([3e200, 4e200])?], 5.0)?
+  let (clamped, _) = Clipping.clip(&infinite, &Clipping.value(2.0))?
+
+  Ok(unlike("huge gradients under a global norm", &Stores.get(&global, "w")?, [3.0, 4.0])
+      .concat(unlike("huge gradients under a tensor norm", &Stores.get(&each, "w")?, [3.0, 4.0]))
+      .concat(unlike("listed huge gradients", &listed[0], [3.0, 4.0]))
+      .concat(unlike("their norm", &row([norm])?, [5e200]))
+      .concat(unlike("an infinite element clamped", &Stores.get(&clamped, "w")?, [1.0, 2.0]))
+      .concat(unrefused("an infinite global norm", Clipping.clip(&infinite, &Clipping.globalNorm(1.0)), "AI0102"))
+      .concat(unrefused("an infinite tensor norm", Clipping.clip(&infinite, &Clipping.perTensorNorm(1.0)), "AI0102"))
+      .concat(unrefused("a NaN element under a value clip", Clipping.clip(&undefined, &Clipping.value(1.0)), "AI0102"))
+      .concat(unrefused("a listed NaN gradient", Utils.clipGradNorm(&[row([UNDEFINED])?], 1.0), "AI0102")))
+}
+
+/// The dtype Muon leaves on a parameter of `dtype`.
+fn muonDtype(dtype: DType) -> Fallible[Array[Str]] {
+  let params = single("w", Create.ones(&[2, 2], dtype)?)?
+  let (next, _) = Muon.apply(&Muon.DEFAULT, &params, &params, &Muon.emptyState())?
+  let found = Stores.get(&next, "w")?.dtype
+
+  Ok(if found == dtype { [] } else { ["Muon turned " + show(dtype) + " into " + show(found)] })
+}
+
+fn stepFacts() -> Fallible[Array[Str]] {
+  let start = row([1.0])?
+  let still = row([0.0])?
+  let state = SecondOrder.AsgdState{ax: start, step: 0, mu: 1.0}
+  let (decayed, _) = SecondOrder.asgdStep(&start, &still, &state, 0.1, 1.0, 1.0, 0.0)?
+  let one = Optimizers.create(Optimizers.Adam, Parameters.DEFAULT, &[])?
+  let two = FunctionalOptim.addParamGroup(&one, Parameters.Group{name: "g", prefixes: ["w"], hyper: Parameters.DEFAULT})?
+  let dict = FunctionalOptim.stateDict(&two, &Optimizers.emptyState())?
+
+  Ok(muonDtype(Dtypes.Float32)?
+      .concat(muonDtype(Dtypes.Float64)?)
+      .concat(unlike("averaged descent with decay and no gradient", &decayed, [1.0 - 0.1 / 1.1]))
+      .concat(unrefused("a NaN rate", SecondOrder.asgdStep(&start, &still, &state, UNDEFINED, 1.0, 1.0, 0.0), "AI0102"))
+      .concat(unrefused("state of one group for none", FunctionalOptim.loadStateDict(&one, &dict), "AI0102")))
+}
+
+/// The failures of one part, or the reason that it could not run.
+fn linesOf(part: Fallible[Array[Str]]) -> Array[Str] {
+  match part {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn semanticsSchema() -> Validator.Validator[SemanticsFacts] {
+  Rules.schema([
+      Rules.check("layers", |f: SemanticsFacts| f.layers, |v: Array[Str]| v.isEmpty(), "Layers", "Attention drops whole weights and running variance is unbiased."),
+      Rules.check("losses", |f: SemanticsFacts| f.losses, |v: Array[Str]| v.isEmpty(), "Losses", "Impossible targets add nothing to a divergence and classes are integers."),
+      Rules.check("clipping", |f: SemanticsFacts| f.clipping, |v: Array[Str]| v.isEmpty(), "Clipping", "Finite gradients keep their direction and undefined ones are refused."),
+      Rules.check("steps", |f: SemanticsFacts| f.steps, |v: Array[Str]| v.isEmpty(), "Steps", "Optimizer steps keep the dtype, apply decay, and refuse foreign state.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = SemanticsFacts{layers: linesOf(layerFacts()), losses: linesOf(lossFacts()), clipping: linesOf(clippingFacts()), steps: linesOf(stepFacts())}
+  let ran = Test.run(&Test.suite("TrainingSemantics", &[Test.that("training follows its definitions at the edges", Rules.holds(&semanticsSchema(), facts))]))
+
+  for line in facts.layers.concat(facts.losses).concat(facts.clipping).concat(facts.steps) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

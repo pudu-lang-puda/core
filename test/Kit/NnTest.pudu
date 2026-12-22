@@ -975,7 +975,7 @@ fn normSchema() -> Validator.Validator[NormFacts] {
   let rmsValues = [0.4629095539120194, 0.9258191078240388, 1.3887286617360581, 0.7895418801448779, 0.9869273501810975, 1.184312820217317]
   let groupValues = [-2.49996000119996, 1.4999600011999599, -0.4999995918369846, 1.4999995918369846]
   let trainValues = [-1.2126766985040354, -0.7276060191024212, -1.2126766985040354, -0.7276060191024212, 0.7276060191024212, 1.2126766985040354, 0.7276060191024212, 1.2126766985040354]
-  let evalValues = [0.5646817847213512, 1.4334229919849688, 2.128415957795863, 2.9971571650594804, 4.039646613775822, 4.9083878210394385, 5.603380786850333, 6.47212199411395]
+  let evalValues = [0.5367180057817453, 1.362438014676738, 2.023014021792733, 2.8487340306877256, 3.8395980413617172, 4.66531805025671, 5.325894057372704, 6.151614066267697]
 
   Rules.schema([
       Rules.check("layerAffine", |f: NormFacts| f.layerAffine, |v: Array[Float64]| allNear(&v, &layerValues, 1e-9), "LayerAffine", "Layer norm standardizes each row and applies weight and bias."),
@@ -987,7 +987,7 @@ fn normSchema() -> Validator.Validator[NormFacts] {
       Rules.check("batchShape", |f: NormFacts| f.batchShape, |v: Array[Int]| v == [2, 2, 2], "BatchShape", "Batch norm keeps its input shape."),
       Rules.check("updateNames", |f: NormFacts| f.updateNames, |v: Array[Str]| v == ["batch.running_mean", "batch.running_var"], "UpdateNames", "Training emits running mean and variance updates under the module prefix."),
       Rules.check("committedMean", |f: NormFacts| f.committedMean, |v: Array[Float64]| allNear(&v, &[0.35, 0.55], 1e-12), "CommittedMean", "Running mean moves one tenth toward the batch means."),
-      Rules.check("committedVar", |f: NormFacts| f.committedVar, |v: Array[Float64]| allNear(&v, &[1.325, 1.325], 1e-12), "CommittedVar", "Running variance moves one tenth from one toward the batch variance."),
+      Rules.check("committedVar", |f: NormFacts| f.committedVar, |v: Array[Float64]| allNear(&v, &[0.9 + 1.7 / 3.0, 0.9 + 1.7 / 3.0], 1e-12), "CommittedVar", "Running variance moves one tenth from one toward the unbiased batch variance."),
       Rules.check("committedFrozen", |f: NormFacts| f.committedFrozen, |v: Array[Str]| v == ["batch.running_mean", "batch.running_var"], "CommittedFrozen", "Committed running buffers stay frozen."),
       Rules.check("batchEval", |f: NormFacts| f.batchEval, |v: Array[Float64]| allNear(&v, &evalValues, 1e-9), "BatchEval", "Evaluation uses the committed running buffers."),
       Rules.check("validation", |f: NormFacts| f.validation, |v: Array[Str]| v == ["AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102", "AI0102"], "Validation", "Invalid sizes, momentum, epsilon, and dtype are all invalid arguments."),

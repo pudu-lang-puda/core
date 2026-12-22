@@ -11,7 +11,8 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
-import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
+import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
 import Kit.Tensor.Layout.View as View
@@ -19,6 +20,8 @@ import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
 
 /// Quintic Newton-Schulz coefficients tuned for 5-step polar orthogonalization.
 const NS_A: Float64 = 3.4445
@@ -42,6 +45,24 @@ export type MuonState = { step: Int, buffers: Map[Str, Tensor] }
 /// Standard frontier default configuration for Muon.
 @since("0.1.0")
 export const DEFAULT: MuonConfig = MuonConfig{learningRate: 0.02, momentum: 0.95, weightDecay: 0.01, nsSteps: 5}
+
+/// Every rule every configuration must satisfy.
+fn muonValidator() -> Validator.Validator[MuonConfig] {
+  Rules.schema([
+      Rules.check("learningRate", |cfg: MuonConfig| cfg.learningRate, |value: Float64| F.isFinite(value) && value > 0.0, "OPT0401", "Learning rate must be finite and positive."),
+      Rules.check("momentum", |cfg: MuonConfig| cfg.momentum, |value: Float64| value >= 0.0 && value < 1.0, "OPT0402", "Momentum must lie in [0, 1)."),
+      Rules.check("weightDecay", |cfg: MuonConfig| cfg.weightDecay, |value: Float64| F.isFinite(value) && value >= 0.0, "OPT0403", "Weight decay must be finite and non-negative."),
+      Rules.check("nsSteps", |cfg: MuonConfig| cfg.nsSteps, |value: Int| value >= 1 && value <= 20, "OPT0404", "Newton-Schulz steps must lie in [1, 20].")
+    ])
+}
+
+impl HasValidator for MuonConfig {
+  fn validator(self: &Self) -> Validator.Validator[Self] { muonValidator() }
+}
+
+/// Every rule `cfg` breaks.
+@since("0.1.0")
+export fn validateMuon(cfg: &MuonConfig) -> Validation.ValidationResult { validate(cfg) }
 
 /**
  * Creates an empty `MuonState` at step 0.
@@ -121,9 +142,7 @@ export fn apply(
   grads: &Store,
   state: &MuonState
 ) -> Stored[MuonState] {
-  if cfg.learningRate <= 0.0 || !F.isFinite(cfg.learningRate) || cfg.momentum < 0.0 || cfg.momentum >= 1.0 {
-    return Error.fail(Error.InvalidArgument, "invalid MuonConfig learningRate or momentum")
-  }
+  let _ = enforce(cfg)?
 
   var nextParams = *params
   var nextBuffers = state.buffers
@@ -159,7 +178,7 @@ export fn apply(
       let decayed = Lanes.scale(&pLanes, 1.0 - cfg.learningRate * cfg.weightDecay)
       let stepped = Option.unwrapOr(Lanes.axpy(&decayed, -cfg.learningRate, &uLanes), decayed)
       let steppedVals = Lanes.toArray(&stepped)
-      let updatedParam = Tensors.fromValues(&steppedVals, &param.shape, Dtypes.Float64)?
+      let updatedParam = Tensors.fromValues(&steppedVals, &param.shape, param.dtype)?
 
       nextParams = Stores.replace(&nextParams, name, updatedParam)?
     }

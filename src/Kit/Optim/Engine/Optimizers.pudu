@@ -178,6 +178,27 @@ export fn create(algorithm: Algorithm, hyper: Hyper, groups: &Array[Group]) -> F
 }
 
 /**
+ * `config` at base learning rate `rate`, with every group's rate scaled by the same factor.
+ *
+ * @param config configuration whose rates define each group's ratio to the base
+ * @param rate new base learning rate (`>= 0`)
+ * @returns the validated configuration at the new rates
+ */
+
+@since("0.1.0")
+export fn withRate(config: &Config, rate: Float64) -> Fallible[Config] {
+  let base = config.hyper.learningRate
+
+  if base == 0.0 && !config.groups.isEmpty() {
+    return Error.fail(Error.InvalidArgument, "groups have no ratio to a base learning rate of zero")
+  }
+
+  let groups = config.groups.map(|group: Group| Group{..group, hyper: Hyper{..group.hyper, learningRate: group.hyper.learningRate / base * rate}})
+
+  create(config.algorithm, Hyper{..config.hyper, learningRate: rate}, &groups)
+}
+
+/**
  * Runs one vectorized optimizer step over the trainable parameters of `params` against `grads`.
  *
  * @param config validated optimizer configuration

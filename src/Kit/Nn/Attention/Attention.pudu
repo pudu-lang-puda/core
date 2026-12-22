@@ -1,8 +1,8 @@
 /** @Kit.Nn.Attention.Attention — multi-head self-attention and a pre-norm transformer block
  *
  * Attention projects its input to queries, keys, and values through child linear modules,
- * reshapes them into heads, scales the dot-product scores, applies optional training
- * dropout and stabilized softmax, and projects the merged context back to the model width.
+ * reshapes them into heads, scales the dot-product scores, applies stabilized softmax and
+ * optional training dropout, and projects the merged context back to the model width.
  * The block composes two pre-norm residual stages through `Compose` and `Activation`.
  */
 
@@ -103,10 +103,10 @@ fn forward(pass: &Pass, input: &Var, query: &Module, key: &Module, value: &Modul
   let (tape4, kTransposed) = Structure.transpose(&tape3, &kHeads)?
   let (tape5, product) = Structure.matmul(&tape4, &qHeads, &kTransposed)?
   let (tape6, scores) = Arith.scale(&tape5, &product, 1.0 / root(F.fromInt(dimension)))?
-  let scorePass = Pass{..passV, tape: tape6}
-  let (dropPass, dropped) = Dropout.apply(&scorePass, &scores, dropout)?
-  let (tape7, probabilities) = Functions.softmax(&dropPass.tape, &dropped, 3)?
-  let (tape8, context) = Structure.matmul(&tape7, &probabilities, &vHeads)?
+  let (tape7, probabilities) = Functions.softmax(&tape6, &scores, 3)?
+  // Dropout acts on probabilities, because a score of zero still holds weight after softmax.
+  let (dropPass, kept) = Dropout.apply(&Pass{..passV, tape: tape7}, &probabilities, dropout)?
+  let (tape8, context) = Structure.matmul(&dropPass.tape, &kept, &vHeads)?
   let (tape9, merged) = Structure.permute(&tape8, &context, &[0, 2, 1, 3])?
   let (tape10, flat) = Structure.reshape(&tape9, &merged, &[batch, time, embed])?
   let projectionPass = Pass{..dropPass, tape: tape10}

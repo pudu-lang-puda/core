@@ -10,7 +10,6 @@ module Kit.Optim.Clipping.Gradients
 
 import Std.Json {Decode, Encode}
 import Std.Math.Float as F
-import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error {Attempt, Fallible}
@@ -19,6 +18,7 @@ import Kit.Core.Validation.Provider {HasValidator, enforce, validate}
 import Kit.Core.Validation.Rules as Rules
 import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
+import Kit.Nn.State.Utils as Utils
 import Kit.Tensor.Ops.Elementwise as Elementwise
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -118,18 +118,13 @@ export fn clip(grads: &Store, limit: &Clip) -> Stored[Float64] {
 fn clipGlobal(invocation: Invocation) -> Stored[Float64] {
   let source = invocation.grads
   let threshold = invocation.clip.threshold
-  var squares = 0.0
+  var tensors: Array[Tensor] = []
 
   for name in source.order {
-    if !Stores.isFrozen(&source, name) {
-      let tensor = Stores.get(&source, name)?
-      let partial = sumOfSquares(&tensor)
-
-      squares = squares + partial
-    }
+    if !Stores.isFrozen(&source, name) { tensors = tensors.push(Stores.get(&source, name)?) }
   }
 
-  let norm = Option.unwrapOr(F.sqrt(squares), 0.0)
+  let norm = measuredNorm(&tensors)?
 
   if norm <= threshold { return Ok((source, norm)) }
 
@@ -157,7 +152,7 @@ fn clipPerTensor(invocation: Invocation) -> Stored[Float64] {
   for name in source.order {
     if !Stores.isFrozen(&source, name) {
       let tensor = Stores.get(&source, name)?
-      let norm = tensorNorm(&tensor)
+      let norm = measuredNorm(&[tensor])?
 
       if norm > largest { largest = norm }
 
@@ -185,6 +180,8 @@ fn clipValue(invocation: Invocation) -> Stored[Float64] {
       var clamped: Array[Float64] = []
 
       for element in Tensors.values(&tensor) {
+        if F.isNan(element) { return Error.fail(Error.InvalidArgument, "clipping needs gradients that are numbers, got NaN in `" + name + "`") }
+
         let magnitude = F.abs(element)
 
         if magnitude > largest { largest = magnitude }
@@ -201,14 +198,11 @@ fn clipValue(invocation: Invocation) -> Stored[Float64] {
   Ok((updated, largest))
 }
 
-/// Sum of squared elements of `tensor`.
-fn sumOfSquares(tensor: &Tensor) -> Float64 {
-  var total = 0.0
+/// Euclidean norm of `tensors` together, refused when it is not finite, since scaling by it would erase every gradient.
+fn measuredNorm(tensors: &Array[Tensor]) -> Fallible[Float64] {
+  let norm = Utils.getTotalNorm(tensors, 2.0)?
 
-  for element in Tensors.values(tensor) { total = total + element * element }
+  if !F.isFinite(norm) { return Error.fail(Error.InvalidArgument, "clipping needs a finite gradient norm, got " + show(norm)) }
 
-  total
+  Ok(norm)
 }
-
-/// Euclidean norm of `tensor`.
-fn tensorNorm(tensor: &Tensor) -> Float64 { Option.unwrapOr(F.sqrt(sumOfSquares(tensor)), 0.0) }

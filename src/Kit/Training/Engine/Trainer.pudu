@@ -178,7 +178,7 @@ export fn resumeFit(
 
             lastLr = lr
 
-            let stepCfg = Optimizers.Config{..*optConfig, hyper: Hyper{..optConfig.hyper, learningRate: lr}}
+            let stepCfg = Optimizers.withRate(optConfig, lr)?
             let (nextParams, nextOpt) = Optimizers.apply(&stepCfg, &params, &clipped, &optState)?
 
             params = nextParams

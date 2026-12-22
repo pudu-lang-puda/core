@@ -13,6 +13,7 @@ import Kit.Autograd.Composite.Functions as Functions
 import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Select as Select
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Types.Shape as Shape
@@ -116,16 +117,28 @@ export fn binaryCrossEntropy(tape: &Tape, logits: &Var, targets: &Var) -> Taped[
   Structure.mean(&eleventh, &loss)
 }
 
-/// KL divergence between target probabilities and log-probabilities of the same shape.
+/// KL divergence between target probabilities and log-probabilities of the same shape; a zero target contributes nothing.
 @since("0.1.0")
 export fn klDivergence(tape: &Tape, logProbabilities: &Var, targets: &Var) -> Taped[Var] {
   if logProbabilities.value.shape != targets.value.shape {
     return Error.fail(Error.ShapeMismatch, "KL divergence inputs " + Shape.render(&logProbabilities.value.shape) + " and " + Shape.render(&targets.value.shape) + " differ")
   }
 
-  let (first, targetLog) = Arith.log(tape, targets)?
-  let (second, difference) = Arith.subtract(&first, &targetLog, logProbabilities)?
-  let (third, product) = Arith.multiply(&second, targets, &difference)?
+  for target in Tensors.values(&targets.value) {
+    if !(target >= 0.0) { return Error.fail(Error.InvalidArgument, "KL divergence needs target probabilities of at least zero, got " + show(target)) }
+  }
 
-  Structure.mean(&third, &product)
+  let dtype = targets.value.dtype
+  let none = Create.scalar(0.0, dtype)
+  let (tape1, impossible) = Tapes.constant(tape, Elementwise.compare(Elementwise.Equal, &targets.value, &none)?)
+  let (tape2, one) = Tapes.constant(&tape1, Create.scalar(1.0, dtype))
+  let (tape3, zero) = Tapes.constant(&tape2, none)
+  // Impossible classes read log(1) - 0, so neither infinity reaches the product or its gradient.
+  let (tape4, safeTargets) = Select.choose(&tape3, &impossible, &one, targets)?
+  let (tape5, safeLogs) = Select.choose(&tape4, &impossible, &zero, logProbabilities)?
+  let (tape6, targetLog) = Arith.log(&tape5, &safeTargets)?
+  let (tape7, difference) = Arith.subtract(&tape6, &targetLog, &safeLogs)?
+  let (tape8, product) = Arith.multiply(&tape7, targets, &difference)?
+
+  Structure.mean(&tape8, &product)
 }

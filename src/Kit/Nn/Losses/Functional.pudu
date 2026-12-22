@@ -65,7 +65,9 @@ export fn nllLoss(logProbs: &Tensor, targets: &Tensor) -> Fallible[Float64] {
   var sum = 0.0
 
   for i in 0..n {
-    let cls = Option.unwrapOr(F.toInt(F.trunc(tv[i])), -1)
+    if !F.isFinite(tv[i]) || tv[i] != F.floor(tv[i]) { return Error.fail(Error.InvalidArgument, "nllLoss target class must be an integer, got " + show(tv[i])) }
+
+    let cls = Option.unwrapOr(F.toInt(tv[i]), -1)
 
     if cls < 0 || cls >= c { return Error.fail(Error.OutOfBounds, "nllLoss target class out of range") }
 

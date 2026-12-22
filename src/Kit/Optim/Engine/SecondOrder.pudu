@@ -154,7 +154,7 @@ export fn lbfgsStep(
  * @param state previous `AsgdState`
  * @param lr initial learning rate (`> 0`)
  * @param lambd decay term (`>= 0`)
- * @param alpha power for eta decay (`> 0`)
+ * @param alpha power for eta decay (`>= 0`)
  * @param t0 averaging start step (`>= 0`)
  * @returns `(updatedParam, nextState)`
  */
@@ -169,8 +169,11 @@ export fn asgdStep(
   alpha: Float64,
   t0: Float64
 ) -> Fallible[(Tensor, AsgdState)] {
-  if param.shape != grad.shape || param.shape != state.ax.shape || lr <= 0.0 {
-    return Error.fail(Error.InvalidArgument, "invalid asgdStep arguments")
+  if param.shape != grad.shape || param.shape != state.ax.shape {
+    return Error.fail(Error.InvalidArgument, "asgdStep needs a parameter, gradient, and average of one shape")
+  }
+  if !(lr > 0.0 && lambd >= 0.0 && alpha >= 0.0 && t0 >= 0.0) || !F.isFinite(lr + lambd + alpha + t0) {
+    return Error.fail(Error.InvalidArgument, "asgdStep needs a finite positive lr and finite non-negative lambd, alpha, and t0")
   }
 
   let t = state.step + 1
@@ -184,7 +187,7 @@ export fn asgdStep(
   var nextAx: Array[Float64] = []
 
   for i in 0..pv.length() {
-    let pNew = pv[i] - eta * gv[i]
+    let pNew = pv[i] * (1.0 - lambd * eta) - eta * gv[i]
     let axNew = if mu >= 1.0 { pNew } else { axv[i] + mu * (pNew - axv[i]) }
 
     nextP = nextP.push(pNew)

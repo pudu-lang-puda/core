@@ -283,7 +283,7 @@ fn infraSurfaceFacts() -> InfraSurfaceFacts {
     }
     case Err(_) => false
   }
-  let (reg1, h1) = NnHooks.registerModuleForwardPreHook(&NnHooks.emptyRegistry(), |_m: Mod.Module, x: Tape.Var| Ok(x))
+  let (reg1, h1) = NnHooks.registerModuleForwardPreHook(&NnHooks.emptyRegistry(), |context: NnHooks.ForwardPreHookContext| Ok((context.pass, context.input)))
   let emptyMod = Mod.empty("Linear")
   let nnHooksOk = NnHooks.hookCount(&reg1) == 1 && NnHooks.hookCount(&NnHooks.removeHook(&reg1, &h1)) == 0 && NnHooks.typeBeforeParametrizations(&emptyMod) == "Linear"
   let (oreg1, oh1) = OptHooks.registerStepPreHook(&OptHooks.emptyHooks(), |ctx: OptHooks.StepContext| Ok(ctx))

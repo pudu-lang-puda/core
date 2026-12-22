@@ -21,9 +21,9 @@ import Kit.Optim.Schedule.Rates as Rates
 @since("0.1.0")
 export type OptimizerState = State
 
-/** @Kit.Optim.Engine.FunctionalOptim.OptimizerStateDict — serializable optimizer snapshot holding step count, group count, learning rate, and moment tensors */
+/** @Kit.Optim.Engine.FunctionalOptim.OptimizerStateDict — serializable optimizer snapshot holding step count, group count, the base and group learning rates, and moment tensors */
 @since("0.1.0")
-export type OptimizerStateDict = { step: Int, paramGroupCount: Int, lr: Float64, moments: Store }
+export type OptimizerStateDict = { step: Int, paramGroupCount: Int, lr: Float64, groupRates: Array[Float64], moments: Store }
 
 /** @Kit.Optim.Engine.FunctionalOptim.LRScheduler — stateful learning-rate scheduler facade over a validated `Rates.Plan` */
 @since("0.1.0")
@@ -270,7 +270,7 @@ export fn stateDict(config: &Config, state: &OptimizerState) -> Fallible[Optimiz
     }
   }
 
-  Ok(OptimizerStateDict{step: state.step, paramGroupCount: config.groups.length(), lr: config.hyper.learningRate, moments: moments})
+  Ok(OptimizerStateDict{step: state.step, paramGroupCount: config.groups.length(), lr: config.hyper.learningRate, groupRates: config.groups.map(|group: Group| group.hyper.learningRate), moments: moments})
 }
 
 /**
@@ -283,15 +283,23 @@ export fn stateDict(config: &Config, state: &OptimizerState) -> Fallible[Optimiz
 
 @since("0.1.0")
 export fn loadStateDict(config: &Config, dict: &OptimizerStateDict) -> Fallible[(Config, OptimizerState)] {
-  if dict.step < 0 || dict.paramGroupCount < 0 {
-    return Error.fail(Error.InvalidArgument, "OptimizerStateDict step and paramGroupCount must be >= 0")
-  }
-  if !F.isFinite(dict.lr) || dict.lr <= 0.0 {
-    return Error.fail(Error.InvalidArgument, "OptimizerStateDict lr must be finite and positive")
+  if dict.step < 0 { return Error.fail(Error.InvalidArgument, "OptimizerStateDict step must be >= 0") }
+
+  let count = config.groups.length()
+
+  if dict.paramGroupCount != count || dict.groupRates.length() != count {
+    return Error.fail(Error.InvalidArgument, "OptimizerStateDict holds " + dict.paramGroupCount.toText() + " parameter groups and " + dict.groupRates.length().toText() + " rates, the config has " + count.toText() + " groups")
   }
 
-  let nextHyper = Hyper{..config.hyper, learningRate: dict.lr}
-  let nextConfig = Optimizers.create(config.algorithm, nextHyper, &config.groups)?
+  var groups: Array[Group] = []
+
+  for index in 0..count {
+    let group = config.groups[index]
+
+    groups = groups.push(Group{..group, hyper: Hyper{..group.hyper, learningRate: dict.groupRates[index]}})
+  }
+
+  let nextConfig = Optimizers.create(config.algorithm, Hyper{..config.hyper, learningRate: dict.lr}, &groups)?
   var slots: Map[Str, Slot] = mapOf([])
 
   for key in Stores.names(&dict.moments) {
@@ -350,20 +358,22 @@ export fn lrScheduler(schedule: Rates.Plan) -> Fallible[LRScheduler] {
 }
 
 /**
- * Advances `scheduler` by one epoch and evaluates its next learning rate.
+ * Advances `scheduler` by one epoch and answers `base` at the scheduled rate.
  *
- * @param scheduler current scheduler state
- * @returns updated `LRScheduler` with incremented `lastEpoch` and refreshed `lastLr`
+ * @param scheduler current scheduler
+ * @param base configuration that every step starts from, so that rates never drift
+ * @returns the advanced scheduler and the configuration for its epoch
  */
 
 @since("0.1.0")
-export fn schedulerStep(scheduler: &LRScheduler) -> Fallible[LRScheduler] {
+export fn schedulerStep(scheduler: &LRScheduler, base: &Config) -> Fallible[(LRScheduler, Config)] {
   if scheduler.lastEpoch < 0 { return Error.fail(Error.InvalidArgument, "LRScheduler lastEpoch must be >= 0") }
 
   let nextEpoch = scheduler.lastEpoch + 1
   let nextLr = Rates.rate(&scheduler.schedule, nextEpoch)?
+  let config = Optimizers.withRate(base, nextLr)?
 
-  Ok(LRScheduler{schedule: scheduler.schedule, lastEpoch: nextEpoch, lastLr: nextLr})
+  Ok((LRScheduler{schedule: scheduler.schedule, lastEpoch: nextEpoch, lastLr: nextLr}, config))
 }
 
 /**
