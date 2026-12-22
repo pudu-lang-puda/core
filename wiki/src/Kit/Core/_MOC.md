@@ -43,6 +43,7 @@ Folders inside this unit are dependency tiers, lowest first: Functions, Constant
 ## Numeric
 
 - [[Precision]]: rounding binary64 values onto each dtype's value set, with ties to even and overflow to infinity.
+- [[Rounding]]: the same rounding applied to whole lanes at once, bit for bit equal to [[Precision]] for every dtype.
 - [[Hash]]: `fnv64`, the 64-bit FNV-1a digest of a text's UTF-8 bytes, shared by the data checksums and the request routing. Not for security.
 - [[ErrorFunction]]: the Gaussian error function `erf`, its complement `erfc`, and its inverse `erfinv` on binary64 scalars, shared by the tensor special functions and the encoder.
 - [[Elementary]]: logarithms, `log1p`, `expm1`, `logAddExp`, `logit`, the inverse hyperbolic functions, and the remainders `fmod` and `remainder` on binary64 scalars, shared by the tensor kernels, losses, and distributions.

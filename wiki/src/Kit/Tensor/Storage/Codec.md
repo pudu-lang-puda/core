@@ -28,7 +28,7 @@ One table of exact little-endian bit layouts for every storage dtype. Physical s
 ## Packing
 
 - Bytes move as 64-bit words. The last word is filled with zeros when the byte count is not a multiple of eight, and the output is cut to the exact byte count.
-- A floating element is rounded by `Precision.nearest`, then its bits are moved into the layout. The exponent moves between formats by one exact multiplication with a power of two, `down` when narrowing and `up` when widening. Subnormals are covered by the same multiplication, because they become binary64 subnormals and stay exact.
+- `encode` rounds all lanes at once with `Rounding.roundLanes` before packing, so every floating element already lies on the dtype's value set. Its bits are then moved into the layout. The exponent moves between formats by one exact multiplication with a power of two, `down` when narrowing and `up` when widening. Subnormals are covered by the same multiplication, because they become binary64 subnormals and stay exact.
 - Floating dtypes use their own loops in `encodeFloats` and `decodeFloats`. Whole dtypes use the cell of their `CELLS` entry.
 
 ## Grill Log
@@ -47,7 +47,7 @@ One table of exact little-endian bit layouts for every storage dtype. Physical s
 
 ## Linkage
 
-- **Requires:** [[src/Kit/Core/Types/DType]], [[src/Kit/Core/Errors/Error]], [[src/Kit/Core/Numeric/Precision]], `Std.Lanes`, `Std.Bytes`
+- **Requires:** [[src/Kit/Core/Types/DType]], [[src/Kit/Core/Errors/Error]], [[src/Kit/Core/Numeric/Rounding]], [[src/Kit/Core/Numeric/Precision]], `Std.Lanes`, `Std.Bytes`
 - **Consumed by:** [[src/Kit/Tensor/Storage/Physical]], [[src/Kit/Safetensors/Codec/Archive]], [[src/Kit/Safetensors/Codec/Binary]]
 
 ## Referenced by
