@@ -156,7 +156,13 @@ fn barrierHolds() -> Fallible[Bool] {
 fn failsWith[T](found: Fallible[T], kind: Error.ErrorKind, words: Array[Str]) -> Bool {
   match found {
     case Ok(_) => false
-    case Err(problem) => problem.kind == kind && words.filter(|word: Str| !problem.message.contains(word)).isEmpty()
+    case Err(problem) => {
+      let expected = problem.kind == kind && words.filter(|word: Str| !problem.message.contains(word)).isEmpty()
+
+      if !expected { let _told = Io.writeErrorLine("instead of " + show(kind) + " with " + show(words) + ": " + show(problem)) }
+
+      expected
+    }
   }
 }
 
@@ -322,7 +328,7 @@ fn claims() -> Array[Claim] {
     Claim{name: "a barrier waits for the last rank", seen: barrierHolds()},
     Claim{name: "a closed peer", seen: namesLost(2, 20000, |group: Group| Groups.close(&group))},
     Claim{name: "a closed rank zero", seen: namesLost(0, 20000, |group: Group| Groups.close(&group))},
-    Claim{name: "a silent peer", seen: namesLost(2, 400, |_group: Group| { let _slept = Concurrent.sleep(1500) })},
+    Claim{name: "a silent peer", seen: namesLost(2, 3000, |_group: Group| { let _slept = Concurrent.sleep(4500) })},
     Claim{name: "an absent peer", seen: absentIsNamed()},
     Claim{name: "calls that disagree", seen: disagreementsAreRefused()},
     Claim{name: "strangers", seen: strangersAreRefused()},

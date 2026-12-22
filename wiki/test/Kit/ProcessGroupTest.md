@@ -27,7 +27,7 @@ The facts are a `GroupFacts` record with two fields.
 
 ## Claims
 
-One row for each `Claim` in `claims()`.
+One row for each `Claim` in `claims()`. The silent peer's patience is long because on a slow machine a healthy member that misses it would be named in place of the silent one. A mismatch prints the kind, the words, and the error that was seen.
 
 | Claim | Checks |
 | ----- | ------ |
@@ -40,7 +40,7 @@ One row for each `Claim` in `claims()`.
 | a barrier waits for the last rank | Rank 2 sleeps 300 ms before its second barrier. Every rank's second barrier returns at least 250 ms after its first. |
 | a closed peer | Rank 2 closes after the first barrier. Ranks 0 and 1 are refused with `PeerLost`, and the words `rank 2`, at both an all-reduce and a barrier. |
 | a closed rank zero | Rank 0 closes after the first barrier. Ranks 1 and 2 are refused with `PeerLost`, and the words `rank 0`. |
-| a silent peer | Rank 2 sleeps 1500 ms, with a patience of 400 ms. Ranks 0 and 1 are refused with `PeerLost`, and the words `rank 2`. |
+| a silent peer | Rank 2 sleeps 4500 ms, with a patience of 3000 ms. Ranks 0 and 1 are refused with `PeerLost`, and the words `rank 2`. |
 | an absent peer | Two of three processes join a group with a patience of 600 ms. Both are refused with `PeerLost` and the words `2 of 3`, and the wait is under 10 s. |
 | calls that disagree | Wrong operation, shape, dtype, axis, source, store name, and a tensor where none is expected are refused at every rank with the same kind. A correct collective afterwards still gives the hand-worked values. |
 | strangers | Noise, a process with another group name, another size, or a taken rank is refused. The group still forms with ranks 0, 1, and 2. |
