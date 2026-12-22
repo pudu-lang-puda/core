@@ -2,6 +2,7 @@
 module StorageCodecTest
 
 import Std.Bytes as Bytes
+import Std.Env as Env
 import Std.Io as Io
 import Std.Lanes as Lanes
 import Std.Math.Float as F
@@ -9,6 +10,7 @@ import Std.Result as Result
 import Std.Test as Test
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Host as Host
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
@@ -112,7 +114,7 @@ fn foreignFile(header: Str, data: Str) -> Bytes {
 }
 
 fn runArchive() -> Result[ArchiveFacts, KitError] {
-  let path = "/tmp/kit_storage_codec_test.safetensors"
+  let path = Host.joinPath(Env.temporaryDirectory(), "kit_storage_codec_test.safetensors")
   let weight = Tensors.fromValues(&[1.5, -2.0, 0.25, 8.0], &[2, 2], Dtypes.Float32)?
   let steps = Tensors.fromValues(&[7.0], &[1], Dtypes.Int64)?
   let turned = View.transpose(&weight, 0, 1)?
@@ -134,7 +136,7 @@ fn runArchive() -> Result[ArchiveFacts, KitError] {
       spanRefused: refusedAs(Binary.decodeTensor(&hexBytes("00000000"), &TensorEntry{name: "w", dtype: "F32", shape: [1000], beginOffset: 0, endOffset: 4}), Error.CorruptArtifact),
       trailingRefused: refusedAs(Archives.fromBytes(&foreignFile("\{\"a\":\{\"dtype\":\"I16\",\"shape\":[1],\"data_offsets\":[0,2]\}\}", "01000200")), Error.CorruptArtifact),
       duplicateRefused: refusedAs(Headers.parseHeader("\{\"a\":\{\"dtype\":\"I8\",\"shape\":[1],\"data_offsets\":[0,1]\},\"a\":\{\"dtype\":\"I8\",\"shape\":[1],\"data_offsets\":[1,2]\}\}"), Error.CorruptArtifact),
-      missingFileRefused: refusedAs(Archives.loadFile("/tmp/kit_storage_codec_absent.safetensors"), Error.CorruptArtifact)
+      missingFileRefused: refusedAs(Archives.loadFile(Host.joinPath(Env.temporaryDirectory(), "kit_storage_codec_absent.safetensors")), Error.CorruptArtifact)
     })
 }
 

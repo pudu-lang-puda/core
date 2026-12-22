@@ -1,10 +1,12 @@
 /** @Examples.LoadAndGenerateFromDisk — persist Safetensors + trained Checkpoint to disk, reload from disk, and generate */
 module LoadAndGenerateFromDisk
 
+import Std.Env as Env
 import Std.Io as Io
 import Std.Result as Result
 import Kit.Arch.Language.Trainable as Trainable
 import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Platform.Host as Host
 import Kit.Inference.Config.Generation as GenCfg
 import Kit.Inference.Config.Generation {GenerationConfig}
 import Kit.Inference.Engine.Generator as Generator
@@ -19,26 +21,29 @@ import Kit.Safetensors.Codec.Archive as Archives
 import Kit.Safetensors.Codec.Archive {NamedTensor}
 import Kit.Safetensors.Format.Header {MetaPair}
 
-const CKPT_PATH: Str = "/tmp/kit_disk_checkpoint.json"
-const ST_PATH: Str = "/tmp/kit_disk_weights.safetensors"
+/// `name` inside the platform's temporary directory.
+fn scratch(name: Str) -> Str { Host.joinPath(Env.temporaryDirectory(), name) }
 
 fn runDiskWorkflow() -> Result[Str, KitError] {
   let cfg = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 2, numHeads: 2, numKvHeads: 2, intermediateSize: 16, maxSeqLen: 32, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
   let (_, model) = Trainable.create(&Streams.seeded(21), "disk_lm", cfg)?
   let store = Modules.assemble(&model)
 
+  let ckptPath = scratch("kit_disk_checkpoint.json")
+  let stPath = scratch("kit_disk_weights.safetensors")
+
   // 1. Save Checkpoint to disk and reload it.
   let ckpt = Checkpoints.save(10, 1, 0.25, cfg, &store, &Optimizers.emptyState())?
-  let ckptBytes = Checkpoints.saveFile(CKPT_PATH, &ckpt)?
-  let loadedCkpt = Checkpoints.loadFile(CKPT_PATH)?
+  let ckptBytes = Checkpoints.saveFile(ckptPath, &ckpt)?
+  let loadedCkpt = Checkpoints.loadFile(ckptPath)?
   let restoredStore = Checkpoints.restoreStore(&loadedCkpt)?
   let inferStore = Trainable.exportToInferenceStore("disk_lm", &cfg, &restoredStore)?
 
   // 2. Save Safetensors archive of embed.weight to disk and reload it.
   let emb = Stores.get(&inferStore, "embed.weight")?
   let arch = Archives.writeArchive(&[NamedTensor{name: "embed.weight", tensor: emb}], &[MetaPair{key: "format", value: "kit"}])?
-  let stBytes = Archives.saveFile(ST_PATH, &arch)?
-  let loadedArch = Archives.loadFile(ST_PATH)?
+  let stBytes = Archives.saveFile(stPath, &arch)?
+  let loadedArch = Archives.loadFile(stPath)?
   let decodedTensors = Archives.readArchive(&loadedArch)?
 
   // 3. Run KV-cached autoregressive generation from the disk-reloaded model.
