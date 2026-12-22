@@ -125,7 +125,7 @@ export fn compareTensors(actual: &Tensor, reference: &Tensor) -> Result[ParityMe
  *
  * @param actual native Pudu values
  * @param reference independent reference values
- * @returns `ParityMetrics` or `ShapeMismatch` / `InvalidArgument`
+ * @returns `ParityMetrics` averaged over the finite pairs, or `ShapeMismatch` / `InvalidArgument`
  */
 
 @since("0.1.0")
@@ -172,7 +172,11 @@ export fn compareArrays(actual: &Array[Float64], reference: &Array[Float64]) -> 
     }
   }
 
-  let fnCount = F.fromInt(n)
+  let compared = n - nans - infs
+
+  if compared == 0 { return Error.fail(Error.InvalidArgument, "compareArrays found no pair of finite values") }
+
+  let fnCount = F.fromInt(compared)
   let meanAbs = sumAbs / fnCount
   let rmse = Option.unwrapOr(F.sqrt(sumSq / fnCount), 0.0)
   let denomCos = Option.unwrapOr(F.sqrt(normA), 0.0) * Option.unwrapOr(F.sqrt(normR), 0.0)

@@ -42,6 +42,7 @@ export fn reportToJson(report: &QualificationReport) -> Str
 - `QualificationStatus` maps to canonical report labels through a `const` factory table (`STATUS_LABELS`).
 - Any non-zero `nanCount` or `infCount` automatically fails `withinTolerance`.
 - `compareTensors` requires identical shapes and non-empty tensors, returning `ShapeMismatch` or `InvalidArgument` otherwise.
+- `compareArrays` averages over the finite pairs only. A pair with a NaN or an infinite value on either side is excluded and counted in `nanCount` or `infCount`. Inputs with no finite pair are refused with `InvalidArgument`.
 
 ### Linkage
 

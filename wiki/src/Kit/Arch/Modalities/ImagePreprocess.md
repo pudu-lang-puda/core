@@ -31,6 +31,7 @@ export fn preprocessShortestEdgeCrop(rgbU8: &Array[Float64], srcH: Int, srcW: In
 ### Governance
 
 - Validates positive source/target dimensions, `H * W * 3` RGB buffer length, crop bounds `<= source`, and 3-channel `mean`/`std`.
+- `preprocessShortestEdgeCrop` refuses a source, shortest-edge, or crop extent that is not positive with `InvalidArgument`, before it computes the resize.
 
 ### Linkage
 

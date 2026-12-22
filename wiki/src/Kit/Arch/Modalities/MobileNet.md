@@ -35,7 +35,7 @@ export fn forward(weights: &Store, input: &Tensor, eps: Float64) -> Result[Mobil
 ### Governance
 
 - `conv2dNchw` supports `groups = 1` (standard & pointwise `1x1` convolutions) and `groups = inChannels` (depthwise `3x3` convolutions), with exact `tf_padding` asymmetric `SAME` padding for `stride = 2` (`padTop = (k - 1) / 2` adjusted by `(out - 1) * stride + k - in`, placing extra pixel on bottom/right).
-- `batchNorm2dEval` applies per-channel `(x - mean) / sqrt(var + eps) * weight + bias` in evaluation mode.
+- `batchNorm2dEval` applies per-channel `(x - mean) / sqrt(var + eps) * weight + bias` in evaluation mode. It refuses an input that is not shaped `[1, C, H, W]`, and any of the four parameters that does not have `C` elements, with `ShapeMismatch`.
 - `forward` validates rank-4 `[1, 3, H, W]` inputs and executes the exact stem, 16 inverted residual layers (`layer.0`..`layer.15`), `conv_1x1`, global average pooling, and linear classifier.
 
 ### Linkage

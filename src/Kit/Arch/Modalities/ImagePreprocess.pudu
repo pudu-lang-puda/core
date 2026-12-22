@@ -156,6 +156,10 @@ export fn preprocessShortestEdgeCrop(
   mean: &Array[Float64],
   std: &Array[Float64]
 ) -> Result[Tensor, KitError] {
+  if srcH <= 0 || srcW <= 0 || shortestEdge <= 0 || cropH <= 0 || cropW <= 0 {
+    return Error.fail(Error.InvalidArgument, "preprocessShortestEdgeCrop requires positive source, edge, and crop extents")
+  }
+
   let (resH, resW) = if srcH <= srcW {
     (shortestEdge, (srcW * shortestEdge + srcH / 2) / srcH)
   } else {

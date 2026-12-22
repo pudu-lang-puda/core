@@ -13,5 +13,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/StorageCodecTest|StorageCodecTest]] | Exact element codecs against independent reference bytes, archive file layout, and checkpoint resume. |
 | [[test/Kit/SpecialReferenceTest|SpecialReferenceTest]] | Error function and special functions compared with an independent reference: values, limits, and NaN handling, at relative tolerance 1e-12. |
 | [[test/Kit/RequestRoutingTest|RequestRoutingTest]] | Canary routing over 2000 keys at 0, 10, 50, and 100 percent, key stability, monotone promotion, published FNV-1a digests, and refused shares. |
+| [[test/Kit/BoundaryRefusalTest|BoundaryRefusalTest]] | Shape, extent, and finite-value refusals at the MoE bias, MobileNet batch norm, shortest-edge preprocessing, and parity boundaries, each with an accepted and a refused case. |
 
 Source map: [[src/_MOC|Src]]

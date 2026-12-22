@@ -137,7 +137,18 @@ export fn batchNorm2dEval(
   runningVar: &Tensor,
   eps: Float64
 ) -> Result[Tensor, KitError] {
+  if Tensors.rank(input) != 4 || input.shape[0] != 1 {
+    return Error.fail(Error.ShapeMismatch, "batchNorm2dEval requires an input shaped [1, C, H, W]")
+  }
+
   let c = input.shape[1]
+
+  for parameter in [weight, bias, runningMean, runningVar] {
+    if parameter.shape != [c] {
+      return Error.fail(Error.ShapeMismatch, "batchNorm2dEval requires parameters shaped [" + c.toText() + "]")
+    }
+  }
+
   let hw = input.shape[2] * input.shape[3]
   let xLanes = Tensors.lanes(input)
   let wv = Tensors.values(weight)
