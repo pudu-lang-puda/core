@@ -1,0 +1,123 @@
+/** @Kit.Random.Sources.Sampling — draws from distributions with one parameter, exact at every rate and probability
+ *
+ * Every sampler refuses a parameter outside its domain, NaN included, so a bad model output
+ * stops at the draw and never becomes a plausible sample.
+ */
+
+@since("0.1.0")
+module Kit.Random.Sources.Sampling
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Core.Numeric.Gamma as Gamma
+import Kit.Random.Sources.Stream {Drawn, Stream}
+import Kit.Random.Sources.Stream as Streams
+
+/** @Kit.Random.Sources.Sampling.Sampler — one draw from a distribution with the given parameter */
+@since("0.1.0")
+export type Sampler = fn(&Stream, Float64) -> Drawn[Float64]
+
+/// Below this rate arrivals are counted one at a time; from it on, rejection answers in a bounded number of tries.
+const REJECTION_RATE: Float64 = 10.0
+
+fn root(value: Float64) -> Float64 { Option.unwrapOr(F.sqrt(value), 0.0) }
+
+fn requireProbability(p: Float64) -> Fallible[Float64] {
+  if p >= 0.0 && p <= 1.0 { Ok(p) } else { Error.fail(Error.InvalidArgument, "a probability must be in [0, 1], got " + p.toText()) }
+}
+
+/// One with probability `p`, else zero.
+@since("0.1.0")
+export fn bernoulli(stream: &Stream, p: Float64) -> Drawn[Float64] {
+  let chance = requireProbability(p)?
+  let (next, u) = Streams.uniform(stream)
+
+  Ok((next, if u < chance { 1.0 } else { 0.0 }))
+}
+
+/// Successes among `trials` independent trials of probability `p`.
+@since("0.1.0")
+export fn binomial(stream: &Stream, trials: Int, p: Float64) -> Drawn[Float64] {
+  if trials < 0 { return Error.fail(Error.InvalidArgument, "binomial trials must be >= 0") }
+
+  let chance = requireProbability(p)?
+  var current = *stream
+  var hits = 0
+
+  for _ in 0..trials {
+    let (next, u) = Streams.uniform(&current)
+
+    current = next
+    if u < chance { hits = hits + 1 }
+  }
+
+  Ok((current, F.fromInt(hits)))
+}
+
+/// Trials up to and including the first success of probability `p`.
+@since("0.1.0")
+export fn geometric(stream: &Stream, p: Float64) -> Drawn[Float64] {
+  if !(p > 0.0 && p <= 1.0) { return Error.fail(Error.InvalidArgument, "geometric probability must be in (0, 1], got " + p.toText()) }
+
+  let (next, u) = Streams.uniform(stream)
+
+  // The first success comes at once when p is one, where the ratio below has no finite denominator.
+  Ok((next, if p == 1.0 { 1.0 } else { F.floor(Elementary.log1p(-u) / Elementary.log1p(-p)) + 1.0 }))
+}
+
+/// Arrivals in one unit of time at `rate`.
+@since("0.1.0")
+export fn poisson(stream: &Stream, rate: Float64) -> Drawn[Float64] {
+  if !(F.isFinite(rate) && rate >= 0.0) { return Error.fail(Error.InvalidArgument, "poisson rate must be finite and >= 0, got " + rate.toText()) }
+
+  Ok(if rate < REJECTION_RATE { countArrivals(stream, rate) } else { rejectArrivals(stream, rate) })
+}
+
+/// Multiplies uniforms until their product falls below `e^-rate`; each factor but the last is one arrival.
+fn countArrivals(stream: &Stream, rate: Float64) -> (Stream, Float64) {
+  let limit = F.exp(-rate)
+  var (current, product) = Streams.uniform(stream)
+  var arrivals = 0
+
+  while product > limit {
+    let (next, u) = Streams.uniform(&current)
+
+    current = next
+    product = product * u
+    arrivals = arrivals + 1
+  }
+
+  (current, F.fromInt(arrivals))
+}
+
+/// Transformed rejection with squeeze: a table-mountain hat over the mass function, exact for a rate of ten or more.
+fn rejectArrivals(stream: &Stream, rate: Float64) -> (Stream, Float64) {
+  let b = 0.931 + 2.53 * root(rate)
+  let a = -0.059 + 0.02483 * b
+  let inverseAlpha = 1.1239 + 1.1328 / (b - 3.4)
+  let squeeze = 0.9277 - 3.6224 / (b - 2.0)
+  let logRate = Elementary.log(rate)
+  var current = *stream
+
+  while true {
+    let (between, first) = Streams.uniform(&current)
+    let (next, height) = Streams.uniform(&between)
+    let u = first - 0.5
+    let edge = 0.5 - F.abs(u)
+    let k = F.floor((2.0 * a / edge + b) * u + rate + 0.43)
+
+    current = next
+    if edge >= 0.07 && height <= squeeze { return (current, k) }
+
+    let inside = k >= 0.0 && (edge >= 0.013 || height <= edge)
+
+    if inside && Elementary.log(height * inverseAlpha / (a / (edge * edge) + b)) <= k * logRate - rate - Gamma.logGamma(k + 1.0) {
+      return (current, k)
+    }
+  }
+
+  (current, rate)
+}

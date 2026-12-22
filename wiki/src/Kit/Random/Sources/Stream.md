@@ -98,4 +98,5 @@ DEPTH DEEP. Eight operations over one value type, with the reproducibility contr
 
 ## Referenced by
 
-None inside the audited set.
+- [[src/Kit/Random/Sources/Sampling]]
+- [[src/Kit/Tensor/Ops/FinalCompat]]
