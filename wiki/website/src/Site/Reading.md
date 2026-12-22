@@ -24,8 +24,8 @@ It imports nothing from `Site`.
 
 - Tags are removed before counting. Their attribute text is not counted, and neither is the text inside a tag.
 - A word is a run of characters between white space. Entities such as `&amp;` count as one word each.
-- The result is the word count divided by 220, rounded up. A page with no words still takes one minute.
-- The result is never below one.
+- The result is the word count divided by 220 in integer division, plus one. A page with no words takes one minute.
+- The result is therefore never below one.
 
 ## Invariants
 
@@ -38,7 +38,7 @@ It imports nothing from `Site`.
   **A:** Markup carries attributes and class names that no reader reads. _Rationale:_ the count should match the text a reader sees. _Rejected:_ counting every token in the source, which overstates long pages with many links. **Status:** RESOLVED
 
 - **Q:** Why round up instead of down?
-  **A:** A page of 230 words takes more than one minute, and rounding down would show one. _Rationale:_ the figure is a promise about the time needed. _Rejected:_ rounding down, which makes long pages look short. **Status:** RESOLVED
+  **A:** The rule adds one minute to the whole part of the quotient, so a page of 230 words shows two minutes and not one. _Rationale:_ the figure is a promise about the time needed, and a page never shows less time than it takes. _Rejected:_ plain integer division, which makes a page of 230 words look like a minute. **Status:** RESOLVED
 
 - **Q:** Why is the figure never zero?
   **A:** A zero reads as a missing value. _Rationale:_ the card shows the number as it stands. _Rejected:_ showing nothing for short pages. **Status:** RESOLVED

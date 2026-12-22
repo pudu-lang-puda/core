@@ -25,7 +25,7 @@ The repository does not state a compatibility promise for the 0.1.0 interfaces. 
 
 | Target | Systems | Status |
 | --- | --- | --- |
-| CPU backend | macOS, Linux, Windows | Verified in continuous integration on `ubuntu-24.04`, `macos-14`, and `windows-latest` |
+| CPU backend | macOS, Linux, Windows | Verified in continuous integration on `ubuntu-24.04`, `macos-15`, and `windows-latest` |
 | Metal and Accelerate backend | macOS on Apple Silicon | Built from `native/metal/build.sh`; the GPU is not available inside macOS sandboxes |
 | CUDA | None | Not supported |
 

@@ -15,15 +15,15 @@ Checks the programs printed in the learning section and the blog. Each program t
 
 ## Public surface
 
-- Command `pudu run website/Examples.pudu`, from the repository's root, so that the `Kit` module resolves.
+- Command `pudu run website/Examples.pudu`, from the repository's root, so that the `Kit` module resolves. Page names given as arguments limit the check to those documents. With no arguments every document is checked.
 - Reads: every Markdown file under `website/docs/learn/` and `website/docs/blog/`.
-- Writes: `.build/examples/`, one `.pudu` file per checked block, named by its document and its position in the document.
+- Writes: `.build/examples/`, one `.pudu` file per checked block, named by its document and its position in the document. The `.build/` folder is ignored at the repository root, so these files are never committed.
 - Prints one line per checked program, `ok` with its name, and then `checked N programs`. On failure it prints the document and the program's name, then the first line that differs or the run's error, and exits with 1.
 
 ## Behaviour
 
 - A checked block is a fenced block whose language is `pudu` and whose first declaration is a `module` line. Blocks without a module line are fragments and are not run.
-- The block that follows a checked block is its output block. It must be a fenced `text` block, and it must come immediately after the program.
+- The output block of a checked block is the next fenced `text` block before the next program in the document. It must exist.
 - The program is written to `.build/examples/`, then run from the repository's root.
 - The run's standard output is compared with the output block line by line. Lines must be equal in order and in count.
 

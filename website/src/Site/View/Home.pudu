@@ -30,10 +30,10 @@ const TARGETS: Array[Target] = [
   }
 ]
 
-/// Guides shown beside the newest post.
-const GUIDES: Array[Item] = [
-  Item{origin: "Guide", title: "Train a small model", summary: "Build a model, choose an optimizer, and follow the loss through a training loop you can read.", href: "/learn/training", label: "Read the guide"},
-  Item{origin: "Guide", title: "Generate text from a model", summary: "Load weights, keep a key-value cache, and sample the next token on the backend you have.", href: "/learn/inference", label: "Read the guide"}
+/// Tutorials shown beside the newest post.
+const TUTORIALS: Array[Item] = [
+  Item{origin: "Tutorial", title: "Train a small model", summary: "Build a model, choose an optimizer, and follow the loss through a training loop you can read.", href: "/learn/training", label: "Read the tutorial"},
+  Item{origin: "Tutorial", title: "Generate text from a model", summary: "Load weights, keep a key-value cache, and sample the next token on the backend you have.", href: "/learn/inference", label: "Read the tutorial"}
 ]
 
 /// What sets the package apart.
@@ -44,12 +44,12 @@ const FEATURES: Array[Item] = [
   Item{origin: "", title: "Errors you can read", summary: "Every operation that can fail returns a result, and its message names the shapes or the dtype that did not fit.", href: "/learn/tensors", label: "See an example"}
 ]
 
-/// Measured rows: the workload, the accelerated time, the CPU baseline, and the ratio.
+/// Measured rows: the workload, its time interpreted, built natively, and on the GPU with resident weights.
 const MEASURED: Array[(Str, Str, Str, Str)] = [
-  ("Matrix product, 64 × 64", "0.072 ms", "2.983 ms", "41.5×"),
-  ("Matrix product, 256 × 256", "1.005 ms", "49.113 ms", "48.9×"),
-  ("Matrix product, 512 × 512, resident FP16", "0.638 ms", "222.561 ms", "349×"),
-  ("SmolLM2 feed-forward, [4, 576] × [576, 1536]", "0.294 ms", "5.048 ms", "17.1×")
+  ("Matrix product, 64 × 64", "1.86 ms", "0.056 ms", "–"),
+  ("Matrix product, 256 × 256", "47.2 ms", "0.825 ms", "–"),
+  ("Matrix product, 512 × 512", "239 ms", "4.35 ms", "0.63 ms"),
+  ("SmolLM2 feed-forward, [4, 576] × [576, 1536]", "3.14 ms", "0.142 ms", "–")
 ]
 
 /// The operating systems of the install panel. An Apple GPU needs the first.
@@ -73,7 +73,7 @@ fn hero() -> Html {
 
 /// The shortest way to a first run.
 fn start() -> Html {
-  Parts.box("section", "start", [Parts.box("div", "wrap", [Parts.words("p", "", "New here? Start with a tensor, then differentiate it, then train a model."), Parts.button("/learn/tensors", Parts.Solid, "Open the first guide")])])
+  Parts.box("section", "start", [Parts.box("div", "wrap", [Parts.words("p", "", "New here? Start with a tensor, then differentiate it, then train a model."), Parts.button("/learn/tensors", Parts.Solid, "Open the first tutorial")])])
 }
 
 /// An item of a row of columns.
@@ -81,11 +81,11 @@ fn column(item: &Item) -> Html {
   H.tag("li", &[H.when(!item.origin.isEmpty(), Parts.words("p", "origin", item.origin)), Parts.words("h3", "", item.title), Parts.words("p", "", item.summary), Parts.link(item.href, "more", item.label)])
 }
 
-/// The newest post, then the guides.
+/// The newest post, then the tutorials.
 fn stories(posts: &Array[Post]) -> Html {
   let newest = posts.slice(0, if posts.isEmpty() { 0 } else { 1 }).map(|post: Post| Item{origin: "Blog, " + Posts.dateOf(&post), title: post.title, summary: post.summary, href: post.path, label: "Read the post"})
 
-  H.element("section", &[("class", "section"), ("aria-label", "From the blog and the guides")], &[Parts.box("div", "wrap", [Parts.words("h2", "skip", "From the blog and the guides"), Parts.box("ul", "columns is-three is-stories", newest.concat(GUIDES).map(|item: Item| column(&item)))])])
+  H.element("section", &[("class", "section"), ("aria-label", "From the blog and the tutorials")], &[Parts.box("div", "wrap", [Parts.words("h2", "skip", "From the blog and the tutorials"), Parts.box("ul", "columns is-three is-stories", newest.concat(TUTORIALS).map(|item: Item| column(&item)))])])
 }
 
 /// The invitation to take part.
@@ -130,28 +130,28 @@ fn install() -> Html {
               question("Run on", TARGETS.map(|target: Target| option("on", target.key, target.label, target.key == TARGETS[0].key))),
               H.fragment(&TARGETS.map(|target: Target| commands(&target)))
             ]),
-          Parts.button("/learn/get-started", Parts.Dark, "Full install guide")
+          Parts.button("/learn/get-started", Parts.Dark, "Full install steps")
         ])
     ])
 }
 
 /// A row of the measurements.
 fn measured(row: (Str, Str, Str, Str)) -> Html {
-  let (workload, accelerated, baseline, ratio) = row
+  let (workload, interpreted, native, gpu) = row
 
-  H.tag("tr", &[H.element("th", &[("scope", "row")], &[H.text(workload)]), Parts.words("td", "", accelerated), Parts.words("td", "", baseline), Parts.words("td", "", ratio)])
+  H.tag("tr", &[H.element("th", &[("scope", "row")], &[H.text(workload)]), Parts.words("td", "", interpreted), Parts.words("td", "", native), Parts.words("td", "", gpu)])
 }
 
 /// The heads of the measurements table.
 fn heads() -> Html {
-  H.tag("thead", &[H.tag("tr", &["Workload", "Accelerated", "CPU baseline", "Ratio"].map(|name: Str| H.element("th", &[("scope", "col")], &[H.text(name)])))])
+  H.tag("thead", &[H.tag("tr", &["Workload", "Interpreted", "Native", "Apple GPU"].map(|name: Str| H.element("th", &[("scope", "col")], &[H.text(name)])))])
 }
 
 /// The measurements.
 fn measurements() -> Html {
   Parts.box("section", "section", [
       Parts.box("div", "wrap", [
-          Parts.opening("Measured on an Apple M1", "8 GB of memory, built with `pudu build --native`. The baseline is the package's own CPU kernels."),
+          Parts.opening("Measured on an Apple M1", "The same program interpreted, built natively, and on the GPU with its weights already there in half precision. The machine has 8 GB of memory."),
           H.element("div", &[("class", "figures"), ("tabindex", "0"), ("role", "region"), ("aria-label", "Measurements")], &[H.tag("table", &[heads(), H.tag("tbody", &MEASURED.map(measured))])]),
           Parts.link("/learn/measurements", "more", "All measurements and how to repeat them")
         ])
@@ -162,7 +162,7 @@ fn measurements() -> Html {
 fn onward() -> Html {
   let ways = [
     Item{origin: "", title: "Docs", summary: "Every public function, type, and module of the core package.", href: "/reference", label: "View the reference"},
-    Item{origin: "", title: "Guides", summary: "Tensors, gradients, training, and inference, with programs you can run.", href: "/learn/", label: "View the guides"},
+    Item{origin: "", title: "Tutorials", summary: "From a first tensor to training over replicas, with programs you can run.", href: "/learn/", label: "View the tutorials"},
     Item{origin: "", title: "Source", summary: "The code, its design records, and the checks each change has to pass.", href: Constants.REPOSITORY_URL, label: "View the repository"}
   ]
 

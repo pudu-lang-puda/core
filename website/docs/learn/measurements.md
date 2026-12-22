@@ -1,54 +1,108 @@
 ---
 title: "Measurements"
-description: "The published benchmark table for the Apple Silicon backend and the CPU baseline, with its conditions, notes, and how to reproduce it."
+description: "Timings of the CPU kernels, the Apple GPU, and two pretrained models, with their conditions, how to read them, and how to repeat them."
 level: "background"
 ---
 
 # Measurements
 
-This page reproduces the measurement table from the repository README, with the conditions under which it was taken. The figures are as published there. They were not measured again for this page.
+This page reports the timings and agreement checks of the package on one machine, with the commands that produce them. Every figure was measured again for this page, and each was taken in two runs.
 
 ## Conditions
 
-The table was measured on an Apple M1 with 8 GB of unified memory, using `pudu build --native`. The CPU baseline is the `Std.Lanes` implementation in `Kit.Tensor`. Parity is the maximum absolute difference between the accelerated output and the baseline output. The table shows `exact` where the README reports no difference. In the rows where the README gives no baseline, the baseline cell reads `n/a`, where the README uses a dash.
+The machine is an Apple M1 with 8 GB of unified memory, on AC power. The CPU kernel timings in Table A are the median of 15 samples. Each sample repeats its workload enough times to be long against the clock, and one sample runs first to warm the caches. The CPU kernels operate on float32 values. The largest difference is the largest absolute difference between a result and the reference result it is compared with.
 
-## Table
+## CPU kernels
 
-| Workload | Accelerated | CPU baseline | Ratio | Parity |
+Table A compares the same program run by the interpreter and built with `--native`. The workloads, inputs, and sample counts are the same in both columns. The program is `tools/Measure.pudu`.
+
+| Workload | `pudu run` | `--native` |
+|---|---:|---:|
+| add, 4,096 elements | 0.147 ms | 0.043 ms |
+| multiply, 4,096 elements | 0.147 ms | 0.046 ms |
+| exp, 4,096 elements | 3.47 ms | 0.275 ms |
+| softmax, 64 × 64 | 5.25 ms | 0.366 ms |
+| matmul, 64 × 64 | 1.86 ms | 0.056 ms |
+| matmul, 128 × 128 | 7.92 ms | 0.197 ms |
+| matmul, 256 × 256 | 47.2 ms | 0.825 ms |
+| matmul, 512 × 512 | 239 ms | 4.35 ms |
+| matmul, [4, 576] × [576, 1536] | 3.14 ms | 0.142 ms |
+
+On macOS a dense product calls the operating system's matrix routine, `cblas_dgemm` from Accelerate. On Linux and Windows the same product uses the `Std.Lanes` kernels. Those systems are not measured here.
+
+## GPU against the CPU kernels
+
+Table B compares the CPU kernels with the Apple GPU. Both sides are built with `--native`. The program is `tools/BenchMetalGpu.pudu`.
+
+| Workload | CPU kernels | GPU, weights sent each call | GPU, weights resident in FP16 | Largest difference |
 |---|---:|---:|---:|---:|
-| elementwise add / mul 4096 (`Std.Lanes`, `--native`) | 0.0046 ms | 0.0526 ms (interp) | 11.3 | exact |
-| LayerNorm 64 × 64 (`Std.Lanes`, `--native`) | 0.071 ms | 35.32 ms (interp) | 500.3 | exact |
-| softmax 64 × 64 (`vDSP` + `vvexp`, `--native`) | 0.073 ms | 9.79 ms (interp) | 134.3 | exact |
-| matmul 64 × 64 (AMX `cblas_dgemm`) | 0.072 ms | 2.983 ms | 41.5 | 5.7e-8 |
-| matmul 128 × 128 | 0.243 ms | 12.132 ms | 49.9 | 3.0e-8 |
-| matmul 256 × 256 | 1.005 ms | 49.113 ms | 48.9 | 1.5e-8 |
-| matmul 512 × 512, resident FP16 | 0.638 ms | 222.561 ms | 349.0 | 6.9e-6 |
-| SmolLM2 FFN, [4, 576] × [576, 1536] | 0.294 ms | 5.048 ms | 17.1 | 5.9e-8 |
-| SmolLM2 LM head, [4, 576] × [576, 49152], resident FP16 | 1.988 ms | 161.810 ms | 81.4 | 1.7e-6 |
-| 6-op FFN block (batched GPU command buffer vs per-op sync) | 0.396 ms | 1.719 ms | 4.3 | 7.7e-7 |
-| SmolLM2-135M (30 layers, 134.5M params) through `RuntimeForward` | 573 ms prefill / 3.22 tok/s | n/a | n/a | cos 0.9999999, exact next token |
-| Qwen2.5-0.5B-Instruct (24 layers, 494M params, batched FP16 GPU) | 846 ms load / 3.89 tok/s | n/a | n/a | 2,312 GPU ops, exact decode |
+| matmul, 512 × 512 | 4.36 ms | 4.50 ms | 0.63 ms | 6.9e-6 |
+| matmul, [4, 576] × [576, 49152] (SmolLM2 output layer) | 25.5 ms | 19.4 ms | 1.57 ms | 1.7e-6 |
 
-## Notes on interpretation
+The largest difference is between the CPU result and the GPU result when the weights are sent with each call. A resident call reads back only the index of the largest value of the result, so no difference is reported for that column.
 
-- "Resident" means the weight matrix is uploaded to device memory once and reused, which removes the dominant transfer cost for repeated inference.
-- Matrix multiplication, transposed matrix multiplication, elementwise operations, reductions, softmax, RMSNorm, LayerNorm, SwiGLU, and split-half RoPE run on the Metal GPU. The `RuntimeForward` path dispatches 362 operators across all 30 layers of SmolLM2-135M, with zero fallback events.
-- Independent execution contexts (`Kit.Metal.Backend.Context`) isolate command queues, staging buffers, and resident memory budgets. They support asynchronous command batching with `batchBegin` and `batchCommitWait`.
-- Small matrices go to the Accelerate FP64 path, and large ones go to the GPU. The threshold was found by measurement. `withStrictGpu()` disables this hybrid dispatch and refuses any fallback.
+## Command batching
+
+Table C measures a block of six operations on the GPU. The program is `tools/QualifyMetalBackend.pudu`.
+
+| Schedule | Time |
+|---|---:|
+| One command buffer for the six operations | 0.33 to 0.43 ms |
+| A wait after each operation | 1.28 to 1.77 ms |
+
+The largest difference against the CPU result is 7.2e-7.
+
+## Pretrained models on the GPU
+
+Table D runs two pretrained models through `tools/QualifyMetalBackend.pudu` and `tools/RunQwen25Metal.pudu`.
+
+| Model | Load | Prefill | Decoding | GPU operations | Agreement with the reference |
+|---|---:|---:|---:|---:|---|
+| SmolLM2-135M (30 layers, 134.5M parameters) | 0.49 to 0.56 s | 224 to 255 ms | 8.0 to 8.9 tokens/s (median token) | 452 | Same next token; logits with cosine similarity 1.0000000 |
+| Qwen2.5-0.5B-Instruct (24 layers, 494M parameters) | 0.28 to 0.52 s | 186 to 221 ms for 15 tokens | 4.0 to 4.2 tokens/s | 2,312 | Answers "The capital of France is Paris." |
+
+Two more checks passed on the same machine. The masked-token choice of BERT-Tiny equals the reference, with cosine similarity 0.9999999. The head class of MobileNetV2 equals the reference.
+
+## How to read the tables
+
+- Table A shows what `--native` gains for the same source. The gain is about 3 times for add and multiply, about 13 times for exp, 14 times for softmax, and between 22 and 57 times for the matrix products.
+- Table B compares two kinds of work. The CPU column is the operating system's matrix routine, which is a tuned library, and the GPU works in half precision when the weights are resident. The two GPU columns differ mostly by the cost of moving the weights.
+- Below 33,554,432 multiply-adds the Metal backend does not use the GPU. It calls the Accelerate routine through its native library instead. This takes about twice the time of the CPU kernels for a 256 × 256 product (1.48 ms against 0.84 ms), because the CPU kernels call the same routine directly.
+- Table D gives the decoding speed of each model. Those speeds hold for this machine and these models only.
+
+## What the numbers do not say
+
+The figures describe one machine at one time. Other programs sharing the machine change them, and the memory pressure of a busy system changes them more. Repeat the measurement under the conditions you care about before you rely on a number.
+
+The page makes no comparison with other software. A figure here says how fast this package runs on this machine, and nothing about any other library or framework.
+
+The distributed unit is not measured here. Nothing is qualified across several machines.
 
 ## Reproduce
 
-Build and run the qualification and benchmark programs from a checkout, on a Mac with Apple Silicon and the native library built as described in [Backends](backends.md):
+Run the commands from the root of a checkout. The native library is found relative to the checkout, so the build of the library must come first. The Metal programs need a Mac with Apple Silicon.
+
+The CPU kernels run in both modes:
 
 ```bash
-pudu build tools/BenchMetalGpu.pudu --native
-pudu build tools/QualifyMetalBackend.pudu --native
+pudu run tools/Measure.pudu
+pudu build tools/Measure.pudu --native -o measure
+./measure
 ```
 
-The CPU kernel benchmarks run without the native build:
+Build the native library once:
 
 ```bash
-pudu run tools/Bench.pudu
+bash native/metal/build.sh
 ```
 
-GPU access is blocked in macOS sandboxes, so run the hardware benchmarks in a normal user session. Timings depend on the machine, its load, and its memory pressure, so compare your results with the table under the same conditions.
+Then build and run the GPU programs in the same form:
+
+```bash
+pudu build tools/BenchMetalGpu.pudu --native -o bench-metal
+./bench-metal
+pudu build tools/QualifyMetalBackend.pudu --native -o qualify-metal
+./qualify-metal
+```
+
+The model runs need model weights and reference files, which are not in the repository. GPU access is blocked inside macOS sandboxes, so run these programs in a normal user session.

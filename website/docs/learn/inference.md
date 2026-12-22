@@ -121,7 +121,7 @@ fn main() -> Int {
 embedding.weight  float32[4, 8] on cpu:0  identical: true
 ```
 
-`Archives.saveFile` and `Archives.loadFile` keep an archive on disk. In this version the file holds the archive as JSON text. This package reads it back, but other Safetensors tools cannot read it.
+`Archives.saveFile` and `Archives.loadFile` keep an archive on disk. The file uses the standard binary layout: eight bytes of header size, the header, and then the data. Any reader of the format can open it. For saving and loading in your own project, see [Saving and loading weights](saving-models.md).
 
 Training checkpoints, which also hold the optimizer state and the step, are in `Kit.Models.Checkpoint.State`. The program `examples/LoadAndGenerateFromDisk.pudu` saves both kinds of file, reloads them, and generates text.
 
