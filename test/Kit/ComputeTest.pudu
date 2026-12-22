@@ -92,7 +92,7 @@ fn graphSchema() -> Validator.Validator[GraphFacts] {
   Rules.schema([
       Rules.check("groups", |f: GraphFacts| f.groupCount, |v: Int| v == 3, "Groups", "Matmul, fused 3-op elementwise chain, and softmax form 3 groups."),
       Rules.check("fused", |f: GraphFacts| f.fusedCount, |v: Int| v == 2, "Fused", "Two intermediate elementwise ops are eliminated."),
-      Rules.check("peak", |f: GraphFacts| f.peakBytes, |v: Int| v == 12288, "Peak", "Materialized peak is 3 buffers of 4096 bytes.")
+      Rules.check("peak", |f: GraphFacts| f.peakBytes, |v: Int| v == 8192, "Peak", "One group reads one stored value and writes one, 4096 bytes each.")
     ])
 }
 

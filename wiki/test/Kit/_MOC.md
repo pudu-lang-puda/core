@@ -15,5 +15,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/RequestRoutingTest|RequestRoutingTest]] | Canary routing over 2000 keys at 0, 10, 50, and 100 percent, key stability, monotone promotion, published FNV-1a digests, and refused shares. |
 | [[test/Kit/BoundaryRefusalTest|BoundaryRefusalTest]] | Shape, extent, and finite-value refusals at the MoE bias, MobileNet batch norm, shortest-edge preprocessing, and parity boundaries, each with an accepted and a refused case. |
 | [[test/Kit/FailureStateTest|FailureStateTest]] | Failed workflows stay failed and completed workflows stay completed when stepped again, NaN probabilities are refused, and valid probabilities are accepted. |
+| [[test/Kit/GraphPlanTest|GraphPlanTest]] | Fusion keeps every value that another group reads, a node that reads a value twice still fuses, and the peak buffer bytes follow the live values, including an empty graph. |
 
 Source map: [[src/_MOC|Src]]

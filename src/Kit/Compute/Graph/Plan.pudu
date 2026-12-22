@@ -44,7 +44,7 @@ export type FusedGroup = { id: Int, nodeIds: Array[Int], fused: Bool } derives S
  *
  * @field nodes      original topological nodes
  * @field groups     fused kernel launch groups
- * @field peakBytes  estimated peak materialized buffer bytes after eliminating fused intermediates
+ * @field peakBytes  largest total of stored buffer bytes live during one group
  * @field fusedCount number of intermediate nodes eliminated by fusion
  */
 
@@ -79,7 +79,10 @@ export fn node(id: Int, kind: OpKind, inputs: Array[Int], outputBytes: Int) -> G
 }
 
 /**
- * Compiles `nodes` into fused kernel groups and computes peak materialized buffer bytes.
+ * Compiles `nodes` into fused kernel groups and computes the peak of the buffers live at one time.
+ *
+ * A node joins the group before it only as the sole reader of that group's last value. A value with
+ * several readers, or with none, is stored: later readers and the caller need it.
  *
  * @param nodes topologically ordered graph nodes
  * @returns compiled `ExecutionPlan`
@@ -87,39 +90,80 @@ export fn node(id: Int, kind: OpKind, inputs: Array[Int], outputBytes: Int) -> G
 
 @since("0.1.0")
 export fn compile(nodes: &Array[GraphNode]) -> ExecutionPlan {
-  var groups: Array[FusedGroup] = []
-  var currentIds: Array[Int] = []
-  var currentFusible = false
-  var lastId = -1
-  var lastBytes = 0
-  var totalMaterialized = 0
-  var fusedCount = 0
+  let readers = readerCounts(nodes)
+  var runs: Array[Array[GraphNode]] = []
+  var current: Array[GraphNode] = []
 
   for item in *nodes {
-    let chains = currentFusible && item.fusible && item.inputs.contains(lastId)
+    if !current.isEmpty() && !fuses(&current[current.length() - 1], &item, &readers) {
+      runs = runs.push(current)
+      current = []
+    }
 
-    if chains {
-      currentIds = currentIds.push(item.id)
-      fusedCount = fusedCount + 1
-      lastId = item.id
-      lastBytes = item.outputBytes
-    } else {
-      if !currentIds.isEmpty() {
-        groups = groups.push(FusedGroup{id: groups.length(), nodeIds: currentIds, fused: currentIds.length() > 1})
-        totalMaterialized = totalMaterialized + lastBytes
+    current = current.push(item)
+  }
+
+  if !current.isEmpty() { runs = runs.push(current) }
+
+  var groups: Array[FusedGroup] = []
+
+  for run in runs {
+    groups = groups.push(FusedGroup{id: groups.length(), nodeIds: run.map(|n: GraphNode| n.id), fused: run.length() > 1})
+  }
+
+  ExecutionPlan{nodes: *nodes, groups: groups, peakBytes: livePeak(&runs), fusedCount: nodes.length() - runs.length()}
+}
+
+/// Whether `item` can run in the same kernel as `last` without storing `last`'s value.
+fn fuses(last: &GraphNode, item: &GraphNode, readers: &Map[Int, Int]) -> Bool {
+  last.fusible && item.fusible && item.inputs.contains(last.id) && Option.unwrapOr(readers.get(last.id), 0) == 1
+}
+
+/// The number of distinct nodes that read each value.
+fn readerCounts(nodes: &Array[GraphNode]) -> Map[Int, Int] {
+  var counts: Map[Int, Int] = mapOf([])
+
+  for item in *nodes {
+    for i in 0..item.inputs.length() {
+      let source = item.inputs[i]
+
+      if !item.inputs.slice(0, i).contains(source) {
+        counts = counts.insert(source, Option.unwrapOr(counts.get(source), 0) + 1)
       }
-
-      currentIds = [item.id]
-      currentFusible = item.fusible
-      lastId = item.id
-      lastBytes = item.outputBytes
     }
   }
 
-  if !currentIds.isEmpty() {
-    groups = groups.push(FusedGroup{id: groups.length(), nodeIds: currentIds, fused: currentIds.length() > 1})
-    totalMaterialized = totalMaterialized + lastBytes
+  counts
+}
+
+/// The largest total of stored values live during one group. A value lives from its own group to its
+/// last reader's group, or to the end when nothing reads it.
+fn livePeak(runs: &Array[Array[GraphNode]]) -> Int {
+  var lastRead: Map[Int, Int] = mapOf([])
+
+  for step in 0..runs.length() {
+    for item in runs[step] {
+      for source in item.inputs { lastRead = lastRead.insert(source, step) }
+    }
   }
 
-  ExecutionPlan{nodes: *nodes, groups: groups, peakBytes: totalMaterialized, fusedCount: fusedCount}
+  var released: Array[Int] = []
+
+  for _ in 0..runs.length() { released = released.push(0) }
+
+  var live = 0
+  var peak = 0
+
+  for step in 0..runs.length() {
+    let stored = runs[step][runs[step].length() - 1]
+
+    live = live + stored.outputBytes
+
+    if live > peak { peak = live }
+    if let Some(last) = lastRead.get(stored.id) { released[last] = released[last] + stored.outputBytes }
+
+    live = live - released[step]
+  }
+
+  peak
 }
