@@ -28,6 +28,7 @@ export type Op =
   | Exp | Log | Tanh | Sigmoid | Relu
   | MatrixProduct | Reshape | Permute | BroadcastTo
   | SumTo | SumAlong | Gather | ScatterAdd
+  | SquareRoot | Sine | Cosine | ErrorFunction | Softplus
 
 export type OpInfo = { name: Str, arity: Int }
 
@@ -43,7 +44,7 @@ export fn info(op: Op) -> OpInfo
 ### Linkage
 
 - **Requires:** none.
-- **Consumed by:** [[Tape]] (node recording), [[Arith]] and [[Structure]] (operation recording), [[Backward]] (rule table), [[Backward engine]].
+- **Consumed by:** [[Tape]] (node recording), [[Arith]], [[Structure]], [[Smooth]], and [[Select]] (operation recording), [[Backward]] (rule table), [[Pointwise]] (pointwise rule bodies), [[Backward engine]].
 
 ## Algorithm
 
@@ -59,6 +60,8 @@ export fn info(op: Op) -> OpInfo
 
 - `Scale`, `Shift`, and `Power` carry one tensor input and one scalar parameter, so their arity is one.
 - `Gather` and `ScatterAdd` carry index lists in params and one tensor input.
+- `SquareRoot`, `Sine`, `Cosine`, `ErrorFunction`, `Softplus`, and `Absolute` have arity one. `Maximum` and `Minimum` have arity two.
+- `Choose` has arity three: a `Bool` mask, then the two branches. The mask is a constant and receives no gradient.
 
 ## Depth
 
@@ -75,4 +78,4 @@ DEPTH SHALLOW. One enum and one lookup table. Deletion test: names and arities w
 
 ## Referenced by
 
-[[Tape]] · [[Arith]] · [[Structure]] · [[Backward]] · [[Backward engine]]
+[[Tape]] · [[Arith]] · [[Structure]] · [[Smooth]] · [[Select]] · [[Backward]] · [[Pointwise]] · [[Backward engine]]

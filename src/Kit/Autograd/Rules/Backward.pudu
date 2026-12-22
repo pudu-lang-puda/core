@@ -14,6 +14,7 @@ import Kit.Autograd.Graph.Tape {Node, Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Ops.Structure as Structure
+import Kit.Autograd.Rules.Pointwise as Pointwise
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
 import Kit.Core.Functions.Callback {TryMapper}
@@ -52,7 +53,16 @@ const RULES: Map[Op, Rule] = mapOf([
     (Ops.Gather, gatherRule),
     (Ops.ScatterAdd, scatterRule),
     (Ops.Concat, concatRule),
-    (Ops.SliceAxis, sliceAxisRule)
+    (Ops.SliceAxis, sliceAxisRule),
+    (Ops.SquareRoot, squareRootRule),
+    (Ops.Sine, sineRule),
+    (Ops.Cosine, cosineRule),
+    (Ops.ErrorFunction, errorFunctionRule),
+    (Ops.Softplus, softplusRule),
+    (Ops.Absolute, absoluteRule),
+    (Ops.Maximum, maximumRule),
+    (Ops.Minimum, minimumRule),
+    (Ops.Choose, chooseRule)
   ])
 
 /// One gradient per input of `request.node`.
@@ -292,6 +302,33 @@ fn sliceAxisRule(request: Request) -> Result[(Tape, Array[Var]), KitError] {
 
   single(Structure.concat(&tape, &parts, axis))
 }
+
+/// Gradient of a square root.
+fn squareRootRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Pointwise.squareRootRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a sine.
+fn sineRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Pointwise.sineRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a cosine.
+fn cosineRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Pointwise.cosineRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of the error function.
+fn errorFunctionRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Pointwise.errorFunctionRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a softplus.
+fn softplusRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Pointwise.softplusRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a magnitude.
+fn absoluteRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Pointwise.absoluteRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a maximum.
+fn maximumRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Pointwise.maximumRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a minimum.
+fn minimumRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Pointwise.minimumRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a selection.
+fn chooseRule(request: Request) -> Result[(Tape, Array[Var]), KitError] { Pointwise.chooseRule(&request.tape, &request.node, &request.grad) }
 
 /// A one-input rule's answer.
 fn single(outcome: Result[(Tape, Var), KitError]) -> Result[(Tape, Array[Var]), KitError] {

@@ -9,6 +9,7 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/AutogradTest|AutogradTest]] | Reverse-mode gradients, accumulation, pause, higher-order backward, and gradient checking. |
 | [[test/Kit/NnTest|NnTest]] | Parameter stores, seeded schemes, layers, normalization, composition, attention, recurrence, and losses. |
 | [[test/Kit/OptimTest|OptimTest]] | Schedules, gradient clipping, parameter groups, and optimizer update rules. |
+| [[test/Kit/AutogradPointwiseTest|AutogradPointwiseTest]] | Derivatives of smooth, selection, and activation operations, with success, failure, regression, and diagnostic cases. |
 | [[test/Kit/StorageCodecTest|StorageCodecTest]] | Exact element codecs against independent reference bytes, archive file layout, and checkpoint resume. |
 | [[test/Kit/SpecialReferenceTest|SpecialReferenceTest]] | Error function and special functions compared with an independent reference: values, limits, and NaN handling, at relative tolerance 1e-12. |
 | [[test/Kit/RequestRoutingTest|RequestRoutingTest]] | Canary routing over 2000 keys at 0, 10, 50, and 100 percent, key stability, monotone promotion, published FNV-1a digests, and refused shares. |

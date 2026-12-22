@@ -15,7 +15,6 @@ aliases: [Backward, Kit.Autograd.Rules.Backward]
 
 ## Purpose
 
-Maps each recorded operation to one gradient rule through a `const` table keyed by `Op`. A rule receives the node and its output gradient and answers one gradient per input. Rules are written in recorded operations, never raw kernels, so the gradients they compute are themselves differentiable and higher-order gradients need no special path.
 
 ## Interface
 
@@ -36,7 +35,7 @@ export fn differentiate(request: Request) -> Result[(Tape, Array[Var]), KitError
 
 ### Linkage
 
-- **Requires:** [[Tape]], [[Op]], [[Arith]], [[Structure]], [[Reduce]], [[Callback]] (`Mapper`).
+- **Requires:** [[Tape]], [[Op]], [[Arith]], [[Structure]], [[Pointwise]], [[Reduce]], [[Callback]] (`Mapper`).
 - **Consumed by:** [[Backward engine]].
 
 ## Algorithm
@@ -47,12 +46,14 @@ export fn differentiate(request: Request) -> Result[(Tape, Array[Var]), KitError
 4. Matrix product: `g @ b^T` and `a^T @ g`, each summed back over broadcast batch axes.
 5. Shape rules: reshape re-reads the gradient in the source shape; permute applies the inverse order; broadcast sums down to the source shape; sum-to broadcasts back.
 6. Axis sum restores the reduced axis and broadcasts; gather scatters rows back; scatter-add gathers rows back.
+7. Pointwise kinds (`SquareRoot`, `Sine`, `Cosine`, `ErrorFunction`, `Softplus`, `Absolute`, `Maximum`, `Minimum`, `Choose`) map in the same table to the rule functions in [[Pointwise]]. Those bodies are not written in this module.
 
 ## Negative Logic (Prohibited Paths)
 
 - Do NOT write a rule with raw kernels or constant gradients. Higher-order differentiation requires rules to run through the tape.
 - Do NOT omit reduction of a broadcast operand's gradient to its input shape.
 - Do NOT branch over operation kinds outside the table.
+- Do NOT write a pointwise rule body in this module. The body belongs in [[Pointwise]], and that module must not import this one.
 
 ## Edge Cases
 
@@ -77,3 +78,5 @@ DEPTH DEEP. One rule per operation, each expressing the exact dual operation on 
 ## Referenced by
 
 [[Backward engine]]
+[[Pointwise]]
+[[test/Kit/GradientControlTest]]

@@ -1,0 +1,136 @@
+/** @Kit.Autograd.Rules.Pointwise — gradient rules of the smooth and selecting operations
+ *
+ * A rule receives the tape, the node, and the gradient of its output, and answers one gradient per
+ * input. Rules are written in recorded operations, so their results can be differentiated again.
+ */
+
+@since("0.1.0")
+module Kit.Autograd.Rules.Pointwise
+
+import Kit.Autograd.Graph.Tape {Node, Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Select as Select
+import Kit.Autograd.Ops.Smooth as Smooth
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error {KitError}
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/// `2 / sqrt(pi)`, the slope of the error function at zero.
+const ERF_SLOPE: Float64 = 1.1283791670955126
+
+/// Gradient of a square root: `g / (2 * out)`.
+@since("0.1.0")
+export fn squareRootRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  let (first, doubled) = Arith.scale(tape, &node.output, 2.0)?
+  let (second, slope) = Arith.divide(&first, grad, &doubled)?
+
+  Ok((second, [slope]))
+}
+
+/// Gradient of a sine: `g * cos(x)`.
+@since("0.1.0")
+export fn sineRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  let (first, slope) = Smooth.cos(tape, &node.inputs[0])?
+
+  weighted(&first, grad, &slope)
+}
+
+/// Gradient of a cosine: `-g * sin(x)`.
+@since("0.1.0")
+export fn cosineRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  let (first, sine) = Smooth.sin(tape, &node.inputs[0])?
+  let (second, slope) = Arith.negate(&first, &sine)?
+
+  weighted(&second, grad, &slope)
+}
+
+/// Gradient of the error function: `g * 2 / sqrt(pi) * exp(-x^2)`.
+@since("0.1.0")
+export fn errorFunctionRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  let input = node.inputs[0]
+  let (first, squared) = Arith.multiply(tape, &input, &input)?
+  let (second, negated) = Arith.negate(&first, &squared)?
+  let (third, bell) = Arith.exp(&second, &negated)?
+  let (fourth, slope) = Arith.scale(&third, &bell, ERF_SLOPE)?
+
+  weighted(&fourth, grad, &slope)
+}
+
+/// Gradient of a softplus: `g * sigmoid(x)`.
+@since("0.1.0")
+export fn softplusRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  let (first, slope) = Arith.sigmoid(tape, &node.inputs[0])?
+
+  weighted(&first, grad, &slope)
+}
+
+/// Gradient of a magnitude: `g * sign(x)`, zero at zero.
+@since("0.1.0")
+export fn absoluteRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  let input = node.inputs[0].value
+  let origin = Create.scalar(0.0, input.dtype)
+  let above = Tensors.cast(&Elementwise.compare(Elementwise.Greater, &input, &origin)?, input.dtype)
+  let below = Tensors.cast(&Elementwise.compare(Elementwise.Less, &input, &origin)?, input.dtype)
+  let (first, sign) = Tapes.constant(tape, Elementwise.binary(Elementwise.Subtract, &above, &below)?)
+
+  weighted(&first, grad, &sign)
+}
+
+/// Gradients of a maximum: `g` to the larger side, half to each at a tie.
+@since("0.1.0")
+export fn maximumRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  shared(tape, node, grad, Elementwise.Greater)
+}
+
+/// Gradients of a minimum: `g` to the smaller side, half to each at a tie.
+@since("0.1.0")
+export fn minimumRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  shared(tape, node, grad, Elementwise.Less)
+}
+
+/// Gradients of a selection: each side selects its own part of `g`, and the mask receives zero.
+/// Selecting keeps a non-finite gradient on one side from becoming NaN on the other.
+@since("0.1.0")
+export fn chooseRule(tape: &Tape, node: &Node, grad: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  let mask = node.inputs[0]
+  let (first, zero) = Tapes.constant(tape, Create.scalar(0.0, grad.value.dtype))
+  let (second, kept) = Select.choose(&first, &mask, grad, &zero)?
+  let (third, whenTrue) = Structure.sumTo(&second, &kept, &node.inputs[1].value.shape)?
+  let (fourth, rest) = Select.choose(&third, &mask, &zero, grad)?
+  let (fifth, whenFalse) = Structure.sumTo(&fourth, &rest, &node.inputs[2].value.shape)?
+
+  Ok((fifth, [zero, whenTrue, whenFalse]))
+}
+
+/// The gradient `grad * slope` of a one-input operation.
+fn weighted(tape: &Tape, grad: &Var, slope: &Var) -> Result[(Tape, Array[Var]), KitError] {
+  let (next, product) = Arith.multiply(tape, grad, slope)?
+
+  Ok((next, [product]))
+}
+
+/// `grad` split between two operands by which one `wins`.
+fn shared(tape: &Tape, node: &Node, grad: &Var, wins: Elementwise.Compare) -> Result[(Tape, Array[Var]), KitError] {
+  let left = node.inputs[0]
+  let right = node.inputs[1]
+  let (first, leftShare) = Tapes.constant(tape, share(&left.value, &right.value, wins, grad)?)
+  let (second, rightShare) = Tapes.constant(&first, share(&right.value, &left.value, wins, grad)?)
+  let (third, byLeft) = Arith.multiply(&second, grad, &leftShare)?
+  let (fourth, leftGrad) = Structure.sumTo(&third, &byLeft, &left.value.shape)?
+  let (fifth, byRight) = Arith.multiply(&fourth, grad, &rightShare)?
+  let (sixth, rightGrad) = Structure.sumTo(&fifth, &byRight, &right.value.shape)?
+
+  Ok((sixth, [leftGrad, rightGrad]))
+}
+
+/// One where `side` wins, one half at a tie, and zero elsewhere.
+fn share(side: &Tensor, other: &Tensor, wins: Elementwise.Compare, grad: &Var) -> Result[Tensor, KitError] {
+  let won = Tensors.cast(&Elementwise.compare(wins, side, other)?, grad.value.dtype)
+  let tied = Tensors.cast(&Elementwise.compare(Elementwise.Equal, side, other)?, grad.value.dtype)
+
+  Elementwise.binary(Elementwise.Add, &won, &Elementwise.withScalar(Elementwise.Multiply, &tied, 0.5)?)
+}
