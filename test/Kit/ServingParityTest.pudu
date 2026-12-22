@@ -1,0 +1,230 @@
+/** @Test.Kit.ServingParityTest — a trained language model answers the same logits when it is served */
+module ServingParityTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Arch.Language.Trainable as Trainable
+import Kit.Arch.Language.Transformer as Transformer
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Graph.Tape {Tape, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Models.Config.Spec {ArchFamily, ModelConfig}
+import Kit.Models.Config.Spec as Spec
+import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.State.Store {Bound, Store}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// Four heads of width two, so grouped key and value heads are expressible.
+const BASE: ModelConfig = ModelConfig{family: Spec.Llama, vocabSize: 16, hiddenSize: 8, numLayers: 2, numHeads: 4, numKvHeads: 4, intermediateSize: 12, maxSeqLen: 8, rmsNormEps: 1e-5, ropeTheta: 10000.0, tieWordEmbeddings: false}
+
+/// Prompt with a repeated token, whose rows differ only through their positions.
+const PROMPT: Array[Int] = [1, 3, 3, 2, 5]
+
+type ParityFacts = {
+  mismatches: Array[Str],
+  compared: Int,
+  tiedHeadAbsent: Bool,
+  gradientErrors: Array[Str],
+  maskExact: Bool,
+  refusals: Array[Str]
+}
+
+type Trained = { bound: Bound, tape: Tape, logits: Var }
+
+/// Runs `model` on `tokens` under recording.
+fn recorded(model: &Module, store: &Store, tokens: &Array[Int]) -> Result[Trained, KitError] {
+  let ids = Tensors.fromValues(&tokens.map(|t: Int| F.fromInt(t)), &[1, tokens.length()], Dtypes.Float64)?
+  let (first, bound) = Stores.bind(&Tapes.empty(), store)
+  let (second, input) = Tapes.constant(&first, ids)
+  let (pass, logits) = Modules.evaluate(model, &second, &bound, &input)?
+
+  Ok(Trained{bound: bound, tape: pass.tape, logits: logits})
+}
+
+/// Every parameter moved off its initial value, so ones and zeros hide no missing term.
+fn perturbed(store: &Store) -> Result[Store, KitError] {
+  var out = *store
+  var salt = 1
+
+  for name in Stores.names(store) {
+    let tensor = Stores.get(store, name)?
+    var values: Array[Float64] = []
+
+    for value in Tensors.values(&tensor) {
+      salt = (salt * 37 + 11) % 1009
+      values = values.push(value + 0.2 * (F.fromInt(salt) / 1009.0 - 0.5))
+    }
+
+    out = Stores.replace(&out, name, Tensors.fromValues(&values, &tensor.shape, tensor.dtype)?)?
+  }
+
+  Ok(out)
+}
+
+/// Largest difference between training and serving logits for `config`.
+fn servingGap(config: ModelConfig) -> Result[Float64, KitError] {
+  let (_, model) = Trainable.create(&Streams.seeded(21), "lm", config)?
+  let store = perturbed(&Modules.assemble(&model))?
+  let trained = Tensors.values(&recorded(&model, &store, &PROMPT)?.logits.value)
+  let weights = Trainable.exportToInferenceStore("lm", &config, &store)?
+  let served = Tensors.values(&Transformer.forward(&config, &weights, &PROMPT, &[])?.logits)
+
+  if served.length() != trained.length() { return Error.fail(Error.ShapeMismatch, "logit counts differ") }
+
+  var worst = 0.0
+
+  for i in 0..served.length() {
+    let gap = F.abs(served[i] - trained[i])
+
+    if !(gap <= worst) { worst = gap }
+  }
+
+  Ok(worst)
+}
+
+/// The sum of squared logits, a scalar every parameter reaches.
+fn objective(model: &Module, store: &Store) -> Result[(Trained, Tape, Var), KitError] {
+  let run = recorded(model, store, &PROMPT)?
+  let (first, squared) = Arith.multiply(&run.tape, &run.logits, &run.logits)?
+  let (second, total) = Structure.sum(&first, &squared)?
+
+  Ok((run, second, total))
+}
+
+/// `store` with one element of `name` moved by `step`.
+fn nudged(store: &Store, name: Str, index: Int, step: Float64) -> Result[Store, KitError] {
+  let tensor = Stores.get(store, name)?
+  var values = Tensors.values(&tensor)
+
+  values[index] = values[index] + step
+
+  Stores.replace(store, name, Tensors.fromValues(&values, &tensor.shape, tensor.dtype)?)
+}
+
+/// Recorded gradients that disagree with central differences, for a model with tied embeddings and grouped heads.
+fn gradientErrors() -> Result[Array[Str], KitError] {
+  let config = ModelConfig{..BASE, tieWordEmbeddings: true, numKvHeads: 2}
+  let (_, model) = Trainable.create(&Streams.seeded(5), "lm", config)?
+  let store = perturbed(&Modules.assemble(&model))?
+  let (run, tape, total) = objective(&model, &store)?
+  let (_, grads) = Backward.backward(&tape, &total)?
+  let gradients = Stores.gradientsOf(&grads, &run.bound, &store)?
+  let probes = [("lm.embed.weight", 25), ("lm.embed.weight", 100), ("lm.layer_0.attn_res.attn_path.attn.q_proj.weight", 9), ("lm.layer_0.attn_res.attn_path.attn.k_proj.weight", 6)]
+  let step = 1e-5
+  var errors: Array[Str] = []
+
+  for probe in probes {
+    let (_, _, above) = objective(&model, &nudged(&store, probe[0], probe[1], step)?)?
+    let (_, _, below) = objective(&model, &nudged(&store, probe[0], probe[1], -step)?)?
+    let expected = (Tensors.item(&above.value)? - Tensors.item(&below.value)?) / (2.0 * step)
+    let found = Tensors.values(&Stores.get(&gradients, probe[0])?)[probe[1]]
+
+    if !(F.abs(found - expected) <= 1e-5 * (1.0 + F.abs(expected))) {
+      errors = errors.push(probe[0] + ": recorded " + show(found) + ", differences " + show(expected))
+    }
+  }
+
+  Ok(errors)
+}
+
+/// The kind of refusal `outcome` carries, or a note that it was accepted.
+fn refusal[T](label: Str, outcome: Result[T, KitError], expected: Error.ErrorKind) -> Array[Str] {
+  match outcome {
+    case Ok(_) => [label + " was accepted"]
+    case Err(problem) => if problem.kind == expected { [] } else { [label + " answered " + show(problem.kind)] }
+  }
+}
+
+fn building(config: ModelConfig) -> Result[Module, KitError] {
+  let (_, model) = Trainable.create(&Streams.seeded(1), "lm", config)?
+
+  Ok(model)
+}
+
+fn tooLong() -> Result[Trained, KitError] {
+  let model = building(BASE)?
+
+  recorded(&model, &Modules.assemble(&model), &[1, 2, 3, 4, 5, 6, 7, 8, 9])
+}
+
+fn runParity() -> Result[ParityFacts, KitError] {
+  let families: Array[ArchFamily] = [Spec.Gpt, Spec.Llama, Spec.Mistral, Spec.Qwen2, Spec.Gemma]
+  var mismatches: Array[Str] = []
+  var compared = 0
+
+  for family in families {
+    for tied in [false, true] {
+      for groups in [4, 2, 1] {
+        let gap = servingGap(ModelConfig{..BASE, family: family, tieWordEmbeddings: tied, numKvHeads: groups})?
+
+        compared = compared + 1
+
+        if !(gap <= 1e-9) {
+          mismatches = mismatches.push(show(family) + " tied=" + show(tied) + " kvHeads=" + groups.toText() + " differs by " + show(gap))
+        }
+      }
+    }
+  }
+
+  let blocked = -1e9
+  let tiedModel = building(ModelConfig{..BASE, tieWordEmbeddings: true})?
+  var refusals = refusal("ViT", building(ModelConfig{..BASE, family: Spec.ViT}), Error.UnsupportedOperation)
+
+  refusals = refusals.concat(refusal("Bert", building(ModelConfig{..BASE, family: Spec.Bert}), Error.UnsupportedOperation))
+  refusals = refusals.concat(refusal("T5", building(ModelConfig{..BASE, family: Spec.T5}), Error.UnsupportedOperation))
+  refusals = refusals.concat(refusal("odd head width", building(ModelConfig{..BASE, numHeads: 8, numKvHeads: 8}), Error.InvalidArgument))
+  refusals = refusals.concat(refusal("too many positions", tooLong(), Error.OutOfBounds))
+
+  Ok(ParityFacts {
+      mismatches: mismatches,
+      compared: compared,
+      tiedHeadAbsent: !Stores.has(&Modules.assemble(&tiedModel), "lm.lm_head.weight"),
+      gradientErrors: gradientErrors()?,
+      maskExact: Tensors.values(&Trainable.attentionMask(3, 2)?) == [0.0, blocked, blocked, 0.0, 0.0, blocked, blocked, 0.0, 0.0],
+      refusals: refusals
+    })
+}
+
+fn paritySchema() -> Validator.Validator[ParityFacts] {
+  Rules.schema([
+      Rules.check("compared", |f: ParityFacts| f.compared, |n: Int| n == 30, "Compared", "Every family, tying, and grouping was compared."),
+      Rules.check("parity", |f: ParityFacts| f.mismatches, |m: Array[Str]| m.isEmpty(), "Parity", "Training and serving logits agree to 1e-9."),
+      Rules.check("tied", |f: ParityFacts| f.tiedHeadAbsent, Rules.isTrue, "Tied", "Tied embeddings register no separate head."),
+      Rules.check("gradients", |f: ParityFacts| f.gradientErrors, |e: Array[Str]| e.isEmpty(), "Gradients", "Recorded gradients match central differences."),
+      Rules.check("mask", |f: ParityFacts| f.maskExact, Rules.isTrue, "Mask", "A window hides future and expired positions."),
+      Rules.check("refusals", |f: ParityFacts| f.refusals, |r: Array[Str]| r.isEmpty(), "Refusals", "Unsupported models are refused with their kind.")
+    ])
+}
+
+fn main() -> Int {
+  let failed = ParityFacts{mismatches: ["scenario failed"], compared: 0, tiedHeadAbsent: false, gradientErrors: [], maskExact: false, refusals: []}
+  let outcome = runParity()
+
+  match &outcome {
+    case Ok(_) => ()
+    case Err(problem) => {
+      let _shown = Io.writeErrorLine(problem.message)
+    }
+  }
+
+  let facts = Result.unwrapOr(outcome, failed)
+  let ran = Test.run(&Test.suite("ServingParity", &[Test.that("a served model computes what was trained", Rules.holds(&paritySchema(), facts))]))
+
+  for line in facts.mismatches.concat(facts.gradientErrors).concat(facts.refusals) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

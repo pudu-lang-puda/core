@@ -35,3 +35,8 @@ tags: [module, arch, transformer, llm]
 
 ## Referenced by
 [[test/Kit/ArchTest]] · [[test/Kit/FamilyRulesTest]] · [[test/Kit/PositionTest]]
+- **Q:** What does `familySpec` answer for a family with no language specification, and what does it read for a plain feed-forward family?
+  **A:** `familySpec(family)` answers a `Result`. A family that has no language specification is refused with `UnsupportedOperation`; it no longer answers the Llama rules. A plain feed-forward family (no gated MLP) does not read `mlp.up`, so a checkpoint without that weight loads. Initial normalisation weights are zero for a family that stores them as an offset from one (Gemma), so the first forward pass is the identity normalisation. _Rationale:_ an unknown family must never be run with another family's rules, and the stored convention must match the initial value. _Rejected:_ a default family for unknown inputs. **RESOLVED**
+
+## Referenced by
+[[src/Kit/Arch/Language/Trainable]] · [[test/Kit/ArchTest]]

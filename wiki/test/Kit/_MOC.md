@@ -64,5 +64,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/CompositeReferenceTest|CompositeReferenceTest]] | Sparse forms, complex pairs, copies and casts, symbolic sizes, matrix derivatives, transformer stacks, gathered statistics, recorded losses, closed forms, adapter counts, and text graphs, with malformed sparse, complex, size, lane, header, and graph inputs refused by name. |
 | [[test/Kit/ServingTest|ServingTest]] | Served answers equal direct generation and merged adapters, pieces of text stay whole and hide stop texts, conversations match their answers, admitted requests are counted and refused busy, a receiver that leaves ends its generation, and faulty bodies and sets are refused by name. |
 | [[test/Kit/FileReadTest|FileReadTest]] | Files longer than one 64 KiB piece, empty files, and one-byte files come back byte for byte through the safetensors and raw tensor loaders, and an empty path, a missing file, and a folder are refused. |
+| [[test/Kit/ServingParityTest|ServingParityTest]] | Training and inference logits agree within `1e-9` for each trainable family, with tied embeddings and grouped heads; recorded gradients match central differences; the sliding window mask and each refusal. |
 
 Source map: [[src/_MOC|Src]]
