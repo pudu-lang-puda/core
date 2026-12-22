@@ -125,14 +125,14 @@ const UNARY_LANES: Map[Unary, Projection[Lanes.Lanes, Lanes.Lanes]] = mapOf([
     (Relu, reluLanes)
   ])
 
-/// Reference definition of every comparison, answering one or zero.
-const COMPARE: Map[Compare, Scalar2] = mapOf([
-    (Equal, equalPair),
-    (NotEqual, notEqualPair),
-    (Less, lessPair),
-    (LessEqual, lessEqualPair),
-    (Greater, greaterPair),
-    (GreaterEqual, greaterEqualPair)
+/// Native kernel of every comparison, answering one or zero.
+const COMPARE: Map[Compare, LaneKernel] = mapOf([
+    (Equal, equalLanes),
+    (NotEqual, notEqualLanes),
+    (Less, lessLanes),
+    (LessEqual, lessEqualLanes),
+    (Greater, greaterLanes),
+    (GreaterEqual, greaterEqualLanes)
   ])
 
 /// Whether a unary operation is real-valued and promotes integer/bool inputs to floating.
@@ -234,9 +234,10 @@ export fn compare(op: Compare, left: &Tensor, right: &Tensor) -> Fallible[Tensor
   let shape = Shape.broadcast(&left.shape, &right.shape)?
   let a = operand(left, &shape)?
   let b = operand(right, &shape)?
-  let reference = scalar2(&COMPARE, op)?
+  let Some(kernel) = COMPARE.get(op) else { return Error.fail(Error.UnsupportedOperation, "comparison has no definition") }
+  let Some(out) = kernel(&a, &b) else { return Error.fail(Error.ShapeMismatch, "compared operands hold different counts") }
 
-  Ok(Tensors.wrap(pairwise(&a, &b, reference), shape, Dtypes.Bool))
+  Ok(Tensors.wrap(out, shape, Dtypes.Bool))
 }
 
 /// Elements of `whenTrue` where `mask` is non-zero and of `whenFalse` elsewhere, all three broadcast together.
@@ -248,7 +249,7 @@ export fn choose(mask: &Tensor, whenTrue: &Tensor, whenFalse: &Tensor) -> Fallib
   let a = operand(whenTrue, &shape)?
   let b = operand(whenFalse, &shape)?
   let dtype = Dtypes.promote(whenTrue.dtype, whenFalse.dtype)
-  let picked = pairwise3(&m, &a, &b)
+  let Some(picked) = Lanes.select(&nonZero(&m), &a, &b) else { return Error.fail(Error.ShapeMismatch, "mask and operands hold different counts") }
 
   Ok(Tensors.wrapRounded(picked, shape, dtype))
 }
@@ -289,17 +290,11 @@ fn pairwise(left: &Lanes.Lanes, right: &Lanes.Lanes, reference: Scalar2) -> Lane
   Lanes.fromArray(&out)
 }
 
-/// A pick from `a` where `mask` is non-zero, else from `b`.
-fn pairwise3(mask: &Lanes.Lanes, a: &Lanes.Lanes, b: &Lanes.Lanes) -> Lanes.Lanes {
-  let m = Lanes.toArray(mask)
-  let x = Lanes.toArray(a)
-  let y = Lanes.toArray(b)
-  var out: Array[Float64] = []
+/// One wherever a lane is not zero, NaN included.
+fn nonZero(lanes: &Lanes.Lanes) -> Lanes.Lanes { inverse(&Lanes.above(&Lanes.negate(&Lanes.abs(lanes)), -5e-324)) }
 
-  for index in 0..m.length() { out = out.push(if m[index] != 0.0 { x[index] } else { y[index] }) }
-
-  Lanes.fromArray(&out)
-}
+/// One for zero and zero for one.
+fn inverse(flags: &Lanes.Lanes) -> Lanes.Lanes { Lanes.addScalar(&Lanes.negate(flags), 1.0) }
 
 /// Larger of each pair, NaN propagating.
 fn maximumLanes(left: &Lanes.Lanes, right: &Lanes.Lanes) -> Option[Lanes.Lanes] {
@@ -356,23 +351,27 @@ fn powerPair(a: Float64, b: Float64) -> Float64 {
   }
 }
 
-/// One when equal.
-fn equalPair(a: Float64, b: Float64) -> Float64 { if a == b { 1.0 } else { 0.0 } }
+/// One where `a` is below `b`. The difference of two unequal finite values is never zero, and NaN is above nothing.
+fn lessLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { Some(Lanes.above(&Lanes.subtract(b, a)?, 0.0)) }
 
-/// One when different.
-fn notEqualPair(a: Float64, b: Float64) -> Float64 { if a != b { 1.0 } else { 0.0 } }
+/// One where `a` is above `b`.
+fn greaterLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { lessLanes(b, a) }
 
-/// One when `a` is below `b`.
-fn lessPair(a: Float64, b: Float64) -> Float64 { if a < b { 1.0 } else { 0.0 } }
+/// One where neither side is below the other and neither is NaN.
+fn equalLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] {
+  let ordered = Lanes.multiply(&Lanes.above(&Lanes.abs(a), -1.0), &Lanes.above(&Lanes.abs(b), -1.0))?
 
-/// One when `a` is at most `b`.
-fn lessEqualPair(a: Float64, b: Float64) -> Float64 { if a <= b { 1.0 } else { 0.0 } }
+  Lanes.subtract(&Lanes.subtract(&ordered, &lessLanes(a, b)?)?, &lessLanes(b, a)?)
+}
 
-/// One when `a` is above `b`.
-fn greaterPair(a: Float64, b: Float64) -> Float64 { if a > b { 1.0 } else { 0.0 } }
+/// One where the sides differ or either is NaN.
+fn notEqualLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { Some(inverse(&equalLanes(a, b)?)) }
 
-/// One when `a` is at least `b`.
-fn greaterEqualPair(a: Float64, b: Float64) -> Float64 { if a >= b { 1.0 } else { 0.0 } }
+/// One where `a` is at most `b`.
+fn lessEqualLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { Lanes.add(&lessLanes(a, b)?, &equalLanes(a, b)?) }
+
+/// One where `a` is at least `b`.
+fn greaterEqualLanes(a: &Lanes.Lanes, b: &Lanes.Lanes) -> Option[Lanes.Lanes] { lessEqualLanes(b, a) }
 
 /// Negation.
 fn negateOne(x: Float64) -> Float64 { -x }

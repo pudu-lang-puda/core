@@ -2,11 +2,14 @@
 @since("0.1.0")
 module Kit.Quantization.Engine.Codec
 
+import Std.Lanes as Lanes
 import Std.Math.Float as F
+import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper}
 import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
 import Kit.Quantization.Schemas.Config as ConfigSchemas
 import Kit.Quantization.Schemes.Types as QTypes
 import Kit.Quantization.Schemes.Types {QuantConfig, QuantKind, QuantizedTensor}
@@ -14,7 +17,7 @@ import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
-type QuantRequest = { values: Array[Float64], shape: Array[Int], config: QuantConfig }
+type QuantRequest = { values: Lanes.Lanes, shape: Array[Int], config: QuantConfig }
 
 /// Const factory table dispatching each `QuantKind` to its quantizer.
 const QUANTIZERS: Map[QuantKind, Mapper[QuantRequest, QuantizedTensor]] = mapOf([
@@ -24,7 +27,7 @@ const QUANTIZERS: Map[QuantKind, Mapper[QuantRequest, QuantizedTensor]] = mapOf(
   ])
 
 /// Const factory table dispatching each `QuantKind` to its dequantizer.
-const DEQUANTIZERS: Map[QuantKind, Mapper[QuantizedTensor, Array[Float64]]] = mapOf([
+const DEQUANTIZERS: Map[QuantKind, Mapper[QuantizedTensor, Lanes.Lanes]] = mapOf([
     (QTypes.Int8Symmetric, dequantizeInt8),
     (QTypes.Affine4Bit, dequantizeAffine4),
     (QTypes.Nf4, dequantizeNf4)
@@ -44,11 +47,14 @@ export fn quantize(tensor: &Tensor, config: QuantConfig) -> Fallible[QuantizedTe
   let Some(fnQuant) = QUANTIZERS.get(cfg.kind) else {
     return Error.fail(Error.UnsupportedOperation, "quantization kind has no encoder")
   }
-  let values = Tensors.values(tensor)
+  let values = Tensors.lanes(tensor)
 
   // No code stands for an undefined or endless value, so one would come back as an ordinary number.
-  for value in values {
-    if !F.isFinite(value) { return Error.fail(Error.InvalidArgument, "quantize requires finite elements, got " + show(value)) }
+  // Zero times such a value is undefined, and so is every sum that holds it.
+  if F.isNan(Lanes.sum(&Lanes.scale(&values, 0.0))) {
+    for value in Lanes.toArray(&values) {
+      if !F.isFinite(value) { return Error.fail(Error.InvalidArgument, "quantize requires finite elements, got " + show(value)) }
+    }
   }
 
   let base = fnQuant(QuantRequest{values: values, shape: tensor.shape, config: cfg})
@@ -71,9 +77,15 @@ export fn dequantize(qt: &QuantizedTensor) -> Fallible[Tensor] {
     return Error.fail(Error.UnsupportedOperation, "quantization kind has no decoder")
   }
   let restored = if qt.doubleQuant { decompressScales(qt) } else { *qt }
-  let vals = fnDequant(restored)
 
-  Tensors.fromValues(&vals, &qt.shape, Dtypes.Float64)
+  let values = fnDequant(restored)
+
+  // A code without a level or a block without a scale leaves fewer values than the shape holds.
+  if Shape.validate(&qt.shape)? != Lanes.count(&values) {
+    return Error.fail(Error.CorruptArtifact, qt.codes.length().toText() + " codes and " + restored.scales.length().toText() + " scales cannot fill shape " + Shape.render(&qt.shape))
+  }
+
+  Ok(Tensors.wrap(values, qt.shape, Dtypes.Float64))
 }
 
 /**
@@ -113,121 +125,84 @@ export fn compressionRatio(qt: &QuantizedTensor) -> Float64 {
 
 /// Blockwise symmetric Int8 quantization in `[-127, 127]`.
 fn quantizeInt8(req: QuantRequest) -> QuantizedTensor {
-  let n = req.values.length()
-  let gs = req.config.groupSize
-  var codes: Array[Int] = []
-  var scales: Array[Float64] = []
-  var start = 0
+  let scales = blocks(&req).map(|block: Lanes.Lanes| orOne(largestSize(&block) / 127.0))
+  let steps = both(Lanes.divide(&req.values, &spread(&scales, &req)))
 
-  while start < n {
-    let stop = minInt(start + gs, n)
-    let absmax = blockAbsMax(&req.values, start, stop)
-    let scale = if absmax == 0.0 { 1.0 } else { absmax / 127.0 }
-
-    scales = scales.push(scale)
-
-    for i in start..stop { codes = codes.push(roundClamp(req.values[i] / scale, -127, 127)) }
-
-    start = stop
-  }
-
-  QuantizedTensor{kind: QTypes.Int8Symmetric, shape: req.shape, groupSize: gs, codes: codes, scales: scales, zeros: [], doubleQuant: false, scaleCodes: [], doubleScale: 1.0, doubleOffset: 0.0}
+  coded(&req, nearestCodes(&steps, -127, 127), scales, [])
 }
 
-fn dequantizeInt8(qt: QuantizedTensor) -> Array[Float64] {
-  let n = qt.codes.length()
-  var out: Array[Float64] = []
-
-  for i in 0..n {
-    let block = i / qt.groupSize
-
-    out = out.push(F.fromInt(qt.codes[i]) * qt.scales[block])
-  }
-
-  out
+fn dequantizeInt8(qt: QuantizedTensor) -> Lanes.Lanes {
+  both(Lanes.multiply(&Lanes.fromInts(&qt.codes), &across(&qt.scales, &qt)))
 }
 
 /// Blockwise affine 4-bit quantization in `[0, 15]` with per-block `(scale, zero)`.
 fn quantizeAffine4(req: QuantRequest) -> QuantizedTensor {
-  let n = req.values.length()
-  let gs = req.config.groupSize
-  var codes: Array[Int] = []
-  var scales: Array[Float64] = []
-  var zeros: Array[Float64] = []
-  var start = 0
+  let parts = blocks(&req)
+  let zeros = parts.map(|block: Lanes.Lanes| Option.unwrapOr(Lanes.smallest(&block), 0.0))
+  let peaks = parts.map(|block: Lanes.Lanes| Option.unwrapOr(Lanes.largest(&block), 0.0))
+  let scales = (0..parts.length()).toArray().map(|at: Int| orOne((peaks[at] - zeros[at]) / 15.0))
+  let raised = both(Lanes.subtract(&req.values, &spread(&zeros, &req)))
+  let steps = both(Lanes.divide(&raised, &spread(&scales, &req)))
 
-  while start < n {
-    let stop = minInt(start + gs, n)
-    var lo = req.values[start]
-    var hi = req.values[start]
-
-    for i in start + 1..stop {
-      if req.values[i] < lo { lo = req.values[i] }
-      if req.values[i] > hi { hi = req.values[i] }
-    }
-
-    let span = hi - lo
-    let scale = if span == 0.0 { 1.0 } else { span / 15.0 }
-
-    scales = scales.push(scale)
-    zeros = zeros.push(lo)
-
-    for i in start..stop { codes = codes.push(roundClamp((req.values[i] - lo) / scale, 0, 15)) }
-
-    start = stop
-  }
-
-  QuantizedTensor{kind: QTypes.Affine4Bit, shape: req.shape, groupSize: gs, codes: codes, scales: scales, zeros: zeros, doubleQuant: false, scaleCodes: [], doubleScale: 1.0, doubleOffset: 0.0}
+  coded(&req, nearestCodes(&steps, 0, 15), scales, zeros)
 }
 
-fn dequantizeAffine4(qt: QuantizedTensor) -> Array[Float64] {
-  let n = qt.codes.length()
-  var out: Array[Float64] = []
-
-  for i in 0..n {
-    let block = i / qt.groupSize
-
-    out = out.push(qt.zeros[block] + F.fromInt(qt.codes[i]) * qt.scales[block])
-  }
-
-  out
+fn dequantizeAffine4(qt: QuantizedTensor) -> Lanes.Lanes {
+  both(Lanes.fma(&Lanes.fromInts(&qt.codes), &across(&qt.scales, &qt), &across(&qt.zeros, &qt)))
 }
 
 /// Blockwise NF4 quantization onto the 16-level normal quantile codebook.
 fn quantizeNf4(req: QuantRequest) -> QuantizedTensor {
-  let n = req.values.length()
-  let gs = req.config.groupSize
-  var codes: Array[Int] = []
-  var scales: Array[Float64] = []
-  var start = 0
+  let scales = blocks(&req).map(|block: Lanes.Lanes| orOne(largestSize(&block)))
+  let steps = both(Lanes.divide(&req.values, &spread(&scales, &req)))
+  var levels = Lanes.scale(&steps, 0.0)
 
-  while start < n {
-    let stop = minInt(start + gs, n)
-    let absmax = blockAbsMax(&req.values, start, stop)
-    let scale = if absmax == 0.0 { 1.0 } else { absmax }
+  // The codebook ascends, so the nearest level is the number of midpoints passed.
+  for level in 1..QTypes.NF4_CODEBOOK.length() {
+    let midpoint = 0.5 * (QTypes.NF4_CODEBOOK[level - 1] + QTypes.NF4_CODEBOOK[level])
 
-    scales = scales.push(scale)
-
-    for i in start..stop { codes = codes.push(nearestNf4(req.values[i] / scale)) }
-
-    start = stop
+    levels = both(Lanes.add(&levels, &Lanes.above(&steps, midpoint)))
   }
 
-  QuantizedTensor{kind: QTypes.Nf4, shape: req.shape, groupSize: gs, codes: codes, scales: scales, zeros: [], doubleQuant: false, scaleCodes: [], doubleScale: 1.0, doubleOffset: 0.0}
+  coded(&req, Option.unwrapOr(Lanes.toInts(&levels), []), scales, [])
 }
 
-fn dequantizeNf4(qt: QuantizedTensor) -> Array[Float64] {
-  let n = qt.codes.length()
-  var out: Array[Float64] = []
+fn dequantizeNf4(qt: QuantizedTensor) -> Lanes.Lanes {
+  let levels = both(Lanes.gather(&Lanes.fromArray(&QTypes.NF4_CODEBOOK), &qt.codes))
 
-  for i in 0..n {
-    let block = i / qt.groupSize
-
-    out = out.push(QTypes.NF4_CODEBOOK[qt.codes[i]] * qt.scales[block])
-  }
-
-  out
+  both(Lanes.multiply(&levels, &across(&qt.scales, &qt)))
 }
+
+fn coded(req: &QuantRequest, codes: Array[Int], scales: Array[Float64], zeros: Array[Float64]) -> QuantizedTensor {
+  QuantizedTensor{kind: req.config.kind, shape: req.shape, groupSize: req.config.groupSize, codes: codes, scales: scales, zeros: zeros, doubleQuant: false, scaleCodes: [], doubleScale: 1.0, doubleOffset: 0.0}
+}
+
+/// The values of each block; the last one may be short.
+fn blocks(req: &QuantRequest) -> Array[Lanes.Lanes] {
+  let count = Lanes.count(&req.values)
+  let size = req.config.groupSize
+
+  (0..(count + size - 1) / size).toArray().map(|at: Int| both(Lanes.slice(&req.values, at * size, minInt(size, count - at * size))))
+}
+
+/// The fact of its block beside every value.
+fn spread(facts: &Array[Float64], req: &QuantRequest) -> Lanes.Lanes { besideEach(facts, Lanes.count(&req.values), req.config.groupSize) }
+
+fn across(facts: &Array[Float64], qt: &QuantizedTensor) -> Lanes.Lanes { besideEach(facts, qt.codes.length(), qt.groupSize) }
+
+fn besideEach(facts: &Array[Float64], count: Int, size: Int) -> Lanes.Lanes {
+  let filled = Linalg.concatAll(&facts.map(|fact: Float64| both(Lanes.filled(size, fact))))
+
+  if Lanes.count(&filled) == count { filled } else { both(Lanes.slice(&filled, 0, count)) }
+}
+
+/// Lanes of one length always combine and every block has its fact, so the absent case never arises.
+fn both(combined: Option[Lanes.Lanes]) -> Lanes.Lanes { Option.unwrapOr(combined, Lanes.fromArray(&[])) }
+
+/// A block of equal values has no step of its own; one keeps the division defined.
+fn orOne(scale: Float64) -> Float64 { if scale == 0.0 { 1.0 } else { scale } }
+
+fn largestSize(block: &Lanes.Lanes) -> Float64 { Option.unwrapOr(Lanes.largest(&Lanes.abs(block)), 0.0) }
 
 /// Compresses per-block scales to 8-bit codes (double quantization).
 fn compressScales(qt: &QuantizedTensor) -> QuantizedTensor {
@@ -249,57 +224,22 @@ fn compressScales(qt: &QuantizedTensor) -> QuantizedTensor {
   }
 
   let dScale = if absmax == 0.0 { 1.0 } else { absmax / 127.0 }
-  var sCodes: Array[Int] = []
+  let steps = Lanes.scale(&Lanes.addScalar(&Lanes.fromArray(&qt.scales), -offset), 1.0 / dScale)
 
-  for s in qt.scales { sCodes = sCodes.push(roundClamp((s - offset) / dScale, -127, 127)) }
-
-  QuantizedTensor{..*qt, doubleQuant: true, scales: [], scaleCodes: sCodes, doubleScale: dScale, doubleOffset: offset}
+  QuantizedTensor{..*qt, doubleQuant: true, scales: [], scaleCodes: nearestCodes(&steps, -127, 127), doubleScale: dScale, doubleOffset: offset}
 }
 
 /// Restores per-block scales from 8-bit double-quantized codes.
 fn decompressScales(qt: &QuantizedTensor) -> QuantizedTensor {
-  var restored: Array[Float64] = []
-
-  for c in qt.scaleCodes { restored = restored.push(qt.doubleOffset + F.fromInt(c) * qt.doubleScale) }
-
-  QuantizedTensor{..*qt, scales: restored}
-}
-
-fn blockAbsMax(values: &Array[Float64], start: Int, stop: Int) -> Float64 {
-  var best = 0.0
-
-  for i in start..stop {
-    let v = F.abs(values[i])
-
-    if v > best { best = v }
-  }
-
-  best
-}
-
-fn nearestNf4(normalized: Float64) -> Int {
-  var bestIdx = 0
-  var bestDist = F.abs(normalized - QTypes.NF4_CODEBOOK[0])
-
-  for i in 1..16 {
-    let dist = F.abs(normalized - QTypes.NF4_CODEBOOK[i])
-
-    if dist < bestDist {
-      bestDist = dist
-      bestIdx = i
-    }
-  }
-
-  bestIdx
+  QuantizedTensor{..*qt, scales: qt.scaleCodes.map(|code: Int| qt.doubleOffset + F.fromInt(code) * qt.doubleScale)}
 }
 
 fn minInt(a: Int, b: Int) -> Int { if a < b { a } else { b } }
 
-fn roundClamp(value: Float64, lo: Int, hi: Int) -> Int {
-  let shifted = if value >= 0.0 { F.floor(value + 0.5) } else { F.floor(value - 0.5) }
-  var k = lo
+/// The code nearest to each value, halves away from zero, held between `low` and `high`.
+fn nearestCodes(steps: &Lanes.Lanes, low: Int, high: Int) -> Array[Int] {
+  let size = Lanes.floor(&Lanes.addScalar(&Lanes.abs(steps), 0.5))
+  let signed = both(Lanes.select(&Lanes.above(steps, 0.0), &size, &Lanes.negate(&size)))
 
-  while k < hi && F.fromInt(k + 1) <= shifted { k = k + 1 }
-
-  k
+  Option.unwrapOr(Lanes.toInts(&Lanes.clamp(&signed, F.fromInt(low), F.fromInt(high))), [])
 }

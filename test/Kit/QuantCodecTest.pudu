@@ -1,0 +1,146 @@
+/** @Test.Kit.QuantCodecTest — every quantized value takes the nearest code its block offers */
+module QuantCodecTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Quantization.Engine.Codec as Codec
+import Kit.Quantization.Schemes.Types {QuantConfig, QuantKind, QuantizedTensor}
+import Kit.Quantization.Schemes.Types as Schemes
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.QuantCodecTest.Scheme — the codes a kind may use and the value each one stands for */
+type Scheme = { name: Str, kind: QuantKind, codes: Array[Int], level: fn(Int, Float64, Float64) -> Float64 }
+
+type CodecFacts = { nearest: Array[Str], int8Codes: Array[Int], doubled: Fallible[Float64], refusals: Array[Bool] }
+
+const GROUP: Int = 32
+
+fn schemes() -> Array[Scheme] {
+  [
+    Scheme{name: "int8", kind: Schemes.Int8Symmetric, codes: (-127..128).toArray(), level: |code: Int, scale: Float64, _zero: Float64| F.fromInt(code) * scale},
+    Scheme{name: "affine 4-bit", kind: Schemes.Affine4Bit, codes: (0..16).toArray(), level: |code: Int, scale: Float64, zero: Float64| zero + F.fromInt(code) * scale},
+    Scheme{name: "nf4", kind: Schemes.Nf4, codes: (0..16).toArray(), level: |code: Int, scale: Float64, _zero: Float64| Schemes.NF4_CODEBOOK[code] * scale}
+  ]
+}
+
+/// A full block of both signs, a block of one repeated value, a block of zeros, and a short last block.
+fn sample() -> Array[Float64] {
+  let mixed = (0..GROUP).toArray().map(|at: Int| 3.0 * F.sin(1.7 * F.fromInt(at)) - 0.4)
+  let level = (0..GROUP).toArray().map(|_at: Int| -0.75)
+  let zeros = (0..GROUP).toArray().map(|_at: Int| 0.0)
+
+  mixed.concat(level).concat(zeros).concat([0.3, -0.3, -1.4, 1.4, -2.0])
+}
+
+fn row(values: &Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(values, &[values.length()], Dtypes.Float64) }
+
+fn quantized(values: &Array[Float64], kind: QuantKind, doubleQuant: Bool) -> Fallible[QuantizedTensor] {
+  Codec.quantize(&row(values)?, QuantConfig{kind: kind, groupSize: GROUP, doubleQuant: doubleQuant})
+}
+
+/// Values that some other code would have brought closer, and values that decode to another level than their code's.
+fn problemsOf(scheme: &Scheme) -> Fallible[Array[Str]] {
+  let values = sample()
+  let made = quantized(&values, scheme.kind, false)?
+  let back = Tensors.values(&Codec.dequantize(&made)?)
+  let level = scheme.level
+  var problems: Array[Str] = []
+
+  for at in 0..values.length() {
+    let scale = made.scales[at / GROUP]
+    let zero = if made.zeros.isEmpty() { 0.0 } else { made.zeros[at / GROUP] }
+    let missed = F.abs(level(made.codes[at], scale, zero) - values[at])
+
+    for code in scheme.codes {
+      if F.abs(level(code, scale, zero) - values[at]) < missed - 1e-12 {
+        problems = problems.push(scheme.name + " gives " + show(values[at]) + " code " + show(made.codes[at]) + ", " + show(code) + " is nearer")
+      }
+    }
+
+    if F.abs(back[at] - level(made.codes[at], scale, zero)) > 1e-12 { problems = problems.push(scheme.name + " decodes " + show(values[at]) + " as " + show(back[at])) }
+  }
+
+  Ok(problems)
+}
+
+fn nearestProblems() -> Array[Str] {
+  var problems: Array[Str] = []
+
+  for scheme in schemes() {
+    problems = problems.concat(match problemsOf(&scheme) {
+        case Ok(found) => found
+        case Err(problem) => [scheme.name + ": " + problem.message]
+      })
+  }
+
+  problems
+}
+
+/// Codes under a scale of one, where a value's code can be read off the value.
+fn int8Codes() -> Array[Int] {
+  match quantized(&[127.0, 0.3, -0.3, 1.4, -1.4, 1.6, -1.6, 2.5, -2.5, -0.0, -127.0], Schemes.Int8Symmetric, false) {
+    case Ok(made) => made.codes
+    case Err(_) => []
+  }
+}
+
+/// How many steps the furthest scale lies from the one it was compressed from.
+fn doubledSteps() -> Fallible[Float64] {
+  let plain = quantized(&sample(), Schemes.Nf4, false)?
+  let made = quantized(&sample(), Schemes.Nf4, true)?
+  var worst = 0.0
+
+  for at in 0..plain.scales.length() {
+    let steps = F.abs(made.doubleOffset + F.fromInt(made.scaleCodes[at]) * made.doubleScale - plain.scales[at]) / made.doubleScale
+
+    if steps > worst { worst = steps }
+  }
+
+  Ok(worst)
+}
+
+fn refuses[T](result: Fallible[T]) -> Bool {
+  match result {
+    case Ok(_) => false
+    case Err(_) => true
+  }
+}
+
+fn refusals() -> Array[Bool] {
+  let Ok(made) = quantized(&sample(), Schemes.Nf4, false) else { return [false] }
+
+  [
+    refuses(Codec.dequantize(&QuantizedTensor{..made, shape: [7]})),
+    refuses(Codec.dequantize(&QuantizedTensor{..made, codes: made.codes.map(|_code: Int| 16)})),
+    refuses(Codec.dequantize(&QuantizedTensor{..made, scales: []})),
+    refuses(quantized(&[1.0, 0.0 / 0.0], Schemes.Int8Symmetric, false)),
+    refuses(quantized(&[1.0, -1.0 / 0.0], Schemes.Nf4, false))
+  ]
+}
+
+fn codecSchema() -> Validator.Validator[CodecFacts] {
+  Rules.schema([
+      Rules.check("nearest", |f: CodecFacts| f.nearest.isEmpty(), Rules.isTrue, "Nearest", "No other code of the block is nearer to any value."),
+      Rules.check("signs", |f: CodecFacts| f.int8Codes == [127, 0, 0, 1, -1, 2, -2, 3, -3, 0, -127], Rules.isTrue, "Signs", "Values of either sign reach mirrored codes."),
+      Rules.check("doubled", |f: CodecFacts| match f.doubled { case Ok(steps) => steps <= 0.5 + 1e-9 case Err(_) => false }, Rules.isTrue, "Doubled", "Compressed scales return within half a step."),
+      Rules.check("refusals", |f: CodecFacts| f.refusals.length() == 5 && !f.refusals.contains(false), Rules.isTrue, "Refusals", "Codes that cannot fill the shape and values without a code are refused.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = CodecFacts{nearest: nearestProblems(), int8Codes: int8Codes(), doubled: doubledSteps(), refusals: refusals()}
+
+  for problem in facts.nearest { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("QuantCodec", &[Test.that("every value takes its nearest code", Rules.holds(&codecSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}
