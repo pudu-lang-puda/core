@@ -29,7 +29,8 @@ The names, addresses, and public paths that more than one module uses. It import
 | `SMALL_ICON_PATH` | `/icon-192.png` |
 | `LARGE_ICON_PATH` | `/icon-512.png` |
 | `MANIFEST_PATH` | `/site.webmanifest` |
-| `SOCIAL_IMAGE_PATH` | `/public/banner.png`, 1200 by 630, the organization banner's artwork with the logo. |
+| `SOCIAL_IMAGE_PATH` | `/public/cover.png`, 1200 by 630, the art, shading, and logo of the blog's card cover. |
+| `SOCIAL_IMAGE_ALT` | `The PUDA Foundation logo`, the caption of the preview image. |
 | `LOCKUP_PATH` | `/public/lockup-dark.svg` |
 | `FONT_PATH` | `/public/fonts/montserrat.woff2` |
 | `HERO_PATH` | `/public/position-encoding.png` |

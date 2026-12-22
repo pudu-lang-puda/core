@@ -17,6 +17,7 @@ Uses [[website/test/Site/Rules]] and checks [[website/src/Site/Assets]], [[websi
 ## Cases
 
 - **Clean addresses.** A local address loses its file name and keeps its fragment. An index becomes its folder. Addresses elsewhere are left as they are. Only the `href` values change in markup.
+- **Preview image.** The head carries the preview image's address, its size, its alt text, and the matching Twitter image tags.
 - **Search metadata.** A known address gives a canonical link, and a description is escaped. Without an address no canonical link is invented. A hidden page gets `noindex`. The robots file names the sitemap only when there is an address. The sitemap lists every page, and a day only where one is known.
 - **Assets.** Comments are removed, the version is put in, and the stylesheet keeps its rule order. The allowance is the exact digest of a fixed script. A name has 12 characters.
 - **Contents.** Outer groups with no page are removed, and the list starts at the first choice.

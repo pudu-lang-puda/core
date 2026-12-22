@@ -43,9 +43,12 @@ Depends on [[website/src/Site/Constants]], [[website/src/Site/Types]], and [[web
 - An address is never guessed. Without `siteUrl`, no address is written.
 - The sitemap lists every page it is given. [[website/programs/Publish]] gives every published page except the not-found page.
 - A `lastmod` is a day that the content records, never the day of the build. For a post, the day is the post's own. For the blog index, it is the newest post's day.
-- The preview image is `/public/banner.png` at 1200 by 630. Its name is new, so link previews that cached the earlier image fetch this one. The width and height in the head are those of the file.
+- The preview image is `/public/cover.png` at 1200 by 630. The head writes `og:image` with its width, height, and alt text, and `twitter:image` and `twitter:image:alt` with the same address and caption. The alt text is `SOCIAL_IMAGE_ALT`. The width and height in the head are those of the file.
 
 ## Grill Log
+
+- **Q:** Why does the preview picture get a new name when it changes?
+  **A:** The image is cached for a year, so a changed file under the old name would never reach a reader. _Rationale:_ a new name makes every cache fetch the new picture. _Rejected:_ keeping one name and shortening the cache time, which would load the picture on every page view. **Status:** RESOLVED
 
 - **Q:** Why leave out canonical links when no address is set?
   **A:** A canonical link to a guessed address would send search engines to the wrong host. _Rationale:_ the address is set by the build, so the metadata waits for it. _Rejected:_ a default host. **Status:** RESOLVED
