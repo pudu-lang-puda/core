@@ -21,5 +21,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/PositionTest|PositionTest]] | A repeated token gets different Gpt logits at different positions, cached decoding matches the full pass within `1e-12`, a store without `pos_embed.weight` is refused, and T5 is refused. |
 | [[test/Kit/KernelReferenceTest|KernelReferenceTest]] | Every native unary and binary kernel agrees with its reference definition on every pair from NaN, both infinities, both zeros, a subnormal, and ordinary values. |
 | [[test/Kit/OrderingTest|OrderingTest]] | Order statistics place NaN after every number and keep ties in order, reductions, sparse conversions, integer ranges, and slice gradients never hide NaN, and slice bounds resolve to the input's shape. |
+| [[test/Kit/FactorTest|FactorTest]] | QR and SVD factors are orthonormal and rebuild their input for deficient, tiny, and huge matrices, known spectra hold, and NaN input or a power iteration without a limit is refused. |
 
 Source map: [[src/_MOC|Src]]
