@@ -1,0 +1,114 @@
+/** @Kit.Classical.Linear.LeastSquares — least squares and ridge regression
+ *
+ * The centred matrix is factored by reflections, with the root of the penalty below it. The normal
+ * equations would square its condition number and lose half of the digits.
+ */
+
+@since("0.1.0")
+module Kit.Classical.Linear.LeastSquares
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table {Table}
+import Kit.Classical.Data.Table as Tables
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Classical.Linear.LeastSquares.LinearModel — one weight for every column and the value where all are zero */
+@since("0.1.0")
+export type LinearModel = { weights: Array[Float64], intercept: Float64 } derives Show, Ord, Encode, Decode
+
+/// Rounding unit of Float64, against which a column counts as dependent on those before it.
+const ROUNDING: Float64 = 2.220446049250313e-16
+
+/// The weights that minimise the squared error plus `penalty` times their squares; the intercept is not penalised.
+@since("0.1.0")
+export fn fitLinear(table: &Table, penalty: Float64) -> Fallible[LinearModel] {
+  Tables.notNegative("penalty", penalty)?
+
+  let rows = Tables.matrixOf(&table.features)?
+  let count = rows.length()
+  let columns = table.features.shape[1]
+  let means = (0..columns).toArray().map(|column: Int| meanOf(&rows.map(|row: Array[Float64]| row[column])))
+  let level = meanOf(&table.targets)
+  let root = Option.unwrapOr(F.sqrt(penalty), 0.0)
+  let zeros = (0..columns).toArray().map(|_at: Int| 0.0)
+  var system = rows.map(|row: Array[Float64]| (0..columns).toArray().map(|at: Int| row[at] - means[at]))
+  var wanted = table.targets.map(|target: Float64| target - level)
+
+  if penalty > 0.0 {
+    system = system.concat((0..columns).toArray().map(|at: Int| (0..columns).toArray().map(|other: Int| if other == at { root } else { 0.0 })))
+    wanted = wanted.concat(zeros)
+  } else if count <= columns {
+    return Error.fail(Error.UndefinedResult, count.toText() + " rows do not determine " + columns.toText() + " weights and an intercept; give a penalty")
+  }
+
+  let factor = Decomp.qr(&Tables.tensorOf(&system)?)?
+  let q = Tensors.values(&factor.q)
+  let projected = (0..columns).toArray().map(|column: Int| {
+      var sum = 0.0
+
+      for row in 0..wanted.length() { sum = sum + q[row * columns + column] * wanted[row] }
+
+      sum
+    })
+  let weights = substituted(&Tensors.values(&factor.r), &projected, wanted.length())?
+  var intercept = level
+
+  for column in 0..columns { intercept = intercept - weights[column] * means[column] }
+
+  Ok(LinearModel{weights: weights, intercept: intercept})
+}
+
+/// The intercept plus the weighted columns of every row.
+@since("0.1.0")
+export fn predictLinear(model: &LinearModel, features: &Tensor) -> Fallible[Array[Float64]] {
+  Ok(Tables.rowsOf(features, model.weights.length())?.map(|row: Array[Float64]| {
+        var sum = model.intercept
+
+        for at in 0..row.length() { sum = sum + model.weights[at] * row[at] }
+
+        sum
+      }))
+}
+
+/// Solves the upper triangle `r`, refusing a column that rounding cannot tell from a mix of the others.
+fn substituted(r: &Array[Float64], wanted: &Array[Float64], rows: Int) -> Fallible[Array[Float64]] {
+  let size = wanted.length()
+  var answer = *wanted
+  var largest = 0.0
+
+  for at in 0..size { if F.abs(r[at * size + at]) > largest { largest = F.abs(r[at * size + at]) } }
+
+  let least = largest * ROUNDING * F.fromInt(rows)
+
+  for back in 0..size {
+    let at = size - 1 - back
+
+    if F.abs(r[at * size + at]) <= least {
+      return Error.fail(Error.UndefinedResult, "column " + at.toText() + " is constant or depends on the columns before it; drop it or give a penalty")
+    }
+
+    var sum = answer[at]
+
+    for other in at + 1..size { sum = sum - r[at * size + other] * answer[other] }
+
+    answer[at] = sum / r[at * size + at]
+  }
+
+  Ok(answer)
+}
+
+fn meanOf(values: &Array[Float64]) -> Float64 {
+  var sum = 0.0
+
+  for value in values { sum = sum + (value - values[0]) }
+
+  values[0] + sum / F.fromInt(values.length())
+}

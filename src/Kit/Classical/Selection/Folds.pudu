@@ -1,0 +1,80 @@
+/** @Kit.Classical.Selection.Folds — rows dealt into parts that each serve once as the test */
+@since("0.1.0")
+module Kit.Classical.Selection.Folds
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table as Tables
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+
+/** @Kit.Classical.Selection.Folds.Fold — the rows to fit on and the rows to test on, both in rising order */
+@since("0.1.0")
+export type Fold = { train: Array[Int], test: Array[Int] } derives Show, Ord, Encode, Decode
+
+/// `count` folds over `rows` shuffled rows, whose sizes differ by at most one.
+@since("0.1.0")
+export fn folds(stream: &Stream, rows: Int, count: Int) -> Fallible[Array[Fold]] {
+  if count < 2 || count > rows { return Error.fail(Error.InvalidArgument, "folds must lie in 2 to " + rows.toText() + ", not " + count.toText()) }
+
+  Ok(dealt(&shuffled(stream, (0..rows).toArray())[1], count))
+}
+
+/// Folds that also share the rows of every class, so that its counts differ by at most one.
+@since("0.1.0")
+export fn stratifiedFolds(stream: &Stream, targets: &Array[Float64], count: Int) -> Fallible[Array[Fold]] {
+  var random = *stream
+  var order: Array[Int] = []
+
+  Tables.atLeast("folds", count, 2)?
+
+  if targets.isEmpty() { return Error.fail(Error.InvalidArgument, "folds need at least one target") }
+
+  for class in Tables.classesOf(targets) {
+    let members = (0..targets.length()).toArray().filter(|row: Int| targets[row] == class)
+
+    if members.length() < count {
+      return Error.fail(Error.InvalidArgument, "class " + show(class) + " has " + members.length().toText() + " rows, too few for " + count.toText() + " folds")
+    }
+
+    let (next, mixed) = shuffled(&random, members)
+
+    random = next
+    order = order.concat(mixed)
+  }
+
+  Ok(dealt(&order, count))
+}
+
+/// Deals the rows in turn. Neighbours in `order` land in different folds, which spreads runs of one class evenly.
+fn dealt(order: &Array[Int], count: Int) -> Array[Fold] {
+  let places = (0..order.length()).toArray()
+  let rising = |rows: Array[Int]| rows.sortBy(|a: Int, b: Int| a < b)
+
+  (0..count).toArray().map(|fold: Int| {
+      Fold {
+        train: rising(places.filter(|at: Int| at % count != fold).map(|at: Int| order[at])),
+        test: rising(places.filter(|at: Int| at % count == fold).map(|at: Int| order[at]))
+      }
+    })
+}
+
+fn shuffled(stream: &Stream, rows: Array[Int]) -> (Stream, Array[Int]) {
+  let count = rows.length()
+  var random = *stream
+  var order = rows
+
+  for at in 0..count {
+    let (next, step) = Streams.below(&random, count - at)
+    let held = order[at]
+
+    random = next
+    order[at] = order[at + step]
+    order[at + step] = held
+  }
+
+  (random, order)
+}

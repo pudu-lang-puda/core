@@ -125,6 +125,7 @@ The package contains 24 units in 16 layers (0–15) across 1,279 verified depend
 | 6 | data | `Kit.Data` | Datasets, streaming, columnar tables, CSV/JSONL/Parquet, deduplication, lineage, feature store |
 | 7 | safetensors | `Kit.Safetensors` | Bounded header parsing, tiling validation, binary wire format, file persistence |
 | 7 | quantization | `Kit.Quantization` | Int8, 4-bit affine and NF4, GPTQ, blockwise FP8, MXFP4 with Hadamard rotation |
+| 7 | classical | `Kit.Classical` | Linear and logistic models, trees, forests, boosting, neighbours, clusters, components, naive Bayes, scaling, encoding, folds and grid search |
 | 7 | models | `Kit.Models` | Config parsers, pinned manifests, key remapping, tied weights, signed runs, checkpoints |
 | 8 | training | `Kit.Training` | Trainer with resumption, transfer learning, loss scaling, qualification reports, experiment tracking |
 | 9 | arch | `Kit.Arch` | GPT, Llama, Mistral, Qwen2, Gemma, BERT, T5, MobileNet, latent attention, MoE, SSD, DeltaNet, vision, audio, diffusion, RL |

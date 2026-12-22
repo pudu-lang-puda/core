@@ -1,0 +1,131 @@
+/** @Kit.Classical.Data.Table — rows of numbers with one target each, checked once */
+@since("0.1.0")
+module Kit.Classical.Data.Table
+
+import Std.Math.Float as F
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Classical.Data.Table.Table — features `[rows, columns]` and the target of every row */
+@since("0.1.0")
+export type Table = { features: Tensor, targets: Array[Float64] }
+
+/** @Kit.Classical.Data.Table.Predictor — a fitted estimator: rows to one answer each */
+@since("0.1.0")
+export type Predictor = fn(Tensor) -> Fallible[Array[Float64]]
+
+/// The table of `features` and `targets`, all of them finite.
+@since("0.1.0")
+export fn table(features: Tensor, targets: Array[Float64]) -> Fallible[Table] {
+  let rows = matrixOf(&features)?.length()
+
+  if targets.length() != rows { return Error.fail(Error.ShapeMismatch, targets.length().toText() + " targets do not match " + rows.toText() + " rows") }
+  if let Some(row) = firstUndefined(&targets) { return Error.fail(Error.InvalidArgument, "the target of row " + row.toText() + " is not finite") }
+
+  Ok(Table{features: features, targets: targets})
+}
+
+/// The chosen rows of `source`, in the given order and as often as they are named.
+@since("0.1.0")
+export fn pick(source: &Table, rows: &Array[Int]) -> Fallible[Table] {
+  let count = source.targets.length()
+  let columns = source.features.shape[1]
+  let values = Tensors.values(&source.features)
+  var picked: Array[Float64] = []
+  var targets: Array[Float64] = []
+
+  if rows.isEmpty() { return Error.fail(Error.InvalidArgument, "a table needs at least one row") }
+
+  for row in rows {
+    if row < 0 || row >= count { return Error.fail(Error.OutOfBounds, "row " + row.toText() + " is not among " + count.toText()) }
+
+    for column in 0..columns { picked = picked.push(values[row * columns + column]) }
+
+    targets = targets.push(source.targets[row])
+  }
+
+  Ok(Table{features: Tensors.fromValues(&picked, &[targets.length(), columns], source.features.dtype)?, targets: targets})
+}
+
+/// The distinct values of `targets` in rising order.
+@since("0.1.0")
+export fn classesOf(targets: &Array[Float64]) -> Array[Float64] {
+  var classes: Array[Float64] = []
+  var held = 0
+
+  for value in targets.sortBy(|a: Float64, b: Float64| a < b) {
+    if held == 0 || classes[held - 1] != value {
+      classes = classes.push(value)
+      held = held + 1
+    }
+  }
+
+  classes
+}
+
+/// The rows of a finite matrix as arrays.
+@since("0.1.0")
+export fn matrixOf(features: &Tensor) -> Fallible[Array[Array[Float64]]] {
+  if Tensors.rank(features) != 2 || features.shape[0] < 1 || features.shape[1] < 1 {
+    return Error.fail(Error.ShapeMismatch, "features need rows and columns, not " + Shape.render(&features.shape))
+  }
+
+  let columns = features.shape[1]
+  let values = Tensors.values(features)
+
+  if let Some(at) = firstUndefined(&values) {
+    return Error.fail(Error.InvalidArgument, "row " + (at / columns).toText() + " has a value in column " + (at % columns).toText() + " that is not finite")
+  }
+
+  Ok((0..features.shape[0]).toArray().map(|row: Int| values.slice(row * columns, (row + 1) * columns)))
+}
+
+/// The rows of `features`, which has as many columns as the estimator was fitted on.
+@since("0.1.0")
+export fn rowsOf(features: &Tensor, columns: Int) -> Fallible[Array[Array[Float64]]] {
+  let rows = matrixOf(features)?
+
+  if features.shape[1] != columns {
+    return Error.fail(Error.ShapeMismatch, "features have " + features.shape[1].toText() + " columns, and the estimator was fitted on " + columns.toText())
+  }
+
+  Ok(rows)
+}
+
+/// A matrix of the given rows in Float64.
+@since("0.1.0")
+export fn tensorOf(rows: &Array[Array[Float64]]) -> Fallible[Tensor] {
+  if rows.isEmpty() { return Error.fail(Error.InvalidArgument, "a matrix needs at least one row") }
+
+  var values: Array[Float64] = []
+
+  for row in rows { for value in row { values = values.push(value) } }
+
+  Tensors.fromValues(&values, &[rows.length(), rows[0].length()], Dtypes.Float64)
+}
+
+/// `value` when it is finite and not negative.
+@since("0.1.0")
+export fn notNegative(name: Str, value: Float64) -> Fallible[()] {
+  if !F.isFinite(value) || value < 0.0 { return Error.fail(Error.InvalidArgument, name + " must be finite and not negative, not " + show(value)) }
+
+  Ok(())
+}
+
+/// Refuses a `value` below `least`.
+@since("0.1.0")
+export fn atLeast(name: Str, value: Int, least: Int) -> Fallible[()] {
+  if value < least { return Error.fail(Error.InvalidArgument, name + " must be at least " + least.toText() + ", not " + value.toText()) }
+
+  Ok(())
+}
+
+fn firstUndefined(values: &Array[Float64]) -> Option[Int] {
+  for at in 0..values.length() { if !F.isFinite(values[at]) { return Some(at) } }
+
+  None
+}

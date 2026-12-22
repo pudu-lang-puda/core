@@ -220,6 +220,15 @@ external = ["PuduLangValidator"]
 tiers = ["Config", "Schemas", "Registry", "Checkpoint"]
 
 [[unit]]
+name = "classical"
+module = "Kit.Classical"
+layer = 7
+status = "active"
+summary = "Estimators for tables of numbers: linear models, trees and their ensembles, neighbours, clusters, components, naive Bayes, and model selection"
+requires = ["core", "random", "tensor"]
+tiers = ["Data", "Prepare", "Linear", "Trees", "Geometry", "Selection"]
+
+[[unit]]
 name = "training"
 module = "Kit.Training"
 layer = 8

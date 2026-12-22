@@ -1,0 +1,112 @@
+/** @Kit.Classical.Geometry.NaiveBayes — classes told apart by a normal density for every column */
+@since("0.1.0")
+module Kit.Classical.Geometry.NaiveBayes
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table {Table}
+import Kit.Classical.Data.Table as Tables
+import Kit.Classical.Trees.Tree as Trees
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Classical.Geometry.NaiveBayes.NaiveBayes — for every class its share of the rows and the mean and variance of every column */
+@since("0.1.0")
+export type NaiveBayes = { classes: Array[Float64], shares: Array[Float64], means: Array[Array[Float64]], variances: Array[Array[Float64]] }
+derives Show, Ord, Encode, Decode
+
+/// Twice the ratio of a circle to its diameter.
+const FULL_TURN: Float64 = 6.283185307179586
+
+/// The densities of `table`; `smoothing` times the largest variance of a column is added to every variance.
+@since("0.1.0")
+export fn fitNaiveBayes(table: &Table, smoothing: Float64) -> Fallible[NaiveBayes] {
+  Tables.notNegative("smoothing", smoothing)?
+
+  let rows = Tables.matrixOf(&table.features)?
+  let classes = Tables.classesOf(&table.targets)
+  let columns = (0..table.features.shape[1]).toArray()
+  var widest = 0.0
+
+  for column in columns {
+    let (_, variance) = spreadOf(&rows.map(|row: Array[Float64]| row[column]))
+
+    if variance > widest { widest = variance }
+  }
+
+  let groups = classes.map(|class: Float64| (0..rows.length()).toArray().filter(|row: Int| table.targets[row] == class))
+  let found = groups.map(|group: Array[Int]| columns.map(|column: Int| spreadOf(&group.map(|row: Int| rows[row][column]))))
+  let variances = found.map(|spreads: Array[(Float64, Float64)]| spreads.map(|spread: (Float64, Float64)| spread[1] + smoothing * widest))
+
+  for class in 0..classes.length() {
+    for column in columns {
+      if !(variances[class][column] > 0.0) {
+        return Error.fail(Error.UndefinedResult, "column " + column.toText() + " does not vary within class " + show(classes[class]) + "; give a smoothing")
+      }
+    }
+  }
+
+  Ok(NaiveBayes {
+      classes: classes,
+      shares: groups.map(|group: Array[Int]| F.fromInt(group.length()) / F.fromInt(rows.length())),
+      means: found.map(|spreads: Array[(Float64, Float64)]| spreads.map(|spread: (Float64, Float64)| spread[0])),
+      variances: variances
+    })
+}
+
+/// The probability of every class for every row, in the order of the classes.
+@since("0.1.0")
+export fn classProbabilities(model: &NaiveBayes, features: &Tensor) -> Fallible[Array[Array[Float64]]] {
+  Ok(Tables.rowsOf(features, model.means[0].length())?.map(|row: Array[Float64]| {
+        let scores = (0..model.classes.length()).toArray().map(|class: Int| scoreOf(model, class, &row))
+        var most = scores[0]
+
+        for score in scores { if score > most { most = score } }
+
+        // Measured from the largest score, no density can vanish for every class at once.
+        let raised = scores.map(|score: Float64| F.exp(score - most))
+        var total = 0.0
+
+        for part in raised { total = total + part }
+
+        raised.map(|part: Float64| part / total)
+      }))
+}
+
+/// The most probable class of every row; equal probabilities take the lowest class.
+@since("0.1.0")
+export fn predictNaiveBayes(model: &NaiveBayes, features: &Tensor) -> Fallible[Array[Float64]] {
+  Ok(classProbabilities(model, features)?.map(|chances: Array[Float64]| Trees.decided(&chances, &model.classes)))
+}
+
+fn scoreOf(model: &NaiveBayes, class: Int, row: &Array[Float64]) -> Float64 {
+  var score = Elementary.log(model.shares[class])
+
+  for at in 0..row.length() {
+    let off = row[at] - model.means[class][at]
+    let variance = model.variances[class][at]
+
+    score = score - 0.5 * (Elementary.log(FULL_TURN * variance) + off * off / variance)
+  }
+
+  score
+}
+
+/// The mean and the population variance.
+fn spreadOf(values: &Array[Float64]) -> (Float64, Float64) {
+  let count = F.fromInt(values.length())
+  var sum = 0.0
+  var squares = 0.0
+
+  for value in values { sum = sum + (value - values[0]) }
+
+  let mean = values[0] + sum / count
+
+  for value in values { squares = squares + (value - mean) * (value - mean) }
+
+  (mean, squares / count)
+}

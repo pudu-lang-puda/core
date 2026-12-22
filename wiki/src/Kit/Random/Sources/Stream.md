@@ -100,3 +100,4 @@ DEPTH DEEP. Eight operations over one value type, with the reproducibility contr
 
 - [[src/Kit/Random/Sources/Sampling]]
 - [[src/Kit/Tensor/Ops/FinalCompat]]
+- [[src/Kit/Classical/_MOC]]

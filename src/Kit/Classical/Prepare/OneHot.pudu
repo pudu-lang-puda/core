@@ -1,0 +1,48 @@
+/** @Kit.Classical.Prepare.OneHot — one column of zeros and ones for every distinct value */
+@since("0.1.0")
+module Kit.Classical.Prepare.OneHot
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table as Tables
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Classical.Prepare.OneHot.OneHot — the distinct values of every input column in rising order */
+@since("0.1.0")
+export type OneHot = { categories: Array[Array[Float64]] } derives Show, Ord, Encode, Decode
+
+/// The distinct values of every column of `features`.
+@since("0.1.0")
+export fn fitOneHot(features: &Tensor) -> Fallible[OneHot] {
+  let rows = Tables.matrixOf(features)?
+
+  Ok(OneHot{categories: (0..features.shape[1]).toArray().map(|column: Int| Tables.classesOf(&rows.map(|row: Array[Float64]| row[column])))})
+}
+
+/// One output column for every category, holding one where the row has that value.
+@since("0.1.0")
+export fn applyOneHot(encoding: &OneHot, features: &Tensor) -> Fallible[Tensor] {
+  let columns = encoding.categories.length()
+  var encoded: Array[Array[Float64]] = []
+
+  for row in Tables.rowsOf(features, columns)? {
+    var cells: Array[Float64] = []
+
+    for column in 0..columns {
+      let known = encoding.categories[column]
+
+      if !known.contains(row[column]) {
+        return Error.fail(Error.InvalidArgument, "column " + column.toText() + " was fitted without the value " + show(row[column]))
+      }
+
+      cells = cells.concat(known.map(|category: Float64| if category == row[column] { 1.0 } else { 0.0 }))
+    }
+
+    encoded = encoded.push(cells)
+  }
+
+  Tables.tensorOf(&encoded)
+}

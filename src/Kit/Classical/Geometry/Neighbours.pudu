@@ -1,0 +1,46 @@
+/** @Kit.Classical.Geometry.Neighbours — answers taken from the nearest known rows */
+@since("0.1.0")
+module Kit.Classical.Geometry.Neighbours
+
+import Std.Math.Float as F
+import Kit.Classical.Data.Table {Table}
+import Kit.Classical.Data.Table as Tables
+import Kit.Classical.Trees.Tree {Goal}
+import Kit.Classical.Trees.Tree as Trees
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/// The mean target of the `count` nearest rows of `table`, or their most frequent class.
+/// Equal distances take the earlier row, and equally frequent classes the lowest.
+@since("0.1.0")
+export fn predictNeighbours(table: &Table, goal: Goal, count: Int, features: &Tensor) -> Fallible[Array[Float64]] {
+  let known = Tables.matrixOf(&table.features)?
+  let outcomes = Trees.outcomesOf(goal, &table.targets)?
+
+  if count < 1 || count > known.length() { return Error.fail(Error.InvalidArgument, "count must lie in 1 to " + known.length().toText() + ", not " + count.toText()) }
+
+  Ok(Tables.rowsOf(features, table.features.shape[1])?.map(|row: Array[Float64]| {
+        let distances = known.map(|other: Array[Float64]| squaredDistance(&row, &other))
+        let nearest = (0..known.length()).toArray().sortBy(|a: Int, b: Int| distances[a] < distances[b] || (distances[a] == distances[b] && a < b)).slice(0, count)
+        let means = (0..outcomes.width).toArray().map(|at: Int| {
+            var sum = 0.0
+
+            for place in nearest { sum = sum + outcomes.values[place * outcomes.width + at] }
+
+            sum / F.fromInt(count)
+          })
+
+        Trees.decided(&means, &outcomes.classes)
+      }))
+}
+
+/// The squared Euclidean distance of two rows of equal width.
+@since("0.1.0")
+export fn squaredDistance(left: &Array[Float64], right: &Array[Float64]) -> Float64 {
+  var sum = 0.0
+
+  for at in 0..left.length() { sum = sum + (left[at] - right[at]) * (left[at] - right[at]) }
+
+  sum
+}

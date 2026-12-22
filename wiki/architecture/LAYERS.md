@@ -21,7 +21,7 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 | 4 | Differentiation | autograd (`Kit.Autograd`) | active | Graph, Ops, Rules, Engine, Composite, Check |
 | 5 | Neural primitives | nn (`Kit.Nn`), optim (`Kit.Optim`) | active | nn: Init, State, Losses, Modules, Layers, Attention, Recurrent. optim: Schedule, Clipping, Groups, Engine. |
 | 6 | Data | tokenizers (`Kit.Tokenizers`), data (`Kit.Data`) | active | tokenizers: Text, Models, Schemas, Pipeline. data: Formats, Table, Schemas, Loader. |
-| 7 | Model infrastructure | safetensors (`Kit.Safetensors`), quantization (`Kit.Quantization`), models (`Kit.Models`) | active | safetensors: Format, Schemas, Codec. quantization: Schemes, Schemas, Engine. models: Config, Schemas, Registry, Checkpoint. |
+| 7 | Model infrastructure | safetensors (`Kit.Safetensors`), quantization (`Kit.Quantization`), models (`Kit.Models`), classical (`Kit.Classical`, active) | active | safetensors: Format, Schemas, Codec. quantization: Schemes, Schemas, Engine. models: Config, Schemas, Registry, Checkpoint. classical: Data, Prepare, Linear, Trees, Geometry, Selection. |
 | 8 | Training | training (`Kit.Training`) | active | Config, Schemas, Precision, Metrics, Callbacks, Engine, Ops |
 | 9 | Architectures | arch (`Kit.Arch`) | active | Blocks, Language, Modalities |
 | 10 | Inference | inference (`Kit.Inference`) | active | Config, Schemas, Sampling, Cache, Batching, Engine, Serving |
@@ -49,6 +49,7 @@ Layer names are the subsystem names in [[subsystems/_MOC]]. The "Foundation" sub
 | optim | `Kit.Optim` | core, tensor, nn | PuduLangValidator | any | Optimizers, parameter groups, schedulers, gradient clipping |
 | tokenizers | `Kit.Tokenizers` | core | none | any | Byte-level BPE, WordPiece, Unigram (planned) |
 | safetensors | `Kit.Safetensors` | core, tensor | none | any | Bounded, validated headers for reading and writing (planned) |
+| classical | `Kit.Classical` | core, random, tensor | none | any | Estimators for tables of numbers: linear models, trees and their ensembles, neighbours, clusters, components, naive Bayes, and model selection |
 | entry | `Kit` | core, compute, compute-cpu | none | any | Version, default runtime, capability report |
 
 ## Category kinds
@@ -100,3 +101,4 @@ DAG000 is the fallback finding for a kind missing from the table; it is unreacha
 - [[decisions/ADR-0003-folder-tiers]]
 - [[subsystems/Dependency gate]]
 - [[seams/Backend]]
+- [[src/Kit/Classical/_MOC]]

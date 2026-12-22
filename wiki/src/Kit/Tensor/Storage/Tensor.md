@@ -120,4 +120,4 @@ DEPTH status DEEP. The record exposes six fields and about twenty operations. Ca
 
 ## Referenced by
 
-[[View]] · [[Create]] · [[Elementwise]] · [[Reduce]] · [[Linalg]] · [[Join]]
+[[View]] · [[Create]] · [[Elementwise]] · [[Reduce]] · [[Linalg]] · [[Join]] · [[src/Kit/Classical/_MOC]]

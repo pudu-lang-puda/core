@@ -1,0 +1,168 @@
+/** @Kit.Classical.Geometry.Clusters — rows grouped around centres that are the means of their groups */
+@since("0.1.0")
+module Kit.Classical.Geometry.Clusters
+
+import Std.Json {Decode, Encode}
+import Std.Math.Float as F
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Classical.Data.Table as Tables
+import Kit.Classical.Geometry.Neighbours as Neighbours
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+/** @Kit.Classical.Geometry.Clusters.ClusterSettings — groups to find, most rounds of moving their centres, and independent starts */
+@since("0.1.0")
+export type ClusterSettings = { count: Int, steps: Int, restarts: Int } derives Show, Ord, Encode, Decode
+
+/** @Kit.Classical.Geometry.Clusters.Clusters — the centres, the group of every row, and the summed squared distance to the centres */
+@since("0.1.0")
+export type Clusters = { centres: Array[Array[Float64]], labels: Array[Int], inertia: Float64 } derives Show, Ord, Encode, Decode
+
+/// The best grouping of all restarts. Each restart has a stream of its own.
+@since("0.1.0")
+export fn fitClusters(stream: &Stream, features: &Tensor, settings: &ClusterSettings) -> Fallible[Clusters] {
+  let rows = Tables.matrixOf(features)?
+
+  Tables.atLeast("steps", settings.steps, 1)?
+  Tables.atLeast("restarts", settings.restarts, 1)?
+
+  if settings.count < 1 || settings.count > rows.length() {
+    return Error.fail(Error.InvalidArgument, "count must lie in 1 to " + rows.length().toText() + ", not " + settings.count.toText())
+  }
+
+  var best = settled(&rows, spreadStart(&Streams.fork(stream, 0), &rows, settings.count), settings.steps)
+
+  for lane in 1..settings.restarts {
+    let other = settled(&rows, spreadStart(&Streams.fork(stream, lane), &rows, settings.count), settings.steps)
+
+    if other.inertia < best.inertia { best = other }
+  }
+
+  Ok(best)
+}
+
+/// The nearest centre of every row; equal distances take the earlier centre.
+@since("0.1.0")
+export fn nearestCentres(clusters: &Clusters, features: &Tensor) -> Fallible[Array[Int]] {
+  Ok(Tables.rowsOf(features, clusters.centres[0].length())?.map(|row: Array[Float64]| nearest(&row, &clusters.centres)[0]))
+}
+
+/// A first centre drawn evenly, and each further one by its squared distance from those before it.
+fn spreadStart(stream: &Stream, rows: &Array[Array[Float64]], count: Int) -> Array[Array[Float64]] {
+  let (after, first) = Streams.below(stream, rows.length())
+  var random = after
+  var centres = [rows[first]]
+  var gaps = rows.map(|row: Array[Float64]| Neighbours.squaredDistance(&row, &rows[first]))
+
+  for _ in 1..count {
+    var total = 0.0
+
+    for gap in gaps { total = total + gap }
+
+    let (next, share) = Streams.uniform(&random)
+    let chosen = rows[drawnBy(&gaps, share * total)]
+
+    random = next
+    centres = centres.push(chosen)
+    gaps = (0..rows.length()).toArray().map(|at: Int| {
+        let gap = Neighbours.squaredDistance(&rows[at], &chosen)
+
+        if gap < gaps[at] { gap } else { gaps[at] }
+      })
+  }
+
+  centres
+}
+
+/// The first row at which the running sum of `gaps` passes `mark`, and the last with a gap when rounding hides it.
+fn drawnBy(gaps: &Array[Float64], mark: Float64) -> Int {
+  var sum = 0.0
+  var last = 0
+
+  for at in 0..gaps.length() {
+    sum = sum + gaps[at]
+
+    if gaps[at] > 0.0 { last = at }
+    if sum > mark { return at }
+  }
+
+  last
+}
+
+/// Assigns rows and moves centres in turn until no row changes its group.
+fn settled(rows: &Array[Array[Float64]], start: Array[Array[Float64]], steps: Int) -> Clusters {
+  var centres = start
+  var labels: Array[Int] = []
+
+  for _ in 0..steps {
+    let next = rows.map(|row: Array[Float64]| nearest(&row, &centres)[0])
+
+    if next == labels { return measured(rows, centres) }
+
+    labels = next
+    centres = centresOf(rows, &labels, &centres)
+  }
+
+  measured(rows, centres)
+}
+
+fn measured(rows: &Array[Array[Float64]], centres: Array[Array[Float64]]) -> Clusters {
+  let found = rows.map(|row: Array[Float64]| nearest(&row, &centres))
+  var inertia = 0.0
+
+  for pair in found { inertia = inertia + pair[1] }
+
+  Clusters{centres: centres, labels: found.map(|pair: (Int, Float64)| pair[0]), inertia: inertia}
+}
+
+/// The mean of every group. A group without rows moves to the row farthest from its centre, and each such row serves once.
+fn centresOf(rows: &Array[Array[Float64]], labels: &Array[Int], before: &Array[Array[Float64]]) -> Array[Array[Float64]] {
+  let width = rows[0].length()
+  var sums = before.map(|centre: Array[Float64]| centre.map(|_part: Float64| 0.0))
+  var counts = before.map(|_centre: Array[Float64]| 0)
+  var gaps = (0..rows.length()).toArray().map(|at: Int| Neighbours.squaredDistance(&rows[at], &before[labels[at]]))
+  var centres: Array[Array[Float64]] = []
+
+  for at in 0..rows.length() {
+    let label = labels[at]
+
+    counts[label] = counts[label] + 1
+
+    for part in 0..width { sums[label][part] = sums[label][part] + rows[at][part] }
+  }
+
+  for label in 0..before.length() {
+    if counts[label] > 0 {
+      centres = centres.push(sums[label].map(|sum: Float64| sum / F.fromInt(counts[label])))
+    } else {
+      var far = 0
+
+      for at in 1..rows.length() { if gaps[at] > gaps[far] { far = at } }
+
+      centres = centres.push(rows[far])
+      gaps[far] = -1.0
+    }
+  }
+
+  centres
+}
+
+fn nearest(row: &Array[Float64], centres: &Array[Array[Float64]]) -> (Int, Float64) {
+  var best = 0
+  var gap = Neighbours.squaredDistance(row, &centres[0])
+
+  for at in 1..centres.length() {
+    let other = Neighbours.squaredDistance(row, &centres[at])
+
+    if other < gap {
+      best = at
+      gap = other
+    }
+  }
+
+  (best, gap)
+}

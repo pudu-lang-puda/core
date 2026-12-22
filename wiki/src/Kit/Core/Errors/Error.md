@@ -129,4 +129,4 @@ DEPTH DEEP. The public surface is three functions and two records, and it remove
 
 ## Referenced by
 
-[[Shape]] · [[Rules]] · [[src/Kit/Distributed/Process/Frame]] · [[src/Kit/Distributed/Process/Group]] · [[src/Kit/Distributed/Process/Collective]] · [[src/Kit/Distributed/Schemas/Group]] · [[test/Kit/ProcessGroupTest]]
+[[Shape]] · [[Rules]] · [[src/Kit/Distributed/Process/Frame]] · [[src/Kit/Distributed/Process/Group]] · [[src/Kit/Distributed/Process/Collective]] · [[src/Kit/Distributed/Schemas/Group]] · [[test/Kit/ProcessGroupTest]] · [[src/Kit/Classical/_MOC]]
