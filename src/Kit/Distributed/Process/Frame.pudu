@@ -1,0 +1,261 @@
+/** @Kit.Distributed.Process.Frame — one message between two processes of a group
+ *
+ * A frame is four magic bytes, the lengths of its header and its payload, the header as JSON, and
+ * the elements of its tensor in their own dtype. Nothing is reserved for an announced length, so a
+ * frame takes only the memory of the bytes that arrive.
+ */
+
+@since("0.1.0")
+module Kit.Distributed.Process.Frame
+
+import Std.Bytes as ByteSeq
+import Std.Json {Decode, Encode}
+import Std.Json as Json
+import Std.Net as Net
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Std.Time as Time
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {ErrorKind, Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Distributed.Config.Topology {ReduceOp}
+import Kit.Tensor.Storage.Codec as Codec
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Distributed.Process.Frame.Kind — what a frame is for */
+@since("0.1.0")
+export type Kind =
+  | Hello
+  | Welcome
+  | Share
+  | Answer
+  | Refusal
+  | Lost
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Distributed.Process.Frame.Collective — the closed set of operations a group runs together */
+@since("0.1.0")
+export type Collective =
+  | AllReduce
+  | Broadcast
+  | AllGather
+  | Barrier
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Distributed.Process.Frame.Call — a collective with its arguments, which every rank must agree on
+ *
+ * @field op     how `AllReduce` combines
+ * @field source rank whose tensor `Broadcast` hands out
+ * @field axis   axis that `AllGather` joins along
+ * @field label  what the tensor is, such as the name of a parameter
+ */
+
+@since("0.1.0")
+export type Call = { collective: Collective, op: ReduceOp, source: Int, axis: Int, label: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Distributed.Process.Frame.Header — everything in a frame but its elements
+ *
+ * @field rank  the rank a frame speaks of, or -1 for none
+ * @field size  the size of the group its sender expects
+ * @field note  the name of a group, or the message of a refusal
+ * @field fault the kind of a refusal
+ */
+
+@since("0.1.0")
+export type Header = {
+  kind: Kind,
+  call: Option[Call],
+  rank: Int,
+  size: Int,
+  note: Str,
+  fault: Option[ErrorKind],
+  dtype: Option[DType],
+  shape: Array[Int]
+} derives Show, Ord, Encode, Decode
+
+/** @Kit.Distributed.Process.Frame.Frame — a header and the tensor it describes */
+@since("0.1.0")
+export type Frame = { header: Header, tensor: Option[Tensor] }
+
+const MAGIC: Array[UInt8] = [0x4Bu8, 0x50u8, 0x47u8, 0x31u8]
+
+/// Bytes before the header: the magic, a 32-bit length, and a 64-bit length.
+const PREAMBLE: Int = 16
+
+const HEADER_LIMIT: Int = 65536
+
+/// Bytes asked of a connection at once.
+const PIECE: Int = 1048576
+
+/// How each collective reads in a message.
+const PHRASES: Map[Collective, fn(Call) -> Str] = mapOf([
+    (AllReduce, |call: Call| "all-reduce " + call.op.show()),
+    (Broadcast, |call: Call| "broadcast from rank " + call.source.toText()),
+    (AllGather, |call: Call| "all-gather along axis " + call.axis.toText()),
+    (Barrier, |_call: Call| "barrier")
+  ])
+
+/// `call` in words, with its label when it has one.
+@since("0.1.0")
+export fn describe(call: &Call) -> Str {
+  let phrase = match PHRASES.get(call.collective) {
+    case Some(render) => render(*call)
+    case None => call.collective.show()
+  }
+
+  if call.label == "" { phrase } else { phrase + " of `" + call.label + "`" }
+}
+
+/// A header of `kind` that speaks of no rank and carries no tensor.
+@since("0.1.0")
+export fn plain(kind: Kind) -> Header { Header{kind: kind, call: None, rank: -1, size: 0, note: "", fault: None, dtype: None, shape: []} }
+
+/// `header` with the description of `tensor`, and the tensor itself.
+@since("0.1.0")
+export fn carrying(header: Header, tensor: Option[Tensor]) -> Frame {
+  match tensor {
+    case Some(held) => Frame{header: Header{..header, dtype: Some(held.dtype), shape: held.shape}, tensor: tensor}
+    case None => Frame{header: header, tensor: None}
+  }
+}
+
+/// The monotonic time `millis` from now.
+@since("0.1.0")
+export fn after(millis: Int) -> Int { Time.monotonicNanos() + millis * 1000000 }
+
+/// Whole milliseconds until `expires`, and at least one while it lies ahead.
+@since("0.1.0")
+export fn left(expires: Int) -> Int {
+  let nanos = expires - Time.monotonicNanos()
+
+  if nanos <= 0 { 0 } else { nanos / 1000000 + 1 }
+}
+
+/// The bytes of `frame`, which can go to several processes.
+@since("0.1.0")
+export fn pack(frame: &Frame) -> Fallible[Bytes] {
+  let header = Json.encode(&frame.header.encode()).toBytes()
+  let payload = match frame.tensor {
+    case Some(tensor) => Codec.encode(&Tensors.lanes(&tensor), tensor.dtype)?
+    case None => ByteSeq.empty()
+  }
+
+  if header.length() > HEADER_LIMIT { return Error.fail(Error.InvalidArgument, "a header of " + header.length().toText() + " bytes is too long to send") }
+
+  let lead = [ByteSeq.fromArray(&MAGIC), ByteSeq.putU32Le(Option.unwrapOr(convertInteger[UInt32](header.length()), 0u32)), ByteSeq.putU64Le(Option.unwrapOr(convertInteger[UInt64](payload.length()), 0u64)), header]
+
+  Ok(ByteSeq.join(&lead.push(payload)))
+}
+
+/// Writes a packed frame before the monotonic time `expires`.
+@since("0.1.0")
+export fn post(connection: &Net.Connection, packed: &Bytes, expires: Int) -> Fallible[()] {
+  let millis = left(expires)
+
+  if millis == 0 { return silent() }
+
+  heard(Net.sendWithin(connection, packed, millis))
+}
+
+/// Writes `frame` before the monotonic time `expires`.
+@since("0.1.0")
+export fn send(connection: &Net.Connection, frame: &Frame, expires: Int) -> Fallible[()] { post(connection, &pack(frame)?, expires) }
+
+/// Reads the next frame before the monotonic time `expires`.
+@since("0.1.0")
+export fn receive(connection: &Net.Connection, expires: Int) -> Fallible[Frame] {
+  let preamble = exactly(connection, PREAMBLE, expires)?
+
+  if preamble.slice(0, 4) != ByteSeq.fromArray(&MAGIC) { return corrupt("it does not start like one") }
+
+  let headerBytes = numberAt(&preamble, 4, 4)
+  let payloadBytes = numberAt(&preamble, 8, 8)
+
+  if headerBytes > HEADER_LIMIT { return corrupt("its header of " + headerBytes.toText() + " bytes is too long") }
+
+  let header = headerOf(&exactly(connection, headerBytes, expires)?)?
+  let expected = payloadOf(&header)?
+
+  if payloadBytes != expected { return corrupt("it announces " + payloadBytes.toText() + " bytes for a tensor of " + expected.toText()) }
+
+  let payload = exactly(connection, payloadBytes, expires)?
+
+  match header.dtype {
+    case Some(dtype) => Ok(Frame{header: header, tensor: Some(Tensors.wrap(Codec.decode(&payload, dtype)?, header.shape, dtype))})
+    case None => Ok(Frame{header: header, tensor: None})
+  }
+}
+
+fn headerOf(bytes: &Bytes) -> Fallible[Header] {
+  let Ok(text) = ByteSeq.toText(bytes) else { return corrupt("its header is not text") }
+  let Ok(parsed) = Json.decode(text) else { return corrupt("its header is not JSON") }
+  let read: Result[Header, Json.DecodeError] = Header.decode(&parsed)
+
+  match read {
+    case Ok(header) => Ok(header)
+    case Err(problem) => corrupt("its header is incomplete: " + Json.explainDecode(&problem))
+  }
+}
+
+/// The bytes that the described tensor takes; a shape whose size does not fit an integer is refused.
+fn payloadOf(header: &Header) -> Fallible[Int] {
+  let Some(dtype) = header.dtype else {
+    return if header.shape.isEmpty() { Ok(0) } else { corrupt("it has a shape but no dtype") }
+  }
+
+  Ok(Shape.validate(&header.shape)? * Dtypes.bytes(dtype))
+}
+
+/// Exactly `count` bytes, read in pieces.
+fn exactly(connection: &Net.Connection, count: Int, expires: Int) -> Fallible[Bytes] {
+  var pieces: Array[Bytes] = []
+  var held = 0
+
+  while held < count {
+    let millis = left(expires)
+    let missing = count - held
+
+    if millis == 0 { return silent() }
+
+    match heard(Net.receiveWithin(connection, if missing < PIECE { missing } else { PIECE }, millis))? {
+      case Some(piece) => {
+        if piece.isEmpty() { return closed() }
+
+        pieces = pieces.push(piece)
+        held = held + piece.length()
+      }
+      case None => { return closed() }
+    }
+  }
+
+  Ok(ByteSeq.join(&pieces))
+}
+
+/// The unsigned little-endian number of `width` bytes at `at`; one too large for an integer reads as negative.
+fn numberAt(bytes: &Bytes, at: Int, width: Int) -> Int {
+  var number = 0
+
+  for step in 0..width {
+    if let Some(octet) = bytes.at(at + width - 1 - step) { number = number << 8 | Option.unwrapOr(convertInteger[Int](octet), 0) }
+  }
+
+  number
+}
+
+fn heard[T](result: Result[T, Net.NetError]) -> Fallible[T] {
+  match result {
+    case Ok(value) => Ok(value)
+    case Err(Net.NetOperationTimedOut) => silent()
+    case Err(_) => closed()
+  }
+}
+
+fn silent[T]() -> Fallible[T] { Error.fail(Error.PeerLost, "did not answer in time") }
+
+fn closed[T]() -> Fallible[T] { Error.fail(Error.PeerLost, "closed its connection") }
+
+fn corrupt[T](reason: Str) -> Fallible[T] { Error.fail(Error.CorruptArtifact, "a frame cannot be read: " + reason) }

@@ -272,10 +272,10 @@ name = "distributed"
 module = "Kit.Distributed"
 layer = 12
 status = "active"
-summary = "Collectives (AllReduce, Broadcast, AllGather, ReduceScatter), data parallelism, replicated training steps, tensor parallelism, and 1F1B pipeline schedules"
+summary = "Collectives (AllReduce, Broadcast, AllGather, ReduceScatter), process groups over sockets, data parallelism, replicated training steps, tensor parallelism, and 1F1B pipeline schedules"
 requires = ["core", "random", "tensor", "autograd", "nn", "data", "training"]
 external = ["PuduLangValidator"]
-tiers = ["Config", "Schemas", "Collectives", "Parallel"]
+tiers = ["Config", "Schemas", "Collectives", "Process", "Parallel"]
 
 [[unit]]
 name = "interop"

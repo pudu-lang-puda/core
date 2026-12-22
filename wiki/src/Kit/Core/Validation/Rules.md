@@ -105,3 +105,4 @@ DEPTH DEEP. Five functions cover construction, evaluation, and boundary conversi
 - [[src/Kit/Optim/Engine/Optimizers|Optimizers]]
 - [[architecture/QUALITY|Quality]]
 - [[seams/Validation|Validation seam]]
+- [[src/Kit/Distributed/Schemas/Group]]

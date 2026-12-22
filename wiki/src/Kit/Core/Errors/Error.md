@@ -75,6 +75,7 @@ The `KindInfo` here is distinct from the `KindInfo` of the device module. The tw
 | CorruptArtifact | AI0401 | corrupt artifact |
 | IntegrityFailure | AI0402 | integrity failure |
 | IoFailure | AI0403 | io failure |
+| PeerLost | AI0404 | peer lost |
 | DependencyViolation | AI0501 | dependency violation |
 
 ### Linkage
@@ -128,4 +129,4 @@ DEPTH DEEP. The public surface is three functions and two records, and it remove
 
 ## Referenced by
 
-[[Shape]] · [[Rules]]
+[[Shape]] · [[Rules]] · [[src/Kit/Distributed/Process/Frame]] · [[src/Kit/Distributed/Process/Group]] · [[src/Kit/Distributed/Process/Collective]] · [[src/Kit/Distributed/Schemas/Group]] · [[test/Kit/ProcessGroupTest]]
