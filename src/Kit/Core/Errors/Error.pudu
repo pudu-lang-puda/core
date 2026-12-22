@@ -17,6 +17,7 @@ export type ErrorKind =
   | ShapeMismatch
   | InvalidArgument
   | OutOfBounds
+  | UndefinedResult
   | UnsupportedDType
   | UnsupportedOperation
   | DeviceUnavailable
@@ -73,6 +74,7 @@ const KINDS: Map[ErrorKind, KindInfo] = mapOf([
     (ShapeMismatch, KindInfo{code: "AI0101", title: "shape mismatch"}),
     (InvalidArgument, KindInfo{code: "AI0102", title: "invalid argument"}),
     (OutOfBounds, KindInfo{code: "AI0103", title: "out of bounds"}),
+    (UndefinedResult, KindInfo{code: "AI0104", title: "undefined result"}),
     (UnsupportedDType, KindInfo{code: "AI0201", title: "unsupported dtype"}),
     (UnsupportedOperation, KindInfo{code: "AI0202", title: "unsupported operation"}),
     (DeviceUnavailable, KindInfo{code: "AI0301", title: "device unavailable"}),

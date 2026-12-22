@@ -27,7 +27,7 @@ export type Params = { scalar: Float64, axis: Int, keep: Bool, shape: Array[Int]
 export const NO_PARAMS: Params
 export type CustomRule = { pull: Attempt[(Tape, Node, Var), (Tape, Array[Var])] }
 export type Node = { op: Op, inputs: Array[Var], output: Var, params: Params, custom: Option[CustomRule] }
-export type Tape = { nodes: Array[Node], next: Int, recording: Bool }
+export type Tape = { nodes: Array[Node], next: Int, recording: Bool, lowered: Option[DType], watched: Bool }
 export type Taped[T] = Threaded[Tape, T]
 
 export fn empty() -> Tape
@@ -39,6 +39,9 @@ export fn resume(tape: &Tape) -> Tape
 export fn record(tape: &Tape, op: Op, inputs: Array[Var], value: Tensor, params: Params) -> (Tape, Var)
 export fn recordCustom(tape: &Tape, inputs: &Array[Var], value: Tensor, rule: CustomRule) -> (Tape, Var)
 export fn length(tape: &Tape) -> Int
+export fn configured(settings: &RuntimeSettings) -> Fallible[Tape]
+export fn lower(tape: &Tape, dtype: Option[DType]) -> Fallible[Tape]
+export fn watch(tape: &Tape, on: Bool) -> Tape
 ```
 
 ### Governance
@@ -49,11 +52,15 @@ export fn length(tape: &Tape) -> Int
 - `detach` answers a constant with the same tensor value; gradients stop at the returned variable.
 - `custom` is `None` for every operation except `Custom`. A `Custom` node holds the rule that differentiates it, and the rule's `pull` reads the node's inputs and output.
 - `recordCustom` follows the pruning rule of `record`: it appends a `Custom` node only when recording is on and some input is tracked, and otherwise answers an untracked variable.
+- `lowered` is the element type of an open lowered region, or `None` when no region is open. [[Region]] reads it to choose each operation's dtype.
+- `lower` accepts only `Float16` and `BFloat16`, and refuses any other dtype with `UnsupportedDType`. `None` leaves no region open.
+- `watched` turns on the NaN checks of [[Backward engine]]. `watch` sets it and changes no other field.
+- `configured` answers an empty tape with recording on. Its `lowered` is `autocastCpuDtype` when `autocastCpuEnabled` holds, otherwise `autocastDtype` when `autocastEnabled` holds, otherwise `None`. Its `watched` is set when `anomalyEnabled` and `anomalyCheckNan` both hold. A dtype outside `Float16` and `BFloat16` is refused as in `lower`.
 
 ### Linkage
 
-- **Requires:** [[Op]], [[Tensor]], [[Callback]] (`TryMapper`), `Kit.Core.Errors.Error` (`KitError`, `Threaded`).
-- **Consumed by:** [[Arith]], [[Structure]], [[Backward]], [[Backward engine]], [[Control]] (`customBackward`, `checkpoint`), [[Composite functions]], [[Gradcheck]], and every differentiable module in `Kit.Nn`.
+- **Requires:** [[Op]], [[Tensor]], [[DType]], [[RuntimeConfig]] (`RuntimeSettings`), [[Callback]] (`TryMapper`), `Kit.Core.Errors.Error` (`KitError`, `Threaded`, `Fallible`).
+- **Consumed by:** [[Arith]], [[Structure]], [[Backward]], [[Backward engine]], [[Control]] (`customBackward`, `checkpoint`), [[Region]], [[Composite functions]], [[Gradcheck]], and every differentiable module in `Kit.Nn`.
 
 ## Algorithm
 
@@ -63,6 +70,7 @@ export fn length(tape: &Tape) -> Int
 4. `record` computes whether any input is tracked while recording; it answers a fresh variable and appends one `Node` when tracked.
 5. `pause` and `resume` copy the tape with the recording flag cleared or set.
 6. `recordCustom` builds a `Custom` node that holds the given rule, under the same pruning as step 4.
+7. `configured` reads the autocast and anomaly fields of the settings, sets `lowered` and `watched` from them, and answers the empty tape. `lower` and `watch` copy the tape with one field replaced.
 
 ## Negative Logic (Prohibited Paths)
 
@@ -70,6 +78,7 @@ export fn length(tape: &Tape) -> Int
 - Do NOT record a node for an operation whose inputs are all untracked; the graph stays pruned.
 - Do NOT drop input variables from a node; backward rules need their values and shapes.
 - Do NOT give a node of another kind a custom rule; the rule table reads `custom` only for `Custom`.
+- Do NOT set `lowered` to a dtype other than `Float16` or `BFloat16`. Use `lower`, which refuses the rest.
 
 ## Edge Cases
 
@@ -89,10 +98,13 @@ DEPTH DEEP. The module owns identities, pruning, and the recording switch. Delet
 - **Q:** Why prune nodes whose inputs are all untracked? **A:** Constant subgraphs carry no gradient. _Rationale:_ masks and constants stay out of the graph and do not enlarge backward walks. _Rejected:_ recording every operation unconditionally. **RESOLVED**
 - **Q:** Why does a custom rule live on the node instead of in the rule table? **A:** The rule table is keyed by the closed `Op` enum and cannot hold one caller's function. The `Custom` entry stays in the table and runs the node's own rule. _Rationale:_ each custom operation brings its own backward function without widening the enum for each caller. _Rejected:_ a registry of named closures, which would be mutable shared state. **RESOLVED**
 
+- **Q:** Why is the lowered dtype a field of the tape and not a setting read at each operation?
+  **A:** The region is part of the value that every operation receives. _Rationale:_ a checkpointed block replays in the same region, and a higher-order walk sees the region it was recorded in. _Rejected:_ reading the runtime settings at each operation, which would apply the current settings to work recorded under another policy. **RESOLVED**
+
 ## Variants
 
 - Rejected: a tape with parent pointers per variable. Nodes already hold their inputs, which is sufficient for reverse and second-order walks.
 
 ## Referenced by
 
-[[Arith]] · [[Structure]] · [[Backward]] · [[Backward engine]] · [[Control]] · [[Composite functions]] · [[Gradcheck]] · [[test/Kit/GradientControlTest]]
+[[Arith]] · [[Structure]] · [[Backward]] · [[Backward engine]] · [[Control]] · [[Region]] · [[Composite functions]] · [[Gradcheck]] · [[test/Kit/GradientControlTest]]

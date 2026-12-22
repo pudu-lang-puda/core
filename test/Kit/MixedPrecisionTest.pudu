@@ -1,0 +1,244 @@
+/** @Test.Kit.MixedPrecisionTest — products run in the lower type, reductions keep the higher one, and undefined values are named */
+module MixedPrecisionTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Test as Test
+import Kit.Autograd.Engine.Backward as Backward
+import Kit.Autograd.Engine.Control as Control
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Region as Region
+import Kit.Autograd.Ops.Smooth as Smooth
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Platform.RuntimeConfig as Runtime
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type MixedFacts = { broken: Array[Str], accepted: Array[Str] }
+
+/// Values computed apart from the package: operands and gradients rounded to half precision, the weighted sum to single.
+const PRODUCT: Array[Float64] = [1.6396484375, 3.669921875, -2.232421875, 2.3359375]
+
+const LOSS: Float64 = -6.964941024780273
+
+const LEFT_GRADIENT: Array[Float64] = [1.169921875, -2.369140625, 1.818359375, 3.4296875]
+
+const RIGHT_GRADIENT: Array[Float64] = [-4.80078125, -1.7314453125, 1.203125, -1.8095703125]
+
+fn matrix(values: Array[Float64], dtype: DType) -> Fallible[Tensor] { Tensors.fromValues(&values, &[2, 2], dtype) }
+
+/// The sum of a weighted product, which computes the product inside the open region.
+fn weighted(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] {
+  let (first, product) = Structure.matmul(tape, left, right)?
+  let (second, weights) = Tapes.constant(&first, matrix([0.3, -1.2, 2.1, 0.7], Dtypes.Float32)?)
+  let (third, scaled) = Arith.multiply(&second, &product, &weights)?
+
+  Structure.sum(&third, &scaled)
+}
+
+fn operands(tape: &Tape, dtype: DType) -> Taped[(Var, Var)] {
+  let (first, left) = Tapes.leaf(tape, matrix([0.1, 1.7, -2.3, 0.33], dtype)?)
+  let (second, right) = Tapes.leaf(&first, matrix([1.1, -0.7, 0.9, 2.2], dtype)?)
+
+  Ok((second, (left, right)))
+}
+
+fn isGradient(found: Option[Var], expected: Array[Float64], dtype: DType) -> Bool {
+  match found {
+    case Some(grad) => grad.value.dtype == dtype && Tensors.values(&grad.value) == expected
+    case None => false
+  }
+}
+
+fn productIsLowered() -> Fallible[Bool] {
+  let (first, pair) = operands(&Tapes.empty(), Dtypes.Float32)?
+  let (_, product) = Control.lowered(&first, Dtypes.Float16, |tape: Tape| Structure.matmul(&tape, &pair[0], &pair[1]))?
+
+  Ok(product.value.dtype == Dtypes.Float16 && Tensors.values(&product.value) == PRODUCT)
+}
+
+/// The loss is Float32 and each gradient has the type of its operand.
+fn gradientsReturn(dtype: DType) -> Fallible[Bool] {
+  let (first, pair) = operands(&Tapes.empty(), dtype)?
+  let (second, loss) = Control.lowered(&first, Dtypes.Float16, |tape: Tape| weighted(&tape, &pair[0], &pair[1]))?
+  let (_, grads) = Backward.backward(&second, &loss)?
+
+  Ok(loss.value.dtype == Dtypes.Float32 && Tensors.item(&loss.value)? == LOSS
+      && isGradient(Backward.gradOf(&grads, &pair[0]), LEFT_GRADIENT, dtype) && isGradient(Backward.gradOf(&grads, &pair[1]), RIGHT_GRADIENT, dtype))
+}
+
+/// A walk started inside the region answers the same gradients and leaves the region open.
+fn walkInside() -> Fallible[Bool] {
+  let (first, pair) = operands(&Tapes.lower(&Tapes.empty(), Some(Dtypes.Float16))?, Dtypes.Float32)?
+  let (second, loss) = weighted(&first, &pair[0], &pair[1])?
+  let (after, grads) = Backward.backward(&second, &loss)?
+
+  Ok(after.lowered == Some(Dtypes.Float16) && isGradient(Backward.gradOf(&grads, &pair[0]), LEFT_GRADIENT, Dtypes.Float32))
+}
+
+/// The gradient of a broadcast row is a sum, which an open region would widen past the type of the row.
+fn walkCastsNothing() -> Fallible[Bool] {
+  let (first, row) = Tapes.leaf(&Tapes.lower(&Tapes.empty(), Some(Dtypes.Float16))?, Tensors.fromValues(&[1.0, 2.0], &[1, 2], Dtypes.Float16)?)
+  let (second, rows) = Tapes.leaf(&first, matrix([1.0, 2.0, 3.0, 4.0], Dtypes.Float16)?)
+  let (third, added) = Arith.add(&second, &row, &rows)?
+  let (fourth, total) = Structure.sum(&third, &added)?
+  let (_, grads) = Backward.backward(&fourth, &total)?
+
+  Ok(isGradient(Backward.gradOf(&grads, &row), [2.0, 2.0], Dtypes.Float16))
+}
+
+fn regionCloses() -> Fallible[Bool] {
+  let (first, pair) = operands(&Tapes.empty(), Dtypes.Float32)?
+  let (second, _) = Control.lowered(&first, Dtypes.BFloat16, |tape: Tape| Structure.matmul(&tape, &pair[0], &pair[1]))?
+  let (_, product) = Structure.matmul(&second, &pair[0], &pair[1])?
+
+  Ok(second.lowered == None && product.value.dtype == Dtypes.Float32)
+}
+
+/// Four thousand ninety-six and one do not fit half precision together, and neither does the exponential of twelve.
+fn reductionsKeepDigits() -> Fallible[Bool] {
+  let (first, input) = Tapes.leaf(&Tapes.empty(), Tensors.fromValues(&[4096.0, 1.0, 1.0], &[3], Dtypes.Float16)?)
+  let (second, large) = Tapes.leaf(&first, Tensors.fromValues(&[12.0], &[1], Dtypes.Float16)?)
+  let (third, total) = Control.lowered(&second, Dtypes.Float16, |tape: Tape| Structure.sum(&tape, &input))?
+  let (fourth, along) = Control.lowered(&third, Dtypes.Float16, |tape: Tape| Structure.sumAlong(&tape, &input, 0, false))?
+  let (_, raised) = Control.lowered(&fourth, Dtypes.Float16, |tape: Tape| Arith.exp(&tape, &large))?
+
+  Ok(Tensors.item(&total.value)? == 4098.0 && Tensors.item(&along.value)? == 4098.0 && F.abs(Tensors.item(&raised.value)? - 162754.79) < 0.1)
+}
+
+/// A repeated block that forgot its region would answer single precision and other gradients.
+fn checkpointKeepsRegion() -> Fallible[Bool] {
+  let (first, pair) = operands(&Tapes.empty(), Dtypes.Float32)?
+  let block = |call: (Tape, Array[Var])| weighted(&call[0], &call[1][0], &call[1][1])
+  let (second, loss) = Control.lowered(&first, Dtypes.Float16, |tape: Tape| Control.checkpoint(&tape, &[pair[0], pair[1]], block))?
+  let (after, grads) = Backward.backward(&second, &loss)?
+
+  Ok(after.lowered == None && isGradient(Backward.gradOf(&grads, &pair[0]), LEFT_GRADIENT, Dtypes.Float32) && isGradient(Backward.gradOf(&grads, &pair[1]), RIGHT_GRADIENT, Dtypes.Float32))
+}
+
+fn settingsAreRead() -> Fallible[Bool] {
+  let plain = Runtime.defaultSettings()
+  let general = Tapes.configured(&Runtime.setAutocastEnabled(&plain, true))?
+  let processor = Tapes.configured(&Runtime.setAutocastCpuEnabled(&Runtime.setAutocastEnabled(&plain, true), true))?
+  let watching = Tapes.configured(&Runtime.setAnomalyEnabled(&plain, true, true))?
+  let unchecked = Tapes.configured(&Runtime.setAnomalyEnabled(&plain, true, false))?
+  let off = Tapes.configured(&plain)?
+
+  Ok(general.lowered == Some(plain.autocastDtype) && processor.lowered == Some(plain.autocastCpuDtype) && watching.watched && !unchecked.watched && off.lowered == None && !off.watched)
+}
+
+/// Zero times the infinite slope of a square root at zero: the value is defined and the gradient is not.
+fn undefinedGradient(tape: &Tape) -> Taped[Backward.Gradients] {
+  let (first, input) = Tapes.leaf(tape, Tensors.fromValues(&[0.0, 4.0], &[2], Dtypes.Float32)?)
+  let (second, root) = Smooth.sqrt(&first, &input)?
+  let (third, squared) = Arith.power(&second, &root, 2.0)?
+  let (fourth, total) = Structure.sum(&third, &squared)?
+
+  Backward.backward(&fourth, &total)
+}
+
+/// The logarithm of a negative number, followed by operations that only pass the NaN on.
+fn undefinedValue(tape: &Tape) -> Taped[Backward.Gradients] {
+  let (first, input) = Tapes.leaf(tape, Tensors.fromValues(&[1.0, -1.0], &[2], Dtypes.Float32)?)
+  let (second, doubled) = Arith.scale(&first, &input, 2.0)?
+  let (third, logged) = Arith.log(&second, &doubled)?
+  let (fourth, total) = Structure.sum(&third, &logged)?
+
+  Backward.backward(&fourth, &total)
+}
+
+/// Infinities of both signs sum to NaN, but none of these values is one.
+fn infinitiesPass() -> Fallible[Bool] {
+  let (first, input) = Tapes.leaf(&Tapes.watch(&Tapes.empty(), true), Tensors.fromValues(&[1.0 / 0.0, -1.0 / 0.0], &[2], Dtypes.Float32)?)
+  let (second, doubled) = Arith.scale(&first, &input, 2.0)?
+  let (third, seed) = Tapes.constant(&second, Create.fullLike(&doubled.value, 1.0)?)
+  let (_, grads) = Backward.backwardFrom(&third, &doubled, &seed)?
+
+  Ok(isGradient(Backward.gradOf(&grads, &input), [2.0, 2.0], Dtypes.Float32))
+}
+
+fn unwatchedAnswers() -> Fallible[Bool] {
+  let (_, grads) = undefinedGradient(&Tapes.empty())?
+
+  match grads.byId.get(0) {
+    case Some(grad) => Ok(F.isNan(Tensors.values(&grad.value)[0]))
+    case None => Ok(false)
+  }
+}
+
+fn claims() -> Array[Claim] {
+  [
+    Claim{name: "products are computed in half precision", seen: productIsLowered()},
+    Claim{name: "gradients return to single precision", seen: gradientsReturn(Dtypes.Float32)},
+    Claim{name: "a walk inside the region keeps the types", seen: walkInside()},
+    Claim{name: "a walk inside the region casts no gradient", seen: walkCastsNothing()},
+    Claim{name: "the region closes after its body", seen: regionCloses()},
+    Claim{name: "reductions and exponentials keep single precision", seen: reductionsKeepDigits()},
+    Claim{name: "a checkpoint repeats in its region", seen: checkpointKeepsRegion()},
+    Claim{name: "the runtime settings are read", seen: settingsAreRead()},
+    Claim{name: "infinities are not undefined", seen: infinitiesPass()},
+    Claim{name: "an unwatched tape answers NaN", seen: unwatchedAnswers()}
+  ]
+}
+
+fn refused[T](name: Str, seen: Fallible[T], kind: Error.ErrorKind, words: Array[Str]) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.kind == kind && words.filter(|word: Str| !problem.message.contains(word)).isEmpty() { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn accepted() -> Array[Str] {
+  let watched = Tapes.watch(&Tapes.empty(), true)
+  let (tape, whole) = Tapes.leaf(&watched, Create.scalar(1.0, Dtypes.Int32))
+
+  refused("an undefined gradient", undefinedGradient(&watched), Error.UndefinedResult, ["gradient of `sqrt` at node 0", "input 0"])
+    .concat(refused("an undefined value", undefinedValue(&watched), Error.UndefinedResult, ["`log` at node 1", "answered NaN"]))
+    .concat(refused("a region in single precision", Tapes.lower(&watched, Some(Dtypes.Float32)), Error.UnsupportedDType, ["float32"]))
+    .concat(refused("a region in whole numbers", Control.lowered(&watched, Dtypes.Int8, |inner: Tape| Ok((inner, 0))), Error.UnsupportedDType, ["int8"]))
+    .concat(refused("a cast of whole numbers", Region.cast(&tape, &whole, Dtypes.Float16), Error.UnsupportedDType, ["int32", "float16"]))
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn mixedSchema() -> Validator.Validator[MixedFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: MixedFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every claim about lowered regions and watched tapes holds."),
+      Rules.check("accepted", |f: MixedFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Undefined values and unusable types are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = MixedFacts{broken: broken(), accepted: accepted()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("MixedPrecision", &[Test.that("regions lower products only and undefined values are named", Rules.holds(&mixedSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

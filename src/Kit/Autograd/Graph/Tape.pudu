@@ -11,7 +11,11 @@ module Kit.Autograd.Graph.Tape
 
 import Kit.Autograd.Graph.Op {Op}
 import Kit.Autograd.Graph.Op as Ops
-import Kit.Core.Errors.Error {Attempt, Threaded}
+import Kit.Core.Errors.Error {Attempt, Fallible, Threaded}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Platform.RuntimeConfig {RuntimeSettings}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Storage.Tensor {Tensor}
 
 /** @Kit.Autograd.Graph.Tape.Var — a tensor value with its identity on the tape and whether gradients flow to it */
@@ -46,9 +50,17 @@ export type CustomRule = { pull: Attempt[(Tape, Node, Var), (Tape, Array[Var])] 
 @since("0.1.0")
 export type Node = { op: Op, inputs: Array[Var], output: Var, params: Params, custom: Option[CustomRule] }
 
-/** @Kit.Autograd.Graph.Tape.Tape — recorded nodes in execution order, the next free identity, and the recording switch */
+/** @Kit.Autograd.Graph.Tape.Tape — recorded nodes in execution order, and how further work is done
+ *
+ * @field nodes     recorded operations, in execution order
+ * @field next      the next free identity
+ * @field recording whether operations are recorded
+ * @field lowered   the type that matrix products compute in, while a lowered region is open
+ * @field watched   whether a backward pass refuses the first undefined value it finds
+ */
+
 @since("0.1.0")
-export type Tape = { nodes: Array[Node], next: Int, recording: Bool }
+export type Tape = { nodes: Array[Node], next: Int, recording: Bool, lowered: Option[DType], watched: Bool }
 
 /** @Kit.Autograd.Graph.Tape.Taped — the next tape beside a value */
 @since("0.1.0")
@@ -56,7 +68,29 @@ export type Taped[T] = Threaded[Tape, T]
 
 /// A tape with nothing recorded that records from now on.
 @since("0.1.0")
-export fn empty() -> Tape { Tape{nodes: [], next: 0, recording: true} }
+export fn empty() -> Tape { Tape{nodes: [], next: 0, recording: true, lowered: None, watched: false} }
+
+/// An empty tape that follows `settings`: their lowered type, processor settings first, and their watch for undefined values.
+@since("0.1.0")
+export fn configured(settings: &RuntimeSettings) -> Fallible[Tape] {
+  let dtype = if settings.autocastCpuEnabled { Some(settings.autocastCpuDtype) } else if settings.autocastEnabled { Some(settings.autocastDtype) } else { None }
+
+  lower(&watch(&empty(), settings.anomalyEnabled && settings.anomalyCheckNan), dtype)
+}
+
+/// The tape inside a region lowered to `dtype`, or outside any region.
+@since("0.1.0")
+export fn lower(tape: &Tape, dtype: Option[DType]) -> Fallible[Tape] {
+  if let Some(wanted) = dtype {
+    if wanted != Dtypes.Float16 && wanted != Dtypes.BFloat16 { return Error.fail(Error.UnsupportedDType, "a region cannot be lowered to " + Dtypes.name(wanted) + ", only to float16 or bfloat16") }
+  }
+
+  Ok(Tape{..*tape, lowered: dtype})
+}
+
+/// The tape with its watch for undefined values on or off.
+@since("0.1.0")
+export fn watch(tape: &Tape, on: Bool) -> Tape { Tape{..*tape, watched: on} }
 
 /// `value` as a variable gradients flow to.
 @since("0.1.0")

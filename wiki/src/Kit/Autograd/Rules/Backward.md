@@ -50,6 +50,7 @@ export fn differentiate(request: Request) -> Taped[Array[Var]]
 6. Axis sum restores the reduced axis and broadcasts; gather scatters rows back; scatter-add gathers rows back.
 7. Pointwise kinds (`SquareRoot`, `Sine`, `Cosine`, `ErrorFunction`, `Softplus`, `Absolute`, `Maximum`, `Minimum`, `Choose`) map in the same table to the rule functions in [[Pointwise]]. Those bodies are not written in this module.
 8. `Custom` runs the rule stored on the node with the walked tape, the node, and the output gradient. It returns the rule's tape and gradients after the checks in Governance.
+9. `Cast` casts the output gradient back to the dtype of the input with one recorded `Cast` node. The gradient therefore arrives in the parameter's own dtype, and it stays differentiable.
 
 ## Negative Logic (Prohibited Paths)
 
@@ -61,6 +62,7 @@ export fn differentiate(request: Request) -> Taped[Array[Var]]
 
 ## Edge Cases
 
+- A `Cast` whose gradient already has the input's dtype records no node.
 - Scalar scale with factor zero yields zero gradients through that branch without special casing.
 - Gather with repeated indices relies on `indexAdd` accumulation; the gradient of both accesses is the sum.
 - Power with exponent zero produces `p * x^-1 * g` evaluated as zero times the lowered term, which may be NaN at zero; callers avoid zero-exponent power at zero.
@@ -84,4 +86,5 @@ DEPTH DEEP. One rule per operation, each expressing the exact dual operation on 
 
 [[Backward engine]]
 [[Pointwise]]
+[[Region]]
 [[test/Kit/GradientControlTest]]

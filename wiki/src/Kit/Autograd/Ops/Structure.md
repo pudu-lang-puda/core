@@ -94,4 +94,4 @@ DEPTH MODERATE. The module centralizes the params conventions every structural b
 
 ## Referenced by
 
-[[Backward]] · [[Composite functions]] · [[Gradcheck]]
+[[Backward]] · [[Region]] · [[Composite functions]] · [[Gradcheck]]

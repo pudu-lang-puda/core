@@ -13,6 +13,7 @@ import Kit.Autograd.Graph.Op as Ops
 import Kit.Autograd.Graph.Tape {Node, Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Region as Region
 import Kit.Autograd.Ops.Structure as Structure
 import Kit.Autograd.Rules.Pointwise as Pointwise
 import Kit.Core.Errors.Error {Attempt}
@@ -63,6 +64,7 @@ const RULES: Map[Op, Rule] = mapOf([
     (Ops.Maximum, maximumRule),
     (Ops.Minimum, minimumRule),
     (Ops.Choose, chooseRule),
+    (Ops.Cast, castRule),
     (Ops.Custom, customRule)
   ])
 
@@ -330,6 +332,11 @@ fn minimumRule(request: Request) -> Taped[Array[Var]] { Pointwise.minimumRule(&r
 
 /// Gradient of a selection.
 fn chooseRule(request: Request) -> Taped[Array[Var]] { Pointwise.chooseRule(&request.tape, &request.node, &request.grad) }
+
+/// Gradient of a cast: the cast back to the input's type.
+fn castRule(request: Request) -> Taped[Array[Var]] {
+  single(Region.cast(&request.tape, &request.grad, request.node.inputs[0].value.dtype))
+}
 
 /// A one-input rule's answer.
 fn single(outcome: Taped[Var]) -> Taped[Array[Var]] {

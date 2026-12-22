@@ -10,13 +10,17 @@
 @since("0.1.0")
 module Kit.Autograd.Engine.Backward
 
-import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Kit.Autograd.Graph.Op as Ops
+import Kit.Autograd.Graph.Tape {Node, Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Autograd.Rules.Backward as Rules
-import Kit.Core.Errors.Error {Attempt}
+import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Errors.Error as Error
 import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
 /** @Kit.Autograd.Engine.Backward.Gradients — the gradient of the output with respect to every variable it reached, by identity */
@@ -57,7 +61,10 @@ fn walk(tape: &Tape, output: &Var, seed: &Var, first: Int, hooks: &Map[Int, VarH
     return Error.fail(Error.ShapeMismatch, "seed " + Tensors.describe(&seed.value) + " does not match output " + Tensors.describe(&output.value))
   }
 
-  var current = *tape
+  if tape.watched { refuseUndefinedValues(tape, first)? }
+
+  // Gradients keep the types their nodes were recorded in, so no region may cast the walk's own work.
+  var current = Tape{..*tape, lowered: None}
   var grads: Map[Int, Var] = mapOf([(output.id, *seed)])
   var waiting = *hooks
   var position = Tapes.length(tape) - 1
@@ -76,6 +83,8 @@ fn walk(tape: &Tape, output: &Var, seed: &Var, first: Int, hooks: &Map[Int, VarH
       let (next, inputs) = Rules.differentiate(Rules.Request{tape: ready, node: node, grad: settled})?
 
       current = next
+
+      if tape.watched { refuseUndefinedGradients(&node, position, &inputs)? }
 
       for index in 0..node.inputs.length() {
         let input = node.inputs[index]
@@ -102,7 +111,40 @@ fn walk(tape: &Tape, output: &Var, seed: &Var, first: Int, hooks: &Map[Int, VarH
     }
   }
 
-  Ok((current, Gradients{byId: grads}))
+  Ok((Tape{..current, lowered: tape.lowered}, Gradients{byId: grads}))
+}
+
+/// Refuses the first operation from position `first` on that answered NaN.
+/// Values are searched before gradients: one NaN made on the way forward spoils every gradient, and the last operation
+/// would be blamed for it.
+fn refuseUndefinedValues(tape: &Tape, first: Int) -> Fallible[()] {
+  for position in first..Tapes.length(tape) {
+    let node = tape.nodes[position]
+
+    if holdsNan(&node.output.value) {
+      return Error.fail(Error.UndefinedResult, "`" + Ops.info(node.op).name + "` at node " + position.toText() + " answered NaN, " + Tensors.describe(&node.output.value))
+    }
+  }
+
+  Ok(())
+}
+
+/// Refuses gradients of `node` that hold NaN.
+fn refuseUndefinedGradients(node: &Node, position: Int, grads: &Array[Var]) -> Fallible[()] {
+  for index in 0..grads.length() {
+    if node.inputs[index].tracked && holdsNan(&grads[index].value) {
+      return Error.fail(Error.UndefinedResult, "the gradient of `" + Ops.info(node.op).name + "` at node " + position.toText() + " is NaN for input " + index.toText() + ", " + Tensors.describe(&grads[index].value))
+    }
+  }
+
+  Ok(())
+}
+
+/// The sum of the elements is cheap and NaN whenever one of them is, but also for infinities of both signs.
+fn holdsNan(tensor: &Tensor) -> Bool {
+  let lanes = Tensors.lanes(tensor)
+
+  F.isNan(Lanes.sum(&lanes)) && !Lanes.toArray(&lanes).filter(|value: Float64| F.isNan(value)).isEmpty()
 }
 
 /// The gradient of variable `id` after its hook, or unchanged when it has none.

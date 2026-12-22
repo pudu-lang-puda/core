@@ -29,7 +29,7 @@ export type Op =
   | MatrixProduct | Reshape | Permute | BroadcastTo
   | SumTo | SumAlong | Gather | ScatterAdd
   | SquareRoot | Sine | Cosine | ErrorFunction | Softplus
-  | Absolute | Maximum | Minimum | Choose | Custom
+  | Absolute | Maximum | Minimum | Choose | Cast | Custom
 
 export type OpInfo = { name: Str, arity: Int }
 
@@ -45,7 +45,7 @@ export fn info(op: Op) -> OpInfo
 ### Linkage
 
 - **Requires:** none.
-- **Consumed by:** [[Tape]] (node recording), [[Arith]], [[Structure]], [[Smooth]], and [[Select]] (operation recording), [[Backward]] (rule table), [[Pointwise]] (pointwise rule bodies), [[Backward engine]].
+- **Consumed by:** [[Tape]] (node recording), [[Arith]], [[Structure]], [[Smooth]], and [[Select]] (operation recording), [[Region]] (`Cast` nodes), [[Backward]] (rule table), [[Pointwise]] (pointwise rule bodies), [[Backward engine]].
 
 ## Algorithm
 
@@ -63,6 +63,7 @@ export fn info(op: Op) -> OpInfo
 - `Gather` and `ScatterAdd` carry index lists in params and one tensor input.
 - `SquareRoot`, `Sine`, `Cosine`, `ErrorFunction`, `Softplus`, and `Absolute` have arity one. `Maximum` and `Minimum` have arity two.
 - `Choose` has arity three: a `Bool` mask, then the two branches. The mask is a constant and receives no gradient.
+- `Cast` has arity one and name `cast`. It converts its input to the dtype named in its params, and its gradient is cast back by the rule in [[Backward]].
 - `Custom` is variadic and records arity zero, the convention `Concat` follows. The input count comes from the call that records the node. Its gradient comes from the rule stored on the node, not from the rule table, so the table holds one `Custom` entry for every custom node (see [[Tape]]).
 
 ## Depth
@@ -80,4 +81,4 @@ DEPTH SHALLOW. One enum and one lookup table. Deletion test: names and arities w
 
 ## Referenced by
 
-[[Tape]] · [[Arith]] · [[Structure]] · [[Smooth]] · [[Select]] · [[Backward]] · [[Pointwise]] · [[Backward engine]]
+[[Tape]] · [[Arith]] · [[Structure]] · [[Smooth]] · [[Select]] · [[Region]] · [[Backward]] · [[Pointwise]] · [[Backward engine]]

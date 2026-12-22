@@ -26,6 +26,7 @@ export type ErrorKind =
   | ShapeMismatch
   | InvalidArgument
   | OutOfBounds
+  | UndefinedResult
   | UnsupportedDType
   | UnsupportedOperation
   | DeviceUnavailable
@@ -66,6 +67,7 @@ The `KindInfo` here is distinct from the `KindInfo` of the device module. The tw
 | ShapeMismatch | AI0101 | shape mismatch |
 | InvalidArgument | AI0102 | invalid argument |
 | OutOfBounds | AI0103 | out of bounds |
+| UndefinedResult | AI0104 | undefined result |
 | UnsupportedDType | AI0201 | unsupported dtype |
 | UnsupportedOperation | AI0202 | unsupported operation |
 | DeviceUnavailable | AI0301 | device unavailable |

@@ -9,6 +9,7 @@ import Kit.Autograd.Graph.Tape {Tape, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
 import Kit.Core.Errors.Error {Attempt, Fallible}
+import Kit.Core.Types.DType as Dtypes
 import Kit.Data.Loader.Dataset {Batch}
 import Kit.Nn.Modules.Module {Module}
 import Kit.Nn.Modules.Module as Modules
@@ -118,6 +119,7 @@ export fn resumeFit(
   config: TrainerConfig
 ) -> Fallible[TrainResult] {
   let cfg = TrainerSchemas.enforceConfig(config)?
+  let fresh = Tapes.lower(&Tapes.empty(), if cfg.mixedPrecision { Some(Dtypes.Float16) } else { None })?
   var params = *initialParams
   var bestParams = *initialParams
   var optState = *initialOptState
@@ -143,7 +145,7 @@ export fn resumeFit(
       let batchWeight = batchSampleCount(&batch)
       let remaining = batchesPerEpoch - groupStart
       let groupSize = if remaining < cfg.gradAccumSteps { remaining } else { cfg.gradAccumSteps }
-      let (t0, bound) = Stores.bind(&Tapes.empty(), &params)
+      let (t0, bound) = Stores.bind(&fresh, &params)
       let (t1, xVar) = Tapes.constant(&t0, batch.features)
       let (t2, yVar) = Tapes.constant(&t1, batch.labels)
       let (pass, pred) = Modules.forward(model, &t2, &bound, Modules.TRAINING, cfg.seed + epoch * epochSeedStride + bIdx, &xVar)?

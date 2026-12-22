@@ -11,6 +11,7 @@ module Kit.Autograd.Ops.Select
 import Kit.Autograd.Graph.Op as Ops
 import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Construct.Create as Create
@@ -38,19 +39,11 @@ export fn abs(tape: &Tape, input: &Var) -> Taped[Var] {
 
 /// The larger element of each broadcast pair.
 @since("0.1.0")
-export fn maximum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] {
-  let value = Elementwise.binary(Elementwise.Maximum, &left.value, &right.value)?
-
-  Ok(Tapes.record(tape, Ops.Maximum, [*left, *right], value, Tapes.NO_PARAMS))
-}
+export fn maximum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] { Arith.pairwise(tape, Ops.Maximum, Elementwise.Maximum, left, right) }
 
 /// The smaller element of each broadcast pair.
 @since("0.1.0")
-export fn minimum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] {
-  let value = Elementwise.binary(Elementwise.Minimum, &left.value, &right.value)?
-
-  Ok(Tapes.record(tape, Ops.Minimum, [*left, *right], value, Tapes.NO_PARAMS))
-}
+export fn minimum(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] { Arith.pairwise(tape, Ops.Minimum, Elementwise.Minimum, left, right) }
 
 /// Every element limited to `low..=high`; refused when `low` exceeds `high` or a bound is NaN.
 @since("0.1.0")

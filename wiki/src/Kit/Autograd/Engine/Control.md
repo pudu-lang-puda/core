@@ -33,6 +33,7 @@ export fn registerHook(hooks: &Hooks, variable: &Var, hook: Hook) -> Hooks
 export fn backward(tape: &Tape, output: &Var, hooks: &Hooks) -> Taped[Gradients]
 export fn checkpoint(tape: &Tape, inputs: &Array[Var], block: Block) -> Taped[Var]
 export fn customBackward(tape: &Tape, input: &Var, value: Tensor, vjp: CustomVjp) -> Taped[Var]
+export fn lowered[T](tape: &Tape, dtype: DType, body: Attempt[Tape, (Tape, T)]) -> Taped[T]
 ```
 
 ### Governance
@@ -40,6 +41,7 @@ export fn customBackward(tape: &Tape, input: &Var, value: Tensor, vjp: CustomVjp
 - `Hook` is the `VarHook` of [[Backward engine]]: it takes the tape and a variable and returns the tape and the variable. Its arithmetic is recorded, so second derivatives through a hooked gradient stay correct.
 - `backward` runs the walk of [[Backward engine]] with the hooks in `hooks.byId`. Hooks run when their variable's gradient is complete, so a hook on an intermediate variable reaches the nodes upstream of it.
 - `checkpoint` records one `Custom` node whose inputs are `inputs`. The forward pass runs with recording off, so the block's intermediate values are not kept.
+- `lowered` runs `body` with a lowered region of `dtype` open on the tape, and restores the earlier `lowered` setting on the returned tape. The dtype is checked by [[Tape]] `lower`, so only `Float16` and `BFloat16` are accepted. The operations in the body choose their dtypes as described in [[Region]].
 - `customBackward` records a `Custom` node with output `value` and input `input`. Its backward rule is `vjp`, which maps the output gradient to the input gradient.
 
 ### Linkage
@@ -55,12 +57,15 @@ export fn customBackward(tape: &Tape, input: &Var, value: Tensor, vjp: CustomVjp
   - with recording off during backward, the replayed nodes are dropped after their gradient is taken;
   - with recording on, the replayed nodes stay on the tape, so second derivatives through the block are exact.
 - Inside the backward pass, a tracked variable that the block reads without listing it in `inputs` is refused with `InvalidArgument`. Its gradient would otherwise be lost silently.
+- `lowered` saves `tape.lowered`, opens the region with `Tape.lower`, runs `body`, and then sets `lowered` back to the saved value on the returned tape.
+- `checkpoint` keeps the region that its block ran in. The repeated run during backward opens that same region again, so the replayed values have the dtype of the forward values.
 - `customBackward` records a `Custom` node whose rule applies `vjp` to the output gradient, so the rule's own operations are recorded and differentiable.
 
 ## Negative Logic (Prohibited Paths)
 
-- `noGrad` must never leave a previously paused tape recording when it exits.
+- `noGrad` must never leave a paused tape recording when it exits.
 - Do NOT keep the intermediates of a checkpointed block on the forward tape. Their storage is the purpose of the block.
+- `lowered` must never leave its region open when it exits, even when `body` fails.
 - Do NOT let a checkpointed block read a tracked variable that is not in `inputs`; the backward pass refuses it.
 - Do NOT rewrite finished gradients to apply a hook. Use `backward`, so the hook runs inside the walk.
 
@@ -87,4 +92,4 @@ DEPTH DEEP. Clean functional control-flow combinators over immutable tapes. The 
 
 ## Referenced by
 
-[[src/Kit/Autograd/_MOC]] · [[test/Kit/AutogradTest]] · [[test/Kit/GradientControlTest]]
+[[src/Kit/Autograd/_MOC]] · [[Region]] · [[src/Kit/Training/Engine/Trainer]] · [[test/Kit/AutogradTest]] · [[test/Kit/GradientControlTest]]

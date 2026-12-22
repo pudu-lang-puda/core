@@ -13,6 +13,7 @@ import Kit.Autograd.Graph.Op as Ops
 import Kit.Autograd.Graph.Tape {Params, Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Region as Region
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.Shape as Shape
@@ -30,9 +31,10 @@ export fn matmul(tape: &Tape, left: &Var, right: &Var) -> Taped[Var] {
     return Error.fail(Error.InvalidArgument, "a recorded matrix product needs operands of rank two or more")
   }
 
-  let value = Linalg.matmul(&left.value, &right.value)?
+  let (ready, held) = Region.prepared(tape, Ops.MatrixProduct, &[*left, *right])?
+  let value = Linalg.matmul(&held[0].value, &held[1].value)?
 
-  Ok(Tapes.record(tape, Ops.MatrixProduct, [*left, *right], value, Tapes.NO_PARAMS))
+  Ok(Tapes.record(&ready, Ops.MatrixProduct, held, value, Tapes.NO_PARAMS))
 }
 
 /// `input` read as `target`.
@@ -96,18 +98,20 @@ export fn broadcastTo(tape: &Tape, input: &Var, target: &Array[Int]) -> Taped[Va
 export fn sumTo(tape: &Tape, input: &Var, target: &Array[Int]) -> Taped[Var] {
   if input.value.shape == *target { return Ok((*tape, *input)) }
 
-  let value = Reduce.sumTo(&input.value, target)?
+  let (ready, held) = Region.prepared(tape, Ops.SumTo, &[*input])?
+  let value = Reduce.sumTo(&held[0].value, target)?
 
-  Ok(Tapes.record(tape, Ops.SumTo, [*input], value, Params{..Tapes.NO_PARAMS, shape: input.value.shape}))
+  Ok(Tapes.record(&ready, Ops.SumTo, held, value, Params{..Tapes.NO_PARAMS, shape: input.value.shape}))
 }
 
 /// The sum along `axis`, keeping it with extent one when `keep` is set.
 @since("0.1.0")
 export fn sumAlong(tape: &Tape, input: &Var, axis: Int, keep: Bool) -> Taped[Var] {
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(&input.value))?
-  let value = Reduce.along(Reduce.Sum, &input.value, resolved, keep)?
+  let (ready, held) = Region.prepared(tape, Ops.SumAlong, &[*input])?
+  let value = Reduce.along(Reduce.Sum, &held[0].value, resolved, keep)?
 
-  Ok(Tapes.record(tape, Ops.SumAlong, [*input], value, Params{..Tapes.NO_PARAMS, axis: resolved, keep: keep, shape: input.value.shape}))
+  Ok(Tapes.record(&ready, Ops.SumAlong, held, value, Params{..Tapes.NO_PARAMS, axis: resolved, keep: keep, shape: input.value.shape}))
 }
 
 /// The sum of every element, as a rank-zero variable.
@@ -168,17 +172,18 @@ export fn concat(tape: &Tape, inputs: &Array[Var], axis: Int) -> Taped[Var] {
   if inputs.isEmpty() { return Error.fail(Error.InvalidArgument, "concat requires at least one input variable") }
 
   let resolved = Shape.normalizeAxis(axis, Tensors.rank(&inputs[0].value))?
+  let (ready, held) = Region.prepared(tape, Ops.Concat, inputs)?
   var tensors: Array[Tensor] = []
   var sizes: Array[Int] = []
 
-  for item in *inputs {
+  for item in held {
     tensors = tensors.push(item.value)
     sizes = sizes.push(item.value.shape[resolved])
   }
 
   let value = Join.concat(&tensors, resolved)?
 
-  Ok(Tapes.record(tape, Ops.Concat, *inputs, value, Params{..Tapes.NO_PARAMS, axis: resolved, order: sizes}))
+  Ok(Tapes.record(&ready, Ops.Concat, held, value, Params{..Tapes.NO_PARAMS, axis: resolved, order: sizes}))
 }
 
 /**

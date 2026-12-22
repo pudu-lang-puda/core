@@ -37,6 +37,7 @@ export type Op =
   | Maximum
   | Minimum
   | Choose
+  | Cast
   | Custom
 
 /** @Kit.Autograd.Graph.Op.OpInfo — an operation's name and how many inputs it takes */
@@ -77,6 +78,7 @@ const INFOS: Map[Op, OpInfo] = mapOf([
     (Maximum, OpInfo{name: "maximum", arity: 2}),
     (Minimum, OpInfo{name: "minimum", arity: 2}),
     (Choose, OpInfo{name: "choose", arity: 3}),
+    (Cast, OpInfo{name: "cast", arity: 1}),
     (Custom, OpInfo{name: "custom", arity: 0})
   ])
 

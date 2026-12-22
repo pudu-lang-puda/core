@@ -124,6 +124,7 @@ export fn assertCondition(condition: Bool, message: Str) -> Fallible[()]
 - Every fallible setter validates its arguments and refuses invalid inputs with a categorized `KitError` rather than clamping or substituting defaults.
 - All state transitions are pure functional transforms returning a new `RuntimeSettings` record via record spread.
 - Resides in tier `Platform` of `Kit.Core`, importing only `Errors`, `Types`, and `Platform`.
+- [[Tape]] `configured` reads `autocastEnabled`, `autocastCpuEnabled`, `autocastDtype`, `autocastCpuDtype`, `anomalyEnabled`, and `anomalyCheckNan`. It sets the lowered region and the NaN watch of a new tape from them. This module opens no region itself.
 
 ### Linkage
 
@@ -176,4 +177,4 @@ DEPTH DEEP. Encapsulates all runtime execution policy, autocast nesting and cach
 
 ## Referenced by
 
-None inside the audited set.
+[[Tape]]

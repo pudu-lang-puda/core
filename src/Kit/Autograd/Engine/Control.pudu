@@ -8,6 +8,7 @@ import Kit.Autograd.Graph.Tape {CustomRule, Node, Tape, Taped, Var}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Core.Errors.Error {Attempt, Fallible}
 import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.DType {DType}
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
@@ -43,6 +44,22 @@ export fn noGrad[T](tape: &Tape, body: Attempt[Tape, (Tape, T)]) -> Taped[T] {
   let restored = if wasRecording { Tapes.resume(&after) } else { Tapes.pause(&after) }
 
   Ok((restored, value))
+}
+
+/**
+ * Runs `body` in a region where matrix products compute in `dtype` and reductions keep at least binary32.
+ *
+ * @param tape active tape
+ * @param dtype `Float16` or `BFloat16`
+ * @param body computation run inside the region
+ * @returns tape with its earlier region and body result
+ */
+
+@since("0.1.0")
+export fn lowered[T](tape: &Tape, dtype: DType, body: Attempt[Tape, (Tape, T)]) -> Taped[T] {
+  let (after, value) = body(Tapes.lower(tape, Some(dtype))?)?
+
+  Ok((Tapes.lower(&after, tape.lowered)?, value))
 }
 
 /**
@@ -106,15 +123,17 @@ export fn backward(tape: &Tape, output: &Var, hooks: &Hooks) -> Taped[Gradients]
 export fn checkpoint(tape: &Tape, inputs: &Array[Var], block: Block) -> Taped[Var] {
   let (after, output) = block((Tapes.pause(tape), *inputs))?
   let restored = if tape.recording { Tapes.resume(&after) } else { after }
-  let rule = CustomRule{pull: |call: (Tape, Node, Var)| replayed(&call[0], &call[1], &call[2], block)}
+  let region = tape.lowered
+  let rule = CustomRule{pull: |call: (Tape, Node, Var)| replayed(&call[0], &call[1], &call[2], region, block)}
 
   Ok(Tapes.recordCustom(&restored, *inputs, output.value, rule))
 }
 
-/// The input gradients of a block, found by running it once more with recording on.
-fn replayed(tape: &Tape, node: &Node, grad: &Var, block: Block) -> Taped[Array[Var]] {
-  let active = Tapes.resume(tape)
-  let (ran, output) = block((active, node.inputs))?
+/// The input gradients of a block, found by running it once more, in the region it first ran in, with recording on.
+fn replayed(tape: &Tape, node: &Node, grad: &Var, region: Option[DType], block: Block) -> Taped[Array[Var]] {
+  let active = Tapes.lower(&Tapes.resume(tape), region)?
+  let (repeated, output) = block((active, node.inputs))?
+  let ran = Tapes.lower(&repeated, tape.lowered)?
 
   if output.value.shape != node.output.value.shape {
     return Error.fail(Error.ShapeMismatch, "block answered " + Tensors.describe(&output.value) + " when repeated, after " + Tensors.describe(&node.output.value))
