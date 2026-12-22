@@ -28,7 +28,7 @@ Each claim runs one behaviour and records whether it was seen. A claim that fail
 | Parametrizations | Parametrizations compose, bake into the stored weight, move between stores, and are cached. |
 | Normalized weights | Weight norm, orthogonal, and spectral normalization give the stated norms. |
 | Deferred layers | Lazy linear, convolution, and batch norm layers take their input width from the first input and report their parameter counts. |
-| Transformer | A two-layer encoder and decoder has 808 weights. No weight is missing a gradient or has an all-zero gradient, and changing a late source value changes the first four outputs. |
+| Transformer | A two-layer encoder and decoder has 808 weights. Every weight has a gradient above 1e-12 except the key biases, whose gradient is zero: adding one amount to every key moves every score of a query alike, and the softmax cancels it. Changing a late source value changes the first four outputs. |
 | Recurrent stack | A two-layer recurrent stack returns outputs of shape `[4, 2, 2]` and last states of shape `[2, 2, 2]`. The last output equals the top layer's final state. |
 
 ## Refusals

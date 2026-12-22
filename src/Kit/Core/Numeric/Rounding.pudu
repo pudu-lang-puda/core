@@ -1,0 +1,142 @@
+/** @Kit.Core.Numeric.Rounding — whole lanes rounded onto a dtype's value set, bit for bit as one value at a time
+ *
+ * Rounding value by value costs a call per element, far more than the arithmetic before it. Here
+ * every step is one operation over all lanes. The splitting product `p = x * (2^s + 1)`,
+ * `p - (p - x)` drops `s` bits to nearest without knowing the exponent. Ties go to even for the
+ * three widths used here: scaling by a power of two changes nothing, and between one and two
+ * every tie of each width has been compared with the even neighbour.
+ */
+
+@since("0.1.0")
+module Kit.Core.Numeric.Rounding
+
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Numeric.Precision {Format, Mode}
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+
+/** @Kit.Core.Numeric.Rounding.Split — how a floating format divides the 53 bits of binary64
+ *
+ * @field keep    `2^s + 1`, where `s` bits are dropped
+ * @field below   largest binary64 value under the smallest normal value of the format
+ * @field settle  one and a half times two to the 52 quanta of the subnormal range
+ */
+
+type Split = { keep: Float64, below: Float64, settle: Float64 }
+
+/// Fewest lanes worth rounding together; below it the fixed cost of the operations exceeds that of the calls.
+const TOGETHER: Int = 32
+
+/// Largest magnitude that is split; anything above it is beyond every narrower format.
+const SPLIT_LIMIT: Float64 = 1.157920892373162e77
+
+/// Smallest positive binary64 value.
+const TINIEST: Float64 = 5e-324
+
+const SINGLE: Split = Split{keep: 536870913.0, below: 1.1754943508222874e-38, settle: 9.466330862652142e-30}
+
+/// Const factory table of the split of every floating format.
+const SPLITS: Map[DType, Split] = mapOf([
+    (Dtypes.Float16, Split{keep: 4398046511105.0, below: 6.103515624999999e-5, settle: 402653184.0}),
+    (Dtypes.BFloat16, Split{keep: 35184372088833.0, below: 1.1754943508222874e-38, settle: 6.203854594147708e-25}),
+    (Dtypes.Float32, SINGLE),
+    (Dtypes.Complex64, SINGLE)
+  ])
+
+/// Const factory table of the bulk form of every rounding rule.
+const RULES: Map[Mode, fn(&Lanes.Lanes, DType) -> Lanes.Lanes] = mapOf([
+    (Precision.Exact, |lanes: &Lanes.Lanes, _dtype: DType| *lanes),
+    (Precision.Floating, floating),
+    (Precision.Whole, whole),
+    (Precision.Truth, truth)
+  ])
+
+/**
+ * Rounds every lane onto the value set of `dtype`.
+ *
+ * @param lanes binary64 values
+ * @param dtype the dtype whose values are kept
+ * @returns the same bits as `Precision.round` gives for each lane; an undefined value stays undefined, its payload may not survive
+ */
+
+@since("0.1.0")
+export fn roundLanes(lanes: &Lanes.Lanes, dtype: DType) -> Lanes.Lanes {
+  let fmt = Precision.format(dtype)
+
+  if fmt.mode == Precision.Exact { return *lanes }
+  if Lanes.count(lanes) < TOGETHER {
+    return Lanes.fromArray(&Lanes.toArray(lanes).map(|value: Float64| Precision.roundWith(&fmt, value)))
+  }
+
+  match RULES.get(fmt.mode) {
+    case Some(rule) => rule(lanes, dtype)
+    case None => *lanes
+  }
+}
+
+/// Lanes.Lanes of one length always combine, so the absent case never arises.
+fn both(combined: Option[Lanes.Lanes]) -> Lanes.Lanes { Option.unwrapOr(combined, Lanes.fromArray(&[])) }
+
+fn pick(mask: &Lanes.Lanes, chosen: &Lanes.Lanes, other: &Lanes.Lanes) -> Lanes.Lanes { both(Lanes.select(mask, chosen, other)) }
+
+fn less(left: &Lanes.Lanes, right: &Lanes.Lanes) -> Lanes.Lanes { both(Lanes.subtract(left, right)) }
+
+fn constant(like: &Lanes.Lanes, value: Float64) -> Lanes.Lanes { both(Lanes.filled(Lanes.count(like), value)) }
+
+/// `x` to the nearest value of fewer bits. Zero keeps its sign because the inner difference comes second.
+fn split(x: &Lanes.Lanes, factor: Float64) -> Lanes.Lanes {
+  let raised = Lanes.scale(x, factor)
+
+  less(&raised, &less(&raised, x))
+}
+
+fn floating(lanes: &Lanes.Lanes, dtype: DType) -> Lanes.Lanes {
+  let by = Option.unwrapOr(SPLITS.get(dtype), SINGLE)
+  let high = Precision.format(dtype).high
+  let size = Lanes.abs(lanes)
+  let peak = Option.unwrapOr(Lanes.largest(&size), 0.0)
+  let huge = Lanes.above(&size, SPLIT_LIMIT)
+  let held = if peak > SPLIT_LIMIT { pick(&huge, &constant(lanes, 0.0), lanes) } else { *lanes }
+  let near = split(&held, by.keep)
+  let raised = Lanes.above(&size, 0.0)
+  let normal = Lanes.above(&size, by.below)
+  let settled = if Lanes.sum(&raised) == Lanes.sum(&normal) { near } else { pick(&normal, &near, &subnormal(lanes, by.settle)) }
+
+  if peak < high { settled } else { overflowed(lanes, &settled, &huge, high) }
+}
+
+/// The subnormal range has one quantum, so an addition that leaves no bits below it rounds. The sign outlives a zero.
+fn subnormal(lanes: &Lanes.Lanes, settle: Float64) -> Lanes.Lanes {
+  let size = Lanes.addScalar(&Lanes.addScalar(&Lanes.abs(lanes), settle), -settle)
+  let negative = Lanes.above(&Lanes.negate(&both(Lanes.divide(&constant(lanes, 1.0), lanes))), 0.0)
+
+  pick(&negative, &Lanes.negate(&size), &size)
+}
+
+/// Magnitudes past the largest finite value become infinite.
+fn overflowed(lanes: &Lanes.Lanes, near: &Lanes.Lanes, huge: &Lanes.Lanes, high: Float64) -> Lanes.Lanes {
+  let endless = constant(lanes, Precision.infinity())
+  let over = both(Lanes.add(huge, &Lanes.above(&Lanes.abs(near), high)))
+  let sided = pick(&Lanes.above(lanes, 0.0), &endless, &Lanes.negate(&endless))
+
+  pick(&Lanes.above(&over, 0.0), &sided, near)
+}
+
+/// Truncated toward zero and held to the range; an undefined value becomes zero.
+fn whole(lanes: &Lanes.Lanes, dtype: DType) -> Lanes.Lanes {
+  let fmt = Precision.format(dtype)
+  let size = Lanes.abs(lanes)
+  let negative = Lanes.above(&Lanes.negate(lanes), 0.0)
+  let cut = pick(&negative, &Lanes.negate(&Lanes.floor(&size)), &Lanes.floor(lanes))
+  let defined = Lanes.above(&size, -1.0)
+
+  pick(&defined, &Lanes.clamp(&cut, fmt.low, fmt.high), &constant(lanes, 0.0))
+}
+
+/// One for everything but zero, an undefined value included.
+fn truth(lanes: &Lanes.Lanes, _dtype: DType) -> Lanes.Lanes {
+  pick(&Lanes.above(&Lanes.negate(&Lanes.abs(lanes)), -TINIEST), &constant(lanes, 0.0), &constant(lanes, 1.0))
+}

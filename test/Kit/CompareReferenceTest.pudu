@@ -1,0 +1,120 @@
+/** @Test.Kit.CompareReferenceTest — comparisons over whole lanes equal the language's own operators */
+module CompareReferenceTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Ops.Elementwise {Compare}
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Case = { name: Str, op: Compare, wanted: fn(Float64, Float64) -> Bool }
+
+type CompareFacts = { compared: Array[Str], chosen: Array[Str], refused: Bool }
+
+/// Both zeros, neighbours of one, subnormals, the largest finite values, infinities, and NaN.
+const VALUES: Array[Float64] = [0.0, -0.0, 1.0, -1.0, 1.0000000000000002, 5e-324, -5e-324, 1e-323, 2.2250738585072014e-308, 2.225073858507201e-308, 1.7976931348623157e308, -1.7976931348623157e308, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 3.5]
+
+fn cases() -> Array[Case] {
+  [
+    Case{name: "equal", op: Elementwise.Equal, wanted: |a: Float64, b: Float64| a == b},
+    Case{name: "not equal", op: Elementwise.NotEqual, wanted: |a: Float64, b: Float64| a != b},
+    Case{name: "less", op: Elementwise.Less, wanted: |a: Float64, b: Float64| a < b},
+    Case{name: "less or equal", op: Elementwise.LessEqual, wanted: |a: Float64, b: Float64| a <= b},
+    Case{name: "greater", op: Elementwise.Greater, wanted: |a: Float64, b: Float64| a > b},
+    Case{name: "greater or equal", op: Elementwise.GreaterEqual, wanted: |a: Float64, b: Float64| a >= b}
+  ]
+}
+
+/// Every value down the rows on the left and along the columns on the right, so each pair meets once.
+fn sides() -> Fallible[(Tensor, Tensor)] {
+  let count = VALUES.length()
+
+  Ok((Tensors.fromValues(&VALUES, &[count, 1], Dtypes.Float64)?, Tensors.fromValues(&VALUES, &[1, count], Dtypes.Float64)?))
+}
+
+fn problemsOf(name: Str, seen: &Tensor, wanted: fn(Float64, Float64) -> Float64) -> Array[Str] {
+  let found = Tensors.values(seen)
+  var problems: Array[Str] = []
+  var at = 0
+
+  for a in VALUES {
+    for b in VALUES {
+      let expected = wanted(a, b)
+
+      if F.toBits(found[at]) != F.toBits(expected) && !(F.isNan(found[at]) && F.isNan(expected)) {
+        problems = problems.push(name + " of " + show(a) + " and " + show(b) + " is " + show(found[at]))
+      }
+
+      at = at + 1
+    }
+  }
+
+  problems
+}
+
+fn compared() -> Fallible[Array[Str]] {
+  let (left, right) = sides()?
+  var problems: Array[Str] = []
+
+  for item in cases() {
+    let wanted = item.wanted
+    let seen = Elementwise.compare(item.op, &left, &right)?
+
+    problems = problems.concat(problemsOf(item.name, &seen, |a: Float64, b: Float64| if wanted(a, b) { 1.0 } else { 0.0 }))
+  }
+
+  Ok(problems)
+}
+
+/// The left side is its own mask, so zeros of both signs pass over to the right side.
+fn chosen() -> Fallible[Array[Str]] {
+  let (left, right) = sides()?
+
+  Ok(problemsOf("choice", &Elementwise.choose(&left, &left, &right)?, |a: Float64, b: Float64| if a != 0.0 { a } else { b }))
+}
+
+fn listed(result: Fallible[Array[Str]]) -> Array[Str] {
+  match result {
+    case Ok(problems) => problems
+    case Err(problem) => [problem.message]
+  }
+}
+
+fn refused() -> Bool {
+  let pair = Tensors.fromValues(&[1.0, 2.0], &[2], Dtypes.Float64)
+  let three = Tensors.fromValues(&[1.0, 2.0, 3.0], &[3], Dtypes.Float64)
+
+  match (pair, three) {
+    case (Ok(a), Ok(b)) => match Elementwise.compare(Elementwise.Less, &a, &b) {
+      case Ok(_) => false
+      case Err(_) => true
+    }
+    case _ => false
+  }
+}
+
+fn compareSchema() -> Validator.Validator[CompareFacts] {
+  Rules.schema([
+      Rules.check("compared", |f: CompareFacts| f.compared.isEmpty(), Rules.isTrue, "Compared", "Every comparison of every pair equals the language's operator."),
+      Rules.check("chosen", |f: CompareFacts| f.chosen.isEmpty(), Rules.isTrue, "Chosen", "Any mask value but zero picks the first side."),
+      Rules.check("refused", |f: CompareFacts| f.refused, Rules.isTrue, "Refused", "Shapes that do not broadcast are refused.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = CompareFacts{compared: listed(compared()), chosen: listed(chosen()), refused: refused()}
+
+  for problem in facts.compared.concat(facts.chosen) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("CompareReference", &[Test.that("comparisons equal the language's operators", Rules.holds(&compareSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

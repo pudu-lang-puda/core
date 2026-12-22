@@ -63,7 +63,7 @@ export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Fallible[Co
 
 ### Linkage
 
-- **Requires:** `Std.Lanes` (packed storage), [[Device]], [[DType]], [[Error]], [[Precision]] (rounding on write), [[Shape]] (validation, row-major strides, rendering)
+- **Requires:** `Std.Lanes` (packed storage), [[Device]], [[DType]], [[Error]], [[Rounding]] (rounding on write, bulk form of [[Precision]]), [[Shape]] (validation, row-major strides, rendering)
 - **Consumed by:** [[View]], [[Create]], [[Elementwise]], [[Reduce]], [[Linalg]], [[Join]]
 
 - `complexMul` refuses real and imaginary parts of differing shapes.
@@ -72,7 +72,7 @@ export fn complexMul(left: &ComplexTensor, right: &ComplexTensor) -> Fallible[Co
 
 1. **Construct from values.** `fromValues` validates the shape, checks that the element count matches, rounds every element onto the dtype, packs the result into lanes, and wraps it.
 2. **Wrap prerounded lanes.** `wrap` stores the lanes as given with row-major strides and offset zero.
-3. **Round on write.** `wrapRounded` returns `wrap` directly for float64, otherwise round-trips lanes through an array, rounds each element via a precision format built once for the dtype, and repacks.
+3. **Round on write.** `wrapRounded` returns `wrap` directly for float64, otherwise rounds all lanes at once through `Rounding.roundLanes` and wraps the result. `rounded` packs its elements into lanes, applies the same bulk rounding, and unpacks the result.
 4. **Layout queries.** `isContiguous` compares strides with row-major strides of the shape. `isDense` additionally requires offset zero and that the storage holds exactly `count` lanes.
 5. **Positions.** `positionsOf` returns the identity range when the view is row-major. Otherwise it walks an odometer over the outer axes and steps the innermost axis by its stride, emitting one storage index per element.
 6. **Materialize lanes.** `lanes` returns the storage itself when dense, a storage window when contiguous, and a gather over `positions` otherwise.

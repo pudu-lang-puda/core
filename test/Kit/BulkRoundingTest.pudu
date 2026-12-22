@@ -1,0 +1,116 @@
+/** @Test.Kit.BulkRoundingTest — lanes rounded together equal lanes rounded one at a time */
+module BulkRoundingTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Numeric.Rounding as Rounding
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import PuduLangValidator.Validator as Validator
+
+type BulkFacts = { together: Array[Str], alone: Array[Str], empty: Array[Str] }
+
+const EVERY: Array[DType] = [Dtypes.Bool, Dtypes.Int8, Dtypes.Int16, Dtypes.Int32, Dtypes.Int64, Dtypes.UInt8, Dtypes.UInt16, Dtypes.UInt32, Dtypes.UInt64, Dtypes.Float16, Dtypes.BFloat16, Dtypes.Float32, Dtypes.Float64, Dtypes.Complex64, Dtypes.Complex128]
+
+/// Zeros of both signs, integer edges, ties at the top of each floating format, and undefined values.
+const EDGES: Array[Float64] = [0.0, -0.0, 5e-324, -5e-324, 0.5, -0.5, 1.5, 2.5, -2.5, 127.5, 255.9, -128.9, 65504.0, 65519.99, 65520.0, -65520.0, 3.4028234663852886e38, 3.4028235677973362e38, 3.4028235677973366e38, 1e77, 1.2e77, -1e300, 9.3e18, 1.9e19, -1e19, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0]
+
+/// Fraction bits kept of a generated value: all of them, then few enough to land on ties of each format.
+const KEPT: Array[UInt64] = [0x000FFFFFFFFFFFFFu64, 0x000FFFFFF0000000u64, 0x000FFE0000000000u64, 0x000FF00000000000u64]
+
+/// Generated values whose exponents run from below the subnormals of every format to above their largest.
+fn generated(count: Int) -> Array[Float64] {
+  var found: Array[Float64] = []
+  var word = 0x9E3779B97F4A7C15u64
+
+  for _ in 0..count {
+    word = word ^ (word << 13)
+    word = word ^ (word >> 7)
+    word = word ^ (word << 17)
+
+    let exponent = 0x360u64 + (((word >> 1) & 0x7FFu64) % 0xC0u64)
+
+    for kept in KEPT { found = found.push(F.fromBits((word & 0x8000000000000000u64) | (exponent << 52) | (word & kept))) }
+  }
+
+  found
+}
+
+fn same(left: Float64, right: Float64) -> Bool {
+  F.toBits(left) == F.toBits(right) || (F.isNan(left) && F.isNan(right))
+}
+
+/// What differs between the two ways when `values` are rounded as lanes of `width` at a time.
+fn differences(dtype: DType, values: &Array[Float64], width: Int) -> Array[Str] {
+  var found: Array[Str] = []
+  var start = 0
+
+  while start < values.length() {
+    let piece = values.slice(start, if start + width < values.length() { start + width } else { values.length() })
+    let seen = Lanes.toArray(&Rounding.roundLanes(&Lanes.fromArray(&piece), dtype))
+
+    if seen.length() != piece.length() { return [Dtypes.name(dtype) + " loses lanes"] }
+
+    for i in 0..piece.length() {
+      let wanted = Precision.round(dtype, piece[i])
+
+      if !same(seen[i], wanted) { found = found.push(Dtypes.name(dtype) + " rounds " + show(piece[i]) + " to " + show(seen[i]) + ", not " + show(wanted)) }
+    }
+
+    start = start + width
+  }
+
+  found
+}
+
+fn overAll(values: &Array[Float64], width: Int) -> Array[Str] {
+  var found: Array[Str] = []
+
+  for dtype in EVERY { found = found.concat(differences(dtype, values, width)) }
+
+  found
+}
+
+/// Each edge fills lanes of its own, so no other value decides which steps run.
+fn filled() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for dtype in EVERY {
+    for edge in EDGES { found = found.concat(differences(dtype, &(0..32).toArray().map(|_at: Int| edge), 32)) }
+  }
+
+  found
+}
+
+fn emptied() -> Array[Str] {
+  EVERY.filter(|dtype: DType| Lanes.count(&Rounding.roundLanes(&Lanes.fromArray(&[]), dtype)) != 0).map(|dtype: DType| Dtypes.name(dtype))
+}
+
+fn bulkSchema() -> Validator.Validator[BulkFacts] {
+  Rules.schema([
+      Rules.check("together", |f: BulkFacts| f.together.isEmpty(), Rules.isTrue, "Together", "Long lanes round to the bits of the single value form."),
+      Rules.check("alone", |f: BulkFacts| f.alone.isEmpty(), Rules.isTrue, "Alone", "Short lanes round to the bits of the single value form."),
+      Rules.check("empty", |f: BulkFacts| f.empty.isEmpty(), Rules.isTrue, "Empty", "No lanes round to no lanes.")
+    ])
+}
+
+fn main() -> Int {
+  let values = EDGES.concat(generated(400))
+  let facts = BulkFacts {
+    together: overAll(&values, values.length()).concat(overAll(&values, 32)).concat(filled()),
+    alone: overAll(&values, 31),
+    empty: emptied()
+  }
+
+  for problem in facts.together.concat(facts.alone).concat(facts.empty) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("BulkRounding", &[Test.that("lanes rounded together equal lanes rounded one at a time", Rules.holds(&bulkSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

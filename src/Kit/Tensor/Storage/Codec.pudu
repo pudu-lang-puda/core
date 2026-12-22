@@ -15,7 +15,7 @@ import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Mapper, OptMapper}
-import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Numeric.Rounding as Rounding
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 
@@ -85,20 +85,19 @@ const CELLS: Map[DType, Cell] = mapOf([
 export fn encode(lanes: &Lanes.Lanes, dtype: DType) -> Fallible[Bytes] {
   if dtype == Dtypes.Float64 { return Ok(Lanes.toBytes(lanes)) }
 
-  if let Some(layout) = LAYOUTS.get(dtype) { return Ok(encodeFloats(lanes, &layout, &Precision.format(dtype))) }
+  if let Some(layout) = LAYOUTS.get(dtype) { return Ok(encodeFloats(&Rounding.roundLanes(lanes, dtype), &layout)) }
 
   let cell = cellOf(dtype)?
   let write = cell.write
   let width = Dtypes.bytes(dtype)
   let step = width * 8
   let mask = ALL_ONES >> (64 - step)
-  let fmt = Precision.format(dtype)
   var words: Array[Float64] = []
   var gathered = 0u64
   var place = 0
 
-  for value in Lanes.toArray(lanes) {
-    gathered = gathered | ((write(Precision.roundWith(&fmt, value)) & mask) << place)
+  for value in Lanes.toArray(&Rounding.roundLanes(lanes, dtype)) {
+    gathered = gathered | ((write(value) & mask) << place)
     place = place + step
 
     if place == 64 {
@@ -178,16 +177,15 @@ fn cellOf(dtype: DType) -> Fallible[Cell] {
 
 fn whole(bits: UInt64) -> Int { Option.unwrapOr(convertInteger[Int](bits), 0) }
 
-fn encodeFloats(lanes: &Lanes.Lanes, layout: &Layout, fmt: &Precision.Format) -> Bytes {
+fn encodeFloats(lanes: &Lanes.Lanes, layout: &Layout) -> Bytes {
   let (shift, sign, top, down) = (layout.shift, layout.sign, layout.top, layout.down)
-  let (least, lift, high) = (fmt.least, fmt.lift, fmt.high)
   let step = widthOf(sign)
   var words: Array[Float64] = []
   var gathered = 0u64
   var place = 0
 
   for value in Lanes.toArray(lanes) {
-    gathered = gathered | (narrow(Precision.nearest(value, least, lift, high), shift, sign, top, down) << place)
+    gathered = gathered | (narrow(value, shift, sign, top, down) << place)
     place = place + step
 
     if place == 64 {

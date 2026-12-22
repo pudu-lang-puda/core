@@ -3,7 +3,6 @@
 module Kit.Tensor.Ops.CopyViews
 
 import Std.Bytes as Bytes
-import Std.Io as Io
 import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
@@ -12,6 +11,7 @@ import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {BiMapper}
 import Kit.Core.Functions.Combinators as Combinators
 import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Core.Platform.Files as Files
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
@@ -418,7 +418,7 @@ export fn fromBuffer(buffer: &Bytes, dtype: DType, count: Int, offset: Int) -> F
 export fn fromFile(path: Str, dtype: DType, size: Int) -> Fallible[Tensor] {
   if path.isEmpty() { return Error.fail(Error.InvalidArgument, "fromFile requires a non-empty path") }
 
-  let Ok(buf) = Io.readAllBytes(path) else {
+  let Ok(buf) = Files.readWhole(path) else {
     return Error.fail(Error.CorruptArtifact, "fromFile failed to read `" + path + "`")
   }
 

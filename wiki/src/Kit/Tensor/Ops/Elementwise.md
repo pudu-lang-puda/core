@@ -58,7 +58,7 @@ export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Fallible
 2. **Binary with scalar.** Add, subtract (as addition of the negated value), and multiply use lane kernels directly. Other operations map the scalar definition over the elements.
 3. **Unary.** Use the native lane kernel from `UNARY_LANES` when one exists (negate, absolute, square root, floor, rectifier). Otherwise map the scalar definition from `UNARY` over the elements. A missing table entry returns `UnsupportedOperation`.
 4. **Reference.** `referenceUnary` and `referenceBinary` look up the scalar definition and apply it to one value. Backends are checked against these.
-5. **Compare.** Broadcast, materialize, apply the comparison definition pairwise, and wrap the result as `Bool`.
+5. **Compare.** Broadcast and materialize both operands, then run the lane kernel from `COMPARE` over the two runs. Each comparison is built from the sign of a difference and from whether both sides are defined, so no pair is visited on its own. The result is wrapped as `Bool`. Runs of unequal length are refused with `ShapeMismatch`.
 6. **Choose.** Broadcast the two value tensors together, then broadcast the mask against that. Promote the value dtype. Pick from the first value where the mask is non-zero, else from the second.
 7. **Masked fill.** Build a rank-zero filler holding the value rounded onto the tensor dtype, then call `choose` with the mask.
 
@@ -78,7 +78,8 @@ export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Fallible
 - `powerPair` returns NaN where the real power is undefined.
 - `logOne` returns minus infinity at zero and NaN below zero.
 - `sigmoidOne` evaluates on the branch that cannot overflow.
-- `choose` treats any non-zero mask value as true, including NaN.
+- `choose` treats any non-zero mask value as true, including NaN, and selects over whole lanes.
+- Comparisons: NaN is unequal to every value, itself included, and is ordered with nothing, so each ordering answers zero against it. Infinities compare equal to themselves. Signed zeros compare equal.
 - `withScalar` with `Subtract` negates the constant before the lane kernel.
 - `relu` native kernel clamps at zero with an infinite upper bound.
 
@@ -100,6 +101,9 @@ DEPTH status DEEP. Four operation enums, five dispatch tables, and a small set o
 - **Q:** Why check for NaN before the native maximum and minimum kernels, when the kernel is faster?
   **A:** The native kernel drops a NaN operand in favour of the other side, so a failed computation would look like a valid number. A check on each operand first sends a NaN input to the reference definition, which propagates it, so the failure stays visible in the result. **RESOLVED**
 
+- **Q:** Why is a difference safe for ordering?
+  **A:** Two unequal finite binary64 values never subtract to zero, because subnormals are kept, so the sign of `b - a` alone decides `a < b`. Infinities and NaN are handled by the definedness test: an infinity minus itself is NaN, and NaN is above nothing, so neither side counts as below the other, and equality holds because both sides are defined. _Rationale:_ each comparison is one subtraction, one sign test, and one definedness mask over whole lanes. _Rejected:_ a per-pair comparison, which costs a call per element. **RESOLVED**
+
 - **Q:** Should NaN propagate through maximum and minimum?
   **A:** Yes, by returning the sum of the pair when either is NaN. _Rationale:_ a NaN input must not silently disappear in a reduction or clamp. _Rejected:_ choosing the non-NaN operand (hides invalid data). **Status:** RESOLVED
 
@@ -111,3 +115,4 @@ DEPTH status DEEP. Four operation enums, five dispatch tables, and a small set o
 ## Referenced by
 
 [[Linalg]]
+[[test/Kit/CompareReferenceTest]]

@@ -45,6 +45,7 @@ export fn sha256FileHex(path: Str) -> Fallible[Str]
 - `loadLanesSlice` slices `blob` and wraps it zero-copy via `Lanes.fromBytes`, refusing an offset or a length that is not a multiple of eight, and any range outside the blob.
 - `openFrame(source)` splits complete file contents into the header and the payload. It applies the same length, header, and bounds checks as `openSafetensorsFile`, so a file read by any path is validated the same way.
 - `decodeTensor(payload, entry)` decodes one tensor from a payload by its declared offsets. Archives and files share this function, so both read a tensor through one code path.
+- Files are read through `Kit.Core.Platform.Files.readWhole`, whose peak stays near the size of the file.
 - Before decoding, the reader verifies that the header offsets tile the data section with no gap and no overlap, and that each tensor's byte span equals its element count times the dtype width. It decodes every dtype that [[src/Kit/Tensor/Storage/Codec]] supports.
 
 ### Linkage

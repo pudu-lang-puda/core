@@ -12,7 +12,7 @@ import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
-import Kit.Core.Numeric.Precision as Precision
+import Kit.Core.Numeric.Rounding as Rounding
 import Kit.Core.Platform.Device {Device}
 import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType {DType}
@@ -41,7 +41,7 @@ export fn fromValues(elements: &Array[Float64], shape: &Array[Int], dtype: DType
     return Error.fail(Error.ShapeMismatch, elements.length().toText() + " values cannot fill shape " + Shape.render(shape))
   }
 
-  Ok(wrap(Lanes.fromArray(&rounded(elements, dtype)), *shape, dtype))
+  Ok(wrapRounded(Lanes.fromArray(elements), *shape, dtype))
 }
 
 /// A row-major tensor over lanes already rounded onto `dtype`; kernels build their results with it.
@@ -53,9 +53,7 @@ export fn wrap(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Tensor {
 /// A row-major tensor over `data` after rounding every lane onto `dtype`.
 @since("0.1.0")
 export fn wrapRounded(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Tensor {
-  if dtype == Dtypes.Float64 { return wrap(data, shape, dtype) }
-
-  wrap(Lanes.fromArray(&rounded(&Lanes.toArray(&data), dtype)), shape, dtype)
+  wrap(Rounding.roundLanes(&data, dtype), shape, dtype)
 }
 
 /// `values` rounded onto `dtype`; float64 passes through untouched.
@@ -63,9 +61,7 @@ export fn wrapRounded(data: Lanes.Lanes, shape: Array[Int], dtype: DType) -> Ten
 export fn rounded(elements: &Array[Float64], dtype: DType) -> Array[Float64] {
   if dtype == Dtypes.Float64 { return *elements }
 
-  let fmt = Precision.format(dtype)
-
-  elements.map(|value: Float64| Precision.roundWith(&fmt, value))
+  Lanes.toArray(&Rounding.roundLanes(&Lanes.fromArray(elements), dtype))
 }
 
 /// Number of axes.
