@@ -110,7 +110,7 @@ fn settled(value: Float64, dtype: DType) -> Float64 {
 
 @since("0.1.0")
 export fn logspace(start: Float64, stop: Float64, steps: Int, base: Float64, dtype: DType) -> Fallible[Tensor] {
-  if base <= 0.0 { return Error.fail(Error.InvalidArgument, "logspace base must be positive") }
+  if !(base > 0.0) { return Error.fail(Error.InvalidArgument, "logspace base must be positive") }
 
   let exps = linspace(start, stop, steps, Dtypes.Float64)?
   let ev = Tensors.values(&exps)

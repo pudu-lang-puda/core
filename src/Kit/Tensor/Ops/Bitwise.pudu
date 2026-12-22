@@ -226,7 +226,7 @@ export fn floatPower(base: &Tensor, exponent: &Tensor) -> Fallible[Tensor] {
 @since("0.1.0")
 export fn renorm(matrix: &Tensor, p: Float64, maxNorm: Float64) -> Fallible[Tensor] {
   if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "renorm requires a rank-2 matrix") }
-  if p < 1.0 || maxNorm <= 0.0 { return Error.fail(Error.InvalidArgument, "renorm requires p >= 1.0 and maxNorm > 0") }
+  if !(p >= 1.0) || !(maxNorm > 0.0) { return Error.fail(Error.InvalidArgument, "renorm requires p >= 1.0 and maxNorm > 0") }
 
   let rows = matrix.shape[0]
   let cols = matrix.shape[1]

@@ -7,7 +7,9 @@ import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Combine, Transform}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Numeric.ErrorFunction as ErrorFunction
+import Kit.Core.Numeric.Gamma as Gamma
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -43,76 +45,26 @@ fn nanVal() -> Float64 { 0.0 / 0.0 }
 
 fn posInfVal() -> Float64 { 1.0 / 0.0 }
 
-fn lnOpt(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), nanVal()) }
-
 fn sqrtOpt(x: Float64) -> Float64 { Option.unwrapOr(F.sqrt(x), nanVal()) }
 
 const SPECIAL_UNARY: Map[SpecialUnary, Transform[Float64]] = mapOf([
     (Erf, ErrorFunction.erf),
     (Erfc, ErrorFunction.erfc),
     (Erfinv, ErrorFunction.erfinv),
-    (Lgamma, lgammaOne),
-    (Digamma, digammaOne),
+    (Lgamma, Gamma.logGamma),
+    (Digamma, Gamma.digamma),
     (I0, i0One),
     (Sinc, sincOne),
-    (Logit, logitOne),
+    (Logit, Elementary.logit),
     (Expit, expitOne),
     (Ndtr, ndtrOne)
   ])
 
 const SPECIAL_BINARY: Map[SpecialBinary, Combine[Float64]] = mapOf([
-    (Logaddexp, logaddexpPair),
+    (Logaddexp, Elementary.logAddExp),
     (Logaddexp2, logaddexp2Pair),
-    (Xlogy, xlogyPair)
+    (Xlogy, Elementary.xlogy)
   ])
-
-fn lgammaOne(z: Float64) -> Float64 {
-  let coeffs: Array[Float64] = [
-    0.99999999999980993,
-    676.5203681218851,
-      -1259.1392167224028,
-    771.32342877765313,
-      -176.61502916214059,
-    12.507343278686905,
-      -0.13857109526572012,
-    9.9843695780195716e-6,
-    1.5056327351493116e-7
-  ]
-
-  if z < 0.5 { return lnOpt(F.pi() / F.abs(F.sin(F.pi() * z))) - lgammaOne(1.0 - z) }
-
-  let zm = z - 1.0
-  var x = coeffs[0]
-
-  for i in 1..coeffs.length() { x = x + coeffs[i] / (zm + F.fromInt(i)) }
-
-  let t = zm + 7.5
-
-  0.5 * lnOpt(2.0 * F.pi()) + (zm + 0.5) * lnOpt(t) - t + lnOpt(x)
-}
-
-fn digammaOne(xIn: Float64) -> Float64 {
-  if F.isNan(xIn) { return xIn }
-  if xIn <= 0.0 {
-    if xIn == F.floor(xIn) { return nanVal() }
-
-    return digammaOne(1.0 - xIn) - F.pi() * F.cos(F.pi() * xIn) / F.sin(F.pi() * xIn)
-  }
-
-  var x = xIn
-  var result = 0.0
-
-  while x < 12.0 {
-    result = result - 1.0 / x
-    x = x + 1.0
-  }
-
-  let inv = 1.0 / x
-  let inv2 = inv * inv
-  let poly = (1.0 / 12.0) - inv2 * ((1.0 / 120.0) - inv2 * ((1.0 / 252.0) - inv2 * ((1.0 / 240.0) - inv2 * ((1.0 / 132.0) - inv2 * ((691.0 / 32760.0) - inv2 * (1.0 / 12.0))))))
-
-  result + lnOpt(x) - 0.5 * inv - inv2 * poly
-}
 
 fn i0One(x: Float64) -> Float64 {
   if F.isNan(x) { return x }
@@ -170,8 +122,6 @@ fn sincOne(x: Float64) -> Float64 {
   F.sin(px) / px
 }
 
-fn logitOne(p: Float64) -> Float64 { lnOpt(p / (1.0 - p)) }
-
 fn expitOne(x: Float64) -> Float64 {
   if x >= 0.0 { 1.0 / (1.0 + F.exp(-x)) } else {
     let ex = F.exp(x)
@@ -182,22 +132,7 @@ fn expitOne(x: Float64) -> Float64 {
 
 fn ndtrOne(x: Float64) -> Float64 { 0.5 * ErrorFunction.erfc(-x / SQRT2) }
 
-fn log1pSafe(x: Float64) -> Float64 {
-  if F.abs(x) < 1e-5 { return x - 0.5 * x * x + x * x * x / 3.0 }
-
-  lnOpt(1.0 + x)
-}
-
-fn logaddexpPair(a: Float64, b: Float64) -> Float64 {
-  let m = if a > b { a } else { b }
-  let d = if a > b { b - a } else { a - b }
-
-  m + log1pSafe(F.exp(d))
-}
-
-fn logaddexp2Pair(a: Float64, b: Float64) -> Float64 { logaddexpPair(a * LN2, b * LN2) / LN2 }
-
-fn xlogyPair(x: Float64, y: Float64) -> Float64 { if x == 0.0 && !F.isNan(y) { 0.0 } else { x * lnOpt(y) } }
+fn logaddexp2Pair(a: Float64, b: Float64) -> Float64 { Elementary.logAddExp(a * LN2, b * LN2) / LN2 }
 
 /**
  * Applies a unary special mathematical function elementwise to `tensor`.

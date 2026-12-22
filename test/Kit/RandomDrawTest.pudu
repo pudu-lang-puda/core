@@ -1,0 +1,195 @@
+/** @Test.Kit.RandomDrawTest — every sampler reproduces the mean and spread of its distribution, and refuses parameters outside its domain */
+module RandomDrawTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Functions.Callback {Transform}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Random.Sources.Stream {Drawn, Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Construct.Factories as Factories
+import Kit.Tensor.Ops.CastsAndMeta as Casts
+import Kit.Tensor.Ops.CopyViews as Copies
+import Kit.Tensor.Ops.FinalCompat as Compat
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.RandomDrawTest.Law — a sample, and the moments of the distribution it claims to follow */
+type Law = { name: Str, sample: Drawn[Tensor], mean: Float64, variance: Float64, excess: Float64 }
+
+type DrawFacts = { strays: Array[Str], accepted: Array[Str], repeats: Bool, advances: Bool }
+
+/// Draws behind each estimate.
+const DRAWS: Int = 6000
+
+/// Standard errors an estimate may be from its law. The seed is fixed, so a passing sample passes always.
+const ERRORS: Float64 = 4.5
+
+const NAN: Float64 = 0.0 / 0.0
+
+const INFINITE: Float64 = 1.0 / 0.0
+
+fn source() -> Stream { Streams.seeded(20) }
+
+/// The same parameter for every draw.
+fn each(parameter: Float64) -> Tensor {
+  match Create.full(&[DRAWS], parameter, Dtypes.Float64) {
+    case Ok(tensor) => tensor
+    case Err(problem) => panic(problem.message)
+  }
+}
+
+/// The sample with `f` applied to each draw.
+fn through(drawn: Drawn[Tensor], f: Transform[Float64]) -> Drawn[Tensor] {
+  let (stream, tensor) = drawn?
+
+  Ok((stream, Tensors.fromValues(&Tensors.values(&tensor).map(f), &tensor.shape, tensor.dtype)?))
+}
+
+fn squareRoot(value: Float64) -> Float64 {
+  match F.sqrt(value) {
+    case Some(found) => found
+    case None => 0.0
+  }
+}
+
+fn logarithm(value: Float64) -> Float64 {
+  match F.ln(value) {
+    case Some(found) => found
+    case None => NAN
+  }
+}
+
+/// `excess` is the excess kurtosis, which sets how far a sample variance may stray.
+fn laws() -> Array[Law] {
+  let s = source()
+
+  [
+    Law{name: "bernoulli", sample: Compat.bernoulli(&s, &each(0.3)), mean: 0.3, variance: 0.21, excess: -1.24},
+    Law{name: "binomial", sample: Compat.binomial(&s, 12, &each(0.4)), mean: 4.8, variance: 2.88, excess: -0.153},
+    Law{name: "poisson of a small rate", sample: Compat.poisson(&s, &each(2.5)), mean: 2.5, variance: 2.5, excess: 0.4},
+    Law{name: "poisson at the change of method", sample: Compat.poisson(&s, &each(10.0)), mean: 10.0, variance: 10.0, excess: 0.1},
+    Law{name: "poisson of a large rate", sample: Compat.poisson(&s, &each(400.0)), mean: 400.0, variance: 400.0, excess: 0.0025},
+    Law{name: "poisson of rate zero", sample: Compat.poisson(&s, &each(0.0)), mean: 0.0, variance: 0.0, excess: 0.0},
+    Law{name: "geometric", sample: Compat.geometric(&s, &[DRAWS], 0.25), mean: 4.0, variance: 12.0, excess: 6.09},
+    Law{name: "geometric of a sure success", sample: Compat.geometric(&s, &[DRAWS], 1.0), mean: 1.0, variance: 0.0, excess: 0.0},
+    Law{name: "cauchy inside its quartiles", sample: through(Compat.cauchy(&s, &[DRAWS], 2.0, 3.0), |x: Float64| if F.abs(x - 2.0) < 3.0 { 1.0 } else { 0.0 }), mean: 0.5, variance: 0.25, excess: -2.0},
+    Law{name: "logarithm of logNormal", sample: through(Compat.logNormal(&s, &[DRAWS], 0.5, 1.5), logarithm), mean: 0.5, variance: 2.25, excess: 0.0},
+    Law{name: "rand", sample: Casts.rand(&s, &[DRAWS], Dtypes.Float64), mean: 0.5, variance: 1.0 / 12.0, excess: -1.2},
+    Law{name: "randn", sample: Casts.randn(&s, &[DRAWS], Dtypes.Float64), mean: 0.0, variance: 1.0, excess: 0.0},
+    Law{name: "randLike", sample: Factories.randLike(&s, &each(0.0)), mean: 0.5, variance: 1.0 / 12.0, excess: -1.2},
+    Law{name: "randnLike", sample: Factories.randnLike(&s, &each(0.0)), mean: 0.0, variance: 1.0, excess: 0.0},
+    Law{name: "randintLike", sample: Casts.randintLike(&s, &each(0.0), -2, 4), mean: 0.5, variance: 35.0 / 12.0, excess: -1.27},
+    Law{name: "random", sample: Copies.random(&s, &each(0.0), -2, 4), mean: 0.5, variance: 35.0 / 12.0, excess: -1.27}
+  ]
+}
+
+/// Empty when both moments are where the law puts them.
+fn stray(law: Law) -> Array[Str] {
+  match law.sample {
+    case Err(problem) => [law.name + " failed: " + problem.message]
+    case Ok(drawn) => {
+      let (_, tensor) = drawn
+      let values = Tensors.values(&tensor)
+      let count = F.fromInt(values.length())
+      var total = 0.0
+      var squares = 0.0
+
+      for value in values { total = total + value }
+
+      let mean = total / count
+
+      for value in values { squares = squares + (value - mean) * (value - mean) }
+
+      let variance = squares / count
+      let meanRoom = ERRORS * squareRoot(law.variance / count) + 1e-12
+      let varianceRoom = ERRORS * law.variance * squareRoot((law.excess + 2.0) / count) + 0.002 * law.variance + 1e-12
+
+      if F.abs(mean - law.mean) <= meanRoom && F.abs(variance - law.variance) <= varianceRoom { [] } else {
+        [law.name + " has mean " + mean.toText() + " and variance " + variance.toText()]
+      }
+    }
+  }
+}
+
+fn accepted(name: Str, drawn: Drawn[Tensor]) -> Array[Str] {
+  match drawn {
+    case Ok(_) => [name]
+    case Err(_) => []
+  }
+}
+
+fn refusals() -> Array[Str] {
+  let s = source()
+  let shape = [2]
+  var found = accepted("an undefined probability", Compat.bernoulli(&s, &each(NAN)))
+
+  found = found.concat(accepted("a probability above one", Compat.binomial(&s, 3, &each(1.5))))
+  found = found.concat(accepted("trials below zero", Compat.binomial(&s, -1, &each(0.5))))
+  found = found.concat(accepted("an undefined rate", Compat.poisson(&s, &each(NAN))))
+  found = found.concat(accepted("an infinite rate", Compat.poisson(&s, &each(INFINITE))))
+  found = found.concat(accepted("a success that never comes", Compat.geometric(&s, &shape, 0.0)))
+  found = found.concat(accepted("an undefined success", Compat.geometric(&s, &shape, NAN)))
+  found = found.concat(accepted("an undefined width", Compat.cauchy(&s, &shape, 0.0, NAN)))
+  found = found.concat(accepted("an undefined spread", Compat.logNormal(&s, &shape, 0.0, NAN)))
+
+  found.concat(accepted("an empty range", Copies.random(&s, &each(0.0), 3, 3)))
+}
+
+fn drawnValues(stream: &Stream) -> Fallible[(Stream, Array[Float64])] {
+  let (next, tensor) = Compat.poisson(stream, &each(20.0))?
+
+  Ok((next, Tensors.values(&tensor)))
+}
+
+fn facts() -> DrawFacts {
+  var strays: Array[Str] = []
+
+  for law in laws() { strays = strays.concat(stray(law)) }
+
+  let (repeats, advances) = match drawnValues(&source()) {
+    case Err(_) => (false, false)
+    case Ok(first) => {
+      let (next, values) = first
+      let again = match drawnValues(&source()) {
+        case Ok(second) => second[1] == values
+        case Err(_) => false
+      }
+      let onward = match drawnValues(&next) {
+        case Ok(second) => second[1] != values
+        case Err(_) => false
+      }
+
+      (again, onward)
+    }
+  }
+
+  DrawFacts{strays: strays, accepted: refusals(), repeats: repeats, advances: advances}
+}
+
+fn drawSchema() -> Validator.Validator[DrawFacts] {
+  Rules.schema([
+      Rules.check("strays", |f: DrawFacts| f.strays.isEmpty(), Rules.isTrue, "Strays", "Every sample has the mean and variance of its law."),
+      Rules.check("accepted", |f: DrawFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "A parameter outside the domain is refused."),
+      Rules.check("repeats", |f: DrawFacts| f.repeats, Rules.isTrue, "Repeats", "The same stream draws the same sample."),
+      Rules.check("advances", |f: DrawFacts| f.advances, Rules.isTrue, "Advances", "The stream a draw answers continues the sequence.")
+    ])
+}
+
+fn main() -> Int {
+  let found = facts()
+
+  for line in found.strays.concat(found.accepted) { let _reported = Io.writeErrorLine(line) }
+
+  let checks = Test.suite("RandomDraw", &[Test.that("samplers follow their laws", Rules.holds(&drawSchema(), found))])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

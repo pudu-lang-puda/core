@@ -14,6 +14,10 @@ Tensor access and metric helpers: `maskedScatter`, `expandAs`, `invertPermutatio
 - **Q**: Why delegate `cov` and `corrcoef` to `Kit.Tensor.Ops.Stats`?
   **A**: Keeps statistical implementations single-sourced while providing the standard concise entry points.
 
+- **Q**: What happens to a NaN setting that reaches a range check on this page?
+  **A**: It is refused. The changed checks are negated comparisons such as `!(p >= 1.0)`, which is true for NaN, so the call fails instead of passing a NaN value on. Checks changed on this page: `!(p >= 1.0)`. **RESOLVED**
+
 ## Referenced by
 
 - [[src/Kit/Tensor/README]]
+- [[test/Kit/UndefinedArgumentTest]]

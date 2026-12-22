@@ -10,6 +10,8 @@ import Kit.Core.Functions.Callback {Projection}
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
+import Kit.Random.Sources.Sampling {Sampler}
+import Kit.Random.Sources.Sampling as Sampling
 import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Construct.Create as Create
@@ -156,27 +158,28 @@ export fn combinations(vec: &Tensor, r: Int) -> Fallible[Tensor] {
   Tensors.fromValues(&out, &[rows, r], vec.dtype)
 }
 
+/// One draw for every parameter, in row-major order.
+fn drawEach(stream: &Stream, parameters: &Tensor, draw: Sampler) -> Drawn[Tensor] {
+  var current = *stream
+  var out: Array[Float64] = []
+
+  for parameter in Tensors.values(parameters) {
+    let (next, value) = draw(&current, parameter)?
+
+    current = next
+    out = out.push(value)
+  }
+
+  Ok((current, Tensors.fromValues(&out, &parameters.shape, parameters.dtype)?))
+}
+
 /** Draws independent Bernoulli `{0, 1}` samples for each probability in `probs`.
  * @param stream seeded PRNG stream
  * @param probs probabilities in `[0, 1]`
  * @returns updated stream and sampled tensor */
 
 @since("0.1.0")
-export fn bernoulli(stream: &Stream, probs: &Tensor) -> Drawn[Tensor] {
-  var cur = *stream
-  var out: Array[Float64] = []
-
-  for p in Tensors.values(probs) {
-    if p < 0.0 || p > 1.0 { return Error.fail(Error.InvalidArgument, "bernoulli probability must be in [0, 1]") }
-
-    let (next, u) = Streams.uniform(&cur)
-
-    cur = next
-    out = out.push(if u < p { 1.0 } else { 0.0 })
-  }
-
-  Ok((cur, Tensors.fromValues(&out, &probs.shape, probs.dtype)?))
-}
+export fn bernoulli(stream: &Stream, probs: &Tensor) -> Drawn[Tensor] { drawEach(stream, probs, Sampling.bernoulli) }
 
 /** Draws independent Binomial(`count`, `p`) samples for each probability in `probs`.
  * @param stream seeded PRNG stream
@@ -188,74 +191,16 @@ export fn bernoulli(stream: &Stream, probs: &Tensor) -> Drawn[Tensor] {
 export fn binomial(stream: &Stream, count: Int, probs: &Tensor) -> Drawn[Tensor] {
   if count < 0 { return Error.fail(Error.InvalidArgument, "binomial count must be >= 0") }
 
-  var cur = *stream
-  var out: Array[Float64] = []
-
-  for p in Tensors.values(probs) {
-    if p < 0.0 || p > 1.0 { return Error.fail(Error.InvalidArgument, "binomial probability must be in [0, 1]") }
-
-    var hits = 0
-
-    for _ in 0..count {
-      let (next, u) = Streams.uniform(&cur)
-
-      cur = next
-
-      if u < p { hits = hits + 1 }
-    }
-
-    out = out.push(F.fromInt(hits))
-  }
-
-  Ok((cur, Tensors.fromValues(&out, &probs.shape, probs.dtype)?))
+  drawEach(stream, probs, |s: &Stream, p: Float64| Sampling.binomial(s, count, p))
 }
 
 /** Draws independent Poisson(`rate`) samples for each non-negative rate in `rates`.
  * @param stream seeded PRNG stream
- * @param rates non-negative rate parameters
+ * @param rates finite, non-negative rate parameters
  * @returns updated stream and sampled count tensor */
 
 @since("0.1.0")
-export fn poisson(stream: &Stream, rates: &Tensor) -> Drawn[Tensor] {
-  var cur = *stream
-  var out: Array[Float64] = []
-
-  for lam in Tensors.values(rates) {
-    if lam < 0.0 { return Error.fail(Error.InvalidArgument, "poisson rate must be >= 0") }
-
-    let (next, draw) = drawPoisson(&cur, lam)
-
-    cur = next
-    out = out.push(draw)
-  }
-
-  Ok((cur, Tensors.fromValues(&out, &rates.shape, rates.dtype)?))
-}
-
-fn drawPoisson(stream: &Stream, lam: Float64) -> (Stream, Float64) {
-  if lam == 0.0 { return (*stream, 0.0) }
-  if lam > 30.0 {
-    let (next, z) = Streams.normal(stream)
-    let raw = F.round(lam + Option.unwrapOr(F.sqrt(lam), 0.0) * z)
-
-    return (next, if raw < 0.0 { 0.0 } else { raw })
-  }
-
-  let limit = F.exp(-lam)
-  var cur = *stream
-  var prod = 1.0
-  var k = 0
-
-  while prod > limit {
-    let (next, u) = Streams.uniform(&cur)
-
-    cur = next
-    prod = prod * u
-    k = k + 1
-  }
-
-  (cur, F.fromInt(k - 1))
-}
+export fn poisson(stream: &Stream, rates: &Tensor) -> Drawn[Tensor] { drawEach(stream, rates, Sampling.poisson) }
 
 fn drawShape(stream: &Stream, shape: &Array[Int], draw: Projection[Stream, (Stream, Float64)]) -> Drawn[Tensor] {
   let total = Shape.validate(shape)?
@@ -272,17 +217,7 @@ fn drawShape(stream: &Stream, shape: &Array[Int], draw: Projection[Stream, (Stre
 
 @since("0.1.0")
 export fn geometric(stream: &Stream, shape: &Array[Int], p: Float64) -> Drawn[Tensor] {
-  if p <= 0.0 || p > 1.0 { return Error.fail(Error.InvalidArgument, "geometric probability must be in (0, 1]") }
-  if p == 1.0 { return drawShape(stream, shape, |s: &Stream| (*s, 1.0)) }
-
-  let log1mp = Option.unwrapOr(F.ln(1.0 - p), -1.0)
-
-  drawShape(stream, shape, |s: &Stream| {
-      let (next, u) = Streams.uniform(s)
-      let uSafe = if u >= 1.0 - 1e-15 { 1.0 - 1e-15 } else { u }
-
-      (next, F.floor(Option.unwrapOr(F.ln(1.0 - uSafe), 0.0) / log1mp) + 1.0)
-    })
+  drawEach(stream, &Create.full(shape, p, Dtypes.Float64)?, Sampling.geometric)
 }
 
 /** Draws independent Cauchy(`median`, `sigma`) samples of `shape`.
@@ -294,7 +229,9 @@ export fn geometric(stream: &Stream, shape: &Array[Int], p: Float64) -> Drawn[Te
 
 @since("0.1.0")
 export fn cauchy(stream: &Stream, shape: &Array[Int], median: Float64, sigma: Float64) -> Drawn[Tensor] {
-  if sigma <= 0.0 { return Error.fail(Error.InvalidArgument, "cauchy sigma must be > 0") }
+  if !(sigma > 0.0 && F.isFinite(sigma) && F.isFinite(median)) {
+    return Error.fail(Error.InvalidArgument, "cauchy requires a finite median and a finite sigma > 0")
+  }
 
   drawShape(stream, shape, |s: &Stream| {
       let (next, u) = Streams.uniform(s)
@@ -314,7 +251,9 @@ export fn cauchy(stream: &Stream, shape: &Array[Int], median: Float64, sigma: Fl
 
 @since("0.1.0")
 export fn logNormal(stream: &Stream, shape: &Array[Int], mean: Float64, std: Float64) -> Drawn[Tensor] {
-  if std <= 0.0 { return Error.fail(Error.InvalidArgument, "logNormal std must be > 0") }
+  if !(std > 0.0 && F.isFinite(std) && F.isFinite(mean)) {
+    return Error.fail(Error.InvalidArgument, "logNormal requires a finite mean and a finite std > 0")
+  }
 
   drawShape(stream, shape, |s: &Stream| {
       let (next, z) = Streams.normal(s)

@@ -111,8 +111,8 @@ export fn cooToCsr(coo: &CooMatrix) -> Fallible[CsrMatrix] {
 /**
  * Constructs a sparse diagonal `CsrMatrix` of shape `[rows, cols]` from a rank-1 `diagonal` at `offset`.
  *
- * @param diagonal rank-1 diagonal entries
- * @param offset diagonal offset (`0` = main)
+ * @param diagonal entries from the top of the diagonal down, whichever side of the main one it lies on
+ * @param offset diagonal offset (`0` = main, negative below it)
  * @param rows row count
  * @param cols column count
  * @returns `CsrMatrix`
@@ -130,7 +130,9 @@ export fn spdiags(diagonal: &Tensor, offset: Int, rows: Int, cols: Int) -> Falli
   for r in 0..rows {
     let c = r + offset
 
-    if c >= 0 && c < cols && r < dv.length() { out[r * cols + c] = dv[r] }
+    let position = if offset < 0 { c } else { r }
+
+    if c >= 0 && c < cols && position < dv.length() { out[r * cols + c] = dv[position] }
   }
 
   let dense = Tensors.fromValues(&out, &[rows, cols], diagonal.dtype)?

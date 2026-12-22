@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -129,10 +130,7 @@ export fn logcumsumexp(tensor: &Tensor) -> Fallible[Tensor] {
       if c == 0 {
         acc = x
       } else {
-        let m = if acc > x { acc } else { x }
-        let d = if acc > x { x - acc } else { acc - x }
-
-        acc = m + Option.unwrapOr(F.ln(1.0 + F.exp(d)), 0.0)
+        acc = Elementary.logAddExp(acc, x)
       }
 
       out = out.push(acc)

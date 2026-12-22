@@ -50,7 +50,7 @@ export fn fullLike(like: &Tensor, value: Float64) -> Fallible[Tensor]
 1. **Full.** Validate the shape to get the element count, round the value onto the dtype once, fill a lane run of that length, and wrap it. Allocation failure returns `ResourceExhausted`.
 2. **Zeros and ones.** Delegate to `full` with zero or one.
 3. **Scalar.** Wrap a one-lane run holding the rounded value under the empty shape.
-4. **Arange.** Reject a zero step. Compute the ceiling of the span over the step, convert to an integer, and clamp negatives to zero. Validate the shape `[length]`, build a ramp, and round it onto the dtype.
+4. **Arange.** Reject a zero step, and reject a non-finite start, stop, or step, each with `InvalidArgument`. Compute the ceiling of the span over the step, convert to an integer, and clamp negatives to zero. Validate the shape `[length]`, build a ramp, and round it onto the dtype.
 5. **Eye.** Validate `[n, n]`, then emit one for each diagonal cell and zero elsewhere, row by row, and wrap.
 6. **Uniform.** Validate the shape. Draw `total` values from the stream with the uniform-between source, and return the advanced stream with the rounded tensor.
 7. **Normal.** Validate the shape, draw `total` standard normal values, scale by the deviation, shift by the mean, round, and return the advanced stream.
@@ -63,11 +63,12 @@ export fn fullLike(like: &Tensor, value: Float64) -> Fallible[Tensor]
 - Do NOT allocate before `Shape.validate` has accepted the shape.
 - Do NOT import the view or operation tiers from this module; construction sits below them.
 - Do NOT treat a zero `arange` step as a request for the empty range. It is an error.
+- Do NOT pass an infinite or undefined bound or step to `arange`. The length of such a range has no finite value, so it is refused.
 
 ## Edge Cases
 
 - `arange` with a span that is negative or does not convert to an integer yields length zero.
-- `arange` with a non-finite span converts to no integer and yields length zero.
+- `arange` with an infinite or undefined start, stop, or step is refused with `InvalidArgument`.
 - `eye` with `n` of zero yields the empty shape `[0, 0]`.
 - `uniform` with `low` equal to `high` produces a constant draw path (the stream still advances).
 - `scalar` returns a tensor of rank zero with count one.
@@ -90,6 +91,9 @@ DEPTH status MODERATE. Nine constructors over three primitives (lane fill, lane 
 - **Q:** Should `arange` take its length from the span or from an explicit count?
   **A:** From the ceiling of the span over the step, matching the half-open range convention. _Rationale:_ one length rule for all callers. _Rejected:_ an explicit count parameter (a second source of truth). **Status:** RESOLVED
 
+- **Q:** Should `arange` accept an infinite or undefined bound or step?
+  **A:** No. A range with an infinite bound has no finite length, and an undefined bound has no range. _Rationale:_ a length of zero would hide the caller's bug, and any other length would be a guess. _Rejected:_ a length of zero for a non-finite span. **Status:** RESOLVED
+
 ## Variants
 
 - `normal` as a transform of `uniform` draws versus a dedicated normal source: the current form reuses the normal source inside `Streams.many` and scales afterward. Chosen to keep the scale and shift in lane kernels.
@@ -98,3 +102,5 @@ DEPTH status MODERATE. Nine constructors over three primitives (lane fill, lane 
 ## Referenced by
 
 Higher tensor and model tiers. Within this unit, [[Tensor]] is the only import.
+
+- [[test/Kit/ShapeReferenceTest]]

@@ -76,11 +76,11 @@ export fn sobolDraw(engine: &SobolEngine, n: Int) -> Fallible[(SobolEngine, Tens
 - `emptyPermuted` validates that `physicalLayout` is an exact permutation of `0..size.length()` before computing permuted strides.
 - `emptyStrided` rejects negative strides and allocates exact storage capacity covering the maximum addressable offset.
 - `view` enforces contiguity before reshaping; callers wanting implicit copies use `View.reshape`.
-- Sobol direction vectors are driven from a module-level `const` table of primitive polynomials up to dimension 16.
+- Sobol direction numbers come from `Kit.Random.Sources.LowDiscrepancy`, which holds the primitive-polynomial table up to dimension 16. This module builds the engine over that table.
 
 ### Linkage
 
-- **Requires:** `Std.Json`, `Std.Lanes`, `Std.Math.Float`, `Std.Option`, `Std.Order`, `Std.Show`, `Kit.Core.Errors.Error`, `Kit.Core.Platform.Device`, `Kit.Core.Types.DType`, `Kit.Core.Types.Shape`, `Kit.Random.Sources.Stream`, `Kit.Tensor.Construct.Create`, `Kit.Tensor.Layout.View`, `Kit.Tensor.Ops.Elementwise`, `Kit.Tensor.Ops.Signal`, `Kit.Tensor.Storage.Tensor`.
+- **Requires:** `Std.Json`, `Std.Lanes`, `Std.Math.Float`, `Std.Option`, `Std.Order`, `Std.Show`, `Kit.Core.Errors.Error`, `Kit.Core.Platform.Device`, `Kit.Core.Types.DType`, `Kit.Core.Types.Shape`, `Kit.Random.Sources.LowDiscrepancy`, `Kit.Random.Sources.Stream`, `Kit.Tensor.Construct.Create`, `Kit.Tensor.Layout.View`, `Kit.Tensor.Ops.Elementwise`, `Kit.Tensor.Ops.Signal`, `Kit.Tensor.Storage.Tensor`.
 
 ## Negative Logic (Prohibited Paths)
 
@@ -100,7 +100,10 @@ DEPTH DEEP. Complete portable metadata predicates, validated strided/permuted co
 - **Q:** How should `isConj`, `isNeg`, `isMeta`, `isPinned`, `isQuantized`, and `isShared` behave for dense eager `Tensor` values?
   **A:** Return `false` because dense `Tensor` values in `Kit.Tensor.Storage.Tensor` are always materialized, eager, pageable, unquantized host/device lanes without lazy negation/conjugation flags or inter-process shared memory. _Rationale:_ truthfully reflects runtime representation without fabricating hidden flags. _Rejected:_ adding unused flag fields to `Tensor`. **RESOLVED**
 - **Q:** How should `SobolEngine` generate points deterministically without mutable global state?
-  **A:** Store `(dimension, drawn, scramble, seed)` in the `SobolEngine` value and return `(updatedEngine, tensor)` from `sobolDraw`, computing 30-bit direction numbers from a `const` primitive-polynomial table with optional per-dimension XOR digital shift when `scramble` is `true`. _Rationale:_ pure value-semantic reproducibility matching `Kit.Random.Sources.Stream`. _Rejected:_ mutating global Sobol state. **RESOLVED**
+  **A:** Store `(dimension, drawn, scramble, seed)` in the `SobolEngine` value and return `(updatedEngine, tensor)` from `sobolDraw`, computing 30-bit direction numbers from the table in `Kit.Random.Sources.LowDiscrepancy` with optional per-dimension XOR digital shift when `scramble` is `true`. _Rationale:_ pure value-semantic reproducibility matching `Kit.Random.Sources.Stream`. _Rejected:_ mutating global Sobol state. **RESOLVED**
+
+- **Q**: Where does the Sobol direction table live?
+  **A**: In `Kit.Random.Sources.LowDiscrepancy`, which exports `directions(dimension)` for dimensions `0..15` and `coordinate`. This module reads that table and builds the engine. **RESOLVED**
 
 ## Referenced by
 

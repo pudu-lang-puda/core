@@ -44,7 +44,8 @@ const WINDOWS: Map[WindowKind, Mapper[Int, Array[Float64]]] = mapOf([
   ])
 
 /**
- * Generates a 1D spectral analysis window of `length` samples.
+ * Generates a 1D spectral analysis window of `length` samples. The window is periodic: it is one period of its cosine,
+ * so shifted copies add up to a constant.
  *
  * @param kind window shape (`Hann` or `Hamming`)
  * @param length positive number of samples
@@ -214,7 +215,7 @@ export fn stft(signal: &Tensor, nFft: Int, hopLength: Int, winKind: WindowKind) 
 
 @since("0.1.0")
 export fn melFilterbank(sampleRate: Int, nFft: Int, nMels: Int, fMin: Float64, fMax: Float64) -> Fallible[Tensor] {
-  if sampleRate <= 0 || nFft <= 0 || nMels <= 0 || fMin < 0.0 || fMax <= fMin {
+  if sampleRate <= 0 || nFft <= 0 || nMels <= 0 || !(fMin >= 0.0) || !(fMax > fMin) {
     return Error.fail(Error.InvalidArgument, "invalid melFilterbank parameters")
   }
 
@@ -432,7 +433,7 @@ fn hannValues(length: Int) -> Array[Float64] {
   if length == 1 { return [1.0] }
 
   for i in 0..length {
-    out = out.push(0.5 * (1.0 - F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length - 1))))
+    out = out.push(0.5 * (1.0 - F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length))))
   }
 
   out
@@ -445,7 +446,7 @@ fn hammingValues(length: Int) -> Array[Float64] {
   if length == 1 { return [1.0] }
 
   for i in 0..length {
-    out = out.push(0.54 - 0.46 * F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length - 1)))
+    out = out.push(0.54 - 0.46 * F.cos(TWO_PI * F.fromInt(i) / F.fromInt(length)))
   }
 
   out

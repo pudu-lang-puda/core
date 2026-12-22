@@ -309,7 +309,7 @@ export fn cdist(x1: &Tensor, x2: &Tensor, p: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x1) != 2 || Tensors.rank(x2) != 2 || x1.shape[1] != x2.shape[1] {
     return Error.fail(Error.ShapeMismatch, "cdist requires rank-2 inputs with matching feature dimension")
   }
-  if p < 1.0 { return Error.fail(Error.InvalidArgument, "cdist requires p >= 1.0") }
+  if !(p >= 1.0) { return Error.fail(Error.InvalidArgument, "cdist requires p >= 1.0") }
 
   let m = x1.shape[0]
   let n = x2.shape[0]

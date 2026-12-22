@@ -24,6 +24,15 @@ Portable tensor fill, diagonal fill, indexed reduction, axis-excluding norm, inc
   **A**: Real and imaginary components are carried in `ComplexPair` (`Kit.Tensor.Ops.Signal`), with `viewAsComplex` and `viewAsReal` converting between `ComplexPair` and trailing-dimension `[..., 2]` tensors.
 - **Q**: How does `vmap` stay free of inline function types?
   **A**: Its callback parameter uses `AttemptOn[Tensor]` from `Kit.Core.Functions.Callback`.
+- **Q**: Does `einsum` evaluate any equation?
+  **A**: It takes two operands and evaluates the equation through `LinalgAdv.einsum2`, which evaluates it through [[src/Kit/Tensor/Ops/Einsum]]. Every two-operand equation that `Einsum` accepts is accepted here. _Rationale:_ one parser and one evaluation path. _Rejected:_ a second parser in this module. **RESOLVED**
+
+- **Q**: Which module draws the Bernoulli, binomial, Poisson, and geometric samples?
+  **A**: `Kit.Random.Sources.Sampling`. Each parameter in the tensor is drawn through one sampler, in row-major order, and the stream is threaded through every draw. A parameter outside the sampler's domain fails the whole call. **RESOLVED**
+- **Q**: What does `cauchy` refuse?
+  **A**: A median that is not finite, and a sigma that is not finite or not above zero. **RESOLVED**
+- **Q**: What does `logNormal` refuse?
+  **A**: A mean that is not finite, and a std that is not finite or not above zero. **RESOLVED**
 
 ## Referenced by
 

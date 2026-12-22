@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
+import Kit.Tensor.Ops.Direct as Direct
 import Kit.Tensor.Ops.Signal {ComplexPair}
 import Kit.Tensor.Ops.Signal as Signal
 import Kit.Tensor.Ops.Spectral as Spectral
@@ -147,6 +148,7 @@ export fn irfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Fallible[Tensor]
 
 /**
  * Hermitian FFT of a one-sided Hermitian-symmetric signal returning a real spectrum of length `n`.
+ * The forward transform turns the opposite way from the inverse, so the half is conjugated first.
  *
  * @param real rank-1 real half-spectrum `[n / 2 + 1]`
  * @param imag rank-1 imaginary half-spectrum `[n / 2 + 1]`
@@ -156,7 +158,7 @@ export fn irfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Fallible[Tensor]
 
 @since("0.1.0")
 export fn hfft(real: &Tensor, imag: &Tensor, n: Int) -> Fallible[Tensor] {
-  let inv = irfft(real, imag, n)?
+  let inv = irfft(real, &Direct.neg(imag)?, n)?
   let scale = F.fromInt(n)
   var out: Array[Float64] = []
 

@@ -1,0 +1,358 @@
+/** @Test.Kit.PointwiseReferenceTest — elementwise functions answer independently computed values, on their edges too */
+module PointwiseReferenceTest
+
+import Std.Io as Io
+import Std.Lanes as Lanes
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Compose.CompareLogic as Logic
+import Kit.Tensor.Ops.Bitwise as Bitwise
+import Kit.Tensor.Ops.Direct as Direct
+import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Ops.MathSurface as Surface
+import Kit.Tensor.Ops.Methods as Methods
+import Kit.Tensor.Ops.NumericExt as Numeric
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.PointwiseReferenceTest.Case — one call, and the shape and values it must answer */
+type Case = { name: Str, found: Fallible[Tensor], shape: Array[Int], values: Array[Float64] }
+
+type ReferenceFacts = { mismatches: Array[Str], refusals: Array[Str] }
+
+const NAN: Float64 = 0.0 / 0.0
+
+const INFINITE: Float64 = 1.0 / 0.0
+
+fn like(values: Array[Float64], shape: Array[Int], dtype: DType) -> Tensor { Tensors.wrapRounded(Lanes.fromArray(&values), shape, dtype) }
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Tensor { like(values, shape, Dtypes.Float64) }
+
+fn v(values: Array[Float64]) -> Tensor { t(values, [values.length()]) }
+
+/// A plain number as a tensor without axes.
+fn one(value: Float64) -> Fallible[Tensor] { Ok(t([value], [])) }
+
+/// A truth value as one or zero.
+fn flag(value: Bool) -> Fallible[Tensor] { Ok(t([if value { 1.0 } else { 0.0 }], [])) }
+
+/// Whether two values agree within `1e-12` of the reference's own magnitude; NaN agrees with NaN.
+fn agrees(found: Float64, expected: Float64) -> Bool {
+  if F.isNan(expected) { return F.isNan(found) }
+
+  found == expected || F.abs(found - expected) <= 1e-12 * F.abs(expected) + 1e-20
+}
+
+/// Empty when the call answered its reference, else a line naming the difference.
+fn mismatch(entry: Case) -> Array[Str] {
+  match entry.found {
+    case Err(problem) => [entry.name + " failed: " + problem.message]
+    case Ok(tensor) => {
+      let found = Tensors.values(&tensor)
+      var agree = tensor.shape == entry.shape && found.length() == entry.values.length()
+
+      if agree {
+        for i in 0..found.length() {
+          if !agrees(found[i], entry.values[i]) { agree = false }
+        }
+      }
+
+      if agree { [] } else { [entry.name + " answers " + show(tensor.shape) + show(found) + ", expected " + show(entry.shape) + show(entry.values)] }
+    }
+  }
+}
+
+/// Empty when the call was refused, else a line saying what it answered.
+fn accepted(name: Str, found: Fallible[Tensor]) -> Array[Str] {
+  match found {
+    case Err(_) => []
+    case Ok(tensor) => [name + " answers " + show(Tensors.values(&tensor)) + " instead of a refusal"]
+  }
+}
+
+/// Arguments where a naive formula loses its digits or its infinities.
+fn extremes() -> Array[Case] {
+  let tiny = v([1.0e-09, -1.0e-07, 3.0e-05, -0.0002, 0.004, -0.03, 0.2, 1.0e-300])
+  let far = v([20.0, -25.0, 40.0, -300.0, 700.0, 10000000000.0, -10000000000.0, 1.0e160])
+  let above = v([1.000000001, 1.0000001, 1.00003, 1.0002, 1.004, 1.03, 1.2, 1.0])
+  let below = v([0.999999999, 0.9999999, 0.99997, 0.9998, 0.996, 0.97, 0.8, 1.0])
+  let half = v([0.500000001, 0.4999999, 0.50003, 0.4998, 0.504, 0.47, 0.7, 0.5])
+  let two = v([2.000000001, 1.9999999, 2.00003, 1.9998, 2.004, 1.97, 2.2, 2.0])
+  let ea = v([5.0, -5.0, INFINITE, INFINITE, -INFINITE, -INFINITE, 1.0e20, 6.0, -0.0, 0.0, -3.0, 3.0, 1.0e308, 7.0, NAN])
+  let eb = v([INFINITE, INFINITE, INFINITE, -INFINITE, -INFINITE, 3.0, 3.0, 0.1, -0.0, -3.0, 3.0, -3.0, 1.0e308, -INFINITE, 1.0])
+
+  [
+    Case{name: "expm1 near zero", found: Surface.expm1(&tiny), shape: [8], values: [1.0000000005000001e-09, -9.999999500000016e-08, 3.0000450004500034e-05, -0.0001999800013332667, 0.004008010677341872, -0.02955446645149182, 0.22140275816016985, 1.0e-300]},
+    Case{name: "log1p near zero", found: Surface.log1p(&tiny), shape: [8], values: [9.999999995e-10, -1.0000000500000033e-07, 2.99995500089998e-05, -0.00020002000266706673, 0.003992021269537453, -0.030459207484708546, 0.18232155679395465, 1.0e-300]},
+    Case{name: "sinh near zero", found: Surface.sinh(&tiny), shape: [8], values: [1.0e-09, -1.0000000000000017e-07, 3.0000000004500002e-05, -0.00020000000133333336, 0.0040000106666752, -0.03000450020250434, 0.201336002541094, 1.0e-300]},
+    Case{name: "tan near zero", found: Surface.tan(&tiny), shape: [8], values: [1.0e-09, -1.0000000000000033e-07, 3.0000000009e-05, -0.00020000000266666673, 0.0040000213334698675, -0.030009003241180714, 0.20271003550867248, 1.0e-300]},
+    Case{name: "asin near zero", found: Surface.asin(&tiny), shape: [8], values: [1.0e-09, -1.0000000000000017e-07, 3.0000000004500002e-05, -0.00020000000133333336, 0.004000010666743468, -0.030004501823476935, 0.2013579207903308, 1.0e-300]},
+    Case{name: "atan near zero", found: Surface.atan(&tiny), shape: [8], values: [1.0e-09, -9.999999999999966e-08, 2.9999999991e-05, -0.0001999999973333334, 0.003999978666871465, -0.0299910048568779, 0.19739555984988078, 1.0e-300]},
+    Case{name: "asinh near zero", found: Surface.asinh(&tiny), shape: [8], values: [1.0e-09, -9.999999999999984e-08, 2.9999999995500003e-05, -0.00019999999866666672, 0.003999989333410133, -0.029995501821524256, 0.19869011034924142, 1.0e-300]},
+    Case{name: "atanh near zero", found: Surface.atanh(&tiny), shape: [8], values: [1.0e-09, -1.0000000000000031e-07, 3.0000000009e-05, -0.00020000000266666673, 0.004000021333538136, -0.030009004863126475, 0.2027325540540822, 1.0e-300]},
+    Case{name: "erf near zero", found: Surface.erf(&tiny), shape: [8], values: [1.1283791670955127e-09, -1.1283791670955088e-07, 3.385137500270997e-05, -0.0002256758304100915, 0.004513492596408698, -0.03384122234173543, 0.22270258921047845, 1.1283791670955126e-300]},
+    Case{name: "erfinv near zero", found: Surface.erfinv(&tiny), shape: [8], values: [8.86226925452758e-10, -8.862269254527604e-08, 2.658680776984711e-05, -0.00017724538694666097, 0.003544922550816309, -0.026593075234088406, 0.1791434546212917, 8.86226925452758e-301]},
+    Case{name: "sinc near zero", found: Surface.sinc(&tiny), shape: [8], values: [1.0, 0.9999999999999835, 0.9999999985195593, 0.9999999342026386, 0.9999736812627357, 0.9985202167121602, 0.935489283788639, 1.0]},
+    Case{name: "digamma near zero", found: Surface.digamma(&tiny), shape: [8], values: [-1000000000.5772156, 9999999.42278417, -33333.9104996513, 4999.422455300194, -250.5706550925403, 32.70565770709556, -5.289039896592189, -9.999999999999999e299]},
+    Case{name: "lgamma near zero", found: Surface.lgamma(&tiny), shape: [8], values: [20.723265836369194, 16.118095708679895, 10.41429586057238, 8.517308667451106, 5.5191651891003515, 3.5246256304460037, 1.5240638224307845, 690.7755278982137]},
+    Case{name: "tanh near zero", found: Direct.tanh(&tiny), shape: [8], values: [1.0e-09, -9.999999999999966e-08, 2.9999999991e-05, -0.0001999999973333334, 0.003999978666803199, -0.029991003238820143, 0.197375320224904, 1.0e-300]},
+    Case{name: "acosh near one", found: Surface.acosh(&above), shape: [8], values: [4.4721361396399915e-05, 0.0004472135919037347, 0.007745947327625521, 0.019999666681664672, 0.08941293166120694, 0.24434069882282763, 0.6223625037147786, 0.0]},
+    Case{name: "acos near one", found: Surface.acos(&below), shape: [8], values: [4.4721358921319356e-05, 0.00044721359910904126, 0.007745986057458986, 0.020000333348333125, 0.08947256020449473, 0.24556551751529213, 0.6435011087932843, 0.0]},
+    Case{name: "logit near a half", found: Surface.logit(&half), shape: [8], values: [3.999999886872274e-09, -4.0000000001150756e-07, 0.00012000000014389797, -0.0008000000426665827, 0.016000341346441148, -0.12014431184206335, 0.8472978603872034, 0.0]},
+    Case{name: "lgamma near one", found: Surface.lgamma(&above), shape: [8], values: [-5.772157118381039e-10, -5.772155829918507e-08, -1.7315729737519475e-05, -0.00011541023750400912, -0.002295728761894932, -0.016586853877569772, -0.08537409000331583, 5.4918823325e-57]},
+    Case{name: "lgamma near two", found: Surface.lgamma(&two), shape: [8], values: [4.2278437040226697e-10, -4.2278430309861296e-08, 1.2683820271548697e-05, -8.454396779949581e-05, 0.0016962925076425244, -0.012391474358686564, 0.09694746679063887, 5.4918823325e-57]},
+    Case{name: "sinh far from zero", found: Surface.sinh(&far), shape: [8], values: [242582597.70489514, -36002449668.69294, 1.1769263341851e17, -9.712131976206279e129, 5.0711602736750225e303, INFINITE, -INFINITE, INFINITE]},
+    Case{name: "cosh far from zero", found: Surface.cosh(&far), shape: [8], values: [242582597.70489514, 36002449668.69294, 1.1769263341851e17, 9.712131976206279e129, 5.0711602736750225e303, INFINITE, INFINITE, INFINITE]},
+    Case{name: "atan far from zero", found: Surface.atan(&far), shape: [8], values: [1.5208379310729538, -1.5308176396716067, 1.5458015331759765, -1.56746300580716, 1.5693677563381414, 1.5707963266948965, -1.5707963266948965, 1.5707963267948966]},
+    Case{name: "asinh far from zero", found: Surface.asinh(&far), shape: [8], values: [3.6895038689889055, -3.9124227656412556, 4.382182848065498, -6.39693243298235, 7.2442280258070415, 23.7189981105004, -23.7189981105004, 369.10676205960726]},
+    Case{name: "erfc far from zero", found: Surface.erfc(&far), shape: [8], values: [5.395865611607902e-176, 2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0]},
+    Case{name: "expm1 far from zero", found: Surface.expm1(&far), shape: [8], values: [485165194.4097903, -0.9999999999861121, 2.3538526683702e17, -1.0, 1.0142320547350045e304, INFINITE, -1.0, INFINITE]},
+    Case{name: "exp2 far from zero", found: Surface.exp2(&far), shape: [8], values: [1048576.0, 2.9802322387695312e-08, 1099511627776.0, 4.909093465297727e-91, 5.260135901548374e210, INFINITE, 0.0, INFINITE]},
+    Case{name: "lgamma far from zero", found: Surface.lgamma(&far), shape: [8], values: [39.339884187199495, INFINITE, 106.63176026064345, INFINITE, 3883.399751943677, 220258509288.81058, INFINITE, 3.674136148790473e162]},
+    Case{name: "i0 far from zero", found: Surface.i0(&far), shape: [8], values: [43558282.559553534, 5774560606.4663105, 1.48947747934199e16, 4.475847367935052e128, 1.5295933476718735e302, INFINITE, INFINITE, INFINITE]},
+    Case{name: "atan2 at the edges", found: Surface.atan2(&ea, &eb), shape: [15], values: [0.0, -0.0, 0.7853981633974483, 2.356194490192345, -2.356194490192345, -1.5707963267948966, 1.5707963267948966, 1.554131203080956, -3.141592653589793, 3.141592653589793, -0.7853981633974483, 2.356194490192345, 0.7853981633974483, 3.141592653589793, NAN]},
+    Case{name: "logaddexp at the edges", found: Surface.logaddexp(&ea, &eb), shape: [15], values: [INFINITE, INFINITE, INFINITE, INFINITE, -INFINITE, 3.0, 1.0e20, 6.002735699378536, 0.6931471805599453, 0.04858735157374206, 3.0024756851377306, 3.0024756851377306, 1.0e308, 7.0, NAN]},
+    Case{name: "logaddexp2 at the edges", found: Surface.logaddexp2(&ea, &eb), shape: [15], values: [INFINITE, INFINITE, INFINITE, INFINITE, -INFINITE, 3.0, 1.0e20, 6.0239599682858405, 1.0, 0.16992500144231237, 3.0223678130284544, 3.0223678130284544, 1.0e308, 7.0, NAN]},
+    Case{name: "remainder at the edges", found: Surface.remainder(&ea, &eb), shape: [15], values: [5.0, INFINITE, NAN, NAN, NAN, NAN, 1.0, 0.09999999999999967, NAN, -0.0, 0.0, -0.0, 0.0, -INFINITE, NAN]},
+    Case{name: "fmod at the edges", found: Surface.fmod(&ea, &eb), shape: [15], values: [5.0, -5.0, NAN, NAN, NAN, NAN, 1.0, 0.09999999999999967, NAN, 0.0, -0.0, 0.0, 0.0, 7.0, NAN]},
+    Case{name: "hypot at the edges", found: Surface.hypot(&ea, &eb), shape: [15], values: [INFINITE, INFINITE, INFINITE, INFINITE, INFINITE, INFINITE, 1.0e20, 6.000833275470999, 0.0, 3.0, 4.242640687119285, 4.242640687119285, 1.4142135623730951e308, INFINITE, NAN]},
+    Case{name: "copysign at the edges", found: Surface.copysign(&ea, &eb), shape: [15], values: [5.0, 5.0, INFINITE, -INFINITE, -INFINITE, INFINITE, 1.0e20, 6.0, -0.0, -0.0, 3.0, -3.0, 1.0e308, -7.0, NAN]},
+    Case{name: "maximum at the edges", found: Surface.maximum(&ea, &eb), shape: [15], values: [INFINITE, INFINITE, INFINITE, INFINITE, -INFINITE, 3.0, 1.0e20, 6.0, -0.0, 0.0, 3.0, 3.0, 1.0e308, 7.0, NAN]},
+    Case{name: "minimum at the edges", found: Surface.minimum(&ea, &eb), shape: [15], values: [5.0, -5.0, INFINITE, -INFINITE, -INFINITE, -INFINITE, 3.0, 0.1, -0.0, -3.0, -3.0, -3.0, 1.0e308, -INFINITE, NAN]}
+  ]
+}
+
+/// Functions of one element.
+fn functions() -> Array[Case] {
+  let x = v([-2.7, -1.0, -0.4, 0.0, 0.3, 0.9, 1.0, 2.5, NAN, INFINITE, -INFINITE])
+
+  [
+    Case{name: "acos", found: Surface.acos(&x), shape: [11], values: [NAN, 3.141592653589793, 1.9823131728623846, 1.5707963267948966, 1.266103672779499, 0.45102681179626236, 0.0, NAN, NAN, NAN, NAN]},
+    Case{name: "acosh", found: Surface.acosh(&x), shape: [11], values: [NAN, NAN, NAN, NAN, NAN, NAN, 0.0, 1.566799236972411, NAN, INFINITE, NAN]},
+    Case{name: "asin", found: Surface.asin(&x), shape: [11], values: [NAN, -1.5707963267948966, -0.41151684606748806, 0.0, 0.30469265401539747, 1.1197695149986342, 1.5707963267948966, NAN, NAN, NAN, NAN]},
+    Case{name: "asinh", found: Surface.asinh(&x), shape: [11], values: [-1.7190518512089272, -0.881373587019543, -0.3900353197707153, 0.0, 0.29567304756342244, 0.8088669356527824, 0.881373587019543, 1.6472311463710958, NAN, INFINITE, -INFINITE]},
+    Case{name: "atan", found: Surface.atan(&x), shape: [11], values: [-1.2160906747839564, -0.7853981633974483, -0.3805063771123649, 0.0, 0.2914567944778671, 0.7328151017865067, 0.7853981633974483, 1.1902899496825317, NAN, 1.5707963267948966, -1.5707963267948966]},
+    Case{name: "atanh", found: Surface.atanh(&x), shape: [11], values: [NAN, -INFINITE, -0.42364893019360184, 0.0, 0.30951960420311175, 1.4722194895832204, INFINITE, NAN, NAN, NAN, NAN]},
+    Case{name: "ceil", found: Surface.ceil(&x), shape: [11], values: [-2.0, -1.0, -0.0, 0.0, 1.0, 1.0, 1.0, 3.0, NAN, INFINITE, -INFINITE]},
+    Case{name: "floor", found: Surface.floor(&x), shape: [11], values: [-3.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 2.0, NAN, INFINITE, -INFINITE]},
+    Case{name: "trunc", found: Surface.trunc(&x), shape: [11], values: [-2.0, -1.0, -0.0, 0.0, 0.0, 0.0, 1.0, 2.0, NAN, INFINITE, -INFINITE]},
+    Case{name: "frac", found: Surface.frac(&x), shape: [11], values: [-0.7000000000000002, 0.0, -0.4, 0.0, 0.3, 0.9, 0.0, 0.5, NAN, NAN, NAN]},
+    Case{name: "cosh", found: Surface.cosh(&x), shape: [11], values: [7.473468618806293, 1.5430806348152437, 1.0810723718384547, 1.0, 1.0453385141288605, 1.4330863854487743, 1.5430806348152437, 6.132289479663686, NAN, INFINITE, INFINITE]},
+    Case{name: "sinh", found: Surface.sinh(&x), shape: [11], values: [-7.406263106066543, -1.1752011936438014, -0.4107523258028155, 0.0, 0.3045202934471426, 1.0265167257081753, 1.1752011936438014, 6.0502044810397875, NAN, INFINITE, -INFINITE]},
+    Case{name: "tan", found: Surface.tan(&x), shape: [11], values: [0.4727276291030373, -1.557407724654902, -0.4227932187381618, 0.0, 0.3093362496096232, 1.260158217550339, 1.557407724654902, -0.7470222972386602, NAN, NAN, NAN]},
+    Case{name: "erf", found: Surface.erf(&x), shape: [11], values: [-0.9998656672600594, -0.8427007929497148, -0.42839235504666845, 0.0, 0.3286267594591274, 0.7969082124228319, 0.8427007929497148, 0.999593047982555, NAN, 1.0, -1.0]},
+    Case{name: "erfc", found: Surface.erfc(&x), shape: [11], values: [1.9998656672600594, 1.8427007929497148, 1.4283923550466684, 1.0, 0.6713732405408726, 0.20309178757716806, 0.15729920705028516, 0.0004069520174449589, NAN, 0.0, 2.0]},
+    Case{name: "erfinv", found: Surface.erfinv(&x), shape: [11], values: [NAN, -INFINITE, -0.37080715859355795, 0.0, 0.2724627147267544, 1.1630871536766743, INFINITE, NAN, NAN, NAN, NAN]},
+    Case{name: "exp2", found: Surface.exp2(&x), shape: [11], values: [0.1538930516681145, 0.5, 0.757858283255199, 1.0, 1.2311444133449163, 1.8660659830736148, 2.0, 5.656854249492381, NAN, INFINITE, 0.0]},
+    Case{name: "expm1", found: Surface.expm1(&x), shape: [11], values: [-0.9327944872602503, -0.6321205588285577, -0.32967995396436073, 0.0, 0.3498588075760031, 1.4596031111569496, 1.7182818284590453, 11.182493960703473, NAN, INFINITE, -1.0]},
+    Case{name: "log1p", found: Surface.log1p(&x), shape: [11], values: [NAN, -INFINITE, -0.5108256237659907, 0.0, 0.26236426446749106, 0.6418538861723948, 0.6931471805599453, 1.252762968495368, NAN, INFINITE, NAN]},
+    Case{name: "log2", found: Surface.log2(&x), shape: [11], values: [NAN, NAN, NAN, -INFINITE, -1.7369655941662063, -0.15200309344504995, 0.0, 1.3219280948873624, NAN, INFINITE, NAN]},
+    Case{name: "log10", found: Surface.log10(&x), shape: [11], values: [NAN, NAN, NAN, -INFINITE, -0.5228787452803376, -0.045757490560675115, 0.0, 0.3979400086720376, NAN, INFINITE, NAN]},
+    Case{name: "lgamma", found: Surface.lgamma(&x), shape: [11], values: [-0.0714070853156458, INFINITE, 1.31452458994339, INFINITE, 1.0957979948180756, 0.06637623973474305, 0.0, 0.2846828704729192, NAN, INFINITE, -INFINITE]},
+    Case{name: "digamma", found: Surface.digamma(&x), shape: [11], values: [-1.1153471291406882, NAN, 0.9593807861068092, -INFINITE, -3.502524222200133, -0.7549269499470515, -0.5772156649015329, 0.7031566406452432, NAN, INFINITE, NAN]},
+    Case{name: "i0", found: Surface.i0(&x), shape: [11], values: [3.841650976595935, 1.2660658777520082, 1.0404017822293414, 1.0, 1.0226268793515967, 1.2129851657286845, 1.2660658777520082, 3.289839144050123, NAN, INFINITE, INFINITE]},
+    Case{name: "logit", found: Surface.logit(&x), shape: [11], values: [NAN, NAN, NAN, -INFINITE, -0.8472978603872037, 2.1972245773362196, INFINITE, NAN, NAN, NAN, NAN]},
+    Case{name: "reciprocal", found: Surface.reciprocal(&x), shape: [11], values: [-0.37037037037037035, -1.0, -2.5, INFINITE, 3.3333333333333335, 1.1111111111111112, 1.0, 0.4, NAN, 0.0, -0.0]},
+    Case{name: "sinc", found: Surface.sinc(&x), shape: [11], values: [0.09537707681490445, 3.8981718325193755e-17, 0.756826728640657, 1.0, 0.8583936913341398, 0.10929240478705181, 3.8981718325193755e-17, 0.12732395447351627, NAN, NAN, NAN]},
+    Case{name: "sign", found: Surface.sign(&x), shape: [11], values: [-1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0, NAN, 1.0, -1.0]},
+    Case{name: "signbit", found: Surface.signbit(&x), shape: [11], values: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]}
+  ]
+}
+
+/// Functions of two elements.
+fn pairs() -> Array[Case] {
+  let x = v([-2.7, -1.0, -0.4, 0.0, 0.3, 0.9, 1.0, 2.5, NAN, INFINITE, -INFINITE])
+  let y = v([1.3, -2.0, 0.5, 0.0, -0.7, 2.0, 0.0, -1.1, 1.0, 2.0, 3.0])
+
+  [
+    Case{name: "atan2", found: Surface.atan2(&x, &y), shape: [11], values: [-1.1220729827841756, -2.677945044588987, -0.6747409422235527, 0.0, 2.7367008673047097, 0.4228539261329407, 1.5707963267948966, 1.9853032013796825, NAN, 1.5707963267948966, -1.5707963267948966]},
+    Case{name: "logaddexp", found: Surface.logaddexp(&x, &y), shape: [11], values: [1.3181499279178097, -0.6867383124817772, 0.8411538747320878, 0.6931471805599453, 0.6132616875182229, 2.2873353251154307, 1.3132616875182228, 2.526957093008208, NAN, INFINITE, 3.0]},
+    Case{name: "logaddexp2", found: Surface.logaddexp2(&x, &y), shape: [11], values: [1.3874628412503394, -0.4150374992788438, 1.1190718239605952, 1.0, 0.8849625007211561, 2.552393299004467, 1.584962500721156, 2.6143260350690323, NAN, INFINITE, 3.0]},
+    Case{name: "remainder", found: Surface.remainder(&x, &y), shape: [11], values: [1.2, -1.0, 0.09999999999999998, NAN, -0.39999999999999997, 0.9, NAN, -0.8000000000000003, NAN, NAN, NAN]},
+    Case{name: "fmod", found: Surface.fmod(&x, &y), shape: [11], values: [-0.10000000000000009, -1.0, -0.4, NAN, 0.3, 0.9, NAN, 0.2999999999999998, NAN, NAN, NAN]},
+    Case{name: "copysign", found: Surface.copysign(&x, &y), shape: [11], values: [2.7, -1.0, 0.4, 0.0, -0.3, 0.9, 1.0, -2.5, NAN, INFINITE, INFINITE]},
+    Case{name: "hypot", found: Surface.hypot(&x, &y), shape: [11], values: [2.9966648127543394, 2.23606797749979, 0.6403124237432849, 0.0, 0.7615773105863908, 2.1931712199461306, 1.0, 2.7313000567495327, NAN, INFINITE, INFINITE]},
+    Case{name: "heaviside", found: Surface.heaviside(&x, &y), shape: [11], values: [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, NAN, 1.0, 0.0]},
+    Case{name: "xlogy", found: Surface.xlogy(&x, &y), shape: [11], values: [-0.7083835140622259, NAN, 0.2772588722239781, 0.0, NAN, 0.6238324625039507, -INFINITE, NAN, NAN, INFINITE, -INFINITE]},
+    Case{name: "fmax", found: Surface.fmax(&x, &y), shape: [11], values: [1.3, -1.0, 0.5, 0.0, 0.3, 2.0, 1.0, 2.5, 1.0, INFINITE, 3.0]},
+    Case{name: "fmin", found: Surface.fmin(&x, &y), shape: [11], values: [-2.7, -2.0, -0.4, 0.0, -0.7, 0.9, 0.0, -1.1, 1.0, 2.0, -INFINITE]},
+    Case{name: "maximum", found: Surface.maximum(&x, &y), shape: [11], values: [1.3, -1.0, 0.5, 0.0, 0.3, 2.0, 1.0, 2.5, NAN, INFINITE, 3.0]},
+    Case{name: "minimum", found: Surface.minimum(&x, &y), shape: [11], values: [-2.7, -2.0, -0.4, 0.0, -0.7, 0.9, 0.0, -1.1, NAN, 2.0, -INFINITE]}
+  ]
+}
+
+/// The short names of the same operations.
+fn direct() -> Array[Case] {
+  let x = v([-2.7, -1.0, -0.4, 0.0, 0.3, 0.9, 1.0, 2.5, NAN, INFINITE, -INFINITE])
+  let y = v([1.3, -2.0, 0.5, 0.0, -0.7, 2.0, 0.0, -1.1, 1.0, 2.0, 3.0])
+  let i = like([12.0, -7.0, 5.0, 0.0, 255.0, -128.0], [6], Dtypes.Int64)
+  let j = like([10.0, 3.0, -2.0, 4.0, 1.0, 7.0], [6], Dtypes.Int64)
+  let s = like([1.0, 2.0, 0.0, 3.0, 4.0, 1.0], [6], Dtypes.Int64)
+
+  [
+    Case{name: "neg", found: Direct.neg(&x), shape: [11], values: [2.7, 1.0, 0.4, -0.0, -0.3, -0.9, -1.0, -2.5, NAN, -INFINITE, INFINITE]},
+    Case{name: "sqrt", found: Direct.sqrt(&x), shape: [11], values: [NAN, NAN, NAN, 0.0, 0.5477225575051661, 0.9486832980505138, 1.0, 1.5811388300841898, NAN, INFINITE, NAN]},
+    Case{name: "rsqrt", found: Direct.rsqrt(&x), shape: [11], values: [NAN, NAN, NAN, INFINITE, 1.8257418583505538, 1.0540925533894598, 1.0, 0.6324555320336759, NAN, 0.0, NAN]},
+    Case{name: "sin", found: Direct.sin(&x), shape: [11], values: [-0.4273798802338298, -0.8414709848078965, -0.3894183423086505, 0.0, 0.29552020666133955, 0.7833269096274834, 0.8414709848078965, 0.5984721441039564, NAN, NAN, NAN]},
+    Case{name: "cos", found: Direct.cos(&x), shape: [11], values: [-0.9040721420170612, 0.5403023058681398, 0.9210609940028851, 1.0, 0.955336489125606, 0.6216099682706644, 0.5403023058681398, -0.8011436155469337, NAN, NAN, NAN]},
+    Case{name: "exp", found: Direct.exp(&x), shape: [11], values: [0.06720551273974976, 0.36787944117144233, 0.6703200460356393, 1.0, 1.3498588075760032, 2.45960311115695, 2.718281828459045, 12.182493960703473, NAN, INFINITE, 0.0]},
+    Case{name: "log", found: Direct.log(&x), shape: [11], values: [NAN, NAN, NAN, -INFINITE, -1.2039728043259361, -0.10536051565782628, 0.0, 0.9162907318741551, NAN, INFINITE, NAN]},
+    Case{name: "tanh", found: Direct.tanh(&x), shape: [11], values: [-0.9910074536781177, -0.7615941559557649, -0.3799489622552249, 0.0, 0.2913126124515909, 0.7162978701990245, 0.7615941559557649, 0.9866142981514303, NAN, 1.0, -1.0]},
+    Case{name: "arccos", found: Direct.arccos(&x), shape: [11], values: [NAN, 3.141592653589793, 1.9823131728623846, 1.5707963267948966, 1.266103672779499, 0.45102681179626236, 0.0, NAN, NAN, NAN, NAN]},
+    Case{name: "arcsin", found: Direct.arcsin(&x), shape: [11], values: [NAN, -1.5707963267948966, -0.41151684606748806, 0.0, 0.30469265401539747, 1.1197695149986342, 1.5707963267948966, NAN, NAN, NAN, NAN]},
+    Case{name: "arctan", found: Direct.arctan(&x), shape: [11], values: [-1.2160906747839564, -0.7853981633974483, -0.3805063771123649, 0.0, 0.2914567944778671, 0.7328151017865067, 0.7853981633974483, 1.1902899496825317, NAN, 1.5707963267948966, -1.5707963267948966]},
+    Case{name: "pow", found: Direct.pow(&x, &y), shape: [11], values: [NAN, 1.0, NAN, 1.0, 2.32281767311983, 0.81, 1.0, 0.3649774146221923, NAN, INFINITE, -INFINITE]},
+    Case{name: "eq", found: Direct.eq(&x, &y), shape: [11], values: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "ne", found: Direct.ne(&x, &y), shape: [11], values: [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]},
+    Case{name: "lt", found: Direct.lt(&x, &y), shape: [11], values: [1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
+    Case{name: "le", found: Direct.le(&x, &y), shape: [11], values: [1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
+    Case{name: "gt", found: Direct.gt(&x, &y), shape: [11], values: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]},
+    Case{name: "ge", found: Direct.ge(&x, &y), shape: [11], values: [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]},
+    Case{name: "arctan2", found: Direct.arctan2(&x, &y), shape: [11], values: [-1.1220729827841756, -2.677945044588987, -0.6747409422235527, 0.0, 2.7367008673047097, 0.4228539261329407, 1.5707963267948966, 1.9853032013796825, NAN, 1.5707963267948966, -1.5707963267948966]},
+    Case{name: "bitwiseOr", found: Direct.bitwiseOr(&i, &j), shape: [6], values: [14.0, -5.0, -1.0, 4.0, 255.0, -121.0]},
+    Case{name: "bitwiseXor", found: Direct.bitwiseXor(&i, &j), shape: [6], values: [6.0, -6.0, -5.0, 4.0, 254.0, -121.0]},
+    Case{name: "bitwiseAnd", found: Direct.bitwiseAnd(&i, &j), shape: [6], values: [8.0, 1.0, 4.0, 0.0, 1.0, 0.0]},
+    Case{name: "bitwiseLeftShift", found: Direct.bitwiseLeftShift(&i, &s), shape: [6], values: [24.0, -28.0, 5.0, 0.0, 4080.0, -256.0]},
+    Case{name: "bitwiseRightShift", found: Direct.bitwiseRightShift(&i, &s), shape: [6], values: [6.0, -2.0, 5.0, 0.0, 15.0, -64.0]}
+  ]
+}
+
+/// Extrema along an axis.
+fn extrema() -> Array[Case] {
+  let m = t([3.0, -1.0, 2.0, 0.0, 7.0, -5.0], [2, 3])
+  let holed = t([3.0, NAN, 2.0, 0.0, 7.0, -5.0], [2, 3])
+
+  [
+    Case{name: "amin rows", found: Direct.amin(&m, 1, false), shape: [2], values: [-1.0, -5.0]},
+    Case{name: "amax columns", found: Direct.amax(&m, 0, true), shape: [1, 3], values: [3.0, 7.0, 2.0]},
+    Case{name: "amax with undefined", found: Direct.amax(&holed, 1, false), shape: [2], values: [NAN, 7.0]}
+  ]
+}
+
+/// Predicates and comparisons.
+fn logic() -> Array[Case] {
+  let x = v([-2.7, -1.0, -0.4, 0.0, 0.3, 0.9, 1.0, 2.5, NAN, INFINITE, -INFINITE])
+  let y = v([1.3, -2.0, 0.5, 0.0, -0.7, 2.0, 0.0, -1.1, 1.0, 2.0, 3.0])
+  let z = v([2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, -9.0, 10.0, 11.0, 12.0])
+  let near = v([-2.7, -1.001, -0.3996, 0.0, 0.30149999999999993, 0.90045, 0.9995, 2.5075, NAN, INFINITE, INFINITE])
+  let m = t([3.0, -1.0, 2.0, 0.0, 7.0, -5.0], [2, 3])
+  let holed = t([3.0, NAN, 2.0, 0.0, 7.0, -5.0], [2, 3])
+
+  [
+    Case{name: "logicalNot", found: Math.logicalNot(&x), shape: [11], values: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "addcdiv", found: Math.addcdiv(&x, &y, &z, 0.5), shape: [11], values: [-2.375, -1.3333333333333333, -0.3375, 0.0, 0.24166666666666667, 1.042857142857143, 1.0, 2.561111111111111, NAN, INFINITE, -INFINITE]},
+    Case{name: "nanToNum", found: Math.nanToNum(&x, 7.0, 8.0, -9.0), shape: [11], values: [-2.7, -1.0, -0.4, 0.0, 0.3, 0.9, 1.0, 2.5, 7.0, 8.0, -9.0]},
+    Case{name: "isnan", found: Math.isnan(&x), shape: [11], values: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]},
+    Case{name: "isinf", found: Math.isinf(&x), shape: [11], values: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]},
+    Case{name: "isfinite", found: Math.isfinite(&x), shape: [11], values: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]},
+    Case{name: "isclose", found: Math.isclose(&x, &near, 0.001, 0.0), shape: [11], values: [1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]},
+    Case{name: "equal", found: Logic.equal(&x, &y), shape: [11], values: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "greaterEqual", found: Logic.greaterEqual(&x, &y), shape: [11], values: [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]},
+    Case{name: "less", found: Logic.less(&x, &y), shape: [11], values: [1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
+    Case{name: "lessEqual", found: Logic.lessEqual(&x, &y), shape: [11], values: [1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
+    Case{name: "notEqual", found: Logic.notEqual(&x, &y), shape: [11], values: [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]},
+    Case{name: "logicalAnd", found: Logic.logicalAnd(&x, &y), shape: [11], values: [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0]},
+    Case{name: "logicalOr", found: Logic.logicalOr(&x, &y), shape: [11], values: [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]},
+    Case{name: "logicalXor", found: Logic.logicalXor(&x, &y), shape: [11], values: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]},
+    Case{name: "max", found: Logic.max(&m), shape: [], values: [7.0]},
+    Case{name: "min", found: Logic.min(&m), shape: [], values: [-5.0]},
+    Case{name: "max with undefined", found: Logic.max(&holed), shape: [], values: [NAN]}
+  ]
+}
+
+/// Bounds, quotients, and buckets.
+fn ranges() -> Array[Case] {
+  let x = v([-2.7, -1.0, -0.4, 0.0, 0.3, 0.9, 1.0, 2.5, NAN, INFINITE, -INFINITE])
+  let y = v([1.3, -2.0, 0.5, 0.0, -0.7, 2.0, 0.0, -1.1, 1.0, 2.0, 3.0])
+  let z = v([2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, -9.0, 10.0, 11.0, 12.0])
+  let i = like([12.0, -7.0, 5.0, 0.0, 255.0, -128.0], [6], Dtypes.Int64)
+  let j = like([10.0, 3.0, -2.0, 4.0, 1.0, 7.0], [6], Dtypes.Int64)
+  let q = v([0.0, 1.0, 2.0, 3.0, 5.0, 9.0])
+  let edges = v([1.0, 3.0, 5.0])
+
+  [
+    Case{name: "clampMin", found: Numeric.clampMin(&x, -0.5), shape: [11], values: [-0.5, -0.5, -0.4, 0.0, 0.3, 0.9, 1.0, 2.5, NAN, INFINITE, -0.5]},
+    Case{name: "clampMax", found: Numeric.clampMax(&x, 0.5), shape: [11], values: [-2.7, -1.0, -0.4, 0.0, 0.3, 0.5, 0.5, 0.5, NAN, 0.5, -INFINITE]},
+    Case{name: "floorDivide", found: Numeric.floorDivide(&x, &z), shape: [11], values: [-2.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, NAN, INFINITE, -INFINITE]},
+    Case{name: "floorDivide negative", found: Numeric.floorDivide(&i, &j), shape: [6], values: [1.0, -3.0, -3.0, 0.0, 255.0, -19.0]},
+    Case{name: "cumulativeTrapezoid", found: Numeric.cumulativeTrapezoid(&z, 0.5), shape: [10], values: [1.25, 3.0, 5.25, 8.0, 11.25, 15.0, 14.75, 15.0, 20.25, 26.0]},
+    Case{name: "isposinf", found: Numeric.isposinf(&x), shape: [11], values: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]},
+    Case{name: "isneginf", found: Numeric.isneginf(&x), shape: [11], values: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
+    Case{name: "bucketize left", found: Numeric.bucketize(&q, &edges, false), shape: [6], values: [0.0, 0.0, 1.0, 1.0, 2.0, 3.0]},
+    Case{name: "bucketize right", found: Numeric.bucketize(&q, &edges, true), shape: [6], values: [0.0, 1.0, 1.0, 2.0, 3.0, 3.0]},
+    Case{name: "trueDivide", found: Bitwise.trueDivide(&i, &j), shape: [6], values: [1.2, -2.3333333333333335, -2.5, 0.0, 255.0, -18.285714285714285]},
+    Case{name: "floatPower", found: Bitwise.floatPower(&x, &y), shape: [11], values: [NAN, 1.0, NAN, 1.0, 2.32281767311983, 0.81, 1.0, 0.3649774146221923, NAN, INFINITE, -INFINITE]}
+  ]
+}
+
+/// Operations named after their tensor.
+fn methods() -> Array[Case] {
+  let x = v([-2.7, -1.0, -0.4, 0.0, 0.3, 0.9, 1.0, 2.5, NAN, INFINITE, -INFINITE])
+  let m = t([3.0, -1.0, 2.0, 0.0, 7.0, -5.0], [2, 3])
+  let w = t([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+  let c = t([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0], [2, 3, 2])
+
+  [
+    Case{name: "newZeros", found: Methods.newZeros(&m, &[2]), shape: [2], values: [0.0, 0.0]},
+    Case{name: "newOnes", found: Methods.newOnes(&m, &[2, 1]), shape: [2, 1], values: [1.0, 1.0]},
+    Case{name: "newFull", found: Methods.newFull(&m, &[2], 3.5), shape: [2], values: [3.5, 3.5]},
+    Case{name: "newTensor", found: Methods.newTensor(&m, &[1.0, 2.0], &[1, 2]), shape: [1, 2], values: [1.0, 2.0]},
+    Case{name: "reshapeAs", found: Methods.reshapeAs(&m, &w), shape: [3, 2], values: [3.0, -1.0, 2.0, 0.0, 7.0, -5.0]},
+    Case{name: "viewAs", found: Methods.viewAs(&m, &w), shape: [3, 2], values: [3.0, -1.0, 2.0, 0.0, 7.0, -5.0]},
+    Case{name: "nbytes", found: one(F.fromInt(Methods.nbytes(&m))), shape: [], values: [48.0]},
+    Case{name: "isSameSize", found: flag(Methods.isSameSize(&m, &w)), shape: [], values: [0.0]},
+    Case{name: "tolist", found: Ok(v(Methods.tolist(&m))), shape: [6], values: [3.0, -1.0, 2.0, 0.0, 7.0, -5.0]},
+    Case{name: "diagonal above", found: Methods.diagonal(&m, 1), shape: [2], values: [-1.0, -5.0]},
+    Case{name: "diagonal below", found: Methods.diagonal(&m, -1), shape: [1], values: [0.0]},
+    Case{name: "movedim", found: Methods.movedim(&c, 0, 2), shape: [3, 2, 2], values: [0.0, 6.0, 1.0, 7.0, 2.0, 8.0, 3.0, 9.0, 4.0, 10.0, 5.0, 11.0]},
+    Case{name: "swapdims", found: Methods.swapdims(&c, 0, -1), shape: [2, 3, 2], values: [0.0, 6.0, 2.0, 8.0, 4.0, 10.0, 1.0, 7.0, 3.0, 9.0, 5.0, 11.0]},
+    Case{name: "msort", found: Methods.msort(&m), shape: [2, 3], values: [0.0, -1.0, -5.0, 3.0, 7.0, 2.0]},
+    Case{name: "prod", found: one(Methods.prod(&w)), shape: [], values: [720.0]},
+    Case{name: "any", found: flag(Methods.any(&m)), shape: [], values: [1.0]},
+    Case{name: "arccosh", found: Methods.arccosh(&x), shape: [11], values: [NAN, NAN, NAN, NAN, NAN, NAN, 0.0, 1.566799236972411, NAN, INFINITE, NAN]},
+    Case{name: "arcsinh", found: Methods.arcsinh(&x), shape: [11], values: [-1.7190518512089272, -0.881373587019543, -0.3900353197707153, 0.0, 0.29567304756342244, 0.8088669356527824, 0.881373587019543, 1.6472311463710958, NAN, INFINITE, -INFINITE]},
+    Case{name: "arctanh", found: Methods.arctanh(&x), shape: [11], values: [NAN, -INFINITE, -0.42364893019360184, 0.0, 0.30951960420311175, 1.4722194895832204, INFINITE, NAN, NAN, NAN, NAN]},
+    Case{name: "fix", found: Methods.fix(&x), shape: [11], values: [-2.0, -1.0, -0.0, 0.0, 0.0, 0.0, 1.0, 2.0, NAN, INFINITE, -INFINITE]}
+  ]
+}
+
+/// Calls outside the domain of their operation.
+fn refusals() -> Array[Str] {
+  var lines: Array[Str] = []
+
+  let x = v([-2.7, -1.0, -0.4, 0.0, 0.3, 0.9, 1.0, 2.5, NAN, INFINITE, -INFINITE])
+  let m = t([3.0, -1.0, 2.0, 0.0, 7.0, -5.0], [2, 3])
+
+  lines = lines.concat(accepted("a comparison of unmatched shapes", Direct.eq(&m, &x)))
+  lines = lines.concat(accepted("an axis outside the rank", Direct.amin(&m, 2, false)))
+  lines = lines.concat(accepted("a reshape to another count", Methods.viewAs(&m, &x)))
+
+  lines
+}
+
+fn referenceSchema() -> Validator.Validator[ReferenceFacts] {
+  Rules.schema([
+      Rules.check("mismatches", |f: ReferenceFacts| f.mismatches, |lines: Array[Str]| lines.isEmpty(), "Mismatches", "Every call answers its reference values and shape."),
+      Rules.check("refusals", |f: ReferenceFacts| f.refusals, |lines: Array[Str]| lines.isEmpty(), "Refusals", "Calls outside the domain of an operation are refused.")
+    ])
+}
+
+fn main() -> Int {
+  var mismatches: Array[Str] = []
+
+  for entry in extremes().concat(functions()).concat(pairs()).concat(direct()).concat(extrema()).concat(logic()).concat(ranges()).concat(methods()) { mismatches = mismatches.concat(mismatch(entry)) }
+
+  let facts = ReferenceFacts{mismatches: mismatches, refusals: refusals()}
+  let ran = Test.run(&Test.suite("PointwiseReference", &[Test.that("elementwise functions answer independent references", Rules.holds(&referenceSchema(), facts))]))
+
+  for line in facts.mismatches.concat(facts.refusals) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

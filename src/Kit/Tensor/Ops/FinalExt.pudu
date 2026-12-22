@@ -10,6 +10,7 @@ import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.Decomp as Decomp
 import Kit.Tensor.Ops.Decomp {LuFactor}
+import Kit.Tensor.Ops.Direct as Direct
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.Math as Math
 import Kit.Tensor.Ops.Signal {ComplexPair}
@@ -128,7 +129,7 @@ export fn lobpcgTop1(matrix: &Tensor, maxIter: Int, tol: Float64) -> Fallible[Ei
   if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 {
     return Error.fail(Error.ShapeMismatch, "lobpcgTop1 requires a non-empty square matrix")
   }
-  if maxIter < 1 || tol < 0.0 { return Error.fail(Error.InvalidArgument, "invalid lobpcgTop1 parameters") }
+  if maxIter < 1 || !(tol >= 0.0) { return Error.fail(Error.InvalidArgument, "invalid lobpcgTop1 parameters") }
 
   let n = matrix.shape[0]
   var v: Array[Float64] = []
@@ -257,7 +258,7 @@ export fn tensorsolve(a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn hfft2(real: &Tensor, imag: &Tensor, outCols: Int) -> Fallible[Tensor] {
-  let inv = SpectralExt.irfft2(real, imag, outCols)?
+  let inv = SpectralExt.irfft2(real, &Direct.neg(imag)?, outCols)?
   let scale = F.fromInt(real.shape[0] * outCols)
   var out: Array[Float64] = []
 

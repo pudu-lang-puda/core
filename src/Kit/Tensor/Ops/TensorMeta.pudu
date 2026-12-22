@@ -14,6 +14,7 @@ import Kit.Core.Platform.Device as Devices
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
+import Kit.Random.Sources.LowDiscrepancy as LowDiscrepancy
 import Kit.Random.Sources.Stream {Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Construct.Create as Create
@@ -52,21 +53,6 @@ export type Event = { id: Int, recorded: Bool, elapsedMs: Float64 } derives Show
 
 @since("0.1.0")
 export type SobolEngine = { dimension: Int, drawn: Int, scramble: Bool, seed: Int } derives Show, Ord, Encode, Decode
-
-/// Bit width for Sobol direction numbers (30-bit unsigned precision).
-const SOBOL_BITS: Int = 30
-
-/// Normalization factor `1 / 2^30`.
-const SOBOL_INV_SCALE: Float64 = 9.313225746154785e-10
-
-/// Maximum supported Sobol dimension.
-const SOBOL_MAX_DIM: Int = 16
-
-/// Primitive polynomial degrees for Sobol dimensions 1..=15 (dimension 0 is van der Corput).
-const SOBOL_DEGS: Array[Int] = [1, 2, 3, 3, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6]
-
-/// Primitive polynomial coefficient masks (excluding leading and constant 1 bits) for dimensions 1..=15.
-const SOBOL_POLYS: Array[Int] = [0, 1, 1, 2, 1, 4, 2, 4, 7, 11, 13, 14, 1, 13, 16]
 
 /** Builds a row-major tensor from `values`, `dims`, and `dtype`. */
 @since("0.1.0")
@@ -401,8 +387,8 @@ export fn setRngState(gen: &Generator, state: UInt64) -> Generator {
 /** Constructs a validated `SobolEngine` for `dimension` in `1..=16`. */
 @since("0.1.0")
 export fn sobolEngine(dimension: Int, scramble: Bool, seedValue: Int) -> Fallible[SobolEngine] {
-  if dimension < 1 || dimension > SOBOL_MAX_DIM {
-    return Error.fail(Error.InvalidArgument, "sobolEngine dimension must be in 1..=" + SOBOL_MAX_DIM.toText())
+  if dimension < 1 || dimension > LowDiscrepancy.MAX_DIMENSION {
+    return Error.fail(Error.InvalidArgument, "sobolEngine dimension must be in 1..=" + LowDiscrepancy.MAX_DIMENSION.toText())
   }
 
   Ok(SobolEngine{dimension: dimension, drawn: 0, scramble: scramble, seed: seedValue})
@@ -414,17 +400,17 @@ export fn sobolDraw(engine: &SobolEngine, n: Int) -> Fallible[(SobolEngine, Tens
   if n < 0 { return Error.fail(Error.InvalidArgument, "sobolDraw count n must be non-negative") }
 
   let dim = engine.dimension
-  var dirTable: Array[Array[UInt64]] = []
+  var tables: Array[Array[UInt64]] = []
   var shifts: Array[UInt64] = []
   var sStream = Streams.seeded(engine.seed)
 
   for d in 0..dim {
-    dirTable = dirTable.push(sobolDirections(d))
+    tables = tables.push(LowDiscrepancy.directions(d))
     if engine.scramble {
       let (nextS, bits) = Streams.nextBits(&sStream)
 
       sStream = nextS
-      shifts = shifts.push(bits >> 34)
+      shifts = shifts.push(bits >> (64 - LowDiscrepancy.COORDINATE_BITS))
     } else {
       shifts = shifts.push(0u64)
     }
@@ -433,55 +419,10 @@ export fn sobolDraw(engine: &SobolEngine, n: Int) -> Fallible[(SobolEngine, Tens
   var out: Array[Float64] = []
 
   for step in 0..n {
-    let idx = engine.drawn + step + 1
-    let gray = idx ^ (idx >> 1)
-
-    for d in 0..dim {
-      var acc = shifts[d]
-      var g = gray
-      var bit = 0
-
-      while g > 0 && bit < SOBOL_BITS {
-        if g % 2 == 1 { acc = acc ^ dirTable[d][bit] }
-        g = g >> 1
-        bit = bit + 1
-      }
-
-      let whole = Option.unwrapOr(convertInteger[Int](acc), 0)
-
-      out = out.push(F.fromInt(whole) * SOBOL_INV_SCALE)
-    }
+    for d in 0..dim { out = out.push(LowDiscrepancy.coordinate(&tables[d], engine.drawn + step + 1, shifts[d])) }
   }
 
   let tensor = Tensors.fromValues(&out, &[n, dim], Dtypes.Float64)?
 
   Ok((SobolEngine{..*engine, drawn: engine.drawn + n}, tensor))
-}
-
-/// Computes the 30 direction numbers for Sobol dimension `d`.
-fn sobolDirections(d: Int) -> Array[UInt64] {
-  var v: Array[UInt64] = []
-
-  if d == 0 {
-    for i in 0..SOBOL_BITS { v = v.push(1u64 << (SOBOL_BITS - 1 - i)) }
-
-    return v
-  }
-
-  let deg = SOBOL_DEGS[d - 1]
-  let poly = SOBOL_POLYS[d - 1]
-
-  for i in 0..deg { v = v.push(1u64 << (SOBOL_BITS - 1 - i)) }
-
-  for i in deg..SOBOL_BITS {
-    var nextV = v[i - deg] ^ (v[i - deg] >> deg)
-
-    for k in 1..deg {
-      if ((poly >> (deg - 1 - k)) % 2) == 1 { nextV = nextV ^ v[i - k] }
-    }
-
-    v = v.push(nextV)
-  }
-
-  v
 }

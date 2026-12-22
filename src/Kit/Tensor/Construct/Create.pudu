@@ -43,6 +43,9 @@ export fn scalar(value: Float64, dtype: DType) -> Tensor {
 @since("0.1.0")
 export fn arange(start: Float64, stop: Float64, step: Float64, dtype: DType) -> Fallible[Tensor] {
   if step == 0.0 { return Error.fail(Error.InvalidArgument, "arange step must not be zero") }
+  if !F.isFinite(start) || !F.isFinite(stop) || !F.isFinite(step) {
+    return Error.fail(Error.InvalidArgument, "arange bounds and step must be finite")
+  }
 
   let span = F.ceil((stop - start) / step)
   let length = match F.toInt(span) {

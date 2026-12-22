@@ -12,6 +12,7 @@ import Kit.Tensor.Ops.Decomp as Decomp
 import Kit.Tensor.Ops.Decomp {LuFactor}
 import Kit.Tensor.Ops.Eigen as Eigen
 import Kit.Tensor.Ops.Eigen {SvdFactor}
+import Kit.Tensor.Ops.Einsum as Einsum
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.LinalgExt as LinalgExt
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -273,8 +274,7 @@ export fn matrixNorm(matrix: &Tensor, kind: MatrixNormKind) -> Fallible[Float64]
 }
 
 /**
- * Evaluates common two-operand Einstein summation contractions:
- * `"ij,jk->ik"`, `"ij,kj->ik"`, `"ji,jk->ik"`, `"i,j->ij"`, `"bij,bjk->bik"`, `"ij,ij->"`.
+ * Evaluates an Einstein summation over two operands.
  *
  * @param equation contraction equation string
  * @param a left operand tensor
@@ -283,22 +283,4 @@ export fn matrixNorm(matrix: &Tensor, kind: MatrixNormKind) -> Fallible[Float64]
  */
 
 @since("0.1.0")
-export fn einsum2(equation: Str, a: &Tensor, b: &Tensor) -> Fallible[Tensor] {
-  if equation == "ij,jk->ik" || equation == "bij,bjk->bik" { return Linalg.matmul(a, b) }
-  if equation == "ij,kj->ik" { return Linalg.matmul(a, &View.t(b)?) }
-  if equation == "ji,jk->ik" { return Linalg.matmul(&View.t(a)?, b) }
-  if equation == "i,j->ij" { return Decomp.outer(a, b) }
-  if equation == "ij,ij->" {
-    if a.shape != b.shape { return Error.fail(Error.ShapeMismatch, "einsum ij,ij-> requires identical shapes") }
-
-    let av = Tensors.values(a)
-    let bv = Tensors.values(b)
-    var acc = 0.0
-
-    for i in 0..av.length() { acc = acc + av[i] * bv[i] }
-
-    return Tensors.fromValues(&[acc], &[], a.dtype)
-  }
-
-  Error.fail(Error.UnsupportedOperation, "unsupported einsum2 equation: " + equation)
-}
+export fn einsum2(equation: Str, a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Einsum.einsum(equation, &[*a, *b]) }

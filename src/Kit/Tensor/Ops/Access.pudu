@@ -145,7 +145,7 @@ export fn ger(a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Decomp.outer(a, b) }
 
 @since("0.1.0")
 export fn dist(a: &Tensor, b: &Tensor, p: Float64) -> Fallible[Float64] {
-  if a.shape != b.shape || p < 1.0 { return Error.fail(Error.InvalidArgument, "dist requires matching shapes and p >= 1.0") }
+  if a.shape != b.shape || !(p >= 1.0) { return Error.fail(Error.InvalidArgument, "dist requires matching shapes and p >= 1.0") }
 
   let av = Tensors.values(a)
   let bv = Tensors.values(b)

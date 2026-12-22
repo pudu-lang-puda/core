@@ -28,7 +28,14 @@ Remaining portable tensor, linear-algebra, and spectral utilities: `histogram` w
   **A**: Reduces N-D tensor inversion directly to exact LU-based 2D matrix inversion with zero duplicated solver logic.
 - **Q**: Why stop `lobpcgTop1` on the residual instead of on successive values?
   **A**: The residual measures how far `v` is from an eigenvector, which is what the caller needs. Successive values can agree while the vector is still wrong, and a first estimate of zero made the relative comparison stop at once. _Rejected:_ comparing successive values. **RESOLVED**
+- **Q**: Why does `hfft2` conjugate its imaginary half before `irfft2`?
+  **A**: It applies the same conjugation as `SpectralExt.hfft`, so the two-dimensional forward transform uses the same sign convention as the one-dimensional one. _Rationale:_ one convention across the spectral modules. _Rejected:_ a separate sign for the two-dimensional case. **RESOLVED**
+
+- **Q**: What happens to a NaN setting that reaches a range check on this page?
+  **A**: It is refused. The changed checks are negated comparisons such as `!(tol >= 0.0)`, which is true for NaN, so the call fails instead of passing a NaN value on. Checks changed on this page: `!(tol >= 0.0)`. **RESOLVED**
 
 ## Referenced by
 
 - [[src/Kit/Tensor/README]]
+- [[test/Kit/LinearReferenceTest]]
+- [[test/Kit/UndefinedArgumentTest]]

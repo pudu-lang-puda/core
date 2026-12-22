@@ -6,6 +6,8 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
+import Kit.Core.Numeric.Gamma as Gamma
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Layout.View as View
@@ -15,15 +17,6 @@ import Kit.Tensor.Ops.Signal as Signal
 import Kit.Tensor.Ops.Special as Special
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
-
-fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), 0.0 / 0.0) }
-
-fn lgammaScalar(x: Float64) -> Fallible[Float64] {
-  let t = Tensors.fromValues(&[x], &[1], Dtypes.Float64)?
-  let r = Special.specialUnary(Special.Lgamma, &t)?
-
-  Ok(Tensors.values(&r)[0])
-}
 
 fn igammaSeries(a: Float64, x: Float64, logGammaA: Float64) -> Float64 {
   var ap = a
@@ -38,7 +31,7 @@ fn igammaSeries(a: Float64, x: Float64, logGammaA: Float64) -> Float64 {
     if F.abs(del) < F.abs(sum) * 1e-14 { break }
   }
 
-  sum * F.exp(-x + a * lnSafe(x) - logGammaA)
+  sum * F.exp(-x + a * Elementary.log(x) - logGammaA)
 }
 
 fn igammacCF(a: Float64, x: Float64, logGammaA: Float64) -> Float64 {
@@ -70,14 +63,14 @@ fn igammacCF(a: Float64, x: Float64, logGammaA: Float64) -> Float64 {
     if F.abs(del - 1.0) < 1e-14 { break }
   }
 
-  F.exp(-x + a * lnSafe(x) - logGammaA) * h
+  F.exp(-x + a * Elementary.log(x) - logGammaA) * h
 }
 
 fn igammaScalar(a: Float64, x: Float64) -> Fallible[Float64] {
   if a <= 0.0 || x < 0.0 { return Error.fail(Error.InvalidArgument, "igamma requires a > 0 and x >= 0") }
   if x == 0.0 { return Ok(0.0) }
 
-  let lga = lgammaScalar(a)?
+  let lga = Gamma.logGamma(a)
 
   if x < a + 1.0 { return Ok(igammaSeries(a, x, lga)) }
 
@@ -135,7 +128,7 @@ export fn mvlgamma(x: &Tensor, p: Int) -> Fallible[Tensor] {
   if p < 1 { return Error.fail(Error.InvalidArgument, "mvlgamma p must be >= 1") }
 
   let pf = F.fromInt(p)
-  let c = 0.25 * pf * (pf - 1.0) * lnSafe(F.pi())
+  let c = 0.25 * pf * (pf - 1.0) * Elementary.log(F.pi())
   var out: Array[Float64] = []
 
   for v in Tensors.values(x) {
@@ -143,7 +136,7 @@ export fn mvlgamma(x: &Tensor, p: Int) -> Fallible[Tensor] {
 
     var acc = c
 
-    for j in 1..(p + 1) { acc = acc + lgammaScalar(v + 0.5 * (1.0 - F.fromInt(j)))? }
+    for j in 1..(p + 1) { acc = acc + Gamma.logGamma(v + 0.5 * (1.0 - F.fromInt(j))) }
 
     out = out.push(acc)
   }
@@ -286,11 +279,13 @@ export fn ihfft(signal: &Tensor) -> Fallible[ComplexPair] {
   var re: Array[Float64] = []
   var im: Array[Float64] = []
 
-  for v in Tensors.values(&spec.real) { re = re.push(v * scale) }
-  for v in Tensors.values(&spec.imag) { im = im.push(-v * scale) }
+  let kept = signal.shape[0] / 2 + 1
 
-  let rT = Tensors.fromValues(&re, &spec.real.shape, Dtypes.Float64)?
-  let iT = Tensors.fromValues(&im, &spec.imag.shape, Dtypes.Float64)?
+  for v in Tensors.values(&spec.real).slice(0, kept) { re = re.push(v * scale) }
+  for v in Tensors.values(&spec.imag).slice(0, kept) { im = im.push(-v * scale) }
+
+  let rT = Tensors.fromValues(&re, &[kept], Dtypes.Float64)?
+  let iT = Tensors.fromValues(&im, &[kept], Dtypes.Float64)?
 
   Ok(ComplexPair{real: rT, imag: iT})
 }

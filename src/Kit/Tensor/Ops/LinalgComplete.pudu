@@ -9,6 +9,7 @@ import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Types.Shape as Shape
 import Kit.Tensor.Ops.Decomp as Decomp
+import Kit.Tensor.Ops.Eigen as Eigen
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Ops.LinalgExt as LinalgExt
 import Kit.Tensor.Ops.TensorOps {ReduceMode}
@@ -105,34 +106,18 @@ export fn ldlSolve(b: &Tensor, factor: &LdlFactor) -> Fallible[Tensor] {
 }
 
 /**
- * Approximates real eigenvalues of a square matrix `[n, n]` via QR iteration (`A_{k+1} = R_k Q_k`).
+ * Real eigenvalues of a square matrix `[n, n]`, refused when the matrix has none or `maxIter` steps do not reach them.
  *
  * @param matrix square matrix `[n, n]`
  * @param maxIter positive QR iteration count
- * @returns rank-1 tensor of diagonal Schur / real eigenvalue estimates
+ * @returns rank-1 tensor of eigenvalues
  */
 
 @since("0.1.0")
 export fn eigvals(matrix: &Tensor, maxIter: Int) -> Fallible[Tensor] {
-  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || maxIter < 1 {
-    return Error.fail(Error.InvalidArgument, "eigvals requires square matrix and maxIter >= 1")
-  }
+  let factor = Eigen.realSchur(matrix, maxIter)?
 
-  let n = matrix.shape[0]
-  var ak = *matrix
-
-  for _ in 0..maxIter {
-    let qr = Decomp.qr(&ak)?
-
-    ak = Linalg.matmul(&qr.r, &qr.q)?
-  }
-
-  let av = Tensors.values(&ak)
-  var out: Array[Float64] = []
-
-  for i in 0..n { out = out.push(av[i * n + i]) }
-
-  Tensors.fromValues(&out, &[n], Dtypes.Float64)
+  Ok(factor.values)
 }
 
 /**

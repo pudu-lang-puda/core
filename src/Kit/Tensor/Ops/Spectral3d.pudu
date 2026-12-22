@@ -9,6 +9,7 @@ import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Signal {ComplexPair}
 import Kit.Tensor.Ops.Signal as Signal
 import Kit.Tensor.Ops.Spectral as Spectral
+import Kit.Tensor.Ops.TensorMeta as TensorMeta
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -101,36 +102,18 @@ fn transform3d(real: &Tensor, imag: &Tensor, inverse: Bool) -> Fallible[ComplexP
 }
 
 /**
- * Generates `n` low-discrepancy quasi-random points in `[0, 1)^dim` using radical-inverse Van der Corput / Halton-Sobol bases.
+ * The first `n` Sobol points in `[0, 1)^dim`, after the origin.
  *
- * @param n number of sample points (`>= 1`)
- * @param dim dimension count (`1 <= dim <= 8`)
- * @returns `[n, dim]` quasi-random tensor in `[0, 1)`
+ * @param n number of points (`>= 1`)
+ * @param dim number of dimensions (`1..=16`)
+ * @returns `[n, dim]` points
  */
 
 @since("0.1.0")
 export fn sobolSequence(n: Int, dim: Int) -> Fallible[Tensor] {
-  if n < 1 || dim < 1 || dim > 8 { return Error.fail(Error.InvalidArgument, "sobolSequence requires n >= 1 and 1 <= dim <= 8") }
+  if n < 1 { return Error.fail(Error.InvalidArgument, "sobolSequence requires n >= 1") }
 
-  let bases: Array[Int] = [2, 3, 5, 7, 11, 13, 17, 19]
-  var out: Array[Float64] = []
+  let (_, points) = TensorMeta.sobolDraw(&TensorMeta.sobolEngine(dim, false, 0)?, n)?
 
-  for i in 1..(n + 1) {
-    for d in 0..dim {
-      let base = bases[d]
-      var f = 1.0
-      var r = 0.0
-      var k = i
-
-      while k > 0 {
-        f = f / F.fromInt(base)
-        r = r + f * F.fromInt(k % base)
-        k = k / base
-      }
-
-      out = out.push(r)
-    }
-  }
-
-  Tensors.fromValues(&out, &[n, dim], Dtypes.Float64)
+  Ok(points)
 }

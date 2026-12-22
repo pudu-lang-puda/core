@@ -94,12 +94,12 @@ export fn movedim(tensor: &Tensor, src: Int, dst: Int) -> Fallible[Tensor] { Tra
 @since("0.1.0")
 export fn swapdims(tensor: &Tensor, d0: Int, d1: Int) -> Fallible[Tensor] { Transform.swapaxes(tensor, d0, d1) }
 
-/** Sorts a rank-1 or rank-2 tensor ascending along its last axis, returning values only. */
+/** Sorts a rank-1 or rank-2 tensor ascending along its first axis, so every column is in order, returning values only. */
 @since("0.1.0")
 export fn msort(tensor: &Tensor) -> Fallible[Tensor] {
-  let res = Analytics.sort(tensor, false)?
+  let sorted = Analytics.sort(&View.transpose(tensor, 0, -1)?, false)?
 
-  Ok(res.values)
+  View.transpose(&sorted.values, 0, -1)
 }
 
 /** Product of all elements in `tensor`. */

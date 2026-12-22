@@ -21,7 +21,7 @@ import PuduLangValidator.Validator as Validator
 
 type DecompFacts = { traceVal: Float64, l1Val: Float64, l2Val: Float64, infVal: Float64, detVal: Float64, outerVals: Array[Float64], cholErr: Float64, solveErr: Float64, qrErr: Float64, invErr: Float64, eighErr: Float64, svdErr: Float64, nonSpdRefused: Bool }
 type StatsFacts = { meanVal: Float64, varVal: Float64, stdVal: Float64, medianVal: Float64, q75Val: Float64, covVal: Float64, corrVal: Float64, argmaxVal: Array[Float64], argminVal: Array[Float64] }
-type SignalFacts = { hannEnds: Float64, hammingMid: Float64, fftErr: Float64, dftErr: Float64, powerPeak: Float64, melShape: Array[Int], melFinite: Bool }
+type SignalFacts = { hannShift: Float64, hammingMid: Float64, fftErr: Float64, dftErr: Float64, powerPeak: Float64, melShape: Array[Int], melFinite: Bool }
 type SparseFacts = { nnzCount: Int, densityVal: Float64, spmvVal: Array[Float64], spmmVal: Array[Float64], roundTripExact: Bool }
 
 fn tensor(vals: Array[Float64], shape: Array[Int]) -> Tensor {
@@ -190,11 +190,11 @@ fn signalFacts() -> SignalFacts {
   let sig5 = tensor([1.0, 2.0, 3.0, 2.0, 1.0], [5])
   let fftErr = Result.unwrapOr(fftRoundTripErr(&sig8), 1e9)
   let dftErr = Result.unwrapOr(fftRoundTripErr(&sig5), 1e9)
-  let hannVals = match Signal.window(Signal.Hann, 5) {
+  let hannVals = match Signal.window(Signal.Hann, 4) {
     case Ok(w) => Tensors.values(&w)
     case Err(_) => [1.0]
   }
-  let hamVals = match Signal.window(Signal.Hamming, 5) {
+  let hamVals = match Signal.window(Signal.Hamming, 4) {
     case Ok(w) => Tensors.values(&w)
     case Err(_) => [0.0, 0.0, 0.0]
   }
@@ -218,7 +218,7 @@ fn signalFacts() -> SignalFacts {
   }
 
   SignalFacts {
-    hannEnds: hannVals[0] + hannVals[hannVals.length() - 1],
+    hannShift: hannVals[0] + hannVals[2] + hannVals[1] + hannVals[3],
     hammingMid: hamVals[2],
     fftErr: fftErr,
     dftErr: dftErr,
@@ -230,7 +230,7 @@ fn signalFacts() -> SignalFacts {
 
 fn signalSchema() -> Validator.Validator[SignalFacts] {
   Rules.schema([
-      Rules.check("hann", |f: SignalFacts| f.hannEnds, |v: Float64| F.abs(v) < 1e-12, "Hann", "Hann window tapers to zero at endpoints."),
+      Rules.check("hann", |f: SignalFacts| f.hannShift, |v: Float64| F.abs(v - 2.0) < 1e-12, "Hann", "A Hann window averages one half over its period, so shifted copies add to a constant."),
       Rules.check("hamming", |f: SignalFacts| f.hammingMid, |v: Float64| F.abs(v - 1.0) < 1e-12, "Hamming", "Hamming window peaks at 1 in the center."),
       Rules.check("fft", |f: SignalFacts| f.fftErr, |v: Float64| v < 1e-12, "Fft", "Radix-2 FFT/IFFT round-trips accurately."),
       Rules.check("dft", |f: SignalFacts| f.dftErr, |v: Float64| v < 1e-12, "Dft", "Non-power-of-two DFT/IFFT round-trips accurately."),

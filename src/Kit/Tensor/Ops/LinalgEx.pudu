@@ -261,7 +261,8 @@ export fn ormqr(a: &Tensor, tau: &Tensor, c: &Tensor, left: Bool, transpose: Boo
 }
 
 /**
- * Approximates real eigenvalues and Schur vectors of a square matrix `[n, n]` via QR iteration.
+ * Real eigenvalues and Schur vectors of a square matrix `[n, n]`. For a symmetric matrix the vectors are its eigenvectors.
+ * A matrix with complex eigenvalues is refused, as is one that `maxIter` steps do not resolve.
  *
  * @param matrix square rank-2 matrix `[n, n]`
  * @param maxIter positive QR iteration count
@@ -269,31 +270,7 @@ export fn ormqr(a: &Tensor, tau: &Tensor, c: &Tensor, left: Bool, transpose: Boo
  */
 
 @since("0.1.0")
-export fn eig(matrix: &Tensor, maxIter: Int) -> Fallible[EigenFactor] {
-  if Tensors.rank(matrix) != 2 || matrix.shape[0] != matrix.shape[1] || matrix.shape[0] < 1 || maxIter < 1 {
-    return Error.fail(Error.InvalidArgument, "eig requires a non-empty square matrix and maxIter >= 1")
-  }
-
-  let n = matrix.shape[0]
-  var ak = *matrix
-  var vk = Create.eye(n, Dtypes.Float64)?
-
-  for _ in 0..maxIter {
-    let qr = Decomp.qr(&ak)?
-
-    ak = Linalg.matmul(&qr.r, &qr.q)?
-    vk = Linalg.matmul(&vk, &qr.q)?
-  }
-
-  let av = Tensors.values(&ak)
-  var vals: Array[Float64] = []
-
-  for i in 0..n { vals = vals.push(av[i * n + i]) }
-
-  let valT = Tensors.fromValues(&vals, &[n], Dtypes.Float64)?
-
-  Ok(EigenFactor{values: valT, vectors: vk})
-}
+export fn eig(matrix: &Tensor, maxIter: Int) -> Fallible[EigenFactor] { Eigen.realSchur(matrix, maxIter) }
 
 /**
  * Computes `k` dominant eigenpairs of symmetric `[n, n]` matrix via block Rayleigh-Ritz subspace iteration.
@@ -313,7 +290,7 @@ export fn lobpcg(matrix: &Tensor, k: Int, maxIter: Int, tol: Float64) -> Fallibl
 
   let n = matrix.shape[0]
 
-  if k < 1 || k > n || maxIter < 1 || tol < 0.0 {
+  if k < 1 || k > n || maxIter < 1 || !(tol >= 0.0) {
     return Error.fail(Error.InvalidArgument, "lobpcg requires 1 <= k <= n, maxIter >= 1, and tol >= 0")
   }
 

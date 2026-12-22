@@ -57,7 +57,7 @@ export fn eigvalsh(matrix: &Tensor) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn matrixRank(matrix: &Tensor, tol: Float64) -> Fallible[Int] {
-  if tol < 0.0 { return Error.fail(Error.InvalidArgument, "matrixRank tolerance must be non-negative") }
+  if !(tol >= 0.0) { return Error.fail(Error.InvalidArgument, "matrixRank tolerance must be non-negative") }
 
   let s = svdvals(matrix)?
   var rank = 0
@@ -101,7 +101,7 @@ export fn cond(matrix: &Tensor) -> Fallible[Float64] {
 
 @since("0.1.0")
 export fn pinv(matrix: &Tensor, rcond: Float64) -> Fallible[Tensor] {
-  if rcond < 0.0 { return Error.fail(Error.InvalidArgument, "pinv rcond must be non-negative") }
+  if !(rcond >= 0.0) { return Error.fail(Error.InvalidArgument, "pinv rcond must be non-negative") }
 
   let factor = Eigen.svd(matrix)?
   let sv = Tensors.values(&factor.s)
@@ -274,7 +274,7 @@ export fn multiDot(matrices: &Array[Tensor]) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn vectorNorm(tensor: &Tensor, ord: Float64) -> Fallible[Float64] {
-  if ord < 0.0 { return Error.fail(Error.InvalidArgument, "vectorNorm ord must be >= 0.0") }
+  if !(ord >= 0.0) { return Error.fail(Error.InvalidArgument, "vectorNorm ord must be >= 0.0") }
 
   let vals = Tensors.values(tensor)
 

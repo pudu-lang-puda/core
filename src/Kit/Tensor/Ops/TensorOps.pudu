@@ -120,7 +120,7 @@ export fn stdMean(tensor: &Tensor, unbiased: Bool) -> Fallible[(Float64, Float64
 
 @since("0.1.0")
 export fn nanquantile(tensor: &Tensor, q: Float64) -> Fallible[Float64] {
-  if q < 0.0 || q > 1.0 { return Error.fail(Error.InvalidArgument, "nanquantile q must be in [0, 1]") }
+  if !(q >= 0.0) || !(q <= 1.0) { return Error.fail(Error.InvalidArgument, "nanquantile q must be in [0, 1]") }
 
   var clean: Array[Float64] = []
 
