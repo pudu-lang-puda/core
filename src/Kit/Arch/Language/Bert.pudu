@@ -12,6 +12,7 @@ import Std.Order {Ord}
 import Std.Show {Show}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Numeric.ErrorFunction as ErrorFunction
 import Kit.Core.Types.DType as Dtypes
 import Kit.Nn.State.Store {Store}
 import Kit.Nn.State.Store as Stores
@@ -421,24 +422,15 @@ fn layerNorm2d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: Float64) -> Resu
   Ok(Tensors.wrap(Linalg.concatAll(&pieces), [rows, cols], Dtypes.Float64))
 }
 
-/// Exact Gaussian error-function GELU `0.5 * x * (1 + erf(x / sqrt(2)))` using Abramowitz & Stegun 7.1.26 (`|err| < 1.5e-7`).
+/// The Gaussian error linear unit `0.5 x (1 + erf(x / sqrt(2)))`, on the shared error function.
 fn geluExact(x: &Tensor) -> Result[Tensor, KitError] {
   let vals = Tensors.values(x)
   let invSqrt2 = 0.7071067811865475244
   var out: Array[Float64] = []
 
-  for v in vals { out = out.push(0.5 * v * (1.0 + erfApprox(v * invSqrt2))) }
+  for v in vals { out = out.push(0.5 * v * (1.0 + ErrorFunction.erf(v * invSqrt2))) }
 
   Tensors.fromValues(&out, &x.shape, Dtypes.Float64)
-}
-
-fn erfApprox(x: Float64) -> Float64 {
-  let sign = if x < 0.0 { -1.0 } else { 1.0 }
-  let ax = F.abs(x)
-  let t = 1.0 / (1.0 + 0.3275911 * ax)
-  let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
-
-  sign * (1.0 - poly * F.exp(-(ax * ax)))
 }
 
 fn gatherRows(table: &Tensor, ids: &Array[Int]) -> Result[Tensor, KitError] {

@@ -11,5 +11,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/OptimTest|OptimTest]] | Schedules, gradient clipping, parameter groups, and optimizer update rules. |
 | [[test/Kit/AutogradPointwiseTest|AutogradPointwiseTest]] | Derivatives of smooth, selection, and activation operations, with success, failure, regression, and diagnostic cases (design). |
 | [[test/Kit/StorageCodecTest|StorageCodecTest]] | Exact element codecs against independent reference bytes, archive file layout, and checkpoint resume. |
+| [[test/Kit/SpecialReferenceTest|SpecialReferenceTest]] | Error function and special functions compared with an independent reference: values, limits, and NaN handling, at relative tolerance 1e-12. |
 
 Source map: [[src/_MOC|Src]]

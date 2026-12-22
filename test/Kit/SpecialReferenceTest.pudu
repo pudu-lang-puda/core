@@ -1,0 +1,84 @@
+/** @Test.Kit.SpecialReferenceTest — special functions compared with an independent implementation on dense grids and at range boundaries */
+module SpecialReferenceTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Result as Result
+import Std.Test as Test
+import Kit.Core.Errors.Error {KitError}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Tensor.Ops.Special as Special
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/// One function's inputs beside the values an independent implementation answered.
+type Reference = { kind: Special.SpecialUnary, inputs: Array[Float64], expected: Array[Float64] }
+
+/// Largest relative disagreement accepted; four orders above binary64 rounding.
+const TOLERANCE: Float64 = 1e-12
+
+const REFERENCES: Array[Reference] = [
+  Reference{kind: Special.Erf, inputs: [-0.1, -0.3, -0.5, -0.5303300858899106, -0.6, -0.7, -0.84374, -0.84376, -1.0, -1.24999, -1.25001, -1.5, -2.0, -2.857, -2.858, -3.5, -5.0, -5.999, -6.5, 1e-300, 1e-09, 0.1, 0.3, 0.5, 0.5303300858899106, 0.6, 0.7, 0.84374, 0.84376, 1.0, 1.24999, 1.25001, 1.5, 2.0, 2.857, 2.858, 3.5, 5.0, 5.999, 6.5], expected: [-0.1124629160182849, -0.32862675945912734, -0.5204998778130465, -0.5467452952462636, -0.6038560908479259, -0.6778011938374184, -0.7672201241832407, -0.7672311981880058, -0.8427007929497148, -0.9228977630156684, -0.9229024934381178, -0.9661051464753108, -0.9953222650189527, -0.9999466417399132, -0.9999469625944368, -0.9999992569016276, -0.9999999999984626, -1.0, -1.0, 1.1283791670955125e-300, 1.1283791670955125e-09, 0.1124629160182849, 0.32862675945912734, 0.5204998778130465, 0.5467452952462636, 0.6038560908479259, 0.6778011938374184, 0.7672201241832407, 0.7672311981880058, 0.8427007929497148, 0.9228977630156684, 0.9229024934381178, 0.9661051464753108, 0.9953222650189527, 0.9999466417399132, 0.9999469625944368, 0.9999992569016276, 0.9999999999984626, 1.0, 1.0]},
+  Reference{kind: Special.Erfc, inputs: [-2.0, -0.7, -1e-09, 0.1, 0.3, 0.5, 0.5303300858899106, 0.6, 0.7, 0.84374, 0.84376, 1.0, 1.24999, 1.25001, 1.5, 2.0, 2.857, 2.858, 3.5, 5.0, 5.999, 6.5, 10.0, 20.0, 26.0], expected: [1.9953222650189528, 1.6778011938374184, 1.0000000011283792, 0.8875370839817152, 0.6713732405408727, 0.4795001221869535, 0.4532547047537364, 0.3961439091520741, 0.3221988061625815, 0.23277987581675932, 0.23276880181199425, 0.15729920705028516, 0.07710223698433158, 0.07709750656188225, 0.033894853524689274, 0.0046777349810472645, 5.3358260086846353e-05, 5.303740556316525e-05, 7.43098372341413e-07, 1.537459794428035e-12, 2.1783043429548017e-17, 3.8421483271206475e-20, 2.0884875837625446e-45, 5.395865611607901e-176, 5.663192408856143e-296]},
+  Reference{kind: Special.Erfinv, inputs: [-1e-09, -0.05, -0.3, -0.5, -0.74, -0.76, -0.9, -0.99, -0.999999, -0.999999999999, 1e-09, 0.05, 0.3, 0.5, 0.74, 0.76, 0.9, 0.99, 0.999999, 0.999999999999], expected: [-8.862269254527581e-10, -0.044340387910005497, -0.2724627147267543, -0.47693627620446977, -0.7964788056117074, -0.83084112847456, -1.163087153676674, -1.8213863677184494, -3.458910737275499, -5.042031898572697, 8.862269254527581e-10, 0.044340387910005497, 0.2724627147267543, 0.47693627620446977, 0.7964788056117074, 0.83084112847456, 1.163087153676674, 1.8213863677184494, 3.458910737275499, 5.042031898572697]},
+  Reference{kind: Special.Ndtr, inputs: [-37.0, -15.0, -6.0, -1.0, -0.75, -0.7, 0.0, 0.75, 3.0], expected: [5.725571222525138e-300, 3.670966199312858e-51, 9.865876450377014e-10, 0.15865525393145705, 0.2266273523768682, 0.24196365222307306, 0.5, 0.7733726476231317, 0.9986501019683699]},
+  Reference{kind: Special.Lgamma, inputs: [-4.5, -0.5, 0.1, 0.9, 1.1, 1.9, 2.1, 3.7, 10.5, 100.0, 1000000.0], expected: [-2.8130840817693175, 1.265512123484645, 2.2527126517342055, 0.06637623973474309, -0.04987244125983953, -0.03898427592308344, 0.04543773854448459, 1.4280723266653885, 13.940625219403762, 359.1342053695754, 12815504.569147613]},
+  Reference{kind: Special.I0, inputs: [0.1, 1.0, 3.74, 3.76, 10.0, 14.9, 15.1, 30.0, 100.0, 500.0], expected: [1.0025015629340956, 1.2660658777520084, 9.041496849012773, 9.197099305214486, 2815.7166284662544, 308375.5786874392, 374103.411190409, 781672297823.9775, 1.0737517071310738e+42, 2.504809476570078e+215]}
+]
+
+type SpecialFacts = { compared: Int, disagreements: Array[Str], limitsHold: Bool, nanKept: Bool }
+
+fn apply(kind: Special.SpecialUnary, inputs: &Array[Float64]) -> Result[Array[Float64], KitError] {
+  Ok(Tensors.values(&Special.specialUnary(kind, &Tensors.fromValues(inputs, &[inputs.length()], Dtypes.Float64)?)?))
+}
+
+fn runSpecial() -> Result[SpecialFacts, KitError] {
+  var disagreements: Array[Str] = []
+  var compared = 0
+
+  for reference in REFERENCES {
+    let found = apply(reference.kind, &reference.inputs)?
+
+    for i in 0..reference.inputs.length() {
+      let expected = reference.expected[i]
+
+      compared = compared + 1
+
+      if !(F.abs(found[i] - expected) <= TOLERANCE * F.abs(expected)) {
+        disagreements = disagreements.push(show(reference.kind) + "(" + show(reference.inputs[i]) + ") = " + show(found[i]) + ", expected " + show(expected))
+      }
+    }
+  }
+
+  let inverse = apply(Special.Erfinv, &[1.0, -1.0, 0.0, 1.5])?
+  let far = apply(Special.Erfc, &[40.0, -40.0])?
+  let nan = 0.0 / 0.0
+
+  Ok(SpecialFacts {
+      compared: compared,
+      disagreements: disagreements,
+      limitsHold: inverse[0] == 1.0 / 0.0 && inverse[1] == -1.0 / 0.0 && inverse[2] == 0.0 && F.isNan(inverse[3]) && far == [0.0, 2.0],
+      nanKept: F.isNan(apply(Special.Erf, &[nan])? [0]) && F.isNan(apply(Special.Erfc, &[nan])? [0]) && F.isNan(apply(Special.Erfinv, &[nan])? [0])
+    })
+}
+
+fn specialSchema() -> Validator.Validator[SpecialFacts] {
+  Rules.schema([
+      Rules.check("compared", |f: SpecialFacts| f.compared, |n: Int| n > 100, "Compared", "The reference grid is present."),
+      Rules.check("agreement", |f: SpecialFacts| f.disagreements, |found: Array[Str]| found.isEmpty(), "Agreement", "Every value is within 1e-12 of its reference."),
+      Rules.check("limits", |f: SpecialFacts| f.limitsHold, Rules.isTrue, "Limits", "Limits and out-of-range inputs answer their exact values."),
+      Rules.check("nan", |f: SpecialFacts| f.nanKept, Rules.isTrue, "Nan", "NaN stays NaN.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = Result.unwrapOr(runSpecial(), SpecialFacts{compared: 0, disagreements: ["scenario failed"], limitsHold: false, nanKept: false})
+  let ran = Test.run(&Test.suite("SpecialReference", &[Test.that("special functions match the independent reference", Rules.holds(&specialSchema(), facts))]))
+
+  for line in facts.disagreements { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

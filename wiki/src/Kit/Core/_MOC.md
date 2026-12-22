@@ -41,3 +41,4 @@ Folders inside this unit are dependency tiers, lowest first: Functions, Constant
 ## Numeric
 
 - [[Precision]]: rounding binary64 values onto each dtype's value set, with ties to even and overflow to infinity.
+- [[ErrorFunction]]: the Gaussian error function `erf`, its complement `erfc`, and its inverse `erfinv` on binary64 scalars, shared by the tensor special functions and the encoder.

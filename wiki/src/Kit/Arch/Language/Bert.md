@@ -36,12 +36,12 @@ export fn forward(config: &BertConfig, weights: &Store, inputIds: &Array[Int], t
 
 - Validates `inputIds.length() > 0`, matching `tokenTypeIds` and `attentionMask` lengths, and `hiddenSize % numHeads == 0`.
 - Padding mask positions (`attentionMask[j] == 0`) receive `-10000.0` additive bias before attention softmax so padding tokens do not leak into valid token representations.
-- Uses exact Gaussian error-function GELU `0.5 * x * (1 + erf(x / sqrt(2)))` and post-LayerNorm residual connections matching standard BERT checkpoints.
+- Uses exact Gaussian error-function GELU `0.5 * x * (1 + erf(x / sqrt(2)))`, where `erf` is the shared function of [[src/Kit/Core/Numeric/ErrorFunction]], and post-LayerNorm residual connections matching standard BERT checkpoints.
 - Pooler (`pooler.dense`) and MLM head (`cls.predictions.*`) are executed when present in `weights` and omitted (`None`) when absent.
 
 ### Linkage
 
-- **Requires:** `Std.Json`, `Std.Math.Float`, `Std.Option`, `Std.Order`, `Std.Show`, [[Error]], [[DType]], [[Store]], [[Elementwise]], [[Linalg]], [[Tensor]]
+- **Requires:** `Std.Json`, `Std.Math.Float`, `Std.Option`, `Std.Order`, `Std.Show`, [[Error]], [[DType]], [[Store]], [[Elementwise]], [[Linalg]], [[Tensor]], [[src/Kit/Core/Numeric/ErrorFunction]]
 - **Consumed by:** Pretrained model qualification tests and encoder pipelines
 
 ## Algorithm
@@ -73,6 +73,9 @@ DEPTH status DEEP. Implements the exact pretrained BERT encoder math with full i
 
 - **Q:** Why use exact `erf` GELU instead of the tanh approximation in BERT?
   **A:** Standard BERT checkpoints use exact `0.5 * x * (1 + erf(x / sqrt(2)))`; using the tanh approximation introduces ~1e-4 divergence per layer. **Status:** RESOLVED
+
+- **Q:** Why does the exact GELU call the shared error function instead of a local approximation?
+  **A:** The previous local approximation had an absolute error near `1.5e-7`, far above the `1e-12` accuracy of the shared module, so the encoder's activations drifted from a reference computed with exact `erf`. GELU now reads [[src/Kit/Core/Numeric/ErrorFunction]], which gives the package one error function. _Rejected:_ keeping a private approximation in the encoder. **RESOLVED**
 
 - **Q:** Should weights be expected in `[out, in]` checkpoint layout or pre-transposed `[in, out]`?
   **A:** Accept canonical checkpoint `[out, in]` linear weight layout directly via `View.t` so pretrained checkpoint tensors load with minimal mutation and exact shape preservation. **Status:** RESOLVED
