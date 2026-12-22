@@ -26,5 +26,7 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/TrainingSemanticsTest|TrainingSemanticsTest]] | Dropped attention weights are exactly zero, batch norm stores the unbiased running variance, KL divergence at zero targets is exact, integer classes are checked, huge, infinite, and NaN gradients clip or are refused, Muon keeps its dtype and validates, averaged descent decays, and a state with another group count is refused. |
 | [[test/Kit/ModuleHooksTest|ModuleHooksTest]] | Forward and backward hooks change values and gradients in order, removal and shape refusal hold, registration hooks run before insertion, schedules scale every group, a zero rate steps nothing, and state restores group rates. |
 | [[test/Kit/HigherOrderTest|HigherOrderTest]] | Jacobian, Hessian, and products match closed forms at `1e-12`, linear functions have a zero Hessian, float32 input holds at its precision, and refused steps and shapes are refused. |
+| [[test/Kit/DeviceMemoryTest|DeviceMemoryTest]] | Session memory after failed products and refused uploads, reads and releases inside a batch, shape refusals in both precisions, short uploads and negative offsets, and the `DeviceUnavailable` refusal without a device. |
+| [[test/Kit/DevicePrecisionTest|DevicePrecisionTest]] | Every mode agrees with the host backend at Int32, Float64, and Float32, saturated, infinite, and undefined inputs keep their defined results, and strict refusals hold. |
 
 Source map: [[src/_MOC|Src]]

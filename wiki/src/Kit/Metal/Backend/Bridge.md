@@ -22,6 +22,8 @@ Connects `Kit.Metal.Backend.Metal` to the native macOS Metal + MetalPerformanceS
 ```pudu
 export type GpuHardwareInfo = {
   available: Bool,
+  abiVersion: Int,
+  deviceName: Str,
   workingSetBytes: Int,
   unifiedMemory: Bool,
   maxThreadsPerGroup: Int
@@ -36,7 +38,39 @@ export fn binaryGpu(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Fal
 export fn unaryGpu(opCode: Int, input: &Lanes.Lanes) -> Fallible[Lanes.Lanes]
 export fn softmaxRowsGpu(input: &Lanes.Lanes, rows: Int, cols: Int) -> Fallible[Lanes.Lanes]
 export fn rmsNormRowsGpu(input: &Lanes.Lanes, weight: &Lanes.Lanes, rows: Int, cols: Int, eps: Float64) -> Fallible[Lanes.Lanes]
+/// Expected native C ABI version exported by `kit_metal_abi_version()`.
+export const EXPECTED_ABI_VERSION: Int = 3
+/// Resolves a native C ABI error code to a diagnostic message.
+export fn errorMessage(code: Int) -> Str
+/// Executes exact binary64 vector binary op (`0=add, 1=sub, 2=mul, 3=div`) via Apple Accelerate vDSP.
+export fn vdspBinaryF64(opCode: Int, left: &Lanes.Lanes, right: &Lanes.Lanes) -> Fallible[Lanes.Lanes]
+/// Executes exact binary64 GEMM (`left @ right` or `left @ right^T`) via Apple Accelerate `cblas_dgemm`.
+export fn amxMatmulTF64(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int, transposeB: Bool) -> Fallible[Lanes.Lanes]
+/// Executes FP32 MPS GEMM (`left @ right` or `left @ right^T`) on the Metal GPU.
+export fn matmulTGpu(left: &Lanes.Lanes, right: &Lanes.Lanes, batches: Int, m: Int, k: Int, n: Int, transposeB: Bool) -> Fallible[Lanes.Lanes]
+/// Executes SIMD-group fused row-wise LayerNorm (`weightBeta` = `[gamma; beta]` of length `2 * cols`) on the Metal GPU.
+export fn layerNormRowsGpu(input: &Lanes.Lanes, weightBeta: &Lanes.Lanes, rows: Int, cols: Int, eps: Float64) -> Fallible[Lanes.Lanes]
+/// Executes SIMD-group row reduction (`0=sum, 1=mean, 2=max, 3=min`) on the Metal GPU.
+export fn reduceRowsGpu(opCode: Int, input: &Lanes.Lanes, rows: Int, cols: Int) -> Fallible[Lanes.Lanes]
+/// Executes fused online-softmax causal Grouped-Query Attention (GQA) on the Metal GPU.
+export fn sdpaCausalGpu(
+  q: &Lanes.Lanes,
+  kvPacked: &Lanes.Lanes,
+  qLen: Int,
+  kvLen: Int,
+  numHeads: Int,
+  numKvHeads: Int,
+  headDim: Int,
+  pastLen: Int,
+  causal: Bool
+) -> Fallible[Lanes.Lanes]
 ```
+
+## Contract
+
+- Every staged operand is counted against the dimensions of the call. An operand whose size does not match is refused with `ShapeMismatch`.
+- The native ABI version is 3. `hardwareInfo()` reports it in `abiVersion`, together with the device name in `deviceName`.
+- Kernels are compiled without fast math, because they rely on infinities and NaN.
 
 ## Grill Log
 

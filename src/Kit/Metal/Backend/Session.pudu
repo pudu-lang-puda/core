@@ -6,7 +6,7 @@ import Kit.Compute.Memory.Residency as Residency
 import Kit.Compute.Memory.Residency {ResidencyLedger}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
-import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
 import Kit.Metal.Backend.Context {DeviceBuffer, MetalContext}
 import Kit.Metal.Backend.Context as MtlCtx
 import Kit.Metal.Backend.Metal as Metal
@@ -24,60 +24,97 @@ export type ModelSession = {
   fp16: Bool
 }
 
+/// Bytes one resident row takes: rows start on four-byte boundaries.
+fn rowBytes(cols: Int, fp16: Bool) -> Int { ((cols * (if fp16 { 2 } else { 4 }) + 3) / 4) * 4 }
+
+/// `result`, once the buffer it was computed with is released; a failed release is reported when nothing failed before it.
+fn releasing[T](ctx: &MetalContext, buffer: &DeviceBuffer, result: Fallible[T]) -> Fallible[T] {
+  let released = MtlCtx.releaseBuffer(ctx, buffer)
+  let value = result?
+
+  released?
+
+  Ok(value)
+}
+
 /**
- * Creates a new empty `ModelSession` with an isolated `MetalContext` and enforced `budgetBytes`.
+ * Creates an empty session with its own context, holding at most `budgetBytes`.
  *
  * @param modelId model identifier
  * @param budgetBytes maximum resident GPU memory in bytes
  * @param fp16 store resident weights in IEEE-754 float16 when `true`, else float32
- * @returns initialized `ModelSession`
+ * @returns the session, or the refusal of its budget
  */
 
 @since("0.1.0")
 export fn create(modelId: Str, budgetBytes: Int, fp16: Bool) -> Fallible[ModelSession] {
-  let ctx = MtlCtx.create(budgetBytes)?
   let ledger = Residency.empty(budgetBytes)?
+  let ctx = MtlCtx.create(budgetBytes)?
 
   Ok(ModelSession{modelId: modelId, ctx: ctx, weights: mapOf([]), weightNames: [], ledger: ledger, fp16: fp16})
 }
 
 /**
- * Uploads one named 1D or 2D weight tensor into `session`'s resident GPU memory, tracking it in `ledger`.
+ * Uploads one named vector or matrix. A name already held is refused, so that no buffer is lost
+ * under it: `releaseWeight` frees the first one.
  *
  * @param session active model session
  * @param name parameter name
  * @param weight source tensor
- * @returns updated `ModelSession`
+ * @returns the session holding the weight
  */
 
 @since("0.1.0")
 export fn uploadWeight(session: &ModelSession, name: Str, weight: &Tensor) -> Fallible[ModelSession] {
-  let buf = MtlCtx.uploadTensor(&session.ctx, weight, session.fp16)?
-  let elemBytes = if session.fp16 { 2 } else { 4 }
-  let rowBytes = ((buf.cols * elemBytes + 3) / 4) * 4
-  let physBytes = buf.rows * rowBytes
-  let refEntry = Residency.makeRef(
-    buf.handle,
-    session.ctx.handle,
-    Metal.METAL_DEVICE,
-    Residency.SharedUnified,
-    if session.fp16 { Dtypes.Float16 } else { Dtypes.Float32 },
-    [buf.rows, buf.cols],
-    physBytes
-  )?
-  let nextLedger = Residency.register(&session.ledger, refEntry)?
+  if session.weightNames.contains(name) {
+    return Error.fail(Error.InvalidArgument, "ModelSession " + session.modelId + " already holds weight " + name)
+  }
 
-  Ok(ModelSession {
-      ..*session,
-      weights: session.weights.insert(name, buf),
-      weightNames: session.weightNames.push(name),
-      ledger: nextLedger
-    })
+  let buf = MtlCtx.uploadTensor(&session.ctx, weight, session.fp16)?
+
+  match tracked(session, &buf) {
+    case Ok(ledger) => Ok(ModelSession{..*session, weights: session.weights.insert(name, buf), weightNames: session.weightNames.push(name), ledger: ledger})
+    case Err(problem) => releasing(&session.ctx, &buf, Err(problem))
+  }
+}
+
+/// The ledger of `session` counting `buf`.
+fn tracked(session: &ModelSession, buf: &DeviceBuffer) -> Fallible[ResidencyLedger] {
+  let bytes = buf.rows * rowBytes(buf.cols, session.fp16)
+  let entry = Residency.makeRef(buf.handle, session.ctx.handle, Metal.METAL_DEVICE, Residency.SharedUnified, buf.dtype, [buf.rows, buf.cols], bytes)?
+
+  Residency.register(&session.ledger, entry)
+}
+
+/// The buffer held under `name`.
+fn heldWeight(session: &ModelSession, name: Str) -> Fallible[DeviceBuffer] {
+  match session.weights.get(name) {
+    case Some(buf) => Ok(buf)
+    case None => Error.fail(Error.InvalidArgument, "ModelSession " + session.modelId + " has no resident weight " + name)
+  }
 }
 
 /**
- * Executes `input @ weight` (or `input @ weight^T`) on GPU against a resident weight owned by `session`
- * without re-uploading the weight matrix.
+ * Frees the weight held under `name`, so that the name and its memory can be used again.
+ *
+ * @param session active model session
+ * @param name registered resident weight name
+ * @returns the session without the weight
+ */
+
+@since("0.1.0")
+export fn releaseWeight(session: &ModelSession, name: Str) -> Fallible[ModelSession] {
+  let buf = heldWeight(session, name)?
+  let ledger = Residency.release(&session.ledger, buf.handle)?
+
+  MtlCtx.releaseBuffer(&session.ctx, &buf)?
+
+  Ok(ModelSession{..*session, weights: session.weights.remove(name), weightNames: session.weightNames.filter(|held: Str| held != name), ledger: ledger})
+}
+
+/**
+ * Computes `input @ weight` (or `input @ weight^T`) against a resident weight, without uploading
+ * the weight again. The buffers it needs are released however it ends.
  *
  * @param session active model session
  * @param weightName registered resident weight name
@@ -88,44 +125,57 @@ export fn uploadWeight(session: &ModelSession, name: Str, weight: &Tensor) -> Fa
 
 @since("0.1.0")
 export fn matmulWeight(session: &ModelSession, weightName: Str, input: &Tensor, transposeB: Bool) -> Fallible[Tensor] {
-  let Some(wBuf) = session.weights.get(weightName) else {
-    return Error.fail(Error.InvalidArgument, "ModelSession " + session.modelId + " has no resident weight " + weightName)
-  }
-  let inBuf = MtlCtx.uploadTensor(&session.ctx, input, session.fp16)?
-  let outCols = if transposeB { wBuf.rows } else { wBuf.cols }
-  let outBuf = MtlCtx.allocBuffer(&session.ctx, inBuf.rows, outCols, session.fp16)?
-  let mmRes = MtlCtx.devMatmul(&session.ctx, &inBuf, &wBuf, &outBuf, transposeB)
+  let weight = heldWeight(session, weightName)?
+  let (inner, width) = if transposeB { (weight.cols, weight.rows) } else { (weight.rows, weight.cols) }
 
-  if let Err(e) = mmRes {
-    let _r1 = MtlCtx.releaseBuffer(&session.ctx, &inBuf)
-    let _r2 = MtlCtx.releaseBuffer(&session.ctx, &outBuf)
-
-    return Err(e)
+  if Tensors.rank(input) != 2 || input.shape[1] != inner {
+    return Error.fail(Error.ShapeMismatch, "weight " + weightName + " multiplies rows of " + inner.toText() + ", found " + Shape.render(&input.shape))
   }
 
-  let outTensor = MtlCtx.downloadTensor(&session.ctx, &outBuf)?
-  let _r1 = MtlCtx.releaseBuffer(&session.ctx, &inBuf)
-  let _r2 = MtlCtx.releaseBuffer(&session.ctx, &outBuf)
+  let left = MtlCtx.uploadTensor(&session.ctx, input, session.fp16)?
 
-  Ok(outTensor)
+  releasing(&session.ctx, &left, productWith(&session.ctx, &left, &weight, width, transposeB))
+}
+
+/// The product of two resident buffers, read back into a tensor.
+fn productWith(ctx: &MetalContext, left: &DeviceBuffer, weight: &DeviceBuffer, width: Int, transposeB: Bool) -> Fallible[Tensor] {
+  let out = MtlCtx.allocBuffer(ctx, left.rows, width, left.fp16)?
+
+  match MtlCtx.devMatmul(ctx, left, weight, &out, transposeB) {
+    case Ok(_) => releasing(ctx, &out, MtlCtx.downloadTensor(ctx, &out))
+    case Err(problem) => releasing(ctx, &out, Err(problem))
+  }
 }
 
 /**
- * Releases every resident weight buffer in `session` and destroys its owning `MetalContext`.
+ * Releases every resident weight and destroys the owning context. All of them are attempted, and
+ * the first failure is reported.
  *
  * @param session model session to unload
- * @returns `Ok(())` on clean unload
+ * @returns `Ok(())` when everything was freed
  */
 
 @since("0.1.0")
 export fn unload(session: &ModelSession) -> Fallible[()] {
+  var outcome: Fallible[()] = Ok(())
+
   for name in session.weightNames {
-    if let Some(buf) = session.weights.get(name) {
-      let _r = MtlCtx.releaseBuffer(&session.ctx, &buf)
+    let released = match session.weights.get(name) {
+      case Some(buf) => MtlCtx.releaseBuffer(&session.ctx, &buf)
+      case None => Ok(())
     }
+
+    outcome = firstFailure(outcome, released)
   }
 
-  MtlCtx.destroy(&session.ctx)
+  firstFailure(outcome, MtlCtx.destroy(&session.ctx))
+}
+
+/// The earlier failure of two steps, else the later outcome.
+fn firstFailure(earlier: Fallible[()], later: Fallible[()]) -> Fallible[()] {
+  earlier?
+
+  later
 }
 
 /**

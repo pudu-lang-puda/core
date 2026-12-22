@@ -1,0 +1,450 @@
+/** @Kit.Metal.Backend.Kernels — the reference, host, and device kernel tables behind the Metal backend
+ *
+ * The device computes in binary32. A result whose dtype binary32 cannot hold runs on the host in
+ * binary64 instead, or is refused by a strict backend, so an answer always carries the precision
+ * its dtype names whatever hardware produced it.
+ */
+
+@since("0.1.0")
+module Kit.Metal.Backend.Kernels
+
+import Std.Lanes as Lanes
+import Kit.Compute.Contracts.Reference as RefOps
+import Kit.Core.Errors.Error {Attempt, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Platform.Device {Device}
+import Kit.Core.Types.DType {DType}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Metal.Backend.Bridge as Bridge
+import Kit.Tensor.Ops.Elementwise {Binary, Unary}
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Ops.Reduce {Reduction}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Metal.Backend.Kernels.BinaryReq — an elementwise operation on two tensors */
+@since("0.1.0")
+export type BinaryReq = { device: Device, strict: Bool, op: Binary, left: Tensor, right: Tensor }
+
+/** @Kit.Metal.Backend.Kernels.UnaryReq — an elementwise operation on one tensor */
+@since("0.1.0")
+export type UnaryReq = { device: Device, strict: Bool, op: Unary, input: Tensor }
+
+/** @Kit.Metal.Backend.Kernels.MatmulReq — a matrix product, with the right operand transposed when asked */
+@since("0.1.0")
+export type MatmulReq = { device: Device, strict: Bool, transposeB: Bool, left: Tensor, right: Tensor }
+
+/** @Kit.Metal.Backend.Kernels.SoftmaxReq — a normalized exponential along one axis */
+@since("0.1.0")
+export type SoftmaxReq = { device: Device, strict: Bool, input: Tensor, axis: Int }
+
+/** @Kit.Metal.Backend.Kernels.ReduceReq — a reduction along one axis */
+@since("0.1.0")
+export type ReduceReq = { device: Device, strict: Bool, op: Reduction, input: Tensor, axis: Int, keep: Bool }
+
+/** @Kit.Metal.Backend.Kernels.RmsNormReq — root mean square normalization of each row */
+@since("0.1.0")
+export type RmsNormReq = { device: Device, strict: Bool, input: Tensor, weight: Tensor, eps: Float64 }
+
+/** @Kit.Metal.Backend.Kernels.LayerNormReq — mean and variance normalization of each row */
+@since("0.1.0")
+export type LayerNormReq = { device: Device, strict: Bool, input: Tensor, gamma: Tensor, beta: Tensor, eps: Float64 }
+
+/** @Kit.Metal.Backend.Kernels.RowNormReq — the Euclidean norm of each row */
+@since("0.1.0")
+export type RowNormReq = { device: Device, strict: Bool, input: Tensor }
+
+/** @Kit.Metal.Backend.Kernels.SwigluReq — a gated linear unit, `silu(gate) * up` */
+@since("0.1.0")
+export type SwigluReq = { device: Device, strict: Bool, gate: Tensor, up: Tensor }
+
+/** @Kit.Metal.Backend.Kernels.RopeReq — a rotary position embedding starting at `posOffset` */
+@since("0.1.0")
+export type RopeReq = { device: Device, strict: Bool, input: Tensor, posOffset: Int, theta: Float64 }
+
+/** @Kit.Metal.Backend.Kernels.AttentionReq — scaled dot-product attention with grouped keys and values */
+@since("0.1.0")
+export type AttentionReq = { device: Device, strict: Bool, q: Tensor, k: Tensor, v: Tensor, pastLen: Int, causal: Bool }
+
+/** @Kit.Metal.Backend.Kernels.ModeDispatch — one kernel for every operation of a mode */
+@since("0.1.0")
+export type ModeDispatch = {
+  binary: Attempt[BinaryReq, Tensor],
+  unary: Attempt[UnaryReq, Tensor],
+  matmul: Attempt[MatmulReq, Tensor],
+  softmax: Attempt[SoftmaxReq, Tensor],
+  reduce: Attempt[ReduceReq, Tensor],
+  rmsNorm: Attempt[RmsNormReq, Tensor],
+  layerNorm: Attempt[LayerNormReq, Tensor],
+  rowNorm: Attempt[RowNormReq, Tensor],
+  swiglu: Attempt[SwigluReq, Tensor],
+  rope: Attempt[RopeReq, Tensor],
+  attention: Attempt[AttentionReq, Tensor]
+}
+
+/// Element types whose every value, and every rounded result, binary32 holds.
+const DEVICE_DTYPES: Array[DType] = [Dtypes.Float16, Dtypes.BFloat16, Dtypes.Float32]
+
+/// Multiply-adds below which a product finishes sooner on the host vector library than on the device.
+const DEVICE_PRODUCT_THRESHOLD: Int = 33554432
+
+/// Native code of every binary operation with a kernel.
+const BINARY_CODES: Map[Binary, Int] = mapOf([
+    (Elementwise.Add, 0), (Elementwise.Subtract, 1), (Elementwise.Multiply, 2),
+    (Elementwise.Divide, 3), (Elementwise.Maximum, 4), (Elementwise.Minimum, 5)
+  ])
+
+/// Binary operations of the host vector library; its extrema drop NaN, so they stay with the reference.
+const HOST_BINARIES: Array[Binary] = [Elementwise.Add, Elementwise.Subtract, Elementwise.Multiply, Elementwise.Divide]
+
+/// Native code of every unary operation with a kernel.
+const UNARY_CODES: Map[Unary, Int] = mapOf([
+    (Elementwise.Negate, 0), (Elementwise.Absolute, 1), (Elementwise.SquareRoot, 2),
+    (Elementwise.Exp, 3), (Elementwise.Tanh, 4), (Elementwise.Sigmoid, 5),
+    (Elementwise.Relu, 6), (Elementwise.Silu, 7), (Elementwise.GeluTanh, 8)
+  ])
+
+/// Native code of every row reduction with a kernel.
+const REDUCE_CODES: Map[Reduction, Int] = mapOf([(Reduce.Sum, 0), (Reduce.Mean, 1), (Reduce.Max, 2), (Reduce.Min, 3)])
+
+/// Native code of the Euclidean norm of a row.
+const ROW_NORM_CODE: Int = 4
+
+/// Portable kernels, exact in binary64 and rounded onto the result dtype.
+@since("0.1.0")
+export const REFERENCE: ModeDispatch = ModeDispatch {
+  binary: refBinary,
+  unary: refUnary,
+  matmul: refMatmul,
+  softmax: refSoftmax,
+  reduce: refReduce,
+  rmsNorm: refRmsNorm,
+  layerNorm: refLayerNorm,
+  rowNorm: refRowNorm,
+  swiglu: refSwiglu,
+  rope: refRope,
+  attention: refAttention
+}
+
+/// Host vector library kernels where it has them, the reference elsewhere.
+@since("0.1.0")
+export const HOST: ModeDispatch = ModeDispatch{..REFERENCE, binary: hostBinary, matmul: hostMatmul}
+
+/// Device kernels for the dtypes binary32 holds, the host elsewhere.
+@since("0.1.0")
+export const DEVICE: ModeDispatch = ModeDispatch {
+  binary: gpuBinary,
+  unary: gpuUnary,
+  matmul: gpuMatmul,
+  softmax: gpuSoftmax,
+  reduce: gpuReduce,
+  rmsNorm: gpuRmsNorm,
+  layerNorm: gpuLayerNorm,
+  rowNorm: gpuRowNorm,
+  swiglu: gpuSwiglu,
+  rope: gpuRope,
+  attention: gpuAttention
+}
+
+/// `tensor` marked as living on `device`.
+fn placed(tensor: Tensor, device: Device) -> Tensor { Tensor{..tensor, device: device} }
+
+/// Whether the device holds every operand exactly; a strict backend refuses the rest by name.
+fn fits(strict: Bool, operation: Str, operands: Array[Tensor]) -> Fallible[Bool] {
+  for operand in operands {
+    if !DEVICE_DTYPES.contains(operand.dtype) {
+      if strict { return Error.fail(Error.UnsupportedDType, "strict Metal " + operation + " cannot hold " + Dtypes.name(operand.dtype) + " in binary32") }
+
+      return Ok(false)
+    }
+  }
+
+  Ok(true)
+}
+
+/// Device lanes as a tensor. They are binary32 already, so only narrower dtypes are rounded.
+fn fromDevice(lanes: Lanes.Lanes, shape: Array[Int], dtype: DType, device: Device) -> Tensor {
+  placed(if dtype == Dtypes.Float32 { Tensors.wrap(lanes, shape, dtype) } else { Tensors.wrapRounded(lanes, shape, dtype) }, device)
+}
+
+/// The refusal of a strict backend asked for a shape or operation without a kernel.
+fn unsupported(needs: Str) -> Fallible[Tensor] { Error.fail(Error.UnsupportedOperation, "strict Metal " + needs) }
+
+/// Rows normalized with one weight per column.
+fn checkRows(operation: Str, input: &Tensor, weights: Array[Tensor]) -> Fallible[()] {
+  if Tensors.rank(input) != 2 { return Error.fail(Error.ShapeMismatch, operation + " expects [rows, cols] input, found " + Shape.render(&input.shape)) }
+
+  for weight in weights {
+    if weight.shape != [input.shape[1]] {
+      return Error.fail(Error.ShapeMismatch, operation + " expects " + show(input.shape[1]) + " weights, found " + Shape.render(&weight.shape))
+    }
+  }
+
+  Ok(())
+}
+
+/// Whether `input` is a non-empty matrix reduced along its rows.
+fn isRowwise(input: &Tensor, axis: Int) -> Fallible[Bool] {
+  let resolved = Shape.normalizeAxis(axis, Tensors.rank(input))?
+
+  Ok(Tensors.rank(input) == 2 && resolved == 1 && Tensors.count(input) > 0)
+}
+
+fn refBinary(req: BinaryReq) -> Fallible[Tensor] { Ok(placed(Elementwise.binary(req.op, &req.left, &req.right)?, req.device)) }
+
+fn refUnary(req: UnaryReq) -> Fallible[Tensor] { Ok(placed(Elementwise.unary(req.op, &req.input)?, req.device)) }
+
+fn refMatmul(req: MatmulReq) -> Fallible[Tensor] {
+  let out = if req.transposeB { Linalg.matmulT(&req.left, &req.right)? } else { Linalg.matmul(&req.left, &req.right)? }
+
+  Ok(placed(out, req.device))
+}
+
+fn refSoftmax(req: SoftmaxReq) -> Fallible[Tensor] { Ok(placed(Linalg.softmax(&req.input, req.axis)?, req.device)) }
+
+fn refReduce(req: ReduceReq) -> Fallible[Tensor] { Ok(placed(Reduce.along(req.op, &req.input, req.axis, req.keep)?, req.device)) }
+
+fn refRmsNorm(req: RmsNormReq) -> Fallible[Tensor] {
+  checkRows("rmsNorm", &req.input, [req.weight])?
+
+  let sq = Elementwise.unary(Elementwise.Square, &req.input)?
+  let meanSq = Reduce.along(Reduce.Mean, &sq, 1, true)?
+  let shifted = Elementwise.withScalar(Elementwise.Add, &meanSq, req.eps)?
+  let invRms = Elementwise.unary(Elementwise.ReciprocalSquareRoot, &shifted)?
+  let normed = Elementwise.binary(Elementwise.Multiply, &req.input, &invRms)?
+
+  Ok(placed(Elementwise.binary(Elementwise.Multiply, &normed, &req.weight)?, req.device))
+}
+
+fn refLayerNorm(req: LayerNormReq) -> Fallible[Tensor] {
+  checkRows("layerNorm", &req.input, [req.gamma, req.beta])?
+
+  let mean = Reduce.along(Reduce.Mean, &req.input, 1, true)?
+  let centered = Elementwise.binary(Elementwise.Subtract, &req.input, &mean)?
+  let sq = Elementwise.unary(Elementwise.Square, &centered)?
+  let variance = Reduce.along(Reduce.Mean, &sq, 1, true)?
+  let shifted = Elementwise.withScalar(Elementwise.Add, &variance, req.eps)?
+  let inv = Elementwise.unary(Elementwise.ReciprocalSquareRoot, &shifted)?
+  let normed = Elementwise.binary(Elementwise.Multiply, &centered, &inv)?
+  let scaled = Elementwise.binary(Elementwise.Multiply, &normed, &req.gamma)?
+
+  Ok(placed(Elementwise.binary(Elementwise.Add, &scaled, &req.beta)?, req.device))
+}
+
+fn refRowNorm(req: RowNormReq) -> Fallible[Tensor] {
+  checkRows("l2NormRows", &req.input, [])?
+
+  let sq = Elementwise.unary(Elementwise.Square, &req.input)?
+
+  Ok(placed(Elementwise.unary(Elementwise.SquareRoot, &Reduce.along(Reduce.Sum, &sq, 1, false)?)?, req.device))
+}
+
+fn refSwiglu(req: SwigluReq) -> Fallible[Tensor] {
+  let act = Elementwise.unary(Elementwise.Silu, &req.gate)?
+
+  Ok(placed(Elementwise.binary(Elementwise.Multiply, &act, &req.up)?, req.device))
+}
+
+fn refRope(req: RopeReq) -> Fallible[Tensor] { Ok(placed(RefOps.rope(&req.input, req.posOffset, req.theta)?, req.device)) }
+
+fn refAttention(req: AttentionReq) -> Fallible[Tensor] {
+  Ok(placed(RefOps.sdpaCausal(&req.q, &req.k, &req.v, req.pastLen, req.causal)?, req.device))
+}
+
+/** @Kit.Metal.Backend.Kernels.ProductDims — a batched product `[batches, m, k] @ [batches, k, n]` and its result shape */
+type ProductDims = { batches: Int, m: Int, k: Int, n: Int, shape: Array[Int] }
+
+/// Dimensions of a rank-2 product, or of a rank-3 product with equal batches.
+fn productDims(req: &MatmulReq) -> Fallible[ProductDims] {
+  let rank = Tensors.rank(&req.left)
+
+  if (rank != 2 && rank != 3) || Tensors.rank(&req.right) != rank || (rank == 3 && req.left.shape[0] != req.right.shape[0]) {
+    return Error.fail(Error.UnsupportedOperation, "expected rank-2 or matching rank-3 tensors for native matmul")
+  }
+
+  let m = req.left.shape[rank - 2]
+  let k = req.left.shape[rank - 1]
+  let (inner, n) = if req.transposeB { (req.right.shape[rank - 1], req.right.shape[rank - 2]) } else { (req.right.shape[rank - 2], req.right.shape[rank - 1]) }
+
+  if inner != k { return Error.fail(Error.ShapeMismatch, "cannot multiply " + Shape.render(&req.left.shape) + " by " + Shape.render(&req.right.shape)) }
+
+  let batches = if rank == 3 { req.left.shape[0] } else { 1 }
+
+  Ok(ProductDims{batches: batches, m: m, k: k, n: n, shape: if rank == 3 { [batches, m, n] } else { [m, n] }})
+}
+
+/// Multiply-adds of a product; zero when it has an empty dimension.
+fn productCost(dims: &ProductDims) -> Int { dims.batches * dims.m * dims.k * dims.n }
+
+fn hostBinary(req: BinaryReq) -> Fallible[Tensor] {
+  if HOST_BINARIES.contains(req.op) && req.left.shape == req.right.shape && Tensors.count(&req.left) > 0 {
+    if let Some(code) = BINARY_CODES.get(req.op) {
+      let promoted = Dtypes.promote(req.left.dtype, req.right.dtype)
+      let dtype = if req.op == Elementwise.Divide { Dtypes.toFloating(promoted) } else { promoted }
+      let out = Bridge.vdspBinaryF64(code, &Tensors.lanes(&req.left), &Tensors.lanes(&req.right))?
+
+      return Ok(placed(Tensors.wrapRounded(out, req.left.shape, dtype), req.device))
+    }
+  }
+
+  refBinary(req)
+}
+
+fn hostMatmul(req: MatmulReq) -> Fallible[Tensor] {
+  let Ok(dims) = productDims(&req) else { return refMatmul(req) }
+
+  if productCost(&dims) < 1 { return refMatmul(req) }
+
+  let out = Bridge.amxMatmulTF64(&Tensors.lanes(&req.left), &Tensors.lanes(&req.right), dims.batches, dims.m, dims.k, dims.n, req.transposeB)?
+
+  Ok(placed(Tensors.wrapRounded(out, dims.shape, Dtypes.promote(req.left.dtype, req.right.dtype)), req.device))
+}
+
+fn gpuBinary(req: BinaryReq) -> Fallible[Tensor] {
+  if !fits(req.strict, "binary", [req.left, req.right])? { return hostBinary(req) }
+
+  if req.left.shape == req.right.shape && Tensors.count(&req.left) > 0 {
+    if let Some(code) = BINARY_CODES.get(req.op) {
+      let out = Bridge.binaryGpu(code, &Tensors.lanes(&req.left), &Tensors.lanes(&req.right))?
+
+      return Ok(fromDevice(out, req.left.shape, Dtypes.promote(req.left.dtype, req.right.dtype), req.device))
+    }
+  }
+
+  if req.strict { return unsupported("binary requires matching non-empty shapes and an operation with a kernel") }
+
+  hostBinary(req)
+}
+
+fn gpuUnary(req: UnaryReq) -> Fallible[Tensor] {
+  if !fits(req.strict, "unary", [req.input])? { return refUnary(req) }
+
+  if Tensors.count(&req.input) > 0 {
+    if let Some(code) = UNARY_CODES.get(req.op) {
+      return Ok(fromDevice(Bridge.unaryGpu(code, &Tensors.lanes(&req.input))?, req.input.shape, req.input.dtype, req.device))
+    }
+  }
+
+  if req.strict { return unsupported("unary requires a non-empty tensor and an operation with a kernel") }
+
+  refUnary(req)
+}
+
+fn gpuMatmul(req: MatmulReq) -> Fallible[Tensor] {
+  if !fits(req.strict, "matmul", [req.left, req.right])? { return hostMatmul(req) }
+
+  let found = productDims(&req)
+
+  if req.strict {
+    if productCost(&found?) < 1 { return unsupported("matmul requires positive dimensions") }
+  }
+
+  let Ok(dims) = found else { return refMatmul(req) }
+
+  if !req.strict && productCost(&dims) < DEVICE_PRODUCT_THRESHOLD { return hostMatmul(req) }
+
+  let out = Bridge.matmulTGpu(&Tensors.lanes(&req.left), &Tensors.lanes(&req.right), dims.batches, dims.m, dims.k, dims.n, req.transposeB)?
+
+  Ok(fromDevice(out, dims.shape, Dtypes.promote(req.left.dtype, req.right.dtype), req.device))
+}
+
+fn gpuSoftmax(req: SoftmaxReq) -> Fallible[Tensor] {
+  if !fits(req.strict, "softmax", [req.input])? { return refSoftmax(req) }
+
+  if isRowwise(&req.input, req.axis)? {
+    return Ok(fromDevice(Bridge.softmaxRowsGpu(&Tensors.lanes(&req.input), req.input.shape[0], req.input.shape[1])?, req.input.shape, req.input.dtype, req.device))
+  }
+
+  if req.strict { return unsupported("softmax requires a non-empty matrix and its last axis") }
+
+  refSoftmax(req)
+}
+
+fn gpuReduce(req: ReduceReq) -> Fallible[Tensor] {
+  if !fits(req.strict, "reduce", [req.input])? { return refReduce(req) }
+
+  if isRowwise(&req.input, req.axis)? {
+    if let Some(code) = REDUCE_CODES.get(req.op) {
+      let rows = req.input.shape[0]
+      let out = Bridge.reduceRowsGpu(code, &Tensors.lanes(&req.input), rows, req.input.shape[1])?
+
+      return Ok(fromDevice(out, if req.keep { [rows, 1] } else { [rows] }, req.input.dtype, req.device))
+    }
+  }
+
+  if req.strict { return unsupported("reduce requires a non-empty matrix, its last axis, and sum, mean, max, or min") }
+
+  refReduce(req)
+}
+
+fn gpuRmsNorm(req: RmsNormReq) -> Fallible[Tensor] {
+  checkRows("rmsNorm", &req.input, [req.weight])?
+
+  if !fits(req.strict, "rmsNorm", [req.input, req.weight])? || Tensors.count(&req.input) == 0 { return refRmsNorm(req) }
+
+  let out = Bridge.rmsNormRowsGpu(&Tensors.lanes(&req.input), &Tensors.lanes(&req.weight), req.input.shape[0], req.input.shape[1], req.eps)?
+
+  Ok(fromDevice(out, req.input.shape, Dtypes.promote(req.input.dtype, req.weight.dtype), req.device))
+}
+
+fn gpuLayerNorm(req: LayerNormReq) -> Fallible[Tensor] {
+  checkRows("layerNorm", &req.input, [req.gamma, req.beta])?
+
+  if !fits(req.strict, "layerNorm", [req.input, req.gamma, req.beta])? || Tensors.count(&req.input) == 0 { return refLayerNorm(req) }
+
+  let packed = Linalg.concatAll(&[Tensors.lanes(&req.gamma), Tensors.lanes(&req.beta)])
+  let out = Bridge.layerNormRowsGpu(&Tensors.lanes(&req.input), &packed, req.input.shape[0], req.input.shape[1], req.eps)?
+  let dtype = Dtypes.promote(Dtypes.promote(req.input.dtype, req.gamma.dtype), req.beta.dtype)
+
+  Ok(fromDevice(out, req.input.shape, dtype, req.device))
+}
+
+fn gpuRowNorm(req: RowNormReq) -> Fallible[Tensor] {
+  checkRows("l2NormRows", &req.input, [])?
+
+  if !fits(req.strict, "l2NormRows", [req.input])? || Tensors.count(&req.input) == 0 { return refRowNorm(req) }
+
+  let out = Bridge.reduceRowsGpu(ROW_NORM_CODE, &Tensors.lanes(&req.input), req.input.shape[0], req.input.shape[1])?
+
+  Ok(fromDevice(out, [req.input.shape[0]], req.input.dtype, req.device))
+}
+
+fn gpuSwiglu(req: SwigluReq) -> Fallible[Tensor] {
+  if !fits(req.strict, "swiglu", [req.gate, req.up])? { return refSwiglu(req) }
+
+  if req.gate.shape == req.up.shape && Tensors.count(&req.gate) > 0 {
+    let out = Bridge.swigluGpu(&Tensors.lanes(&req.gate), &Tensors.lanes(&req.up))?
+
+    return Ok(fromDevice(out, req.gate.shape, Dtypes.promote(req.gate.dtype, req.up.dtype), req.device))
+  }
+
+  if req.strict { return unsupported("swiglu requires matching non-empty shapes") }
+
+  refSwiglu(req)
+}
+
+fn gpuRope(req: RopeReq) -> Fallible[Tensor] {
+  RefOps.checkRotation(&req.input, req.posOffset)?
+
+  if !fits(req.strict, "rope", [req.input])? || Tensors.count(&req.input) == 0 { return refRope(req) }
+
+  let shape = req.input.shape
+  let out = Bridge.ropeGpu(&Tensors.lanes(&req.input), shape[0], shape[1], shape[2], req.posOffset, req.theta)?
+
+  Ok(fromDevice(out, shape, req.input.dtype, req.device))
+}
+
+fn gpuAttention(req: AttentionReq) -> Fallible[Tensor] {
+  RefOps.checkAttention(&req.q, &req.k, &req.v, req.pastLen)?
+
+  if !fits(req.strict, "attention", [req.q, req.k, req.v])? || Tensors.count(&req.q) == 0 || Tensors.count(&req.k) == 0 { return refAttention(req) }
+
+  let packed = Linalg.concatAll(&[Tensors.lanes(&req.k), Tensors.lanes(&req.v)])
+  let shape = req.q.shape
+  let out = Bridge.sdpaCausalGpu(&Tensors.lanes(&req.q), &packed, shape[0], req.k.shape[0], shape[1], req.k.shape[1], shape[2], req.pastLen, req.causal)?
+
+  Ok(fromDevice(out, shape, req.q.dtype, req.device))
+}

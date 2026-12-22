@@ -14,6 +14,9 @@ Shared CPU reference implementations for split-half RoPE and online-softmax caus
 
 - `rope(input, posOffset, theta)`: applies split-half rotary position embeddings to `[seqLen, heads, headDim]`.
 - `sdpaCausal(q, k, v, pastLen, causal)`: executes online-softmax scaled dot-product attention with causal masking and GQA head sharing.
+- `checkRotation(input, posOffset)`: rotation needs rank 3, an even head width, and a non-negative offset.
+- `checkAttention(q, k, v, pastLen)`: attention needs rank 3, `k` and `v` of equal shape, equal head widths, key heads that divide query heads, and a non-negative `pastLen`.
+- Both checks refuse shape problems with `ShapeMismatch`. A negative position is refused with `InvalidArgument`.
 
 ## Grill Log
 

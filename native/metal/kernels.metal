@@ -1,6 +1,21 @@
 #include <metal_stdlib>
 using namespace metal;
 
+/* Scalar definitions shared by the kernels: NaN propagates and no intermediate overflows where the result is finite. */
+static inline float kit_max(float x, float y) { return (isnan(x) || isnan(y)) ? x + y : (x > y ? x : y); }
+static inline float kit_min(float x, float y) { return (isnan(x) || isnan(y)) ? x + y : (x < y ? x : y); }
+static inline float kit_sigmoid(float x) {
+  if (x >= 0.0f) return 1.0f / (1.0f + exp(-x));
+  float e = exp(x);
+  return e / (1.0f + e);
+}
+static inline float kit_silu(float x) { return x * kit_sigmoid(x); }
+static inline float kit_tanh(float x) { return precise::tanh(clamp(x, -20.0f, 20.0f)); }
+static inline float kit_gelu(float x) {
+  float inner = 0.7978845608f * (x + 0.044715f * x * x * x);
+  return 0.5f * x * (1.0f + (isnan(inner) ? inner : kit_tanh(inner)));
+}
+
 kernel void kit_ewise_binary(
     device const float *a [[buffer(0)]],
     device const float *b [[buffer(1)]],
@@ -16,8 +31,8 @@ kernel void kit_ewise_binary(
   else if (op == 1u) r = x - y;
   else if (op == 2u) r = x * y;
   else if (op == 3u) r = x / y;
-  else if (op == 4u) r = fmax(x, y);
-  else if (op == 5u) r = fmin(x, y);
+  else if (op == 4u) r = kit_max(x, y);
+  else if (op == 5u) r = kit_min(x, y);
   out[tid] = r;
 }
 
@@ -34,14 +49,11 @@ kernel void kit_ewise_unary(
   else if (op == 1u) r = fabs(x);
   else if (op == 2u) r = sqrt(x);
   else if (op == 3u) r = exp(x);
-  else if (op == 4u) r = tanh(x);
-  else if (op == 5u) r = 1.0f / (1.0f + exp(-x));
-  else if (op == 6u) r = x > 0.0f ? x : 0.0f;
-  else if (op == 7u) r = x / (1.0f + exp(-x));
-  else if (op == 8u) {
-    float c = 0.7978845608f * (x + 0.044715f * x * x * x);
-    r = 0.5f * x * (1.0f + tanh(c));
-  }
+  else if (op == 4u) r = isnan(x) ? x : kit_tanh(x);
+  else if (op == 5u) r = kit_sigmoid(x);
+  else if (op == 6u) r = x <= 0.0f ? 0.0f : x;
+  else if (op == 7u) r = kit_silu(x);
+  else if (op == 8u) r = kit_gelu(x);
   out[tid] = r;
 }
 
@@ -53,7 +65,7 @@ kernel void kit_swiglu_f32(
     uint tid [[thread_position_in_grid]]) {
   if (tid >= count) return;
   float g = gate[tid];
-  out[tid] = (g / (1.0f + exp(-g))) * up[tid];
+  out[tid] = kit_silu(g) * up[tid];
 }
 
 kernel void kit_softmax_rows(
@@ -217,25 +229,39 @@ kernel void kit_reduce_rows(
     }
   } else if (op == 2u) {
     float acc = -INFINITY;
-    for (uint c = tid; c < cols; c += tgSize) acc = fmax(acc, x[off + c]);
+    uint undefined = 0u;
+    for (uint c = tid; c < cols; c += tgSize) {
+      float v = x[off + c];
+      if (isnan(v)) undefined = 1u;
+      else acc = fmax(acc, v);
+    }
     acc = simd_max(acc);
-    if (simdLane == 0u) shared[simdId] = acc;
+    undefined = simd_max(undefined);
+    if (simdLane == 0u) shared[simdId] = undefined != 0u ? NAN : acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simdId == 0u) {
       float v = simdLane < numSimds ? shared[simdLane] : -INFINITY;
-      float m = simd_max(v);
-      if (simdLane == 0u) out[row] = m;
+      uint poisoned = simd_max(isnan(v) ? 1u : 0u);
+      float m = simd_max(isnan(v) ? -INFINITY : v);
+      if (simdLane == 0u) out[row] = poisoned != 0u ? NAN : m;
     }
   } else if (op == 3u) {
     float acc = INFINITY;
-    for (uint c = tid; c < cols; c += tgSize) acc = fmin(acc, x[off + c]);
+    uint undefined = 0u;
+    for (uint c = tid; c < cols; c += tgSize) {
+      float v = x[off + c];
+      if (isnan(v)) undefined = 1u;
+      else acc = fmin(acc, v);
+    }
     acc = simd_min(acc);
-    if (simdLane == 0u) shared[simdId] = acc;
+    undefined = simd_max(undefined);
+    if (simdLane == 0u) shared[simdId] = undefined != 0u ? NAN : acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simdId == 0u) {
       float v = simdLane < numSimds ? shared[simdLane] : INFINITY;
-      float m = simd_min(v);
-      if (simdLane == 0u) out[row] = m;
+      uint poisoned = simd_max(isnan(v) ? 1u : 0u);
+      float m = simd_min(isnan(v) ? INFINITY : v);
+      if (simdLane == 0u) out[row] = poisoned != 0u ? NAN : m;
     }
   } else {
     float acc = 0.0f;
@@ -369,7 +395,7 @@ kernel void kit_swiglu_f16(
     uint tid [[thread_position_in_grid]]) {
   if (tid >= count) return;
   float g = float(gate[tid]);
-  out[tid] = half((g / (1.0f + exp(-g))) * float(up[tid]));
+  out[tid] = half(kit_silu(g) * float(up[tid]));
 }
 
 kernel void kit_rmsnorm_f16(

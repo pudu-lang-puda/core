@@ -93,7 +93,7 @@ export fn create(budgetBytes: Int) -> Fallible[MetalContext] {
  * Destroys `ctx`, releasing its command queue, staging memory, and all resident GPU buffers.
  *
  * @param ctx execution context to destroy
- * @returns `Ok(())` or `InvalidArgument` if already destroyed
+ * @returns `Ok(())`, `InvalidArgument` if already destroyed, or the failure of the last submission once everything is freed
  */
 
 @since("0.1.0")
@@ -162,6 +162,10 @@ export fn uploadTensor(ctx: &MetalContext, tensor: &Tensor, fp16: Bool) -> Falli
   let cols = if r == 1 { tensor.shape[0] } else { tensor.shape[1] }
   let packed = Tensors.lanes(tensor)
 
+  if Lanes.count(&packed) != rows * cols {
+    return Error.fail(Error.ShapeMismatch, Lanes.count(&packed).toText() + " values cannot fill " + rows.toText() + " by " + cols.toText())
+  }
+
   stageCtxA(ctx.handle, &packed)?
 
   var h: Int32 = -1i32
@@ -201,7 +205,7 @@ export fn allocBuffer(ctx: &MetalContext, rows: Int, cols: Int, fp16: Bool) -> F
 }
 
 /**
- * Synchronizes any pending batch in `ctx` and downloads `buf` back to a Pudu `Tensor`.
+ * Submits the work an open batch recorded, then downloads `buf` back to a Pudu `Tensor`. The batch stays open.
  *
  * @param ctx owning execution context
  * @param buf resident device buffer
@@ -226,6 +230,7 @@ export fn downloadTensor(ctx: &MetalContext, buf: &DeviceBuffer) -> Fallible[Ten
 
 /**
  * Releases `buf` from `ctx`, reclaiming its GPU memory and invalidating its generation-tagged handle.
+ * Work an open batch recorded with it still runs: the batch keeps the memory until it is submitted.
  *
  * @param ctx owning execution context
  * @param buf buffer to release
@@ -344,6 +349,9 @@ export fn devSoftmax(ctx: &MetalContext, x: &DeviceBuffer, out: &DeviceBuffer) -
 export fn loadBf16File(ctx: &MetalContext, path: Str, byteOffset: Int, rows: Int, cols: Int, fp16: Bool) -> Fallible[DeviceBuffer] {
   if !Bridge.isGpuAvailable() { return Error.fail(Error.DeviceUnavailable, "Metal GPU is unavailable") }
 
+  let Some(offU64) = convertInteger[UInt64](byteOffset) else {
+    return Error.fail(Error.InvalidArgument, "file offset must not be negative, found " + byteOffset.toText())
+  }
   let pathBytes = Bytes.fromText(path)
   let pLen = Bytes.length(&pathBytes)
   let f64Slots = (pLen + 7) / 8 + 1
@@ -357,10 +365,6 @@ export fn loadBf16File(ctx: &MetalContext, path: Str, byteOffset: Int, rows: Int
 
   if Sys.i64ToInt(copied) != pLen { return Error.fail(Error.DeviceUnavailable, "path staging failed") }
 
-  let offU64 = match convertInteger[UInt64](byteOffset) {
-    case Some(v) => v
-    case None => 0u64
-  }
   var h: Int32 = -1i32
 
   unsafe(foreign) { h = bufLoadBf16Raw(Sys.intToI32(ctx.handle), Sys.intToI32(pLen), offU64, Sys.intToI32(rows), Sys.intToI32(cols), if fp16 { 1i32 } else { 0i32 }) }
@@ -372,7 +376,7 @@ export fn loadBf16File(ctx: &MetalContext, path: Str, byteOffset: Int, rows: Int
   Ok(DeviceBuffer{handle: hi, ctxHandle: ctx.handle, rows: rows, cols: cols, fp16: fp16, dtype: if fp16 { Dtypes.Float16 } else { Dtypes.Float32 }})
 }
 
-/// Reads one row from a resident GPU embedding table into a `[1, cols]` tensor.
+/// Reads one row from a resident GPU embedding table into a `[1, cols]` tensor, after submitting the work an open batch recorded.
 @since("0.1.0")
 export fn gatherRow(ctx: &MetalContext, buf: &DeviceBuffer, rowIdx: Int) -> Fallible[Tensor] {
   var rc: Int32 = -1i32
@@ -389,6 +393,8 @@ export fn gatherRow(ctx: &MetalContext, buf: &DeviceBuffer, rowIdx: Int) -> Fall
 /// Executes `left [m, k] @ residentB^T [n, k]` on GPU and returns the last-row argmax column index.
 @since("0.1.0")
 export fn matmulResidentTArgmax(ctx: &MetalContext, left: &Tensor, bufB: &DeviceBuffer) -> Fallible[Int] {
+  if Tensors.rank(left) != 2 { return Error.fail(Error.ShapeMismatch, "matmulResidentTArgmax expects a rank-2 left operand") }
+
   let m = left.shape[0]
   let k = left.shape[1]
   let n = bufB.rows
