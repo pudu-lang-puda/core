@@ -28,7 +28,7 @@ A unit may depend only on units of a lower layer. Layer 3 is isolated: its units
 | 11 | Fine-tuning | peft (`Kit.Peft`) | active | Config, Schemas, Adapters |
 | 12 | Distributed computing | distributed (`Kit.Distributed`) | active | Config, Schemas, Collectives, Process, Parallel |
 | 13 | Interoperability | interop (`Kit.Interop`) | active | Gguf, Onnx, Schemas, Bundle |
-| 14 | Applications | apps (`Kit.Apps`) | active | Retrieval, Pipelines, Agents |
+| 14 | Applications | apps (`Kit.Apps`), serving (`Kit.Serving`, active) | active | apps: Retrieval, Pipelines, Agents. serving: Config, Schemas, Protocol, Models, Answers, Http. |
 | 15 | Entry | entry (`Kit`) | active | facade only |
 
 Layer names are the subsystem names in [[subsystems/_MOC]]. The "Foundation" subsystem is layer 0; "Numerical primitives" is layer 1; "Execution abstractions" is layer 2; "Hardware backends" is layer 3; "Entry" is layer 15.
@@ -50,6 +50,7 @@ Layer names are the subsystem names in [[subsystems/_MOC]]. The "Foundation" sub
 | tokenizers | `Kit.Tokenizers` | core | none | any | Byte-level BPE, WordPiece, Unigram (planned) |
 | safetensors | `Kit.Safetensors` | core, tensor | none | any | Bounded, validated headers for reading and writing (planned) |
 | classical | `Kit.Classical` | core, random, tensor | none | any | Estimators for tables of numbers: linear models, trees and their ensembles, neighbours, clusters, components, naive Bayes, and model selection |
+| serving | `Kit.Serving` | core, tensor, nn, tokenizers, models, inference, peft | none | any | Serving over HTTP: checked requests, one generation at a time, server-sent streams, and adapters merged into a copy of the weights |
 | entry | `Kit` | core, compute, compute-cpu | none | any | Version, default runtime, capability report |
 
 ## Category kinds

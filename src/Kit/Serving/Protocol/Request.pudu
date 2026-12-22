@@ -1,0 +1,220 @@
+/** @Kit.Serving.Protocol.Request — a request for text, read from JSON with every fault named by its field */
+@since("0.1.0")
+module Kit.Serving.Protocol.Request
+
+import Std.Json {Decode, Encode, Json}
+import Std.Json as JsonMod
+import Std.Math.Float as F
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Serving.Protocol.Refusal {Answerable}
+import Kit.Serving.Protocol.Refusal as Refusals
+import Kit.Tokenizers.Pipeline.Chat as Chat
+import Kit.Tokenizers.Pipeline.Chat {Message, Speaker}
+
+/** @Kit.Serving.Protocol.Request.Form — whether a text is continued or a conversation is answered */
+@since("0.1.0")
+export type Form = Completion | Conversation derives Show, Ord, Encode, Decode
+
+/** @Kit.Serving.Protocol.Request.Prompt — what the model answers */
+@since("0.1.0")
+export type Prompt = Plain(Str) | Talk(Array[Message]) derives Show, Ord, Encode, Decode
+
+/** @Kit.Serving.Protocol.Request.Ask — a request whose every field lies in its range
+ *
+ * @field model       the served model or one of its adapters
+ * @field prompt      the text or the conversation
+ * @field stream      whether the answer is sent piece by piece
+ * @field tokens      most tokens of the answer, or none to leave it to the server
+ * @field temperature zero always takes the likeliest token
+ * @field topP        share of the probability to choose from
+ * @field topK        number of tokens to choose from; zero means all
+ * @field penalty     how much tokens already seen are held back; one means not at all
+ * @field seed        fixes the choices, or none to leave them to the server
+ * @field stops       texts that end the answer and are not part of it
+ */
+
+@since("0.1.0")
+export type Ask = {
+  model: Str,
+  prompt: Prompt,
+  stream: Bool,
+  tokens: Option[Int],
+  temperature: Float64,
+  topP: Float64,
+  topK: Int,
+  penalty: Float64,
+  seed: Option[Int],
+  stops: Array[Str]
+} derives Show, Ord, Encode, Decode
+
+/// The field that holds the prompt of a form.
+const PROMPTS: Map[Form, Str] = mapOf([(Completion, "prompt"), (Conversation, "messages")])
+
+const COMMON: Array[Str] = ["model", "stream", "max_tokens", "temperature", "top_p", "top_k", "repetition_penalty", "seed", "stop"]
+
+const SPEAKERS: Map[Str, Speaker] = mapOf([("system", Chat.System), ("user", Chat.User), ("assistant", Chat.Assistant)])
+
+const STOPS: Int = 16
+
+/// The name of the field that holds the prompt of `form`.
+@since("0.1.0")
+export fn promptField(form: Form) -> Str { Option.unwrapOr(PROMPTS.get(form), "prompt") }
+
+/// The request in `text`. A field that is unknown, doubled, of another type, or out of range is refused by name.
+@since("0.1.0")
+export fn readAsk(form: Form, text: Str) -> Answerable[Ask] {
+  let body = match JsonMod.decode(text) {
+    case Ok(value) => value
+    case Err(problem) => { return Refusals.refuseAll(Refusals.Malformed, "the body is not JSON: " + JsonMod.explain(&problem)) }
+  }
+  let place = promptField(form)
+
+  checkKeys(&body, "", &COMMON.push(place))?
+
+  let model = textAt(&body, "model")?
+
+  Ok(Ask {
+      model: model,
+      prompt: promptAt(form, &body, place)?,
+      stream: flagAt(&body, "stream")?,
+      tokens: wholeAt(&body, "max_tokens", 1)?,
+      temperature: realAt(&body, "temperature", 1.0, |value: Float64| value >= 0.0, "must not be negative")?,
+      topP: realAt(&body, "top_p", 1.0, |value: Float64| value > 0.0 && value <= 1.0, "must lie above 0 and at most at 1")?,
+      topK: Option.unwrapOr(wholeAt(&body, "top_k", 0)?, 0),
+      penalty: realAt(&body, "repetition_penalty", 1.0, |value: Float64| value >= 1.0, "must be at least 1")?,
+      seed: wholeAt(&body, "seed", 0)?,
+      stops: stopsAt(&body)?
+    })
+}
+
+fn promptAt(form: Form, body: &Json, place: Str) -> Answerable[Prompt] {
+  match form {
+    case Completion => Ok(Plain(textAt(body, place)?))
+    case Conversation => Ok(Talk(messagesAt(body, place)?))
+  }
+}
+
+fn messagesAt(body: &Json, place: Str) -> Answerable[Array[Message]] {
+  match present(body, place) {
+    case Some(JsonMod.List(items)) => {
+      if items.isEmpty() { return Refusals.refuse(Refusals.Malformed, place, "`" + place + "` must hold at least one message") }
+
+      var messages: Array[Message] = []
+
+      for at in 0..items.length() { messages = messages.push(messageOf(&items[at], place + "[" + at.toText() + "]")?) }
+
+      Ok(messages)
+    }
+    case Some(_) => wrong(place, "a list of messages")
+    case None => missing(place)
+  }
+}
+
+fn messageOf(item: &Json, place: Str) -> Answerable[Message] {
+  checkKeys(item, place, &["role", "content"])?
+
+  let role = match JsonMod.field(item, "role") {
+    case Some(JsonMod.Text(name)) => name
+    case Some(_) => { return wrong(place + ".role", "a text") }
+    case None => { return missing(place + ".role") }
+  }
+
+  let Some(speaker) = SPEAKERS.get(role) else {
+    return Refusals.refuse(Refusals.Malformed, place + ".role", "`" + place + ".role` must be system, user, or assistant, not `" + role + "`")
+  }
+
+  match JsonMod.field(item, "content") {
+    case Some(JsonMod.Text(content)) => Ok(Message{speaker: speaker, text: content})
+    case Some(_) => wrong(place + ".content", "a text")
+    case None => missing(place + ".content")
+  }
+}
+
+fn stopsAt(body: &Json) -> Answerable[Array[Str]] {
+  let stops = match present(body, "stop") {
+    case None => []
+    case Some(JsonMod.Text(stop)) => [stop]
+    case Some(JsonMod.List(items)) => {
+      let texts = items.map(|item: Json| Option.unwrapOr(JsonMod.asText(&item), ""))
+
+      if items.filter(|item: Json| Option.isNone(&JsonMod.asText(&item))).isEmpty() { texts } else { return wrong("stop", "a text or a list of texts") }
+    }
+    case Some(_) => { return wrong("stop", "a text or a list of texts") }
+  }
+
+  if stops.contains("") { return Refusals.refuse(Refusals.Malformed, "stop", "`stop` must not hold an empty text") }
+  if stops.length() > STOPS { return Refusals.refuse(Refusals.Malformed, "stop", "`stop` must hold at most " + STOPS.toText() + " texts") }
+
+  Ok(stops)
+}
+
+/// Refuses what is no object, and the first key that is not among `known` or comes twice.
+fn checkKeys(value: &Json, place: Str, known: &Array[Str]) -> Answerable[()] {
+  let JsonMod.Object(entries) = *value else {
+    return if place.isEmpty() { Refusals.refuseAll(Refusals.Malformed, "the body must be a JSON object") } else { wrong(place, "an object") }
+  }
+  var seen: Array[Str] = []
+
+  for (key, _held) in entries {
+    let name = if place.isEmpty() { key } else { place + "." + key }
+
+    if !known.contains(key) { return Refusals.refuse(Refusals.Malformed, name, "`" + name + "` is not a field this server knows") }
+    if seen.contains(key) { return Refusals.refuse(Refusals.Malformed, name, "`" + name + "` is given twice") }
+
+    seen = seen.push(key)
+  }
+
+  Ok(())
+}
+
+fn textAt(body: &Json, place: Str) -> Answerable[Str] {
+  match present(body, place) {
+    case Some(JsonMod.Text(text)) => if text.isEmpty() { Refusals.refuse(Refusals.Malformed, place, "`" + place + "` must not be empty") } else { Ok(text) }
+    case Some(_) => wrong(place, "a text")
+    case None => missing(place)
+  }
+}
+
+fn flagAt(body: &Json, place: Str) -> Answerable[Bool] {
+  match present(body, place) {
+    case Some(JsonMod.Boolean(flag)) => Ok(flag)
+    case Some(_) => wrong(place, "true or false")
+    case None => Ok(false)
+  }
+}
+
+fn wholeAt(body: &Json, place: Str, least: Int) -> Answerable[Option[Int]] {
+  match present(body, place) {
+    case Some(JsonMod.Number(value)) => if value < least { Refusals.refuse(Refusals.Malformed, place, "`" + place + "` must be at least " + least.toText()) } else { Ok(Some(value)) }
+    case Some(_) => wrong(place, "a whole number")
+    case None => Ok(None)
+  }
+}
+
+fn realAt(body: &Json, place: Str, absent: Float64, fits: fn(Float64) -> Bool, rule: Str) -> Answerable[Float64] {
+  let value = match present(body, place) {
+    case Some(JsonMod.Number(whole)) => F.fromInt(whole)
+    case Some(JsonMod.Fractional(digits)) => match digits.toFloat() {
+      case Some(real) => real
+      case None => { return Refusals.refuse(Refusals.Malformed, place, "`" + place + "` is too large") }
+    }
+    case Some(_) => { return wrong(place, "a number") }
+    case None => absent
+  }
+
+  if F.isFinite(value) && fits(value) { Ok(value) } else { Refusals.refuse(Refusals.Malformed, place, "`" + place + "` " + rule) }
+}
+
+/// The value of a field. `null` is the same as leaving the field out.
+fn present(body: &Json, place: Str) -> Option[Json] {
+  match JsonMod.field(body, place) {
+    case Some(JsonMod.Null) => None
+    case held => held
+  }
+}
+
+fn wrong[T](place: Str, wanted: Str) -> Answerable[T] { Refusals.refuse(Refusals.Malformed, place, "`" + place + "` must be " + wanted) }
+
+fn missing[T](place: Str) -> Answerable[T] { Refusals.refuse(Refusals.Malformed, place, "`" + place + "` is missing") }

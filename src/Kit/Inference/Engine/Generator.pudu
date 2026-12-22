@@ -63,7 +63,9 @@ export fn generate(
   allowedTokens: &Array[Int],
   onToken: TokenCallback
 ) -> Fallible[GenerationResult] {
-  Ok(run(modelCfg, weights, promptIds, genCfg, Fixed(*allowedTokens), onToken)?.result)
+  let (guided, _last) = run(modelCfg, weights, promptIds, genCfg, Fixed(*allowedTokens), (), listening(onToken))?
+
+  Ok(guided.result)
 }
 
 /**
@@ -81,11 +83,36 @@ export fn generate(
 
 @since("0.1.0")
 export fn generateGuided(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig, guide: &Guide, onToken: TokenCallback) -> Fallible[GuidedResult] {
-  run(modelCfg, weights, promptIds, genCfg, Guided(*guide), onToken)
+  let (guided, _last) = run(modelCfg, weights, promptIds, genCfg, Guided(*guide), (), listening(onToken))?
+
+  Ok(guided)
 }
 
+/**
+ * Generates tokens while carrying a state from each to the next, so that the receiver needs no shared cell.
+ *
+ * @param modelCfg model configuration
+ * @param weights model parameter store
+ * @param promptIds input prompt token IDs
+ * @param genCfg generation hyperparameters
+ * @param state the state before the first token
+ * @param step the state after a token, and whether another one is wanted; its error ends the generation
+ * @returns the tokens, and the last state
+ */
+
+@since("0.1.0")
+export fn generateWith[S](modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig, state: S, step: fn(S, Int) -> Fallible[(S, Bool)]) -> Fallible[(GenerationResult, S)] {
+  let (guided, last) = run(modelCfg, weights, promptIds, genCfg, Fixed([]), state, step)?
+
+  Ok((guided.result, last))
+}
+
+/// A callback without a state, as one that carries nothing.
+fn listening(onToken: TokenCallback) -> fn((), Int) -> Fallible[((), Bool)] { |_none: (), token: Int| Ok(((), onToken(token))) }
+
 /// Prefill, then one token at a time until a limit, an end token, or the callback stops it.
-fn run(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig, limits: Limits, onToken: TokenCallback) -> Fallible[GuidedResult] {
+/// The last token is not read back by the model, since nothing follows it.
+fn run[S](modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig, limits: Limits, first: S, onToken: fn(S, Int) -> Fallible[(S, Bool)]) -> Fallible[(GuidedResult, S)] {
   let cfg = GenSchemas.enforceConfig(genCfg)?
 
   if promptIds.isEmpty() { return Error.fail(Error.InvalidArgument, "generate requires a non-empty prompt") }
@@ -98,6 +125,7 @@ fn run(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: 
   var generated: Array[Int] = []
   var cancelled = false
   var now = limits
+  var state = first
 
   for _ in 0..cfg.maxNewTokens {
     let allowed = match now {
@@ -125,11 +153,15 @@ fn run(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: 
       }
     }
 
-    if !onToken(nextTok) {
+    let (nextState, wanted) = onToken(state, nextTok)?
+
+    state = nextState
+
+    if !wanted {
       cancelled = true
       break
     }
-    if ended { break }
+    if ended || generated.length() == cfg.maxNewTokens { break }
 
     let step = Transformer.forward(modelCfg, weights, &[nextTok], &caches)?
 
@@ -143,7 +175,7 @@ fn run(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: 
     case Guided(guide) => Guides.isComplete(&guide)
   }
 
-  Ok(GuidedResult{result: GenerationResult{tokens: generated, metrics: metrics, cancelled: cancelled}, complete: complete})
+  Ok((GuidedResult{result: GenerationResult{tokens: generated, metrics: metrics, cancelled: cancelled}, complete: complete}, state))
 }
 
 /**

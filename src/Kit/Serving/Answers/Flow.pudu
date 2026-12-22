@@ -1,0 +1,91 @@
+/** @Kit.Serving.Answers.Flow — text that grows with its tokens and never takes back a letter */
+@since("0.1.0")
+module Kit.Serving.Answers.Flow
+
+import Std.Text as Text
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Functions.Callback {Mapper}
+import Kit.Tokenizers.Text.Bytewise as Bytewise
+
+/** @Kit.Serving.Answers.Flow.Flow — the text so far, as far as it is not sent yet
+ *
+ * @field tokens the last tokens, which give the next ones their context
+ * @field told   how many of them have been turned into text
+ * @field held   text that may be the start of a stop text
+ * @field stops  texts that end the answer
+ * @field over   whether one of them came
+ */
+
+@since("0.1.0")
+export type Flow = { tokens: Array[Int], told: Int, held: Str, stops: Array[Str], over: Bool }
+
+/** @Kit.Serving.Answers.Flow.Step — the flow after a token, and the text that can be sent */
+@since("0.1.0")
+export type Step = { flow: Flow, text: Str }
+
+/// A flow without tokens that ends before the first of `stops`.
+@since("0.1.0")
+export fn start(stops: &Array[Str]) -> Flow { Flow{tokens: [], told: 0, held: "", stops: *stops, over: false} }
+
+/// `flow` after `token`. A character whose bytes have not all come is waited for, and after a stop text nothing follows.
+@since("0.1.0")
+export fn add(flow: &Flow, token: Int, words: Mapper[Array[Int], Fallible[Str]]) -> Fallible[Step] {
+  if flow.over { return Ok(Step{flow: *flow, text: ""}) }
+
+  let next = Flow{..*flow, tokens: flow.tokens.push(token)}
+  let fresh = unread(&next, words)?
+
+  if fresh.isEmpty() || fresh.endsWith(Bytewise.REPLACEMENT) { return Ok(Step{flow: next, text: ""}) }
+
+  Ok(released(&Flow{..next, tokens: next.tokens.slice(flow.told, next.tokens.length()), told: next.tokens.length() - flow.told}, fresh, false))
+}
+
+/// What `flow` still holds, once no token follows. Bytes that never became a character are sent as replacements.
+@since("0.1.0")
+export fn finish(flow: &Flow, words: Mapper[Array[Int], Fallible[Str]]) -> Fallible[Step] {
+  if flow.over { return Ok(Step{flow: *flow, text: ""}) }
+
+  let fresh = unread(flow, words)?
+
+  Ok(released(&Flow{..*flow, told: flow.tokens.length()}, fresh, true))
+}
+
+/// The text of the tokens not told yet, read after the ones before them, since a tokenizer may treat a first token apart.
+fn unread(flow: &Flow, words: Mapper[Array[Int], Fallible[Str]]) -> Fallible[Str] {
+  let before = words(flow.tokens.slice(0, flow.told))?
+
+  Ok(Text.stripPrefix(words(flow.tokens)?, before))
+}
+
+fn released(flow: &Flow, fresh: Str, last: Bool) -> Step {
+  let ready = flow.held + fresh
+  var cut = -1
+
+  for stop in flow.stops {
+    if let Some(at) = Text.find(ready, stop) {
+      if cut < 0 || at < cut { cut = at }
+    }
+  }
+
+  if cut >= 0 { return Step{flow: Flow{..*flow, held: "", over: true}, text: Text.take(ready, cut)} }
+
+  let kept = if last { 0 } else { begun(ready, &flow.stops) }
+  let sent = ready.length() - kept
+
+  Step{flow: Flow{..*flow, held: Text.drop(ready, sent)}, text: Text.take(ready, sent)}
+}
+
+/// The length of the longest end of `text` with which some stop text begins.
+fn begun(text: Str, stops: &Array[Str]) -> Int {
+  var longest = 0
+
+  for stop in *stops {
+    let most = if stop.length() - 1 < text.length() { stop.length() - 1 } else { text.length() }
+
+    for size in (longest + 1)..(most + 1) {
+      if text.endsWith(Text.take(stop, size)) { longest = size }
+    }
+  }
+
+  longest
+}

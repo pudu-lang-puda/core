@@ -54,3 +54,5 @@ export fn preview(format: ChatFormat, messages: &Array[Message], reply: Bool) ->
 
 - [[src/Kit/Tokenizers/_MOC]]
 - [[test/Kit/TokenizerFileTest]]
+- [[src/Kit/Serving/Models/Catalog]]
+- [[src/Kit/Serving/Protocol/Request]]

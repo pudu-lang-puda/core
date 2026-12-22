@@ -64,3 +64,4 @@ export fn size(tokenizer: &Published) -> Int
 - [[src/Kit/Tokenizers/Pipeline/Reader]]
 - [[src/Kit/Tokenizers/Pipeline/Steps]]
 - [[test/Kit/TokenizerFileTest]]
+- [[src/Kit/Serving/Models/Catalog]]

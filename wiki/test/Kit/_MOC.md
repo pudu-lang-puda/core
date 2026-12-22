@@ -54,5 +54,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/ModelArchiveTest|ModelArchiveTest]] | An archive from an independent writer is read in full, block encodings equal independent reference bytes, a read archive written again gives the same bytes, and damaged archives, unknown encodings, and bad block shapes are refused by name. |
 | [[test/Kit/RoundingReferenceTest|RoundingReferenceTest]] | Float32, Float16, and BFloat16 rounding equals the reference bits at ties, subnormal and overflow boundaries, and NaN, and narrow dtypes are written and read as the reference bytes. |
 | [[test/Kit/MixedPrecisionTest|MixedPrecisionTest]] | Products in a Float16 region match reference values, gradients return in each operand's dtype, reductions keep their digits, and a watched backward pass refuses undefined values by name. |
+| [[test/Kit/ServingTest|ServingTest]] | Served answers equal direct generation and merged adapters, pieces of text stay whole and hide stop texts, conversations match their answers, admitted requests are counted and refused busy, a receiver that leaves ends its generation, and faulty bodies and sets are refused by name. |
 
 Source map: [[src/_MOC|Src]]

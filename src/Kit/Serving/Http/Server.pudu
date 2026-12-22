@@ -1,0 +1,254 @@
+/** @Kit.Serving.Http.Server — answers completions, conversations, the model list, and health over HTTP */
+@since("0.1.0")
+module Kit.Serving.Http.Server
+
+import Std.Bytes as Bytes
+import Std.Channel as Channel
+import Std.Concurrent as Concurrent
+import Std.Http as Http
+import Std.Http.Message as Message
+import Std.Http.Safe as Safe
+import Std.Http.Server.Stream as Stream
+import Std.Http.Sse as Sse
+import Std.Json {Json}
+import Std.Json as JsonMod
+import Std.Net as Net
+import Std.Net.Read as Read
+import Std.Option as Option
+import Std.Result as Result
+import Std.Sync as Sync
+import Std.Time as Time
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Serving.Answers.Desk {Desk, Plan}
+import Kit.Serving.Answers.Desk as Desks
+import Kit.Serving.Config.Server {ServerOptions}
+import Kit.Serving.Models.Catalog {Catalog}
+import Kit.Serving.Models.Catalog as Catalogs
+import Kit.Serving.Protocol.Refusal {Answerable, Refusal}
+import Kit.Serving.Protocol.Refusal as Refusals
+import Kit.Serving.Protocol.Reply {Heading, Usage}
+import Kit.Serving.Protocol.Reply as Replies
+import Kit.Serving.Protocol.Request {Form}
+import Kit.Serving.Protocol.Request as Requests
+import Kit.Serving.Schemas.Server as ServerSchemas
+
+/** @Kit.Serving.Http.Server.Server — a server that listens, and the port it got */
+@since("0.1.0")
+export type Server = { options: ServerOptions, port: Int, desk: Desk, listener: Net.Listener, stopping: Sync.AtomicBool, answers: Sync.AtomicInt }
+
+type Endpoint = Health | Models | Generate(Form)
+
+type Route = { method: Str, endpoint: Endpoint }
+
+const ROUTES: Map[Str, Route] = mapOf([
+    ("/health", Route{method: "GET", endpoint: Health}),
+    ("/v1/models", Route{method: "GET", endpoint: Models}),
+    ("/v1/completions", Route{method: "POST", endpoint: Generate(Requests.Completion)}),
+    ("/v1/chat/completions", Route{method: "POST", endpoint: Generate(Requests.Conversation)})
+  ])
+
+const HEAD_LIMIT: Int = 65536
+
+/// Milliseconds a sender has to take the last bytes of an answer.
+const FAREWELL: Int = 1000
+
+const JSON_TYPE: Str = "application/json"
+
+/// Starts to listen. Connections wait until `serve` takes them.
+@since("0.1.0")
+export fn open(options: ServerOptions, catalog: Catalog) -> Fallible[Server] {
+  let checked = ServerSchemas.enforceServerOptions(options)?
+  let place = checked.host + ":" + checked.port.toText()
+  let Ok(listener) = Net.listen(checked.host, checked.port) else { return Error.fail(Error.IoFailure, "cannot listen on " + place) }
+  let Ok(port) = Net.portOf(&listener) else { return Error.fail(Error.IoFailure, "cannot tell the port of " + place) }
+
+  Ok(Server{options: checked, port: port, desk: Desks.desk(catalog, checked.admitted, checked.tokens), listener: listener, stopping: Sync.atomicBool(false), answers: Sync.atomicInt(0)})
+}
+
+/// Answers requests until `stop`, then finishes the ones under way.
+@since("0.1.0")
+export fn serve(server: &Server) -> Fallible[()] {
+  let waiting: Channel.Channel[Net.Connection] = Channel.channel(server.options.workers)
+  var workers: Array[Concurrent.Task] = []
+
+  for _ in 0..server.options.workers {
+    if let Ok(worker) = Concurrent.start(|| work(server, &waiting)) { workers = workers.push(worker) }
+  }
+
+  if workers.length() < server.options.workers { let _halted = stop(server) }
+
+  var fault: Option[Str] = None
+
+  while !isStopping(server) {
+    match Net.accept(&server.listener) {
+      case Ok(connection) => {
+        if Result.isErr(&Channel.send(&waiting, connection)) { let _closed = Net.close(&connection) }
+      }
+      case Err(problem) => {
+        if !isStopping(server) {
+          fault = Some(show(problem))
+          break
+        }
+      }
+    }
+  }
+
+  let _ended = Channel.close(&waiting)
+  let _joined = Concurrent.joinAll(&workers)
+
+  if workers.length() < server.options.workers { return Error.fail(Error.ResourceExhausted, "only " + workers.length().toText() + " of " + server.options.workers.toText() + " workers started") }
+
+  match fault {
+    case Some(reason) => Error.fail(Error.IoFailure, "the server can take no more connections: " + reason)
+    case None => Ok(())
+  }
+}
+
+/// Makes `serve` return. Generations under way end at their next token.
+@since("0.1.0")
+export fn stop(server: &Server) -> () {
+  let _told = Sync.atomicBoolStore(&server.stopping, true)
+  let _closed = Net.closeListener(&server.listener)
+}
+
+fn isStopping(server: &Server) -> Bool { Result.unwrapOr(Sync.atomicBoolLoad(&server.stopping), true) }
+
+/// A connection that fails ends alone; its worker takes the next one.
+fn work(server: &Server, waiting: &Channel.Channel[Net.Connection]) -> () {
+  while true {
+    let Ok(Some(connection)) = Channel.receive(waiting) else { return () }
+
+    if Result.isErr(&Concurrent.attempt(|| handle(server, &connection))) {
+      let _sent = sendRefusal(server, &connection, &Refusal{kind: Refusals.Failed, field: None, message: "the request could not be answered"})
+    }
+
+    dismiss(&connection)
+  }
+}
+
+/// Ends the sending side, then reads what the sender still had under way. Closing with unread bytes would throw the
+/// answer away before the sender has read it.
+fn dismiss(connection: &Net.Connection) -> () {
+  let expires = clock() + FAREWELL
+  var listening = Result.isOk(&Net.finish(connection))
+
+  while listening && clock() < expires {
+    listening = match Net.receiveWithin(connection, HEAD_LIMIT, expires - clock()) {
+      case Ok(Some(_)) => true
+      case _ => false
+    }
+  }
+
+  let _closed = Net.close(connection)
+}
+
+fn handle(server: &Server, connection: &Net.Connection) -> () {
+  let done = match received(server, connection) {
+    case Ok((endpoint, body)) => replied(server, connection, endpoint, body)
+    case Err(refusal) => Err(refusal)
+  }
+
+  if let Err(refusal) = done { let _sent = sendRefusal(server, connection, &refusal) }
+}
+
+/// What was asked, with its body. Only the head decides whether the body is read at all.
+fn received(server: &Server, connection: &Net.Connection) -> Answerable[(Endpoint, Str)] {
+  let expires = clock() + server.options.patience
+  let Ok((first, carried)) = Read.until(connection, &Bytes.fromText("\r\n\r\n"), HEAD_LIMIT, expires) else { return malformed("the head of the request did not arrive") }
+  let Ok(head) = Bytes.toText(&first) else { return malformed("the head of the request is not text") }
+  let Ok(message) = Message.parseHead(head) else { return malformed("the head of the request cannot be read") }
+  let path = message.target.split("?")[0]
+  let method = Http.methodName(&message.method)
+  let Some(route) = ROUTES.get(path) else { return Refusals.refuseAll(Refusals.UnknownPath, "this server has no path `" + path + "`") }
+
+  if method != route.method { return Refusals.refuseAll(Refusals.WrongMethod, "`" + path + "` takes " + route.method + ", not " + method) }
+
+  let Ok((size, chunked)) = Safe.framing(&message.headers) else { return malformed("the length of the body is not clear") }
+
+  if chunked { return malformed("this server reads only bodies that state their length") }
+  if size > server.options.bodyLimit { return Refusals.refuseAll(Refusals.TooLarge, "the body has " + size.toText() + " bytes, and this server takes " + server.options.bodyLimit.toText()) }
+
+  if route.method == "POST" && Option.unwrapOr(Http.mediaType(&message.headers), "").toLower() != JSON_TYPE {
+    return Refusals.refuseAll(Refusals.WrongMedia, "the body must be sent as " + JSON_TYPE)
+  }
+
+  let missing = size - carried.length()
+  let body = if missing <= 0 { carried.take(size) } else {
+    match Read.exactly(connection, missing, expires) {
+      case Ok(more) => carried.concat(more)
+      case Err(_) => { return malformed("the body did not arrive") }
+    }
+  }
+
+  match Bytes.toText(&body) {
+    case Ok(text) => Ok((route.endpoint, text))
+    case Err(_) => malformed("the body is not UTF-8 text")
+  }
+}
+
+fn malformed[T](reason: Str) -> Answerable[T] { Refusals.refuseAll(Refusals.Malformed, reason) }
+
+fn replied(server: &Server, connection: &Net.Connection, endpoint: Endpoint, body: Str) -> Answerable[()] {
+  match endpoint {
+    case Health => { let _sent = sendJson(server, connection, 200, &Replies.health(Desks.activeCount(&server.desk))) }
+    case Models => { let _sent = sendJson(server, connection, 200, &Replies.models(&Catalogs.listed(&server.desk.catalog))) }
+    case Generate(form) => {
+      let ask = Requests.readAsk(form, body)?
+
+      return Desks.admit(&server.desk, || {
+          let number = Result.unwrapOr(Sync.atomicIntFetchAdd(&server.answers, 1), 0)
+          let started = Time.currentInstant()
+          let plan = Desks.prepare(&server.desk, form, &ask, Time.toMillis(&started) + number)?
+          let heading = Heading{form: form, id: Replies.idOf(form, Time.toMillis(&started) * 1000 + number % 1000), created: Time.toSeconds(&started), model: ask.model}
+
+          if ask.stream { streamed(server, connection, &plan, &heading) } else { answered(server, connection, &plan, &heading) }
+        })
+    }
+  }
+
+  Ok(())
+}
+
+fn answered(server: &Server, connection: &Net.Connection, plan: &Plan, heading: &Heading) -> Answerable[()] {
+  let answer = Desks.produce(&server.desk, plan, |_piece: Str| !isStopping(server))?
+  let usage = Usage{prompt: answer.promptTokens, answer: answer.answerTokens}
+  let _sent = sendJson(server, connection, 200, &Replies.whole(heading, answer.text, Desks.endingName(answer.ending), &usage))
+
+  Ok(())
+}
+
+/// Once the head is sent, a fault can only be told as an event. `[DONE]` is sent after a complete answer alone.
+fn streamed(server: &Server, connection: &Net.Connection, plan: &Plan, heading: &Heading) -> Answerable[()] {
+  let patience = server.options.patience
+
+  if Result.isErr(&Stream.sendSseHead(connection, &[("Connection", "close")], patience)) { return Ok(()) }
+
+  if let Some(first) = Replies.opening(heading) { let _opened = sendEvent(connection, JsonMod.encode(&first), patience) }
+
+  match Desks.produce(&server.desk, plan, |piece: Str| !isStopping(server) && sendEvent(connection, JsonMod.encode(&Replies.piece(heading, piece)), patience)) {
+    case Ok(answer) => {
+      let last = Replies.closing(heading, Desks.endingName(answer.ending), &Usage{prompt: answer.promptTokens, answer: answer.answerTokens})
+      let _ended = sendEvent(connection, JsonMod.encode(&last), patience) && sendEvent(connection, "[DONE]", patience)
+    }
+    case Err(refusal) => { let _told = sendEvent(connection, JsonMod.encode(&Refusals.bodyOf(&refusal)), patience) }
+  }
+
+  let _finished = Stream.finishChunked(connection, patience)
+
+  Ok(())
+}
+
+/// Whether the event could be sent, which tells whether someone still listens.
+fn sendEvent(connection: &Net.Connection, data: Str, patience: Int) -> Bool { Result.isOk(&Stream.sendSseEvent(connection, &Sse.Event{id: None, event: None, data: data, retry: None}, patience)) }
+
+fn sendRefusal(server: &Server, connection: &Net.Connection, refusal: &Refusal) -> Bool { sendJson(server, connection, Refusals.statusOf(refusal), &Refusals.bodyOf(refusal)) }
+
+fn sendJson(server: &Server, connection: &Net.Connection, status: Int, body: &Json) -> Bool {
+  let text = JsonMod.encode(body)
+  let response = Message.respond(status, JSON_TYPE, text)
+  let kept = response.headers.filter(|header: (Str, Str)| !["content-length", "connection"].contains(header[0].toLower()))
+  let headers = kept.concat([("Content-Length", Bytes.fromText(text).length().toText()), ("Connection", "close")])
+
+  Result.isOk(&Net.sendWithin(connection, &Message.renderResponseBytes(&Http.Response{..response, headers: headers}), server.options.patience))
+}

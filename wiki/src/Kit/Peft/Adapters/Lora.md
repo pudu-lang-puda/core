@@ -28,4 +28,4 @@ tags: [module, peft, lora, qlora]
   **A:** It is refused. The changed checks are negated comparisons such as `!(record.alpha > 0.0)`, which is true for NaN, so the call fails instead of passing a NaN value on. Checks changed on this page: `!(record.alpha > 0.0)`. **RESOLVED**
 
 ## Referenced by
-[[test/Kit/PeftDistributedTest]] · [[test/Kit/TrainingDevTest]] · [[tools/TrainSmolLm2Lora]] · [[src/Kit/Peft/Adapters/Decomposed]] · [[test/Kit/PreferenceAdapterTest]]
+[[test/Kit/PeftDistributedTest]] · [[test/Kit/TrainingDevTest]] · [[tools/TrainSmolLm2Lora]] · [[src/Kit/Peft/Adapters/Decomposed]] · [[test/Kit/PreferenceAdapterTest]] · [[src/Kit/Serving/Models/Catalog]]

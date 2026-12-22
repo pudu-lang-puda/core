@@ -306,6 +306,16 @@ requires = ["core", "nn", "tokenizers", "models", "inference"]
 tiers = ["Retrieval", "Pipelines", "Agents"]
 
 [[unit]]
+name = "serving"
+module = "Kit.Serving"
+layer = 14
+status = "active"
+summary = "Completions and conversations over HTTP, streamed or whole, with adapters chosen by request over one copy of the base weights"
+requires = ["core", "tensor", "nn", "tokenizers", "models", "inference", "peft"]
+external = ["PuduLangValidator"]
+tiers = ["Config", "Schemas", "Protocol", "Models", "Answers", "Http"]
+
+[[unit]]
 name = "entry"
 module = "Kit"
 layer = 15

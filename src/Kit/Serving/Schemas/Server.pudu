@@ -1,0 +1,40 @@
+/** @Kit.Serving.Schemas.Server — dedicated validation schema for `ServerOptions` */
+@since("0.1.0")
+module Kit.Serving.Schemas.Server
+
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Validation.Provider as Provider
+import Kit.Core.Validation.Rules as Rules
+import Kit.Serving.Config.Server {ServerOptions}
+import PuduLangValidator.Result as Validation
+import PuduLangValidator.Validator as Validator
+
+/// The rules checked before a server listens. A worker beyond the admitted requests always remains for the other routes.
+@since("0.1.0")
+export fn serverOptionsSchema() -> Validator.Validator[ServerOptions] {
+  Rules.schema([
+      Rules.check("host", |o: ServerOptions| o.host.length(), |n: Int| n >= 1, "SRV0101", "host must name an address."),
+      Rules.check("port", |o: ServerOptions| o.port, |n: Int| n >= 0 && n <= 65535, "SRV0102", "port must lie in 0 to 65535."),
+      Rules.check("workers", |o: ServerOptions| o.workers, |n: Int| n >= 2 && n <= 256, "SRV0103", "workers must lie in 2 to 256."),
+      Rules.check("admitted", |o: ServerOptions| o.admitted >= 1 && o.admitted < o.workers, Rules.isTrue, "SRV0104", "admitted must be at least 1 and less than workers."),
+      Rules.check("bodyLimit", |o: ServerOptions| o.bodyLimit, |n: Int| n >= 1, "SRV0105", "bodyLimit must be at least one byte."),
+      Rules.check("patience", |o: ServerOptions| o.patience, |n: Int| n >= 1, "SRV0106", "patience must be at least one millisecond."),
+      Rules.check("tokens", |o: ServerOptions| o.tokens, |n: Int| n >= 1, "SRV0107", "tokens must be at least 1.")
+    ])
+}
+
+/// What is wrong with `options`, for inspection.
+@since("0.1.0")
+export fn validateServerOptions(options: &ServerOptions) -> Validation.ValidationResult {
+  let schema = serverOptionsSchema()
+
+  Provider.run(&schema, *options)
+}
+
+/// `options`, or the package error that names every broken rule.
+@since("0.1.0")
+export fn enforceServerOptions(options: ServerOptions) -> Fallible[ServerOptions] {
+  let schema = serverOptionsSchema()
+
+  Rules.enforce(&schema, options)
+}

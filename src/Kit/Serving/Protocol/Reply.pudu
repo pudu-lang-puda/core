@@ -1,0 +1,106 @@
+/** @Kit.Serving.Protocol.Reply — the JSON of answers, of their pieces, and of the model list */
+@since("0.1.0")
+module Kit.Serving.Protocol.Reply
+
+import Std.Json {Json}
+import Std.Json as JsonMod
+import Std.Option as Option
+import Kit.Serving.Protocol.Request {Form}
+import Kit.Serving.Protocol.Request as Requests
+
+/** @Kit.Serving.Protocol.Reply.Heading — what every part of one answer repeats */
+@since("0.1.0")
+export type Heading = { form: Form, id: Str, created: Int, model: Str }
+
+/** @Kit.Serving.Protocol.Reply.Usage — tokens read and tokens made, the end token included */
+@since("0.1.0")
+export type Usage = { prompt: Int, answer: Int }
+
+/** @Kit.Serving.Protocol.Reply.Listed — one name a request can choose, and the model an adapter belongs to */
+@since("0.1.0")
+export type Listed = { name: Str, parent: Option[Str] }
+
+type FormFacts = { whole: Str, piece: Str, prefix: Str }
+
+const PLAIN: FormFacts = FormFacts{whole: "text_completion", piece: "text_completion", prefix: "cmpl-"}
+
+const FORMS: Map[Form, FormFacts] = mapOf([(Requests.Completion, PLAIN), (Requests.Conversation, FormFacts{whole: "chat.completion", piece: "chat.completion.chunk", prefix: "chatcmpl-"})])
+
+/// The name of the answer with `number`.
+@since("0.1.0")
+export fn idOf(form: Form, number: Int) -> Str { factsOf(form).prefix + number.toText() }
+
+/// A whole answer.
+@since("0.1.0")
+export fn whole(heading: &Heading, text: Str, ending: Str, usage: &Usage) -> Json {
+  let held = match heading.form {
+    case Requests.Completion => ("text", JsonMod.Text(text))
+    case Requests.Conversation => ("message", JsonMod.Object([("role", JsonMod.Text("assistant")), ("content", JsonMod.Text(text))]))
+  }
+
+  framed(heading, factsOf(heading.form).whole, held, JsonMod.Text(ending), [("usage", counted(usage))])
+}
+
+/// The first part of a streamed answer: in a conversation it tells who speaks, and otherwise there is none.
+@since("0.1.0")
+export fn opening(heading: &Heading) -> Option[Json] {
+  match heading.form {
+    case Requests.Completion => None
+    case Requests.Conversation => Some(framed(heading, factsOf(heading.form).piece, ("delta", JsonMod.Object([("role", JsonMod.Text("assistant")), ("content", JsonMod.Text(""))])), JsonMod.Null, []))
+  }
+}
+
+/// A part with the next piece of text.
+@since("0.1.0")
+export fn piece(heading: &Heading, text: Str) -> Json { framed(heading, factsOf(heading.form).piece, added(heading.form, Some(text)), JsonMod.Null, []) }
+
+/// The last part, without text, which tells why the answer ended.
+@since("0.1.0")
+export fn closing(heading: &Heading, ending: Str, usage: &Usage) -> Json {
+  framed(heading, factsOf(heading.form).piece, added(heading.form, None), JsonMod.Text(ending), [("usage", counted(usage))])
+}
+
+/// The names a request can choose.
+@since("0.1.0")
+export fn models(listed: &Array[Listed]) -> Json {
+  let entries = listed.map(|item: Listed| {
+      let parent = match item.parent {
+        case Some(name) => JsonMod.Text(name)
+        case None => JsonMod.Null
+      }
+
+      JsonMod.Object([("id", JsonMod.Text(item.name)), ("object", JsonMod.Text("model")), ("parent", parent)])
+    })
+
+  JsonMod.Object([("object", JsonMod.Text("list")), ("data", JsonMod.List(entries))])
+}
+
+/// That the server answers, and how many requests for text it has taken on.
+@since("0.1.0")
+export fn health(active: Int) -> Json { JsonMod.Object([("status", JsonMod.Text("ok")), ("active", JsonMod.Number(active))]) }
+
+fn added(form: Form, text: Option[Str]) -> (Str, Json) {
+  match form {
+    case Requests.Completion => ("text", JsonMod.Text(Option.unwrapOr(text, "")))
+    case Requests.Conversation => ("delta", JsonMod.Object(match text {
+          case Some(words) => [("content", JsonMod.Text(words))]
+          case None => []
+        }))
+  }
+}
+
+fn framed(heading: &Heading, object: Str, held: (Str, Json), ending: Json, rest: Array[(Str, Json)]) -> Json {
+  JsonMod.Object([
+      ("id", JsonMod.Text(heading.id)),
+      ("object", JsonMod.Text(object)),
+      ("created", JsonMod.Number(heading.created)),
+      ("model", JsonMod.Text(heading.model)),
+      ("choices", JsonMod.List([JsonMod.Object([("index", JsonMod.Number(0)), held, ("finish_reason", ending)])]))
+    ].concat(rest))
+}
+
+fn counted(usage: &Usage) -> Json {
+  JsonMod.Object([("prompt_tokens", JsonMod.Number(usage.prompt)), ("completion_tokens", JsonMod.Number(usage.answer)), ("total_tokens", JsonMod.Number(usage.prompt + usage.answer))])
+}
+
+fn factsOf(form: Form) -> FormFacts { Option.unwrapOr(FORMS.get(form), PLAIN) }
