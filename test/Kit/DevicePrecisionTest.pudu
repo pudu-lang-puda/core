@@ -7,6 +7,7 @@ import Std.Test as Test
 import Kit.Compute.Contracts.Backend {Backend}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Precision as Precision
 import Kit.Core.Types.DType {DType}
 import Kit.Core.Types.DType as Dtypes
 import Kit.Core.Validation.Rules as Rules
@@ -32,17 +33,26 @@ const UNARIES: Array[Unary] = [
 
 fn matrix(values: Array[Float64], dtype: DType) -> Fallible[Tensor] { Tensors.fromValues(&values, &[2, values.length() / 2], dtype) }
 
-/// Whether two results agree: equal, both undefined, or within `slack` of the larger magnitude.
-fn agrees(found: Float64, expected: Float64, slack: Float64) -> Bool {
+/// Attention averages values below two in magnitude, which may cancel to almost nothing. Its error follows those values
+/// and not the result: eight rounding units of a value of two.
+const AVERAGED: Float64 = 16.0
+
+/// Whether two results agree: equal, both undefined, or within `slack` of the expected magnitude or `floor` in all.
+fn agrees(found: Float64, expected: Float64, slack: Float64, floor: Float64) -> Bool {
   if F.isNan(expected) { return F.isNan(found) }
 
   if found == expected { return true }
 
-  F.abs(found - expected) <= slack * (if F.abs(expected) > 1e-30 { F.abs(expected) } else { 1e-30 })
+  let off = F.abs(found - expected)
+
+  off <= floor || off <= slack * (if F.abs(expected) > 1e-30 { F.abs(expected) } else { 1e-30 })
 }
 
 /// Empty when the device answer has the reference's dtype and values, else one line per difference.
-fn differs(label: Str, found: Fallible[Tensor], expected: Fallible[Tensor], slack: Float64) -> Array[Str] {
+fn differs(label: Str, found: Fallible[Tensor], expected: Fallible[Tensor], slack: Float64) -> Array[Str] { differsAbove(label, found, expected, slack, 0.0) }
+
+/// As `differs`, where an error up to `floor` is within the rounding of the inputs.
+fn differsAbove(label: Str, found: Fallible[Tensor], expected: Fallible[Tensor], slack: Float64, floor: Float64) -> Array[Str] {
   match (found, expected) {
     case (Ok(a), Ok(b)) => {
       var lines: Array[Str] = if a.dtype == b.dtype && a.shape == b.shape { [] } else { [label + " answers " + show(a.dtype) + show(a.shape)] }
@@ -50,7 +60,7 @@ fn differs(label: Str, found: Fallible[Tensor], expected: Fallible[Tensor], slac
       let right = Tensors.values(&b)
 
       for i in 0..right.length() {
-        if !agrees(left[i], right[i], slack) { lines = lines.push(label + " at " + show(i) + " is " + show(left[i]) + ", expected " + show(right[i])) }
+        if !agrees(left[i], right[i], slack, floor) { lines = lines.push(label + " at " + show(i) + " is " + show(left[i]) + ", expected " + show(right[i])) }
       }
 
       lines
@@ -116,6 +126,7 @@ fn sample(shape: Array[Int], start: Float64, dtype: DType) -> Fallible[Tensor] {
 fn sequenceFailures(backend: &Metal, dtype: DType, slack: Float64) -> Fallible[Array[Str]] {
   let base = Metals.withMode(Metals.ReferenceSimulation)
   let name = show(dtype) + " "
+  let unit = if dtype == Dtypes.Float32 { Precision.pow2(-24) } else { Precision.pow2(-53) }
   let q = sample([3, 4, 6], 0.1, dtype)?
   let k = sample([5, 2, 6], 0.7, dtype)?
   let v = sample([5, 2, 6], -1.3, dtype)?
@@ -127,7 +138,7 @@ fn sequenceFailures(backend: &Metal, dtype: DType, slack: Float64) -> Fallible[A
   let short = sample([4, 2, 6], 0.7, dtype)?
 
   Ok(differs(name + "rotation", backend.rope(&q, 3, 10000.0), base.rope(&q, 3, 10000.0), slack)
-      .concat(differs(name + "attention", backend.sdpaCausal(&q, &k, &v, 2, true), base.sdpaCausal(&q, &k, &v, 2, true), slack))
+      .concat(differsAbove(name + "attention", backend.sdpaCausal(&q, &k, &v, 2, true), base.sdpaCausal(&q, &k, &v, 2, true), slack, AVERAGED * unit))
       .concat(differs(name + "layer norm", Metals.layerNorm(backend, &rows, &gamma, &beta, 1e-5), Metals.layerNorm(&base, &rows, &gamma, &beta, 1e-5), slack))
       .concat(differs(name + "row norm", Metals.l2NormRows(backend, &rows), Metals.l2NormRows(&base, &rows), slack))
       .concat(unrefused(name + "rotation of an odd width", backend.rope(&odd, 0, 10000.0), "AI0101"))
