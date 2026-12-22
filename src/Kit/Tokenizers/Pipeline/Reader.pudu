@@ -65,6 +65,7 @@ export fn parse(text: Str) -> Fallible[Published] {
       normalize: Steps.normalizer(&Steps.fieldOf(&file, "normalizer"))?,
       split: Steps.splitter(&Steps.fieldOf(&file, "pre_tokenizer"))?,
       join: Steps.joiner(&Steps.fieldOf(&file, "decoder"))?,
+      spell: Steps.speller(&Steps.fieldOf(&file, "decoder")),
       before: frame.before,
       after: frame.after
     })

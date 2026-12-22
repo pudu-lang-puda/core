@@ -40,6 +40,7 @@ export type Splitter = fn(Array[Str], Bool) -> Array[Str]
  * @field normalize  change made to text before splitting
  * @field split      cuts text into words
  * @field join       turns token texts back into text
+ * @field spell      the bytes that a token adds inside a text
  * @field before     IDs in front of an encoded text
  * @field after      IDs behind it
  */
@@ -51,6 +52,7 @@ export type Published = {
   normalize: Transform[Str],
   split: Splitter,
   join: Mapper[Array[Str], Str],
+  spell: Mapper[Str, Array[Int]],
   before: Array[Int],
   after: Array[Int]
 }
@@ -154,6 +156,15 @@ export fn tokenText(tokenizer: &Published, id: Int) -> Option[Str] {
   let text = Subword.idToToken(&tokenizer.lexicon.spec, id)?
 
   if text.isEmpty() { None } else { Some(text) }
+}
+
+/// The bytes that every token adds inside a text, by ID. Added tokens and unused IDs add none.
+@since("0.1.0")
+export fn spelling(tokenizer: &Published) -> Array[Array[Int]] {
+  let added: Map[Int, Bool] = mapOf(tokenizer.added.map(|token: AddedToken| (token.id, true)))
+  let texts = tokenizer.lexicon.spec.tokens
+
+  (0..size(tokenizer)).toArray().map(|id: Int| if added.containsKey(id) || id >= texts.length() { [] } else { tokenizer.spell(texts[id]) })
 }
 
 /// One more than the highest ID.

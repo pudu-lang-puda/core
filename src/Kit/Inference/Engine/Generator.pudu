@@ -11,6 +11,8 @@ import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Gate}
 import Kit.Inference.Config.Generation {GenerationConfig}
+import Kit.Inference.Sampling.Guide {Guide}
+import Kit.Inference.Sampling.Guide as Guides
 import Kit.Inference.Sampling.Sampler as Sampler
 import Kit.Inference.Schemas.Generation as GenSchemas
 import Kit.Models.Config.Spec {ModelConfig}
@@ -29,6 +31,13 @@ export type GenerationResult = { tokens: Array[Int], metrics: GenerationMetrics,
 /** @Kit.Inference.Engine.Generator.TokenCallback — streaming callback returning `false` to cancel generation */
 @since("0.1.0")
 export type TokenCallback = Gate[Int]
+
+/** @Kit.Inference.Engine.Generator.GuidedResult — a generated text, and whether it is complete within its pattern */
+@since("0.1.0")
+export type GuidedResult = { result: GenerationResult, complete: Bool } derives Show, Ord, Encode, Decode
+
+/// Which tokens may be chosen: a fixed list, where none means all, or those of a guide.
+type Limits = Fixed(Array[Int]) | Guided(Guide)
 
 type Beam = { tokens: Array[Int], score: Float64, caches: Array[LayerCache] }
 
@@ -54,6 +63,29 @@ export fn generate(
   allowedTokens: &Array[Int],
   onToken: TokenCallback
 ) -> Fallible[GenerationResult] {
+  Ok(run(modelCfg, weights, promptIds, genCfg, Fixed(*allowedTokens), onToken)?.result)
+}
+
+/**
+ * Generates a text that stays within the pattern of `guide`. Each step chooses only among tokens after which
+ * the text can still be completed, and the guide's end token ends the text exactly where it is complete.
+ *
+ * @param modelCfg model configuration
+ * @param weights model parameter store
+ * @param promptIds input prompt token IDs, which are not part of the pattern
+ * @param genCfg generation hyperparameters
+ * @param guide the place in the pattern to start from
+ * @param onToken streaming callback invoked for each generated token; return `false` to cancel
+ * @returns the tokens, and whether they are a complete text; the token limit can cut one short
+ */
+
+@since("0.1.0")
+export fn generateGuided(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig, guide: &Guide, onToken: TokenCallback) -> Fallible[GuidedResult] {
+  run(modelCfg, weights, promptIds, genCfg, Guided(*guide), onToken)
+}
+
+/// Prefill, then one token at a time until a limit, an end token, or the callback stops it.
+fn run(modelCfg: &ModelConfig, weights: &Store, promptIds: &Array[Int], genCfg: GenerationConfig, limits: Limits, onToken: TokenCallback) -> Fallible[GuidedResult] {
   let cfg = GenSchemas.enforceConfig(genCfg)?
 
   if promptIds.isEmpty() { return Error.fail(Error.InvalidArgument, "generate requires a non-empty prompt") }
@@ -65,19 +97,39 @@ export fn generate(
   var history = *promptIds
   var generated: Array[Int] = []
   var cancelled = false
+  var now = limits
 
   for _ in 0..cfg.maxNewTokens {
-    let (nextStream, nextTok) = Sampler.sampleNext(&lastLogits, &history, allowedTokens, &cfg, &stream)?
+    let allowed = match now {
+      case Fixed(tokens) => tokens
+      case Guided(guide) => {
+        let next = Guides.permitted(&guide)?
+
+        now = Guided(next.guide)
+        next.tokens
+      }
+    }
+    let (nextStream, nextTok) = Sampler.sampleNext(&lastLogits, &history, &allowed, &cfg, &stream)?
 
     stream = nextStream
     generated = generated.push(nextTok)
     history = history.push(nextTok)
 
+    let ended = match now {
+      case Fixed(_) => cfg.eosTokenId >= 0 && nextTok == cfg.eosTokenId
+      case Guided(guide) => {
+        let next = Guides.advance(&guide, nextTok)?
+
+        now = Guided(next)
+        next.ended
+      }
+    }
+
     if !onToken(nextTok) {
       cancelled = true
       break
     }
-    if cfg.eosTokenId >= 0 && nextTok == cfg.eosTokenId { break }
+    if ended { break }
 
     let step = Transformer.forward(modelCfg, weights, &[nextTok], &caches)?
 
@@ -86,8 +138,12 @@ export fn generate(
   }
 
   let metrics = GenerationMetrics{promptTokens: promptIds.length(), generatedTokens: generated.length(), speculativeAccepted: 0}
+  let complete = match now {
+    case Fixed(_) => true
+    case Guided(guide) => Guides.isComplete(&guide)
+  }
 
-  Ok(GenerationResult{tokens: generated, metrics: metrics, cancelled: cancelled})
+  Ok(GuidedResult{result: GenerationResult{tokens: generated, metrics: metrics, cancelled: cancelled}, complete: complete})
 }
 
 /**

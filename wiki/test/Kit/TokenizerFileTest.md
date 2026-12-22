@@ -23,7 +23,7 @@ Each claim is one `Claim` record with a name, and a boolean that is true when th
 | Splitting | The classic rule keeps numbers whole; triples cut long numbers; singles cut every digit and ignore case; marks are put in order and joined; syllables compose and come apart |
 | Added tokens | A control token takes the white space it asks for; special tokens stay out of plain text; line ends and repeated spaces survive |
 | Unknowns | A word with an unknown end is unknown; an unknown character falls back to its bytes; a poor token still beats unknown characters; without all bytes it is unknown |
-| Decoding | Bytes come back as text; a broken character becomes one replacement; pieces join without the space before a sign |
+| Decoding | Bytes come back as text; a broken character becomes one replacement; pieces join without the space before a sign; tokens are spelled in bytes, and control tokens are not; marks and byte tokens are spelled out |
 | Chat | Bracketed turns; headed turns; instructions join the first turn where there is no system turn; instruction brackets; a typed marker does not end a turn |
 
 ## Refusals

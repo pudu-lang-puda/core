@@ -27,6 +27,7 @@ export type Weave = Transform[Array[Str]]
 export fn normalizer(node: &Json) -> Fallible[Transform[Str]]
 export fn splitter(node: &Json) -> Fallible[Splitter]
 export fn joiner(node: &Json) -> Fallible[Mapper[Array[Str], Str]]
+export fn speller(node: &Json) -> Mapper[Str, Array[Int]]
 export fn kindOf(node: &Json) -> Str
 export fn flattened(node: &Json, inner: Str) -> Array[Json]
 export fn fieldOf(node: &Json, name: Str) -> Json
@@ -40,6 +41,7 @@ export fn unsupported[T](what: Str, name: Str) -> Fallible[T]
 - An unknown component is refused with `UnsupportedOperation`, and the message names it.
 - `flattened` lays out sequences inside sequences as one list.
 - A missing field reads as null, and `textAt` and `flagAt` then answer the given default.
+- `speller` gives the bytes that one token adds inside a text, by the same steps that join tokens. Steps that act only on the start of a text do not apply there. Byte-level symbols are read back to bytes, and a token that is not made of symbols stands for its own bytes.
 - Literal patterns are read only where the component takes one. Expressions are refused elsewhere.
 
 ### Linkage

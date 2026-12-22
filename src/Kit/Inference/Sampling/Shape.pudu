@@ -1,0 +1,393 @@
+/** @Kit.Inference.Sampling.Shape — the JSON texts that a JSON schema allows, as a pattern
+ *
+ * Every text of the pattern is valid under the schema. The pattern is one spelling of it: members come in
+ * the declared order, members that were not declared are left out, and one space may follow a colon or a comma.
+ * A keyword that would be ignored is refused by name instead, and so is a schema without a finite pattern.
+ */
+
+@since("0.1.0")
+module Kit.Inference.Sampling.Shape
+
+import Std.Json {Json}
+import Std.Json as JsonMod
+import Std.Option as Option
+import Std.Text as Text
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Inference.Sampling.Pattern {Pattern, Ranges}
+import Kit.Inference.Sampling.Pattern as Patterns
+
+/// A schema, the document that its references point into, and how many schemas it lies inside.
+type Place = { node: Json, root: Json, depth: Int }
+
+/// Builds the pattern of one JSON type.
+type Builder = fn(&Place) -> Fallible[Pattern]
+
+/// One member of an object.
+type Member = { text: Pattern, needed: Bool }
+
+/// The keywords that each type understands.
+const KEYWORDS: Map[Str, Array[Str]] = mapOf([
+    ("string", ["minLength", "maxLength", "pattern"]),
+    ("integer", ["minimum", "maximum"]),
+    ("array", ["items", "minItems", "maxItems"]),
+    ("object", ["properties", "required", "additionalProperties"])
+  ])
+
+/// Keywords that say nothing about which texts are valid.
+const NOTES: Array[Str] = ["type", "title", "description", "default", "examples", "$schema", "$id", "$comment", "$defs", "definitions"]
+
+const DIGIT: Pattern = Patterns.Letters([(48, 57)])
+
+/// A whole number without a leading zero.
+const WHOLE: Pattern = Patterns.Either([Patterns.exactly("0"), Patterns.Follow([Patterns.Letters([(49, 57)]), Patterns.Repeat(DIGIT, 0, -1)])])
+
+const MINUS: Pattern = Patterns.maybe(Patterns.exactly("-"))
+
+const NUMBER: Pattern = Patterns.Follow([
+    MINUS,
+    WHOLE,
+    Patterns.maybe(Patterns.Follow([Patterns.exactly("."), Patterns.Repeat(DIGIT, 1, -1)])),
+    Patterns.maybe(Patterns.Follow([Patterns.Letters([(69, 69), (101, 101)]), Patterns.maybe(Patterns.Letters([(43, 43), (45, 45)])), Patterns.Repeat(DIGIT, 1, -1)]))
+  ])
+
+/// Characters that a JSON text cannot hold as they are: controls, the quotation mark, and the backslash.
+const HIDDEN: Ranges = [(0, 31), (34, 34), (92, 92)]
+
+const SHORT_ESCAPES: Map[Int, Str] = mapOf([(8, "\\b"), (9, "\\t"), (10, "\\n"), (12, "\\f"), (13, "\\r"), (34, "\\\""), (92, "\\\\")])
+
+const GAP: Pattern = Patterns.maybe(Patterns.exactly(" "))
+
+const BUILDERS: Map[Str, Builder] = mapOf([
+    ("string", textShape),
+    ("integer", wholeShape),
+    ("number", |_place: &Place| Ok(NUMBER)),
+    ("boolean", |_place: &Place| Ok(Patterns.Either([Patterns.exactly("true"), Patterns.exactly("false")]))),
+    ("null", |_place: &Place| Ok(Patterns.exactly("null"))),
+    ("array", listShape),
+    ("object", objectShape)
+  ])
+
+/// Schemas nested deeper than this are taken to contain themselves.
+const DEEPEST: Int = 32
+
+/// The pattern for the schema that `text` holds.
+@since("0.1.0")
+export fn parse(text: Str) -> Fallible[Pattern] {
+  match JsonMod.decode(text) {
+    case Ok(node) => fromJson(&node)
+    case Err(problem) => Error.fail(Error.InvalidArgument, "a schema must be JSON: " + JsonMod.explain(&problem))
+  }
+}
+
+/// The pattern for a decoded schema.
+@since("0.1.0")
+export fn fromJson(schema: &Json) -> Fallible[Pattern] { shape(&Place{node: *schema, root: *schema, depth: 0}) }
+
+/// `pattern` as it reads between the quotation marks of a JSON string.
+@since("0.1.0")
+export fn quoted(pattern: &Pattern) -> Pattern {
+  match *pattern {
+    case Patterns.Empty => Patterns.Empty
+    case Patterns.Follow(parts) => Patterns.Follow(parts.map(|part: Pattern| quoted(&part)))
+    case Patterns.Either(parts) => Patterns.Either(parts.map(|part: Pattern| quoted(&part)))
+    case Patterns.Repeat(inner, least, most) => Patterns.Repeat(quoted(&inner), least, most)
+    case Patterns.Letters(ranges) => {
+      let absent = Patterns.others(&ranges)
+      let plain = Patterns.others(&absent.concat(HIDDEN))
+      var choices = [Patterns.Letters(plain)]
+
+      for code in (0..32).toArray().concat([34, 92]) {
+        if covers(&ranges, code) { choices = choices.push(Patterns.exactly(escapeOf(code))) }
+      }
+
+      if choices.length() == 1 { choices[0] } else { Patterns.Either(choices) }
+    }
+  }
+}
+
+fn covers(ranges: &Ranges, code: Int) -> Bool { !ranges.filter(|range: (Int, Int)| range[0] <= code && code <= range[1]).isEmpty() }
+
+fn escapeOf(code: Int) -> Str {
+  let digits = "0123456789abcdef"
+
+  Option.unwrapOr(SHORT_ESCAPES.get(code), "\\u00" + digits.slice(code / 16, code / 16 + 1) + digits.slice(code % 16, code % 16 + 1))
+}
+
+fn refuse[T](what: Str) -> Fallible[T] { Error.fail(Error.UnsupportedOperation, "the schema " + what) }
+
+fn inside(place: &Place, node: Json) -> Place { Place{node: node, root: place.root, depth: place.depth + 1} }
+
+fn fieldOf(place: &Place, name: Str) -> Json { Option.unwrapOr(JsonMod.field(&place.node, name), JsonMod.Null) }
+
+fn shape(place: &Place) -> Fallible[Pattern] {
+  if place.depth > DEEPEST { return refuse("contains itself or is nested deeper than " + DEEPEST.toText() + " levels, which no finite pattern covers") }
+  if Option.isNone(&JsonMod.asObject(&place.node)) { return refuse("allows any value where it says " + JsonMod.encode(&place.node) + "; give a type instead") }
+
+  let names = JsonMod.keys(&place.node).filter(|name: Str| !NOTES.contains(name))
+
+  if names.contains("$ref") { return only(&names, "$ref", |_unit: ()| referred(place)) }
+  if names.contains("const") { return only(&names, "const", |_unit: ()| Ok(literal(&fieldOf(place, "const")))) }
+  if names.contains("enum") {
+    return only(&names, "enum", |_unit: ()| match JsonMod.asList(&fieldOf(place, "enum")) {
+        case Some(values) => if values.isEmpty() { refuse("has an empty `enum`") } else { Ok(Patterns.Either(values.map(|value: Json| literal(&value)))) }
+        case None => refuse("has an `enum` that is not a list")
+      })
+  }
+  if names.contains("anyOf") { return only(&names, "anyOf", |_unit: ()| anyOf(place)) }
+
+  let types = match fieldOf(place, "type") {
+    case JsonMod.Text(name) => [name]
+    case JsonMod.List(several) => several.map(|name: Json| Option.unwrapOr(JsonMod.asText(&name), JsonMod.encode(&name)))
+    case _ => refuse(if names.isEmpty() { "allows any value; give a type instead" } else { "uses `" + names[0] + "` without a supported type" })?
+  }
+  let known = types.reduce(|all: Array[Str], name: Str| all.concat(Option.unwrapOr(KEYWORDS.get(name), [])), [])
+
+  for name in names {
+    if !known.contains(name) { return refuse("uses `" + name + "`, which is not supported for " + types.join(" or ")) }
+  }
+
+  var choices: Array[Pattern] = []
+
+  for name in types {
+    match BUILDERS.get(name) {
+      case Some(build) => choices = choices.push(build(place)?)
+      case None => { return refuse("names the unknown type `" + name + "`") }
+    }
+  }
+
+  if choices.isEmpty() { return refuse("lists no type") }
+
+  Ok(if choices.length() == 1 { choices[0] } else { Patterns.Either(choices) })
+}
+
+/// Builds from the keyword `name`, which has to be the only one that limits the value.
+fn only(names: &Array[Str], name: Str, build: fn(()) -> Fallible[Pattern]) -> Fallible[Pattern] {
+  let rest = names.filter(|other: Str| other != name)
+
+  if rest.isEmpty() { build(()) } else { refuse("combines `" + name + "` with `" + rest[0] + "`, which is not supported") }
+}
+
+fn literal(value: &Json) -> Pattern { Patterns.exactly(JsonMod.encode(value)) }
+
+fn anyOf(place: &Place) -> Fallible[Pattern] {
+  var choices: Array[Pattern] = []
+
+  for node in Option.unwrapOr(JsonMod.asList(&fieldOf(place, "anyOf")), []) { choices = choices.push(shape(&inside(place, node))?) }
+
+  if choices.isEmpty() { refuse("has an empty `anyOf`") } else { Ok(Patterns.Either(choices)) }
+}
+
+/// Follows a reference such as `#/$defs/name` from the top of the document.
+fn referred(place: &Place) -> Fallible[Pattern] {
+  let target = Option.unwrapOr(JsonMod.asText(&fieldOf(place, "$ref")), "")
+
+  if target != "#" && !target.startsWith("#/") { return refuse("refers to `" + target + "` outside itself") }
+
+  let steps = target.split("/").slice(1, target.split("/").length()).map(|name: Str| name.replace("~1", "/").replace("~0", "~"))
+
+  match JsonMod.path(&place.root, &steps) {
+    case Some(node) => shape(&inside(place, node))
+    case None => refuse("refers to `" + target + "`, which it does not define")
+  }
+}
+
+/// A count that a keyword sets, or `absent`.
+fn countOf(place: &Place, name: Str, absent: Int) -> Fallible[Int] {
+  let value = fieldOf(place, name)
+
+  if JsonMod.isNull(&value) { return Ok(absent) }
+
+  match JsonMod.asInt(&value) {
+    case Some(count) => if count >= 0 { Ok(count) } else { refuse("has a negative `" + name + "`") }
+    case None => refuse("has a `" + name + "` that is not a whole number")
+  }
+}
+
+/// The least and most count under two keywords. A negative most has no limit.
+fn countsOf(place: &Place, least: Str, most: Str) -> Fallible[(Int, Int)] {
+  let (low, high) = (countOf(place, least, 0)?, countOf(place, most, -1)?)
+
+  if high >= 0 && high < low { return refuse("has a `" + most + "` below its `" + least + "`") }
+
+  Ok((low, high))
+}
+
+fn textShape(place: &Place) -> Fallible[Pattern] {
+  let (least, most) = countsOf(place, "minLength", "maxLength")?
+  let limited = least > 0 || most >= 0
+  let mark = Patterns.exactly("\"")
+
+  match JsonMod.asText(&fieldOf(place, "pattern")) {
+    case None => Ok(Patterns.Follow([mark, Patterns.Repeat(quoted(&Patterns.Letters([(0, Patterns.HIGHEST)])), least, most), mark]))
+    case Some(expression) => {
+      if limited { return refuse("combines `pattern` with a length, which is not supported") }
+
+      // The expression may match anywhere in the text, except where an anchor holds it.
+      let open = !expression.startsWith("^")
+      let closed = expression.endsWith("$") && !expression.endsWith("\\$")
+      let inner = expression.slice(if open { 0 } else { 1 }, if closed { expression.length() - 1 } else { expression.length() })
+
+      if (!open || closed) && hasChoice(inner) { return refuse("has a `pattern` with an anchor beside `|`; put the choices in a group") }
+
+      let any = Patterns.Repeat(Patterns.Letters([(0, Patterns.HIGHEST)]), 0, -1)
+      let whole = Patterns.Follow([if open { any } else { Patterns.Empty }, Patterns.parse(inner)?, if closed { Patterns.Empty } else { any }])
+
+      Ok(Patterns.Follow([mark, quoted(&whole), mark]))
+    }
+  }
+}
+
+/// Whether `|` stands outside every group and class, where an anchor would belong to one choice alone.
+fn hasChoice(expression: Str) -> Bool {
+  var depth = 0
+  var classed = false
+  var escaped = false
+
+  for letter in expression.chars() {
+    if escaped {
+      escaped = false
+    } else if letter == '\\' {
+      escaped = true
+    } else if classed {
+      classed = letter != ']'
+    } else if letter == '[' {
+      classed = true
+    } else if letter == '(' {
+      depth = depth + 1
+    } else if letter == ')' {
+      depth = depth - 1
+    } else if letter == '|' && depth == 0 { return true }
+  }
+
+  false
+}
+
+fn wholeShape(place: &Place) -> Fallible[Pattern] {
+  let (low, high) = (fieldOf(place, "minimum"), fieldOf(place, "maximum"))
+  let (least, most) = (JsonMod.asInt(&low), JsonMod.asInt(&high))
+
+  if Option.isNone(&least) && !JsonMod.isNull(&low) || Option.isNone(&most) && !JsonMod.isNull(&high) { return refuse("limits an integer by something that is not one") }
+
+  match (least, most) {
+    case (None, None) => Ok(Patterns.Follow([MINUS, WHOLE]))
+    case (Some(from), Some(to)) => if from > to { refuse("has a `maximum` below its `minimum`") } else { Ok(between(from, to)) }
+    case (Some(from), None) => Ok(if from > 0 { atLeast(from) } else { Patterns.Either([between(from, 0), atLeast(1)]) })
+    case (None, Some(to)) => {
+      let below = Patterns.Follow([Patterns.exactly("-"), atLeast(if to < 0 { 0 - to } else { 1 })])
+
+      Ok(if to < 0 { below } else { Patterns.Either([below, between(0, to)]) })
+    }
+  }
+}
+
+/// Whole numbers from a positive `from` on.
+fn atLeast(from: Int) -> Pattern {
+  let size = from.toText().length()
+  let top = (0..size).toArray().reduce(|now: Int, _at: Int| now * 10 + 9, 0)
+
+  Patterns.Either([between(from, top), Patterns.Follow([Patterns.Letters([(49, 57)]), Patterns.Repeat(DIGIT, size, -1)])])
+}
+
+/// Whole numbers from `from` to `to`.
+fn between(from: Int, to: Int) -> Pattern {
+  if from < 0 {
+    let below = Patterns.Follow([Patterns.exactly("-"), between(if to < 0 { 0 - to } else { 1 }, 0 - from)])
+
+    return if to < 0 { below } else { Patterns.Either([below, between(0, to)]) }
+  }
+
+  var choices: Array[Pattern] = []
+  var low = from
+
+  // Numbers of one length at a time, each as digits with the same count.
+  while low.toText().length() < to.toText().length() {
+    let top = (0..low.toText().length()).toArray().reduce(|now: Int, _at: Int| now * 10 + 9, 0)
+
+    choices = choices.push(digitsBetween(low.toText(), top.toText()))
+    low = top + 1
+  }
+
+  Patterns.Either(choices.push(digitsBetween(low.toText(), to.toText())))
+}
+
+/// Digit rows of one length from `low` to `high`.
+fn digitsBetween(low: Str, high: Str) -> Pattern {
+  if low.isEmpty() { return Patterns.Empty }
+
+  let (first, last) = (low.chars()[0].code(), high.chars()[0].code())
+  let size = low.length() - 1
+  let (lowRest, highRest) = (Text.drop(low, 1), Text.drop(high, 1))
+  let digit = |from: Int, to: Int| Patterns.Letters([(from, to)])
+
+  if first == last { return Patterns.Follow([digit(first, first), digitsBetween(lowRest, highRest)]) }
+
+  let edges = [Patterns.Follow([digit(first, first), digitsBetween(lowRest, "9".repeat(size))]), Patterns.Follow([digit(last, last), digitsBetween("0".repeat(size), highRest)])]
+
+  Patterns.Either(if last - first > 1 { edges.push(Patterns.Follow([digit(first + 1, last - 1), Patterns.Repeat(DIGIT, size, size)])) } else { edges })
+}
+
+/// `item` from `least` to `most` times with commas between, inside `open` and `close`.
+fn listed(open: Str, item: &Pattern, least: Int, most: Int, close: Str) -> Pattern {
+  let more = Patterns.Follow([Patterns.exactly(","), GAP, *item])
+  let some = Patterns.Follow([*item, Patterns.Repeat(more, if least > 1 { least - 1 } else { 0 }, if most < 0 { -1 } else { most - 1 })])
+  let body = if most == 0 { Patterns.Empty } else if least == 0 { Patterns.maybe(some) } else { some }
+
+  Patterns.Follow([Patterns.exactly(open), body, Patterns.exactly(close)])
+}
+
+fn listShape(place: &Place) -> Fallible[Pattern] {
+  let (least, most) = countsOf(place, "minItems", "maxItems")?
+  let items = fieldOf(place, "items")
+
+  if JsonMod.isNull(&items) { return refuse("has an array without `items`, which allows any value") }
+
+  Ok(listed("[", &shape(&inside(place, items))?, least, most, "]"))
+}
+
+fn objectShape(place: &Place) -> Fallible[Pattern] {
+  let declared = Option.unwrapOr(JsonMod.asObject(&fieldOf(place, "properties")), [])
+  let needed = Option.unwrapOr(JsonMod.asList(&fieldOf(place, "required")), []).map(|name: Json| Option.unwrapOr(JsonMod.asText(&name), ""))
+  let extra = fieldOf(place, "additionalProperties")
+
+  for name in needed {
+    if declared.filter(|entry: (Str, Json)| entry[0] == name).isEmpty() { return refuse("requires the property `" + name + "` without declaring it") }
+  }
+
+  if declared.isEmpty() {
+    if extra == JsonMod.Boolean(false) { return Ok(Patterns.exactly("\{\}")) }
+    if Option.isNone(&JsonMod.asObject(&extra)) { return refuse("has an object without `properties`, which allows any value") }
+
+    let name = Patterns.Follow([Patterns.exactly("\""), Patterns.Repeat(quoted(&Patterns.Letters([(0, Patterns.HIGHEST)])), 0, -1), Patterns.exactly("\":"), GAP])
+
+    return Ok(listed("\{", &Patterns.Follow([name, shape(&inside(place, extra))?]), 0, -1, "\}"))
+  }
+
+  var members: Array[Member] = []
+
+  for (name, node) in declared {
+    let value = shape(&inside(place, node))?
+
+    members = members.push(Member{text: Patterns.Follow([Patterns.exactly(JsonMod.encode(&JsonMod.Text(name)) + ":"), GAP, value]), needed: needed.contains(name)})
+  }
+
+  Ok(Patterns.Follow([Patterns.exactly("\{"), membersFrom(&members), Patterns.exactly("\}")]))
+}
+
+/// The members in order, with a comma before each but the first that is there.
+fn membersFrom(members: &Array[Member]) -> Pattern {
+  // Built from the back: `later` follows a member, and `fresh` follows none.
+  var later = Patterns.Empty
+  var fresh = Patterns.Empty
+
+  for back in 0..members.length() {
+    let member = members[members.length() - 1 - back]
+    let next = Patterns.Follow([Patterns.exactly(","), GAP, member.text])
+    let opening = Patterns.Follow([member.text, later])
+
+    fresh = if member.needed { opening } else { Patterns.Either([opening, fresh]) }
+    later = Patterns.Follow([if member.needed { next } else { Patterns.maybe(next) }, later])
+  }
+
+  fresh
+}

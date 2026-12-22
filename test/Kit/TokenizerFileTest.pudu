@@ -40,6 +40,8 @@ fn idsOf(file: Str, text: Str) -> Fallible[Array[Int]] { Ok(Published.encode(&Re
 
 fn textOf(file: Str, ids: Array[Int]) -> Fallible[Str] { Published.decode(&Reader.parse(file)?, &ids, true) }
 
+fn spelledFrom(file: Str, from: Int, to: Int) -> Fallible[Array[Array[Int]]] { Ok(Published.spelling(&Reader.parse(file)?).slice(from, to)) }
+
 fn same[T: Ord](seen: Fallible[T], expected: T) -> Fallible[Bool] { Ok(seen? == expected) }
 
 fn said(speaker: Chat.Speaker, text: Str) -> Message { Message{speaker: speaker, text: text} }
@@ -65,6 +67,7 @@ fn pairClaims() -> Array[Claim] {
     Claim{name: "a control token takes the white space it asks for", seen: same(idsOf(PAIRS, "a<|im_end|> \n b"), [0, 10, 1])},
     Claim{name: "bytes come back as text", seen: same(textOf(PAIRS, [5, 6, 4, 7]), "é ab\n")},
     Claim{name: "a broken character becomes one replacement", seen: same(textOf(PAIRS, [5, 0]), "�a")},
+    Claim{name: "tokens are spelled in bytes, and control tokens are not", seen: same(spelledFrom(PAIRS, 3, 11), [[97, 98], [32, 97, 98], [195], [169], [10], [97, 97], [], []])},
     Claim{name: "special tokens stay out of plain text", seen: same(textOf(PAIRS, [9, 0, 10]), "a")}
   ]
 }
@@ -77,6 +80,7 @@ fn otherClaims() -> Array[Claim] {
     Claim{name: "the best summed score wins, not the longest piece", seen: same(idsOf(SCORED, "ab a"), [5, 3, 5])},
     Claim{name: "an unknown character falls back to its bytes", seen: same(idsOf(SCORED, "aé"), [5, 6, 7])},
     Claim{name: "a poor token still beats unknown characters", seen: same(idsOf(SCORED, "dcd"), [1, 0, 8])},
+    Claim{name: "marks and byte tokens are spelled out", seen: same(spelledFrom(SCORED, 4, 8), [[97, 98], [32, 97], [195], [169]])},
     Claim{name: "without all bytes it is unknown", seen: same(idsOf(SCORED, "a世"), [5, 0])},
     Claim{name: "byte tokens join into characters", seen: same(textOf(SCORED, [5, 6, 7, 5]), "aé a")}
   ]

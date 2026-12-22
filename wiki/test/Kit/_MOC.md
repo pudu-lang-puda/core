@@ -46,5 +46,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/DataFeedTest|DataFeedTest]] | Samplers, collation, batches prepared on threads that keep their order, dataset joins, and random image and batch changes hold their claims, and settings that cannot work are refused. |
 | [[test/Kit/FunctionTransformTest|FunctionTransformTest]] | A mapped product is the batched product, any axis is mapped and joined, and per-sample gradients average to the batch gradient and stand alone. |
 | [[test/Kit/TokenizerFileTest|TokenizerFileTest]] | Published tokenizer files reproduce their tokens, unknown components are refused by name, and typed conversation markers stay text. |
+| [[test/Kit/GuidedGenerationTest|GuidedGenerationTest]] | Guided generation stays within expressions and JSON schemas, the end token is permitted only where a text is complete, unsupported forms are refused by name, and the sampler refuses when no permitted token has probability. |
 
 Source map: [[src/_MOC|Src]]

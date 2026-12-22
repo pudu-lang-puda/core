@@ -48,6 +48,9 @@ export fn sampleNext(
 
     logits = applyAllowedMask(&logits, allowedTokens)
   }
+  if logits.filter(|logit: Float64| logit > -1.0 / 0.0).isEmpty() {
+    return Error.fail(Error.InvalidArgument, "sampler cannot choose, because no permitted token has any probability")
+  }
 
   if config.strategy == GenCfg.Greedy || config.temperature == 0.0 {
     return Ok((*stream, argmaxIndex(&logits)))
@@ -129,14 +132,12 @@ fn hasInBoundsToken(allowed: &Array[Int], vocab: Int) -> Bool {
   false
 }
 
+/// Every token outside `allowed` gets no probability.
 fn applyAllowedMask(logits: &Array[Float64], allowed: &Array[Int]) -> Array[Float64] {
-  let negInf = -1.0 / 0.0
-  var out: Array[Float64] = []
+  var out = logits.map(|_logit: Float64| -1.0 / 0.0)
 
-  for i in 0..logits.length() {
-    let val = if allowed.contains(i) { logits[i] } else { negInf }
-
-    out = out.push(val)
+  for token in *allowed {
+    if token >= 0 && token < logits.length() { out[token] = logits[token] }
   }
 
   out
@@ -157,29 +158,12 @@ fn argmaxIndex(logits: &Array[Float64]) -> Int {
   if bestIdx < 0 { 0 } else { bestIdx }
 }
 
+/// The tokens with any probability, best first. Of equal scores the lower ID leads.
 fn sortCandidatesDesc(logits: &Array[Float64]) -> Array[Candidate] {
   let negInf = -1.0 / 0.0
-  var arr: Array[Candidate] = []
+  let all = (0..logits.length()).toArray().map(|id: Int| Candidate{id: id, score: logits[id]})
 
-  for i in 0..logits.length() {
-    if logits[i] > negInf { arr = arr.push(Candidate{id: i, score: logits[i]}) }
-  }
-
-  if arr.isEmpty() { return [Candidate{id: argmaxIndex(logits), score: logits[argmaxIndex(logits)]}] }
-
-  for i in 1..arr.length() {
-    let key = arr[i]
-    var j = i - 1
-
-    while j >= 0 && arr[j].score < key.score {
-      arr[j + 1] = arr[j]
-      j = j - 1
-    }
-
-    arr[j + 1] = key
-  }
-
-  arr
+  all.filter(|one: Candidate| one.score > negInf).sortBy(|a: Candidate, b: Candidate| a.score > b.score || a.score == b.score && a.id < b.id)
 }
 
 fn normalizedProbs(candidates: &Array[Candidate]) -> Array[Float64] {

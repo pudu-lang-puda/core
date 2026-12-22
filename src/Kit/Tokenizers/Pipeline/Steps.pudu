@@ -128,6 +128,38 @@ export fn joiner(node: &Json) -> Fallible[Mapper[Array[Str], Str]] {
     })
 }
 
+/// The bytes that one token adds in the middle of a text, by the same steps that join tokens.
+/// Steps that act on the start of a text alone do not apply there.
+@since("0.1.0")
+export fn speller(node: &Json) -> Mapper[Str, Array[Int]] {
+  let parts = flattened(node, "decoders")
+  let kinds = parts.map(|part: Json| kindOf(&part))
+  let marks = parts.map(|part: Json| markOf(&part)).filter(|mark: (Str, Str)| !mark[0].isEmpty())
+  let symbols = Preprocess.symbolBytes()
+  let pieces = parts.filter(|part: Json| kindOf(&part) == "WordPiece").map(|part: Json| textAt(&part, "prefix", "##"))
+  let spaced = parts.isEmpty()
+
+  |text: Str| {
+    if kinds.contains("ByteLevel") { return symbolsOf(&symbols, text) }
+    if kinds.contains("ByteFallback") {
+      if let Some(value) = byteOf(text) { return [value] }
+    }
+
+    if !pieces.isEmpty() { return bytesOf(if text.startsWith(pieces[0]) { Text.stripPrefix(text, pieces[0]) } else { " " + text }) }
+
+    bytesOf(marks.reduce(|now: Str, mark: (Str, Str)| now.replace(mark[0], mark[1]), if spaced { " " + text } else { text }))
+  }
+}
+
+/// What a step replaces everywhere in a token, and by what.
+fn markOf(node: &Json) -> (Str, Str) {
+  match kindOf(node) {
+    case "Metaspace" => (textAt(node, "replacement", Preprocess.META_SPACE), " ")
+    case "Replace" => (textAt(&fieldOf(node, "pattern"), "String", ""), textAt(node, "content", ""))
+    case _ => ("", "")
+  }
+}
+
 /// The name of a component.
 @since("0.1.0")
 export fn kindOf(node: &Json) -> Str { textAt(node, "type", "") }
@@ -352,18 +384,18 @@ fn isSign(letter: Char) -> Bool {
   code > 32 && code < 48 || code > 57 && code < 65 || code > 90 && code < 97 || code > 122 && code < 127 || Unicode.isIn(Unicode.Punctuation, letter)
 }
 
-/// Reads byte symbols back. A text with any other character stands for its own bytes.
+/// Reads byte symbols back.
 fn fromSymbols(texts: &Array[Str]) -> Str {
   let symbols = Preprocess.symbolBytes()
-  var octets: Array[Int] = []
 
-  for text in *texts {
-    let own = text.chars().map(|letter: Char| Option.unwrapOr(symbols.get(letter.toText()), -1))
+  Bytewise.lossyText(&texts.reduce(|octets: Array[Int], text: Str| octets.concat(symbolsOf(&symbols, text)), []))
+}
 
-    octets = octets.concat(if own.contains(-1) { bytesOf(text) } else { own })
-  }
+/// The bytes behind the symbols of `text`. A text with any other character stands for its own bytes.
+fn symbolsOf(symbols: &Map[Str, Int], text: Str) -> Array[Int] {
+  let own = text.chars().map(|letter: Char| Option.unwrapOr(symbols.get(letter.toText()), -1))
 
-  Bytewise.lossyText(&octets)
+  if own.contains(-1) { bytesOf(text) } else { own }
 }
 
 fn bytesOf(text: Str) -> Array[Int] { Bytes.toArray(&Bytes.fromText(text)).map(|octet: UInt8| Option.unwrapOr(convertInteger[Int](octet), 0)) }
