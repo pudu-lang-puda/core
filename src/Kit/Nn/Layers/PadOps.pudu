@@ -210,7 +210,7 @@ export fn softmax2d(x: &Tensor) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn instanceNorm1d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
-  if Tensors.rank(x) != 3 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "instanceNorm1d requires 3D tensor and eps > 0") }
+  if Tensors.rank(x) != 3 || !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "instanceNorm1d requires 3D tensor and eps > 0") }
 
   let n = x.shape[0]
   let c = x.shape[1]
@@ -253,7 +253,7 @@ export fn instanceNorm1d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn instanceNorm3d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
-  if Tensors.rank(x) != 5 || eps <= 0.0 { return Error.fail(Error.InvalidArgument, "instanceNorm3d requires 5D tensor and eps > 0") }
+  if Tensors.rank(x) != 5 || !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "instanceNorm3d requires 5D tensor and eps > 0") }
 
   let n = x.shape[0]
   let c = x.shape[1]

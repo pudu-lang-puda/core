@@ -108,7 +108,7 @@ export fn channelShuffle(x: &Tensor, groups: Int) -> Fallible[Tensor] {
 @since("0.1.0")
 export fn instanceNorm2d(x: &Tensor, eps: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x) != 4 { return Error.fail(Error.ShapeMismatch, "instanceNorm2d requires a 4D NCHW tensor") }
-  if eps <= 0.0 { return Error.fail(Error.InvalidArgument, "instanceNorm2d eps must be > 0") }
+  if !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "instanceNorm2d eps must be > 0") }
 
   let n = x.shape[0]
   let c = x.shape[1]
@@ -160,14 +160,15 @@ export fn localResponseNorm(x: &Tensor, size: Int, alpha: Float64, beta: Float64
   let n = x.shape[0]
   let c = x.shape[1]
   let hw = x.shape[2] * x.shape[3]
-  let half = size / 2
+  let before = size / 2
+  let after = (size - 1) / 2
   let vals = Tensors.values(x)
   var out: Array[Float64] = []
 
   for bi in 0..n {
     for ci in 0..c {
-      let lo = if ci - half < 0 { 0 } else { ci - half }
-      let hi = if ci + half >= c { c - 1 } else { ci + half }
+      let lo = if ci - before < 0 { 0 } else { ci - before }
+      let hi = if ci + after >= c { c - 1 } else { ci + after }
 
       for p in 0..hw {
         var sqSum = 0.0
@@ -201,7 +202,7 @@ export fn localResponseNorm(x: &Tensor, size: Int, alpha: Float64, beta: Float64
 @since("0.1.0")
 export fn gumbelSoftmax(stream: &Stream, logits: &Tensor, tau: Float64, hard: Bool) -> Drawn[Tensor] {
   if Tensors.rank(logits) != 2 { return Error.fail(Error.ShapeMismatch, "gumbelSoftmax requires rank-2 logits") }
-  if tau <= 0.0 { return Error.fail(Error.InvalidArgument, "gumbelSoftmax tau must be > 0") }
+  if !(tau > 0.0) { return Error.fail(Error.InvalidArgument, "gumbelSoftmax tau must be > 0") }
 
   let rows = logits.shape[0]
   let cols = logits.shape[1]
@@ -290,7 +291,7 @@ export fn threshold(x: &Tensor, thresh: Float64, value: Float64) -> Fallible[Ten
 @since("0.1.0")
 export fn pairwiseDistance(x1: &Tensor, x2: &Tensor, p: Float64, eps: Float64) -> Fallible[Tensor] {
   if Tensors.rank(x1) != 2 || x1.shape != x2.shape { return Error.fail(Error.ShapeMismatch, "pairwiseDistance requires matching rank-2 tensors") }
-  if p < 1.0 { return Error.fail(Error.InvalidArgument, "pairwiseDistance p must be >= 1.0") }
+  if !(p >= 1.0) { return Error.fail(Error.InvalidArgument, "pairwiseDistance p must be >= 1.0") }
 
   let n = x1.shape[0]
   let d = x1.shape[1]

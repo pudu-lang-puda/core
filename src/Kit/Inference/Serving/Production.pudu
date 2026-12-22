@@ -155,7 +155,7 @@ export fn latencySummary(latenciesMs: &Array[Float64], totalTokens: Int) -> Fall
 export fn detectDrift(expected: &Array[Float64], actual: &Array[Float64], threshold: Float64) -> Fallible[DriftReport] {
   let n = expected.length()
 
-  if n == 0 || actual.length() != n || threshold <= 0.0 {
+  if n == 0 || actual.length() != n || !(threshold > 0.0) {
     return Error.fail(Error.InvalidArgument, "detectDrift requires non-empty equal-length distributions and threshold > 0")
   }
 

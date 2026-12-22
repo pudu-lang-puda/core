@@ -7,6 +7,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Nn.Layers.FunctionalExt as FunctionalExt
 import Kit.Nn.Layers.GridAndPool as GridAndPool
 import Kit.Nn.Layers.PadOps {CircularMode, ConstantMode, PadMode, ReflectMode, ReplicateMode}
@@ -203,7 +204,7 @@ export fn binaryCrossEntropyWithLogits(logits: &Tensor, targets: &Tensor) -> Fal
     let x = lv[i]
     let y = tv[i]
     let posPart = if x > 0.0 { x } else { 0.0 }
-    let logTerm = Option.unwrapOr(F.ln(1.0 + F.exp(-F.abs(x))), 0.0)
+    let logTerm = Elementary.softplus(-F.abs(x))
 
     sum = sum + (posPart - x * y + logTerm)
   }
@@ -367,7 +368,7 @@ export fn fractionalMaxPool2d(x: &Tensor, kH: Int, kW: Int, outH: Int, outW: Int
   if outH + kH - 1 > h || outW + kW - 1 > w {
     return Error.fail(Error.ShapeMismatch, "fractionalMaxPool2d output and kernel exceed input spatial dims")
   }
-  if ratioH < 0.0 || ratioH >= 1.0 || ratioW < 0.0 || ratioW >= 1.0 {
+  if !(ratioH >= 0.0) || !(ratioH < 1.0) || !(ratioW >= 0.0) || !(ratioW < 1.0) {
     return Error.fail(Error.InvalidArgument, "fractionalMaxPool2d ratios must lie in [0.0, 1.0)")
   }
 

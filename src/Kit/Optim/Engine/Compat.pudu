@@ -208,7 +208,7 @@ export fn sparseAdam(
   if param.shape != grad.shape || param.shape != state.m.shape || param.shape != state.v.shape {
     return Error.fail(Error.ShapeMismatch, "sparseAdam tensor shapes must match")
   }
-  if lr <= 0.0 || beta1 < 0.0 || beta1 >= 1.0 || beta2 < 0.0 || beta2 >= 1.0 || eps <= 0.0 {
+  if !(lr > 0.0) || !(beta1 >= 0.0) || !(beta1 < 1.0) || !(beta2 >= 0.0) || !(beta2 < 1.0) || !(eps > 0.0) {
     return Error.fail(Error.InvalidArgument, "invalid sparseAdam hyperparameters")
   }
 

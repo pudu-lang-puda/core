@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.DType as Dtypes
 import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -25,7 +26,7 @@ fn sigmoidScalar(x: Float64) -> Float64 {
 fn softplusScalar(x: Float64, beta: Float64, threshold: Float64) -> Float64 {
   let bx = beta * x
 
-  if bx > threshold { x } else { Option.unwrapOr(F.ln(1.0 + F.exp(bx)), x) / beta }
+  if bx > threshold { x } else { Elementary.softplus(bx) / beta }
 }
 
 /**
@@ -55,7 +56,7 @@ export fn elu(x: &Tensor, alpha: Float64) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn celu(x: &Tensor, alpha: Float64) -> Fallible[Tensor] {
-  if alpha <= 0.0 { return Error.fail(Error.InvalidArgument, "celu alpha must be > 0") }
+  if !(alpha > 0.0) { return Error.fail(Error.InvalidArgument, "celu alpha must be > 0") }
 
   var out: Array[Float64] = []
 
@@ -178,7 +179,7 @@ export fn hardswish(x: &Tensor) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn softplus(x: &Tensor, beta: Float64, threshold: Float64) -> Fallible[Tensor] {
-  if beta <= 0.0 { return Error.fail(Error.InvalidArgument, "softplus beta must be > 0") }
+  if !(beta > 0.0) { return Error.fail(Error.InvalidArgument, "softplus beta must be > 0") }
 
   var out: Array[Float64] = []
 
@@ -245,7 +246,7 @@ export fn softsign(x: &Tensor) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn hardshrink(x: &Tensor, lambd: Float64) -> Fallible[Tensor] {
-  if lambd < 0.0 { return Error.fail(Error.InvalidArgument, "hardshrink lambd must be >= 0") }
+  if !(lambd >= 0.0) { return Error.fail(Error.InvalidArgument, "hardshrink lambd must be >= 0") }
 
   var out: Array[Float64] = []
 
@@ -264,7 +265,7 @@ export fn hardshrink(x: &Tensor, lambd: Float64) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn softshrink(x: &Tensor, lambd: Float64) -> Fallible[Tensor] {
-  if lambd < 0.0 { return Error.fail(Error.InvalidArgument, "softshrink lambd must be >= 0") }
+  if !(lambd >= 0.0) { return Error.fail(Error.InvalidArgument, "softshrink lambd must be >= 0") }
 
   var out: Array[Float64] = []
 

@@ -1,0 +1,187 @@
+/** @Test.Kit.UndefinedArgumentTest — a setting that is not a number is refused, and never passes a range check by failing every comparison */
+module UndefinedArgumentTest
+
+import Std.Io as Io
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Layers.ConvExt as ConvExt
+import Kit.Nn.Layers.DropoutExt as DropoutExt
+import Kit.Nn.Layers.Functional as Act
+import Kit.Nn.Layers.FunctionalExt as More
+import Kit.Nn.Layers.GridAndPool as Grid
+import Kit.Nn.Layers.PadOps as Pads
+import Kit.Nn.Losses.Functional as Loss
+import Kit.Nn.Losses.Ranking as Rank
+import Kit.Nn.State.Pruning as Pruning
+import Kit.Nn.State.Utils as Utils
+import Kit.Optim.Engine.AdvancedOpt as Advanced
+import Kit.Optim.Engine.SecondOrder as SecondOrder
+import Kit.Optim.Schedule.Advanced as Schedules
+import Kit.Random.Sources.Stream as Streams
+import Kit.Research.Learning.Paradigms as Paradigms
+import Kit.Research.Probabilistic.Distributions as Laws
+import Kit.Tensor.Compose.Combine as Combine
+import Kit.Tensor.Compose.ShapeOps as ShapeOps
+import Kit.Tensor.Construct.Factories as Factories
+import Kit.Tensor.Ops.Access as Access
+import Kit.Tensor.Ops.Bitwise as Bitwise
+import Kit.Tensor.Ops.FinalExt as FinalExt
+import Kit.Tensor.Ops.LinalgEx as LinalgEx
+import Kit.Tensor.Ops.LinalgExt as LinalgExt
+import Kit.Tensor.Ops.Signal as Signal
+import Kit.Tensor.Ops.Spectral as Spectral
+import Kit.Tensor.Ops.TensorOps as TensorOps
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+/** @Test.Kit.UndefinedArgumentTest.Call — one call with an undefined setting, and whether it was answered */
+type Call = { name: Str, answered: Bool }
+
+type UndefinedFacts = { answered: Array[Str], defined: Bool }
+
+const NAN: Float64 = 0.0 / 0.0
+
+fn t(values: Array[Float64], shape: Array[Int]) -> Tensor {
+  match Tensors.fromValues(&values, &shape, Dtypes.Float64) {
+    case Ok(tensor) => tensor
+    case Err(problem) => panic(problem.message)
+  }
+}
+
+fn call[T](name: Str, found: Fallible[T]) -> Call {
+  match found {
+    case Ok(_) => Call{name: name, answered: true}
+    case Err(_) => Call{name: name, answered: false}
+  }
+}
+
+fn layerCalls() -> Array[Call] {
+  let s = Streams.seeded(1)
+  let x = t([0.5, -1.0, 2.0, 3.0], [2, 2])
+  let line = t([0.5, -1.0, 2.0, 3.0], [1, 1, 4])
+  let image = t([0.5, -1.0, 2.0, 3.0], [1, 1, 2, 2])
+  let volume = t([0.5, -1.0, 2.0, 3.0], [1, 1, 1, 2, 2])
+
+  [
+    call("dropout", ConvExt.dropout(&s, &x, NAN, true)),
+    call("dropout1d", DropoutExt.dropout1d(&s, &line, NAN, true)),
+    call("dropout3d", DropoutExt.dropout3d(&s, &volume, NAN, true)),
+    call("alphaDropout", DropoutExt.alphaDropout(&s, &x, NAN, true)),
+    call("lpPool1d", ConvExt.lpPool1d(&line, NAN, 2, 1)),
+    call("lpPool2d", Grid.lpPool2d(&image, NAN, 1, 1, 1, 1)),
+    call("lpPool3d", DropoutExt.lpPool3d(&volume, NAN, 1, 1, 1, 1)),
+    call("celu", Act.celu(&x, NAN)),
+    call("softplus", Act.softplus(&x, NAN, 20.0)),
+    call("hardshrink", Act.hardshrink(&x, NAN)),
+    call("softshrink", Act.softshrink(&x, NAN)),
+    call("instanceNorm2d", More.instanceNorm2d(&image, NAN)),
+    call("instanceNorm1d", Pads.instanceNorm1d(&line, NAN)),
+    call("instanceNorm3d", Pads.instanceNorm3d(&volume, NAN)),
+    call("gumbelSoftmax", More.gumbelSoftmax(&s, &x, NAN, false)),
+    call("pairwiseDistance", More.pairwiseDistance(&x, &x, NAN, 0.0)),
+    call("smoothL1Loss", Loss.smoothL1Loss(&x, &x, NAN)),
+    call("gaussianNllLoss", Loss.gaussianNllLoss(&x, &x, &x, NAN)),
+    call("focalLoss", Loss.focalLoss(&x, &x, 0.25, NAN)),
+    call("huberLoss", Rank.huberLoss(&x, &x, NAN)),
+    call("l1Unstructured", Pruning.l1Unstructured(&x, NAN)),
+    call("randomUnstructured", Pruning.randomUnstructured(&s, &x, NAN)),
+    call("lnStructured", Pruning.lnStructured(&x, NAN, 2.0)),
+    call("lnStructured order", Pruning.lnStructured(&x, 0.5, NAN)),
+    call("randomStructured", Utils.randomStructured(&s, &x, NAN))
+  ]
+}
+
+fn tensorCalls() -> Array[Call] {
+  let s = Streams.seeded(1)
+  let x = t([2.0, 1.0, 1.0, 3.0], [2, 2])
+  let line = t([0.2, 0.8], [2])
+
+  [
+    call("cdist", Combine.cdist(&x, &x, NAN)),
+    call("multinomial", ShapeOps.multinomial(&s, &t([0.5, NAN], [2]), 1, true)),
+    call("logspace", Factories.logspace(0.0, 1.0, 3, NAN, Dtypes.Float64)),
+    call("dist", Access.dist(&x, &x, NAN)),
+    call("renorm order", Bitwise.renorm(&x, NAN, 1.0)),
+    call("renorm limit", Bitwise.renorm(&x, 2.0, NAN)),
+    call("lobpcgTop1", FinalExt.lobpcgTop1(&x, 5, NAN)),
+    call("lobpcg", LinalgEx.lobpcg(&x, 1, 5, NAN)),
+    call("matrixRank", LinalgExt.matrixRank(&x, NAN)),
+    call("pinv", LinalgExt.pinv(&x, NAN)),
+    call("vectorNorm", LinalgExt.vectorNorm(&line, NAN)),
+    call("melFilterbank", Signal.melFilterbank(16000, 16, 4, NAN, 7000.0)),
+    call("melFilterbank limit", Signal.melFilterbank(16000, 16, 4, 0.0, NAN)),
+    call("fftfreq", Spectral.fftfreq(4, NAN)),
+    call("rfftfreq", Spectral.rfftfreq(4, NAN)),
+    call("kaiserWindow", Spectral.kaiserWindow(4, NAN)),
+    call("nanquantile", TensorOps.nanquantile(&line, NAN))
+  ]
+}
+
+fn ruleCalls() -> Array[Call] {
+  let x = t([0.2, 0.8], [2])
+  let rows = t([0.2, 0.8, 0.1, 0.4], [2, 2])
+
+  [
+    call("emaUpdate", Advanced.emaUpdate(&x, &x, NAN)),
+    call("lbfgsStep", SecondOrder.lbfgsStep(&x, &x, &SecondOrder.lbfgsInit(&x), NAN, 3)),
+    call("multiStep", Schedules.multiStep(0.1, &[2], NAN, 1)),
+    call("polynomial", Schedules.polynomial(0.1, 0.0, 5, NAN, 1)),
+    call("oneCycle", Schedules.oneCycle(0.1, 10, NAN, 25.0, 100.0, 1)),
+    call("cosineWarmRestarts", Schedules.cosineWarmRestarts(0.1, NAN, 5, 2, 1)),
+    call("linearDecay", Schedules.linearDecay(0.1, NAN, 0.0, 5, 1)),
+    call("plateauCreate", Schedules.plateauCreate(0.1, NAN, 2, 0.0, 0.0)),
+    call("normalLogProb", Laws.normalLogProb(&x, 0.0, NAN)),
+    call("normalEntropy", Laws.normalEntropy(NAN)),
+    call("normalCdf", Laws.normalCdf(&x, 0.0, NAN)),
+    call("normalKl", Laws.normalKl(0.0, 1.0, 0.0, NAN)),
+    call("uniformLogProb", Laws.uniformLogProb(&x, 0.0, NAN)),
+    call("bernoulliLogProb", Laws.bernoulliLogProb(&x, NAN)),
+    call("exponentialLogProb", Laws.exponentialLogProb(&x, NAN)),
+    call("laplaceLogProb", Laws.laplaceLogProb(&x, 0.0, NAN)),
+    call("betaLogProb", Laws.betaLogProb(&x, NAN, 1.0)),
+    call("gammaLogProb", Laws.gammaLogProb(&x, 1.0, NAN)),
+    call("poissonLogProb", Laws.poissonLogProb(&t([1.0], [1]), NAN)),
+    call("clampProbs", Laws.clampProbs(&x, NAN)),
+    call("infoNceLoss", Paradigms.infoNceLoss(&rows, &rows, NAN))
+  ]
+}
+
+/// The same checks accept settings inside their range.
+fn defined() -> Bool {
+  let x = t([0.2, 0.8], [2])
+  let calls = [
+    call("celu", Act.celu(&x, 1.0)),
+    call("fftfreq", Spectral.fftfreq(4, 0.5)),
+    call("emaUpdate", Advanced.emaUpdate(&x, &x, 1.0)),
+    call("vectorNorm", LinalgExt.vectorNorm(&x, 2.0)),
+    call("plateauCreate", Schedules.plateauCreate(0.1, 0.5, 2, 0.0, 0.0)),
+    call("normalLogProb", Laws.normalLogProb(&x, 0.0, 1.0))
+  ]
+
+  calls.filter(|entry: Call| !entry.answered).isEmpty()
+}
+
+fn undefinedSchema() -> Validator.Validator[UndefinedFacts] {
+  Rules.schema([
+      Rules.check("answered", |f: UndefinedFacts| f.answered.isEmpty(), Rules.isTrue, "Answered", "An undefined setting is refused."),
+      Rules.check("defined", |f: UndefinedFacts| f.defined, Rules.isTrue, "Defined", "A setting within range is accepted.")
+    ])
+}
+
+fn main() -> Int {
+  let calls = layerCalls().concat(tensorCalls()).concat(ruleCalls())
+  let answered = calls.filter(|entry: Call| entry.answered).map(|entry: Call| entry.name)
+
+  for name in answered { let _reported = Io.writeErrorLine(name + " answers an undefined setting") }
+
+  let facts = UndefinedFacts{answered: answered, defined: defined()}
+  let checks = Test.suite("UndefinedArgument", &[Test.that("undefined settings are refused", Rules.holds(&undefinedSchema(), facts))])
+  let ran = Test.run(&checks)
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

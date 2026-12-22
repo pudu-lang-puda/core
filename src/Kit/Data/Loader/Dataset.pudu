@@ -313,7 +313,7 @@ export fn normalizeImage(image: &Tensor, mean: &Array[Float64], std: &Array[Floa
   var out: Array[Float64] = []
 
   for ch in 0..c {
-    if std[ch] <= 0.0 { return Error.fail(Error.InvalidArgument, "normalizeImage std must be positive") }
+    if !(std[ch] > 0.0) { return Error.fail(Error.InvalidArgument, "normalizeImage std must be positive") }
 
     let m = mean[ch]
     let inv = 1.0 / std[ch]

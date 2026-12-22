@@ -15,7 +15,7 @@ const ALPHA_PRIME: Float64 = -1.7580993408473768
 
 fn channelDrop(stream: &Stream, x: &Tensor, p: Float64, training: Bool, expectedRank: Int) -> Drawn[Tensor] {
   if Tensors.rank(x) != expectedRank { return Error.fail(Error.ShapeMismatch, "channel dropout rank mismatch") }
-  if p < 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "dropout p must be in [0, 1)") }
+  if !(p >= 0.0) || !(p < 1.0) { return Error.fail(Error.InvalidArgument, "dropout p must be in [0, 1)") }
   if !training || p == 0.0 { return Ok((*stream, *x)) }
 
   let n = x.shape[0]
@@ -96,7 +96,7 @@ export fn dropout3d(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> 
 
 @since("0.1.0")
 export fn alphaDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Drawn[Tensor] {
-  if p < 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "alphaDropout p must be in [0, 1)") }
+  if !(p >= 0.0) || !(p < 1.0) { return Error.fail(Error.InvalidArgument, "alphaDropout p must be in [0, 1)") }
   if !training || p == 0.0 { return Ok((*stream, *x)) }
 
   let keepProb = 1.0 - p
@@ -130,7 +130,7 @@ export fn alphaDropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) 
 
 @since("0.1.0")
 export fn lpPool3d(x: &Tensor, p: Float64, kD: Int, kH: Int, kW: Int, stride: Int) -> Fallible[Tensor] {
-  if Tensors.rank(x) != 5 || p <= 0.0 || kD < 1 || kH < 1 || kW < 1 || stride < 1 || kD > x.shape[2] || kH > x.shape[3] || kW > x.shape[4] {
+  if Tensors.rank(x) != 5 || !(p > 0.0) || kD < 1 || kH < 1 || kW < 1 || stride < 1 || kD > x.shape[2] || kH > x.shape[3] || kW > x.shape[4] {
     return Error.fail(Error.InvalidArgument, "invalid lpPool3d arguments")
   }
 

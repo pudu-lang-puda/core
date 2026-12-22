@@ -22,6 +22,8 @@ Stateless functional convolution, linear, embedding, and CTC wrappers, 2D/3D gri
   **A**: All four delegate to a shared internal `convNd` kernel built on `Kit.Nn.Layers.Patches.windows` and `Kit.Tensor.Ops.Linalg.matmul`. **RESOLVED**
 - **Q**: How are `ScalingAlgorithm`, `ScalingType`, and `SwizzleType` dispatched?
   **A**: Each closed enum dispatches through a module-level `const` factory table (`Map[Enum, Spec]`) holding prebuilt scaling and alignment metadata, avoiding per-call match chains. **RESOLVED**
+- **Q**: Why does `quantizeTensor` round with `roundEven`?
+  **A**: Its codes are rounded onto the integer grid, and a tie goes to the even code, so the rounding has no bias toward one sign. _Rationale:_ the same rule as the other quantizers in the package. _Rejected:_ `round`, which sends every tie away from zero. **RESOLVED**
 - **Q**: Why does `functionalCall` live in `Layers` rather than `Modules`?
   **A**: `Layers` sits above `Modules` in `units.toml`, so `FunctionalSurface` can import `Kit.Nn.Modules.Module` directly while keeping the stateless functional API grouped together. **RESOLVED**
 

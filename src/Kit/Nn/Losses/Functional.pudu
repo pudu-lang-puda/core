@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -23,7 +24,7 @@ fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
 @since("0.1.0")
 export fn smoothL1Loss(prediction: &Tensor, target: &Tensor, beta: Float64) -> Fallible[Float64] {
   if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "smoothL1Loss shapes must match") }
-  if beta <= 0.0 { return Error.fail(Error.InvalidArgument, "smoothL1Loss beta must be > 0") }
+  if !(beta > 0.0) { return Error.fail(Error.InvalidArgument, "smoothL1Loss beta must be > 0") }
 
   let pv = Tensors.values(prediction)
   let tv = Tensors.values(target)
@@ -122,7 +123,7 @@ export fn gaussianNllLoss(input: &Tensor, target: &Tensor, variance: &Tensor, ep
   if input.shape != target.shape || input.shape != variance.shape {
     return Error.fail(Error.ShapeMismatch, "gaussianNllLoss requires matching shapes")
   }
-  if eps <= 0.0 { return Error.fail(Error.InvalidArgument, "gaussianNllLoss eps must be > 0") }
+  if !(eps > 0.0) { return Error.fail(Error.InvalidArgument, "gaussianNllLoss eps must be > 0") }
 
   let iv = Tensors.values(input)
   let tv = Tensors.values(target)
@@ -227,7 +228,7 @@ export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Fallible[Float64] {
 
   for i in 0..iv.length() {
     let z = -tv[i] * iv[i]
-    let term = if z > 20.0 { z } else { lnSafe(1.0 + F.exp(z)) }
+    let term = Elementary.softplus(z)
 
     sum = sum + term
   }
@@ -248,7 +249,7 @@ export fn softMarginLoss(input: &Tensor, target: &Tensor) -> Fallible[Float64] {
 @since("0.1.0")
 export fn focalLoss(logits: &Tensor, targets: &Tensor, alpha: Float64, gamma: Float64) -> Fallible[Float64] {
   if logits.shape != targets.shape { return Error.fail(Error.ShapeMismatch, "focalLoss shapes must match") }
-  if gamma < 0.0 { return Error.fail(Error.InvalidArgument, "focalLoss gamma must be >= 0") }
+  if !(gamma >= 0.0) { return Error.fail(Error.InvalidArgument, "focalLoss gamma must be >= 0") }
 
   let lv = Tensors.values(logits)
   let tv = Tensors.values(targets)

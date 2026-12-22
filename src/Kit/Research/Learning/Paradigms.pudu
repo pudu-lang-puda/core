@@ -24,7 +24,7 @@ import Kit.Tensor.Storage.Tensor as Tensors
 
 @since("0.1.0")
 export fn infoNceLoss(anchor: &Tensor, positive: &Tensor, temperature: Float64) -> Fallible[Float64] {
-  if Tensors.rank(anchor) != 2 || anchor.shape != positive.shape || temperature <= 0.0 {
+  if Tensors.rank(anchor) != 2 || anchor.shape != positive.shape || !(temperature > 0.0) {
     return Error.fail(Error.InvalidArgument, "infoNceLoss requires matching rank-2 [batch, dim] tensors and temperature > 0")
   }
 

@@ -27,6 +27,9 @@ Low-level stateless batch-normalization primitives for computing per-channel sta
 - **Q**: What tensor layouts do the batch-normalization ops accept?
   **A**: Any rank `>= 2` tensor `[N, C, *spatial]`, treating trailing dimensions as a flattened spatial extent of size `1` for rank-2 inputs. **RESOLVED**
 
+- **Q**: What happens to a NaN setting that reaches a range check on this page?
+  **A**: It is refused. The changed checks are negated comparisons such as `!(totalCount > 0.0)`, which is true for NaN, so the call fails instead of passing a NaN value on. Checks changed on this page: `!(totalCount > 0.0)`. **RESOLVED**
+
 ## Referenced by
 
 - [[src/Kit/Nn/README]]

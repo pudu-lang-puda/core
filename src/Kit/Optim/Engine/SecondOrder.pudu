@@ -57,7 +57,7 @@ export fn lbfgsStep(
   lr: Float64,
   historySize: Int
 ) -> Fallible[(Tensor, LbfgsState)] {
-  if param.shape != grad.shape || lr <= 0.0 || historySize < 1 {
+  if param.shape != grad.shape || !(lr > 0.0) || historySize < 1 {
     return Error.fail(Error.InvalidArgument, "invalid lbfgsStep arguments")
   }
 

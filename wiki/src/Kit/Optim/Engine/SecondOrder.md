@@ -29,7 +29,11 @@ Two-loop recursion L-BFGS quasi-Newton optimizer, Polyak-Ruppert Averaged SGD (`
 - **Q**: Why refuse a non-finite or negative `alpha` and `t0`?
   **A**: Both enter the averaging schedule as exponents and counts, so a non-finite or negative value leaves the update undefined. Refusing it at entry keeps every step defined. _Rejected:_ clamping the values silently. **RESOLVED**
 
+- **Q**: What happens to a NaN setting that reaches a range check on this page?
+  **A**: It is refused. The changed checks are negated comparisons such as `!(lr > 0.0)`, which is true for NaN, so the call fails instead of passing a NaN value on. Checks changed on this page: `!(lr > 0.0)`. **RESOLVED**
+
 ## Referenced by
 
 - [[src/Kit/Optim/README]]
 - [[test/Kit/TrainingSemanticsTest]]
+- [[test/Kit/UndefinedArgumentTest]]

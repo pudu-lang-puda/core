@@ -11,6 +11,7 @@ import Std.Show {Show}
 import Kit.Autograd.Graph.Tape as Tapes
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Layers.BatchNormOps as BatchNormOps
 import Kit.Nn.Layers.FunctionalExt as FunctionalExt
@@ -386,7 +387,7 @@ export fn quantizeTensor(x: &Tensor, scale: Float64, zeroPoint: Int, algorithm: 
   let zp = F.fromInt(zeroPoint)
   var out: Array[Float64] = []
   for v in vals {
-    let q = F.round(v / effectiveScale) + zp
+    let q = Elementary.roundEven(v / effectiveScale) + zp
     out = out.push(if q < -128.0 { -128.0 } else if q > 127.0 { 127.0 } else { q })
   }
   Ok((Tensors.fromValues(&out, &x.shape, x.dtype)?, effectiveScale))

@@ -181,7 +181,7 @@ export fn saveAdapter(adapter: &LoraAdapter) -> AdapterRecord {
 
 @since("0.1.0")
 export fn loadAdapter(record: &AdapterRecord) -> Fallible[LoraAdapter] {
-  if record.rank < 1 || record.alpha <= 0.0 {
+  if record.rank < 1 || !(record.alpha > 0.0) {
     return Error.fail(Error.InvalidArgument, "invalid saved LoRA adapter rank or alpha")
   }
 

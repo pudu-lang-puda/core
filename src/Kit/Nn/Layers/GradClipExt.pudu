@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Nn.State.Pruning as Pruning
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
@@ -71,7 +72,7 @@ export fn globalUnstructured(params: &Array[Tensor], amount: Float64) -> Fallibl
   }
 
   let total = mags.length()
-  let k = Option.unwrapOr(F.toInt(F.floor(amount * F.fromInt(total))), 0)
+  let k = Pruning.pruneCount(amount, total)?
 
   if k <= 0 { return Ok(*params) }
 

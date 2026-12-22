@@ -252,7 +252,7 @@ export fn orthogonal(matrix: &Tensor) -> Fallible[Tensor] {
 }
 
 /**
- * Structured random row pruning on a rank-2 weight matrix `[rows, cols]`.
+ * Structured random pruning of exactly the `amount` fraction of the rows of a matrix `[rows, cols]`.
  *
  * @param stream random stream
  * @param matrix rank-2 matrix
@@ -262,25 +262,14 @@ export fn orthogonal(matrix: &Tensor) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn randomStructured(stream: &Stream, matrix: &Tensor, amount: Float64) -> Drawn[PrunedResult] {
-  if Tensors.rank(matrix) != 2 || amount < 0.0 || amount > 1.0 {
-    return Error.fail(Error.InvalidArgument, "randomStructured requires rank-2 matrix and amount in [0, 1]")
-  }
+  if Tensors.rank(matrix) != 2 { return Error.fail(Error.ShapeMismatch, "randomStructured requires a rank-2 matrix") }
 
   let rows = matrix.shape[0]
-  let cols = matrix.shape[1]
+  let count = Pruning.pruneCount(amount, rows)?
   let (next, draws) = Streams.many(stream, rows, |s: &Stream| Streams.between(s, 0.0, 1.0))
-  var maskVals: Array[Float64] = []
+  let mask = Pruning.lowestMask(&draws, count, matrix.shape[1], &matrix.shape)?
 
-  for r in 0..rows {
-    let m = if draws[r] < amount { 0.0 } else { 1.0 }
-
-    for _ in 0..cols { maskVals = maskVals.push(m) }
-  }
-
-  let maskT = Tensors.fromValues(&maskVals, &[rows, cols], Dtypes.Float64)?
-  let res = Pruning.customFromMask(matrix, &maskT)?
-
-  Ok((next, res))
+  Ok((next, Pruning.customFromMask(matrix, &mask)?))
 }
 
 /**
@@ -306,31 +295,7 @@ export fn fuseConvBnWeights(
   bnBias: &Tensor,
   eps: Float64
 ) -> Fallible[FusedWeights] {
-  if Tensors.rank(w) != 4 || Tensors.rank(b) != 1 || w.shape[0] != b.shape[0] || eps <= 0.0 {
-    return Error.fail(Error.InvalidArgument, "invalid fuseConvBnWeights shapes or eps")
-  }
+  if Tensors.rank(w) != 4 { return Error.fail(Error.ShapeMismatch, "fuseConvBnWeights requires a rank-4 kernel") }
 
-  let cOut = w.shape[0]
-  let perFilter = w.shape[1] * w.shape[2] * w.shape[3]
-  let wv = Tensors.values(w)
-  let bv = Tensors.values(b)
-  let mv = Tensors.values(runningMean)
-  let vv = Tensors.values(runningVar)
-  let gv = Tensors.values(bnWeight)
-  let betav = Tensors.values(bnBias)
-  var fusedW: Array[Float64] = []
-  var fusedB: Array[Float64] = []
-
-  for o in 0..cOut {
-    let scale = gv[o] / Option.unwrapOr(F.sqrt(vv[o] + eps), 1.0)
-
-    fusedB = fusedB.push((bv[o] - mv[o]) * scale + betav[o])
-
-    for i in 0..perFilter { fusedW = fusedW.push(wv[o * perFilter + i] * scale) }
-  }
-
-  let wT = Tensors.fromValues(&fusedW, &w.shape, w.dtype)?
-  let bT = Tensors.fromValues(&fusedB, &[cOut], b.dtype)?
-
-  Ok(FusedWeights{weight: wT, bias: bT})
+  Pruning.foldNorm(w, b, runningMean, runningVar, bnWeight, bnBias, eps)
 }

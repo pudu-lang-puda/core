@@ -119,7 +119,7 @@ export fn gridSample2d(input: &Tensor, grid: &Tensor) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn lpPool2d(x: &Tensor, p: Float64, kH: Int, kW: Int, sH: Int, sW: Int) -> Fallible[Tensor] {
-  if Tensors.rank(x) != 4 || p <= 0.0 || kH < 1 || kW < 1 || sH < 1 || sW < 1 || kH > x.shape[2] || kW > x.shape[3] {
+  if Tensors.rank(x) != 4 || !(p > 0.0) || kH < 1 || kW < 1 || sH < 1 || sW < 1 || kH > x.shape[2] || kW > x.shape[3] {
     return Error.fail(Error.InvalidArgument, "invalid lpPool2d arguments")
   }
 

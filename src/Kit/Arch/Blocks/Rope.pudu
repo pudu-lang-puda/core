@@ -51,7 +51,7 @@ const SCALERS: Map[RopeKind, Mapper[FreqRequest, Array[Float64]]] = mapOf([
 
 @since("0.1.0")
 export fn buildTable(config: RopeConfig, seqLen: Int) -> Fallible[RotaryTable] {
-  if config.headDim <= 0 || config.headDim % 2 != 0 || seqLen <= 0 || config.theta <= 0.0 {
+  if config.headDim <= 0 || config.headDim % 2 != 0 || seqLen <= 0 || !(config.theta > 0.0) {
     return Error.fail(Error.InvalidArgument, "RoPE requires positive even headDim, positive seqLen, and positive theta")
   }
 

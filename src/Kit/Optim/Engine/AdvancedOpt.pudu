@@ -316,7 +316,7 @@ export fn swaUpdate(averaged: &Tensor, model: &Tensor, nAveraged: Int) -> Fallib
 @since("0.1.0")
 export fn emaUpdate(averaged: &Tensor, model: &Tensor, decay: Float64) -> Fallible[Tensor] {
   if averaged.shape != model.shape { return Error.fail(Error.ShapeMismatch, "emaUpdate shapes must match") }
-  if decay < 0.0 || decay > 1.0 { return Error.fail(Error.InvalidArgument, "emaUpdate decay must be in [0, 1]") }
+  if !(decay >= 0.0) || !(decay <= 1.0) { return Error.fail(Error.InvalidArgument, "emaUpdate decay must be in [0, 1]") }
 
   let av = Tensors.values(averaged)
   let mv = Tensors.values(model)

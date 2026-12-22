@@ -22,5 +22,8 @@ tags: [module, inference, serving, pruning, distillation, drift, rollout]
 - **Q:** Why a digest of the key's bytes, rather than a hash of its length?
   **A:** A hash of key lengths sends every key of one length to the same version, so a canary would catch whole groups of users instead of a fair share. The byte digest varies with every character, so the share follows the setting. _Rationale:_ even spread over distinct keys. _Rejected:_ hashing `requestKey.length()`. **RESOLVED**
 
+- **Q:** What happens to a NaN setting that reaches a range check on this page?
+  **A:** It is refused. The changed checks are negated comparisons such as `!(threshold > 0.0)`, which is true for NaN, so the call fails instead of passing a NaN value on. Checks changed on this page: `!(threshold > 0.0)`. **RESOLVED**
+
 ## Referenced by
 [[test/Kit/PlatformTest]] · [[test/Kit/RequestRoutingTest]] · [[examples/Project3ProductionAgent]]

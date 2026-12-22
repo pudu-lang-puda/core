@@ -6,10 +6,9 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
-
-fn lnSafe(x: Float64) -> Float64 { Option.unwrapOr(F.ln(x), -100.0) }
 
 /**
  * Numerically stable binary cross-entropy from raw logits: `max(x, 0) - x * y + log(1 + exp(-|x|))`.
@@ -35,7 +34,7 @@ export fn bceWithLogitsLoss(logits: &Tensor, targets: &Tensor) -> Fallible[Float
     let y = tv[i]
     let pos = if x > 0.0 { x } else { 0.0 }
 
-    sum = sum + (pos - x * y + lnSafe(1.0 + F.exp(-F.abs(x))))
+    sum = sum + (pos - x * y + Elementary.softplus(-F.abs(x)))
   }
 
   Ok(sum / F.fromInt(lv.length()))
@@ -105,7 +104,7 @@ export fn mseLoss(prediction: &Tensor, target: &Tensor) -> Fallible[Float64] {
 @since("0.1.0")
 export fn huberLoss(prediction: &Tensor, target: &Tensor, delta: Float64) -> Fallible[Float64] {
   if prediction.shape != target.shape { return Error.fail(Error.ShapeMismatch, "huberLoss shapes must match") }
-  if delta <= 0.0 { return Error.fail(Error.InvalidArgument, "huberLoss delta must be > 0") }
+  if !(delta > 0.0) { return Error.fail(Error.InvalidArgument, "huberLoss delta must be > 0") }
 
   let pv = Tensors.values(prediction)
   let tv = Tensors.values(target)

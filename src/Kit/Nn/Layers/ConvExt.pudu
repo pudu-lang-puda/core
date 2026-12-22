@@ -6,6 +6,7 @@ import Std.Math.Float as F
 import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Numeric.Elementary as Elementary
 import Kit.Random.Sources.Stream {Drawn, Stream}
 import Kit.Random.Sources.Stream as Streams
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -210,7 +211,7 @@ export fn adaptiveMaxPool1d(x: &Tensor, outLen: Int) -> Fallible[Tensor] {
 
 @since("0.1.0")
 export fn lpPool1d(x: &Tensor, p: Float64, kernel: Int, stride: Int) -> Fallible[Tensor] {
-  if Tensors.rank(x) != 3 || p <= 0.0 || kernel < 1 || stride < 1 || kernel > x.shape[2] {
+  if Tensors.rank(x) != 3 || !(p > 0.0) || kernel < 1 || stride < 1 || kernel > x.shape[2] {
     return Error.fail(Error.InvalidArgument, "invalid lpPool1d arguments")
   }
 
@@ -307,7 +308,7 @@ export fn embeddingBag(weight: &Tensor, indices: &Array[Int], offsets: &Array[In
 
 @since("0.1.0")
 export fn dropout(stream: &Stream, x: &Tensor, p: Float64, training: Bool) -> Drawn[Tensor] {
-  if p < 0.0 || p >= 1.0 { return Error.fail(Error.InvalidArgument, "dropout p must be in [0, 1)") }
+  if !(p >= 0.0) || !(p < 1.0) { return Error.fail(Error.InvalidArgument, "dropout p must be in [0, 1)") }
   if !training || p == 0.0 { return Ok((*stream, *x)) }
 
   let vals = Tensors.values(x)
@@ -380,7 +381,7 @@ export fn multilabelSoftMarginLoss(logits: &Tensor, targets: &Tensor) -> Fallibl
     let y = tv[i]
     let pos = if x > 0.0 { x } else { 0.0 }
 
-    sum = sum + (pos - x * y + Option.unwrapOr(F.ln(1.0 + F.exp(-F.abs(x))), 0.0))
+    sum = sum + (pos - x * y + Elementary.softplus(-F.abs(x)))
   }
 
   Ok(sum / F.fromInt(lv.length()))
