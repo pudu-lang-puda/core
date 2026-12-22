@@ -1,0 +1,168 @@
+/** @Kit.Tokenizers.Pipeline.Chat — conversations written the way that chat models were trained to read them
+ *
+ * Rendering keeps the markers apart from what people wrote. Encoded through `encode`, a marker typed inside
+ * a message stays ordinary text, so a message can neither end its own turn nor open one for another speaker.
+ */
+
+@since("0.1.0")
+module Kit.Tokenizers.Pipeline.Chat
+
+import Std.Json {Decode, Encode}
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Tokenizers.Pipeline.Published {Part, Published}
+import Kit.Tokenizers.Pipeline.Published as Tokens
+
+/** @Kit.Tokenizers.Pipeline.Chat.Speaker — who a message comes from */
+@since("0.1.0")
+export type Speaker =
+  | System
+  | User
+  | Assistant
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Pipeline.Chat.Message — one turn of a conversation */
+@since("0.1.0")
+export type Message = { speaker: Speaker, text: Str } derives Show, Ord, Encode, Decode
+
+/** @Kit.Tokenizers.Pipeline.Chat.ChatFormat — the markers around turns
+ *
+ * `Bracketed` writes `<|im_start|>` and `<|im_end|>`, `Headed` a header with the speaker's name before each turn,
+ * `Turns` writes `<start_of_turn>`, and `Instructions` puts `[INST]` around what the user says.
+ */
+
+@since("0.1.0")
+export type ChatFormat =
+  | Bracketed
+  | Headed
+  | Turns
+  | Instructions
+derives Show, Ord, Encode, Decode
+
+/// Text before and after the words of one speaker.
+type Around = { before: Str, after: Str }
+
+/// The markers of one format.
+/// `opening` starts the conversation, and `system` is absent where the instructions join the first user turn.
+/// `merged` then goes around them. `trims` drops white space around messages.
+type Markers = { opening: Str, system: Option[Around], merged: Around, user: Around, assistant: Around, reply: Str, trims: Bool }
+
+const BRACKETED: Markers = Markers {
+  opening: "",
+  system: Some(Around{before: "<|im_start|>system\n", after: "<|im_end|>\n"}),
+  merged: Around{before: "", after: ""},
+  user: Around{before: "<|im_start|>user\n", after: "<|im_end|>\n"},
+  assistant: Around{before: "<|im_start|>assistant\n", after: "<|im_end|>\n"},
+  reply: "<|im_start|>assistant\n",
+  trims: false
+}
+
+const HEADED: Markers = Markers {
+  opening: "<|begin_of_text|>",
+  system: Some(Around{before: "<|start_header_id|>system<|end_header_id|>\n\n", after: "<|eot_id|>"}),
+  merged: Around{before: "", after: ""},
+  user: Around{before: "<|start_header_id|>user<|end_header_id|>\n\n", after: "<|eot_id|>"},
+  assistant: Around{before: "<|start_header_id|>assistant<|end_header_id|>\n\n", after: "<|eot_id|>"},
+  reply: "<|start_header_id|>assistant<|end_header_id|>\n\n",
+  trims: true
+}
+
+const TURNS: Markers = Markers {
+  opening: "<bos>",
+  system: None,
+  merged: Around{before: "", after: "\n\n"},
+  user: Around{before: "<start_of_turn>user\n", after: "<end_of_turn>\n"},
+  assistant: Around{before: "<start_of_turn>model\n", after: "<end_of_turn>\n"},
+  reply: "<start_of_turn>model\n",
+  trims: true
+}
+
+const INSTRUCTIONS: Markers = Markers {
+  opening: "",
+  system: None,
+  merged: Around{before: "<<SYS>>\n", after: "\n<</SYS>>\n\n"},
+  user: Around{before: "<s>[INST] ", after: " [/INST]"},
+  assistant: Around{before: " ", after: " </s>"},
+  reply: "",
+  trims: true
+}
+
+const FORMATS: Map[ChatFormat, Markers] = mapOf([
+    (Bracketed, BRACKETED),
+    (Headed, HEADED),
+    (Turns, TURNS),
+    (Instructions, INSTRUCTIONS)
+  ])
+
+/// The conversation as parts, markers apart from messages. `reply` opens the assistant's next turn.
+/// Instructions come first if at all, and then user and assistant take turns, starting with the user.
+@since("0.1.0")
+export fn render(format: ChatFormat, messages: &Array[Message], reply: Bool) -> Fallible[Array[Part]] {
+  checkTurns(messages, reply)?
+
+  let markers = Option.unwrapOr(FORMATS.get(format), BRACKETED)
+  let guided = messages[0].speaker == System
+  var parts = [marker(markers.opening)]
+
+  for at in 0..messages.length() {
+    let message = messages[at]
+    let words = Part{text: if markers.trims { message.text.trim() } else { message.text }, control: false}
+
+    match message.speaker {
+      case System => {
+        if let Some(around) = markers.system { parts = parts.concat([marker(around.before), words, marker(around.after)]) }
+      }
+      case Assistant => parts = parts.concat([marker(markers.assistant.before), words, marker(markers.assistant.after)])
+      case User => {
+        parts = parts.push(marker(markers.user.before))
+
+        if at == 1 && guided && Option.isNone(&markers.system) {
+          let guide = Part{text: if markers.trims { messages[0].text.trim() } else { messages[0].text }, control: false}
+
+          parts = parts.concat([marker(markers.merged.before), guide, marker(markers.merged.after)])
+        }
+
+        parts = parts.concat([words, marker(markers.user.after)])
+      }
+    }
+  }
+
+  if reply { parts = parts.push(marker(markers.reply)) }
+
+  Ok(parts.filter(|part: Part| !part.text.isEmpty()))
+}
+
+/// The IDs of the conversation. Markers become control tokens, and messages never do.
+@since("0.1.0")
+export fn encode(tokenizer: &Published, format: ChatFormat, messages: &Array[Message], reply: Bool) -> Fallible[Array[Int]] {
+  Ok(Tokens.encodeParts(tokenizer, &render(format, messages, reply)?))
+}
+
+/// The conversation as one text, for reading. Encode with `encode`, which keeps messages from posing as markers.
+@since("0.1.0")
+export fn preview(format: ChatFormat, messages: &Array[Message], reply: Bool) -> Fallible[Str] { Ok(render(format, messages, reply)?.map(|part: Part| part.text).join("")) }
+
+fn marker(text: Str) -> Part { Part{text: text, control: true} }
+
+fn checkTurns(messages: &Array[Message], reply: Bool) -> Fallible[()] {
+  var expected = User
+  var spoken = 0
+
+  for at in 0..messages.length() {
+    let speaker = messages[at].speaker
+
+    if speaker == System && at == 0 { continue }
+    if speaker != expected { return Error.fail(Error.InvalidArgument, "message " + (at + 1).toText() + " comes from " + show(speaker) + ", but it is the turn of " + show(expected)) }
+
+    expected = if speaker == User { Assistant } else { User }
+    spoken = spoken + 1
+  }
+
+  if spoken == 0 { return Error.fail(Error.InvalidArgument, "a conversation needs a message from the user") }
+  if reply && expected == User { return Error.fail(Error.InvalidArgument, "the assistant has already answered, so no reply can be opened") }
+
+  Ok(())
+}

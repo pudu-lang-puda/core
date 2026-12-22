@@ -61,9 +61,10 @@ export fn encode(tokenizer: &Tokenizer, text: Str, options: BatchOptions) -> Enc
   let pieces = Preprocess.pretokenize(tokenizer.preTokenizer, clean)
   let bosOpt = if options.addSpecialTokens { Subword.tokenToId(&tokenizer.spec, tokenizer.spec.bosToken) } else { None }
   let eosOpt = if options.addSpecialTokens { Subword.tokenToId(&tokenizer.spec, tokenizer.spec.eosToken) } else { None }
+  let words = Subword.lexicon(&tokenizer.spec, Subword.PLAIN)
   var bodyIds: Array[Int] = []
 
-  for piece in pieces { bodyIds = bodyIds.concat(Subword.encodePiece(&tokenizer.spec, piece)) }
+  for piece in pieces { bodyIds = bodyIds.concat(Subword.encodeAtomic(&words, piece)) }
 
   if options.truncate && options.maxLength > 0 {
     let bosCount = match bosOpt {

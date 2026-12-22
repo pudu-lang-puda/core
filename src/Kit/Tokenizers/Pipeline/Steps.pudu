@@ -1,0 +1,440 @@
+/** @Kit.Tokenizers.Pipeline.Steps — the normalizers, splitters, and joiners that a tokenizer file can name
+ *
+ * Each table is keyed by the component's name in the file. A component or setting without an exact
+ * counterpart is refused by name, because a tokenizer that is nearly right feeds a model wrong tokens silently.
+ */
+
+@since("0.1.0")
+module Kit.Tokenizers.Pipeline.Steps
+
+import Std.Bytes as Bytes
+import Std.Json {Json}
+import Std.Json as JsonMod
+import Std.Option as Option
+import Std.Text as Text
+import Kit.Core.Errors.Error {AttemptOn, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Functions.Callback {Mapper, Transform}
+import Kit.Tokenizers.Pipeline.Published {Splitter}
+import Kit.Tokenizers.Text.Bytewise as Bytewise
+import Kit.Tokenizers.Text.Composition as Composition
+import Kit.Tokenizers.Text.Preprocess as Preprocess
+import Kit.Tokenizers.Text.Segments {Behavior}
+import Kit.Tokenizers.Text.Segments as Segments
+import Kit.Tokenizers.Text.Unicode as Unicode
+
+/** @Kit.Tokenizers.Pipeline.Steps.Weave — changes the list of token texts on the way back to text */
+@since("0.1.0")
+export type Weave = Transform[Array[Str]]
+
+type Normalizers = Map[Str, AttemptOn[Json, Transform[Str]]]
+
+type Splitters = Map[Str, AttemptOn[Json, Splitter]]
+
+type Weaves = Map[Str, AttemptOn[Json, Weave]]
+
+const NORMALIZERS: Normalizers = mapOf([
+    ("Lowercase", |_node: &Json| Ok(|text: Str| text.toLower())),
+    ("NFC", |_node: &Json| composed()),
+    ("NFD", |_node: &Json| takenApart()),
+    ("StripAccents", |_node: &Json| Ok(withoutMarks)),
+    ("Strip", stripper),
+    ("Replace", replacer),
+    ("Prepend", prepender),
+    ("BertNormalizer", cleaner)
+  ])
+
+const SPLITTERS: Splitters = mapOf([
+    ("ByteLevel", byteSplitter),
+    ("Metaspace", metaSplitter),
+    ("Split", patternSplitter),
+    ("Digits", digitSplitter),
+    ("Punctuation", punctuationSplitter),
+    ("Whitespace", |_node: &Json| Ok(each(wordsAndSigns))),
+    ("WhitespaceSplit", |_node: &Json| Ok(each(bySpace))),
+    ("BertPreTokenizer", |_node: &Json| Ok(each(bySpaceAndSign)))
+  ])
+
+const WEAVES: Weaves = mapOf([
+    ("ByteLevel", |_node: &Json| Ok(|texts: Array[Str]| [fromSymbols(&texts)])),
+    ("Metaspace", metaWeave),
+    ("WordPiece", pieceWeave),
+    ("ByteFallback", |_node: &Json| Ok(|texts: Array[Str]| fromByteTokens(&texts))),
+    ("Fuse", |_node: &Json| Ok(|texts: Array[Str]| [texts.join("")])),
+    ("Replace", replaceWeave),
+    ("Strip", stripWeave)
+  ])
+
+const BEHAVIORS: Map[Str, Behavior] = mapOf([
+    ("Removed", Segments.Removed),
+    ("Isolated", Segments.Isolated),
+    ("Contiguous", Segments.Contiguous),
+    ("MergedWithPrevious", Segments.MergedWithPrevious),
+    ("MergedWithNext", Segments.MergedWithNext)
+  ])
+
+/// Spaces that a word model leaves before signs and shortened words, and what replaces them.
+const TIDY: Array[(Str, Str)] = [(" .", "."), (" ?", "?"), (" !", "!"), (" ,", ","), (" ' ", "'"), (" n't", "n't"), (" 'm", "'m"), (" do not", " don't"), (" 's", "'s"), (" 've", "'ve"), (" 're", "'re")]
+
+/// The normalizer that `node` describes. None leaves text as it is.
+@since("0.1.0")
+export fn normalizer(node: &Json) -> Fallible[Transform[Str]] {
+  var steps: Array[Transform[Str]] = []
+
+  for part in flattened(node, "normalizers") { steps = steps.push(built(&NORMALIZERS, &part, "normalizer")?) }
+
+  Ok(|text: Str| {
+      var current = text
+
+      for step in steps { current = step(current) }
+
+      current
+    })
+}
+
+/// The splitter that `node` describes. None leaves text whole.
+@since("0.1.0")
+export fn splitter(node: &Json) -> Fallible[Splitter] {
+  var steps: Array[Splitter] = []
+
+  for part in flattened(node, "pretokenizers") { steps = steps.push(built(&SPLITTERS, &part, "pre-tokenizer")?) }
+
+  Ok(|texts: Array[Str], first: Bool| {
+      var current = texts
+
+      for step in steps { current = step(current, first) }
+
+      current
+    })
+}
+
+/// The way back to text that `node` describes. None puts a space between tokens.
+@since("0.1.0")
+export fn joiner(node: &Json) -> Fallible[Mapper[Array[Str], Str]] {
+  let parts = flattened(node, "decoders")
+
+  if parts.isEmpty() { return Ok(|texts: Array[Str]| texts.join(" ")) }
+
+  var steps: Array[Weave] = []
+
+  for part in parts { steps = steps.push(built(&WEAVES, &part, "decoder")?) }
+
+  Ok(|texts: Array[Str]| {
+      var current = texts
+
+      for step in steps { current = step(current) }
+
+      current.join("")
+    })
+}
+
+/// The name of a component.
+@since("0.1.0")
+export fn kindOf(node: &Json) -> Str { textAt(node, "type", "") }
+
+/// The components of `node`, with sequences inside sequences laid out flat. `inner` names the list of a sequence.
+@since("0.1.0")
+export fn flattened(node: &Json, inner: Str) -> Array[Json] {
+  if JsonMod.isNull(node) { return [] }
+  if kindOf(node) != "Sequence" { return [*node] }
+
+  var out: Array[Json] = []
+
+  for part in Option.unwrapOr(JsonMod.asList(&fieldOf(node, inner)), []) { out = out.concat(flattened(&part, inner)) }
+
+  out
+}
+
+/// A field, or null where it is absent.
+@since("0.1.0")
+export fn fieldOf(node: &Json, name: Str) -> Json { Option.unwrapOr(JsonMod.field(node, name), JsonMod.Null) }
+
+/// A text field, or `absent`.
+@since("0.1.0")
+export fn textAt(node: &Json, name: Str, absent: Str) -> Str { Option.unwrapOr(JsonMod.asText(&fieldOf(node, name)), absent) }
+
+/// A yes-or-no field, or `absent`.
+@since("0.1.0")
+export fn flagAt(node: &Json, name: Str, absent: Bool) -> Bool { Option.unwrapOr(JsonMod.asBool(&fieldOf(node, name)), absent) }
+
+/// Refuses a component by name.
+@since("0.1.0")
+export fn unsupported[T](what: Str, name: Str) -> Fallible[T] { Error.fail(Error.UnsupportedOperation, "this tokenizer file uses the " + what + " `" + name + "`, which has no exact counterpart here") }
+
+fn built[T](table: &Map[Str, AttemptOn[Json, T]], node: &Json, what: Str) -> Fallible[T] {
+  match table.get(kindOf(node)) {
+    case Some(build) => build(node)
+    case None => unsupported(what, kindOf(node))
+  }
+}
+
+fn each(split: Mapper[Str, Array[Str]]) -> Splitter {
+  |texts: Array[Str], _first: Bool| {
+    var out: Array[Str] = []
+
+    for text in texts { out = out.concat(split(text)) }
+
+    out
+  }
+}
+
+fn composed() -> Fallible[Transform[Str]] {
+  let tables = Composition.forms()
+
+  Ok(|text: Str| Composition.compose(&tables, text))
+}
+
+fn takenApart() -> Fallible[Transform[Str]] {
+  let tables = Composition.forms()
+
+  Ok(|text: Str| Composition.decompose(&tables, text))
+}
+
+fn withoutMarks(text: Str) -> Str {
+  let marks = Unicode.rangesOf(Unicode.Mark)
+
+  Text.filterChars(text, |letter: Char| !Unicode.within(&marks, letter.code()))
+}
+
+fn stripper(node: &Json) -> Fallible[Transform[Str]] {
+  let (left, right) = (flagAt(node, "strip_left", false), flagAt(node, "strip_right", false))
+  let isSpace = |letter: Char| Unicode.isIn(Unicode.Space, letter)
+
+  Ok(|text: Str| {
+      let begun = if left { Text.dropWhile(text, isSpace) } else { text }
+
+      if right { Text.dropWhileEnd(begun, isSpace) } else { begun }
+    })
+}
+
+/// The literal text of a pattern field. Expressions are refused, except in `Split`.
+fn literalOf(node: &Json, what: Str) -> Fallible[Str] {
+  let pattern = fieldOf(node, "pattern")
+
+  match JsonMod.asText(&fieldOf(&pattern, "String")) {
+    case Some(text) => Ok(text)
+    case None => unsupported(what + " with the expression", textAt(&pattern, "Regex", "?"))
+  }
+}
+
+fn replacer(node: &Json) -> Fallible[Transform[Str]] {
+  let (old, new) = (literalOf(node, "normalizer Replace")?, textAt(node, "content", ""))
+
+  Ok(|text: Str| if old.isEmpty() { text } else { text.replace(old, new) })
+}
+
+fn prepender(node: &Json) -> Fallible[Transform[Str]] {
+  let front = textAt(node, "prepend", "")
+
+  Ok(|text: Str| if text.isEmpty() { text } else { front + text })
+}
+
+/// Cleans controls, sets ideographs apart, and drops accents and case as the file asks.
+fn cleaner(node: &Json) -> Fallible[Transform[Str]] {
+  let (clean, apart, lower) = (flagAt(node, "clean_text", true), flagAt(node, "handle_chinese_chars", true), flagAt(node, "lowercase", true))
+  let bare = flagAt(node, "strip_accents", lower)
+  let tables = Composition.forms()
+  let (controls, spaces, ideographs) = (Unicode.rangesOf(Unicode.Control), Unicode.rangesOf(Unicode.Space), Unicode.rangesOf(Unicode.Ideograph))
+
+  Ok(|text: Str| {
+      let cleaned = if clean {
+        Text.flatMapChars(text, |letter: Char| {
+            let code = letter.code()
+
+            if code == 9 || code == 10 || code == 13 { " " } else if code == 65533 || Unicode.within(&controls, code) { "" } else if Unicode.within(&spaces, code) { " " } else { letter.toText() }
+          })
+      } else { text }
+      let spaced = if apart { Text.flatMapChars(cleaned, |letter: Char| if Unicode.within(&ideographs, letter.code()) { " " + letter.toText() + " " } else { letter.toText() }) } else { cleaned }
+      let plain = if bare { withoutMarks(Composition.decompose(&tables, spaced)) } else { spaced }
+
+      if lower { plain.toLower() } else { plain }
+    })
+}
+
+/// Splits into words unless told not to, then writes every byte as its printable symbol.
+fn byteSplitter(node: &Json) -> Fallible[Splitter] {
+  let (spaced, cut) = (flagAt(node, "add_prefix_space", true), flagAt(node, "use_regex", true))
+
+  Ok(each(|text: Str| {
+        let whole = if spaced && !text.startsWith(" ") { " " + text } else { text }
+
+        (if cut { Segments.words(Segments.Classic, whole) } else { [whole] }).map(|word: Str| Preprocess.byteSymbols(word))
+      }))
+}
+
+/// Writes spaces as a visible mark and starts a word at each mark.
+fn metaSplitter(node: &Json) -> Fallible[Splitter] {
+  let mark = textAt(node, "replacement", Preprocess.META_SPACE)
+  let scheme = textAt(node, "prepend_scheme", if flagAt(node, "add_prefix_space", true) { "always" } else { "never" })
+  let cut = flagAt(node, "split", true)
+
+  if !["always", "first", "never"].contains(scheme) { return unsupported("Metaspace scheme", scheme) }
+
+  Ok(|texts: Array[Str], first: Bool| {
+      var out: Array[Str] = []
+
+      for at in 0..texts.length() {
+        let marked = texts[at].replace(" ", mark)
+        let front = scheme == "always" || scheme == "first" && first && at == 0
+        let whole = if front && !marked.startsWith(mark) { mark + marked } else { marked }
+
+        out = if cut { out.concat(Segments.joined(Segments.MergedWithNext, &Segments.cutsAt(whole, mark))) } else { out.push(whole) }
+      }
+
+      out
+    })
+}
+
+fn behaviorOf(node: &Json) -> Fallible[Behavior] {
+  let name = textAt(node, "behavior", "Isolated")
+
+  match BEHAVIORS.get(name) {
+    case Some(behavior) => Ok(behavior)
+    case None => unsupported("split behavior", name)
+  }
+}
+
+/// Splits at a literal text, or by one of the published word expressions, which leave nothing unmatched.
+fn patternSplitter(node: &Json) -> Fallible[Splitter] {
+  let (behavior, inverted) = (behaviorOf(node)?, flagAt(node, "invert", false))
+  let expression = textAt(&fieldOf(node, "pattern"), "Regex", "")
+
+  if !expression.isEmpty() {
+    let whole = behavior == Segments.Isolated || behavior == Segments.Removed && inverted
+
+    return match Segments.ruleFor(expression) {
+      case Some(rule) => if whole { Ok(each(|text: Str| Segments.words(rule, text))) } else { unsupported("split behavior", textAt(node, "behavior", "")) }
+      case None => unsupported("split expression", expression)
+    }
+  }
+
+  let delimiter = literalOf(node, "pre-tokenizer Split")?
+
+  if inverted { return unsupported("inverted split at", delimiter) }
+
+  Ok(each(|text: Str| Segments.joined(behavior, &Segments.cutsAt(text, delimiter))))
+}
+
+fn digitSplitter(node: &Json) -> Fallible[Splitter] {
+  let single = flagAt(node, "individual_digits", false)
+
+  Ok(each(|text: Str| Segments.joined(Segments.Isolated, &Segments.cutsBy(text, |letter: Char| Unicode.isIn(Unicode.Number, letter), single))))
+}
+
+fn punctuationSplitter(node: &Json) -> Fallible[Splitter] {
+  let behavior = behaviorOf(node)?
+
+  Ok(each(|text: Str| Segments.joined(behavior, &Segments.cutsBy(text, isSign, true))))
+}
+
+fn bySpace(text: Str) -> Array[Str] { Segments.joined(Segments.Removed, &Segments.cutsBy(text, |letter: Char| Unicode.isIn(Unicode.Space, letter), true)) }
+
+fn bySpaceAndSign(text: Str) -> Array[Str] {
+  var out: Array[Str] = []
+
+  for word in bySpace(text) { out = out.concat(Segments.joined(Segments.Isolated, &Segments.cutsBy(word, isSign, true))) }
+
+  out
+}
+
+fn wordsAndSigns(text: Str) -> Array[Str] {
+  var out: Array[Str] = []
+
+  for word in bySpace(text) { out = out.concat(Segments.joined(Segments.Isolated, &Segments.cutsBy(word, |letter: Char| Unicode.isIn(Unicode.Word, letter), false))) }
+
+  out
+}
+
+/// Punctuation of any script, and every printable sign of the basic range.
+fn isSign(letter: Char) -> Bool {
+  let code = letter.code()
+
+  code > 32 && code < 48 || code > 57 && code < 65 || code > 90 && code < 97 || code > 122 && code < 127 || Unicode.isIn(Unicode.Punctuation, letter)
+}
+
+/// Reads byte symbols back. A text with any other character stands for its own bytes.
+fn fromSymbols(texts: &Array[Str]) -> Str {
+  let symbols = Preprocess.symbolBytes()
+  var octets: Array[Int] = []
+
+  for text in *texts {
+    let own = text.chars().map(|letter: Char| Option.unwrapOr(symbols.get(letter.toText()), -1))
+
+    octets = octets.concat(if own.contains(-1) { bytesOf(text) } else { own })
+  }
+
+  Bytewise.lossyText(&octets)
+}
+
+fn bytesOf(text: Str) -> Array[Int] { Bytes.toArray(&Bytes.fromText(text)).map(|octet: UInt8| Option.unwrapOr(convertInteger[Int](octet), 0)) }
+
+fn metaWeave(node: &Json) -> Fallible[Weave] {
+  let mark = textAt(node, "replacement", Preprocess.META_SPACE)
+  let fronted = textAt(node, "prepend_scheme", if flagAt(node, "add_prefix_space", true) { "always" } else { "never" }) != "never"
+
+  Ok(|texts: Array[Str]| (0..texts.length()).toArray().map(|at: Int| (if at == 0 && fronted { Text.stripPrefix(texts[at], mark) } else { texts[at] }).replace(mark, " ")))
+}
+
+fn pieceWeave(node: &Json) -> Fallible[Weave] {
+  let (prefix, tidy) = (textAt(node, "prefix", "##"), flagAt(node, "cleanup", true))
+
+  Ok(|texts: Array[Str]| (0..texts.length()).toArray().map(|at: Int| {
+        let text = if at == 0 { texts[at] } else if texts[at].startsWith(prefix) { Text.stripPrefix(texts[at], prefix) } else { " " + texts[at] }
+
+        if tidy { TIDY.reduce(|now: Str, rule: (Str, Str)| now.replace(rule[0], rule[1]), text) } else { text }
+      }))
+}
+
+/// Joins runs of byte tokens into text. A run that is no text answers one replacement per byte.
+fn fromByteTokens(texts: &Array[Str]) -> Array[Str] {
+  var out: Array[Str] = []
+  var run: Array[Int] = []
+
+  for text in texts.push("") {
+    match byteOf(text) {
+      case Some(value) => run = run.push(value)
+      case None => {
+        if !run.isEmpty() { out = out.push(runText(&run)) }
+        run = []
+        if !text.isEmpty() { out = out.push(text) }
+      }
+    }
+  }
+
+  out
+}
+
+fn runText(run: &Array[Int]) -> Str {
+  let text = Bytewise.lossyText(run)
+
+  if bytesOf(text) == *run { text } else { run.map(|_value: Int| Bytewise.REPLACEMENT).join("") }
+}
+
+fn byteOf(text: Str) -> Option[Int] {
+  if text.length() != 6 || !text.startsWith("<0x") || !text.endsWith(">") { return None }
+
+  let digits = text.slice(3, 5).toUpper().chars().map(|letter: Char| "0123456789ABCDEF".chars().indexOf(letter))
+
+  if digits.contains(-1) { None } else { Some(digits[0] * 16 + digits[1]) }
+}
+
+fn replaceWeave(node: &Json) -> Fallible[Weave] {
+  let change = replacer(node)?
+
+  Ok(|texts: Array[Str]| texts.map(|text: Str| change(text)))
+}
+
+/// Drops up to `start` leading and `stop` trailing copies of one character from every text.
+fn stripWeave(node: &Json) -> Fallible[Weave] {
+  let content = textAt(node, "content", " ")
+  let (start, stop) = (Option.unwrapOr(JsonMod.asInt(&fieldOf(node, "start")), 0), Option.unwrapOr(JsonMod.asInt(&fieldOf(node, "stop")), 0))
+
+  Ok(|texts: Array[Str]| texts.map(|text: Str| {
+        var kept = text
+
+        for _ in 0..start { kept = Text.stripPrefix(kept, content) }
+        for _ in 0..stop { kept = Text.stripSuffix(kept, content) }
+
+        kept
+      }))
+}

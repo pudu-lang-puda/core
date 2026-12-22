@@ -2,11 +2,13 @@
 @since("0.1.0")
 module Kit.Tokenizers.Models.Subword
 
+import Std.Bytes as Bytes
+import Std.Heap {Heap}
+import Std.Heap as Heaps
 import Std.Json {Decode, Encode}
 import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
-import Kit.Core.Functions.Callback {Mapper}
 
 /** @Kit.Tokenizers.Models.Subword.ModelKind — closed set of subword tokenization algorithms */
 @since("0.1.0")
@@ -46,18 +48,85 @@ export type VocabSpec = {
   continuationPrefix: Str
 } derives Show, Ord, Encode, Decode
 
-/** @Kit.Tokenizers.Models.Subword.EncodeCall — input payload for subword encoder dispatch */
-type EncodeCall = { spec: VocabSpec, piece: Str }
+/** @Kit.Tokenizers.Models.Subword.Traits — choices that published models of one kind make differently
+ *
+ * @field wholeFirst    a piece that is itself a token is never split (byte-pair models)
+ * @field byteFallback  an unknown character becomes its byte tokens `<0x00>` to `<0xFF>` when all are present
+ * @field fuseUnknown   neighbouring unknown characters share one unknown token
+ * @field endSuffix     text attached to the last symbol of a piece before merging
+ * @field longestWord   characters above which a word is unknown as a whole (longest-match models)
+ */
+
+@since("0.1.0")
+export type Traits = { wholeFirst: Bool, byteFallback: Bool, fuseUnknown: Bool, endSuffix: Str, longestWord: Int } derives Show, Ord, Encode, Decode
+
+/// No special treatment, and words of up to a hundred characters.
+@since("0.1.0")
+export const PLAIN: Traits = Traits{wholeFirst: false, byteFallback: false, fuseUnknown: false, endSuffix: "", longestWord: 100}
+
+/** @Kit.Tokenizers.Models.Subword.Lexicon — a vocabulary indexed for encoding
+ *
+ * @field ids      token text to its ID
+ * @field ranks    merge pair to its priority, lowest first
+ * @field unknown  ID of the unknown token, when the vocabulary has one
+ * @field longest  characters of the longest token
+ * @field floor    score of an unknown character, below that of every token
+ */
+
+@since("0.1.0")
+export type Lexicon = { spec: VocabSpec, traits: Traits, ids: Map[Str, Int], ranks: Map[(Str, Str), Int], unknown: Option[Int], longest: Int, floor: Float64 }
+
+/// One symbol pair that may be merged. The lowest rank merges first, then the leftmost place.
+type Candidate = { rank: Int, at: Int, left: Str, right: Str } derives Ord
+
+/// Encodes one piece into token IDs.
+type Encoder = fn(&Lexicon, Str) -> Array[Int]
 
 /// Const factory table dispatching `ModelKind` to its subword encoder.
-const ENCODERS: Map[ModelKind, Mapper[EncodeCall, Array[Int]]] = mapOf([
+const ENCODERS: Map[ModelKind, Encoder] = mapOf([
     (Bpe, encodeBpe),
     (WordPiece, encodeWordPiece),
     (Unigram, encodeUnigram)
   ])
 
-/// Maximum characters per word before WordPiece falls back to `<unk>`.
-const MAX_WORDPIECE_CHARS: Int = 100
+/// How far below the worst token an unknown character scores.
+const UNKNOWN_PENALTY: Float64 = 10.0
+
+/// Indexes `spec`. Where a token occurs twice, the lower ID encodes it.
+@since("0.1.0")
+export fn lexicon(spec: &VocabSpec, traits: Traits) -> Lexicon {
+  var ids: Map[Str, Int] = mapOf([])
+  var ranks: Map[(Str, Str), Int] = mapOf([])
+  var longest = 0
+  var worst = 0.0
+
+  for id in 0..spec.tokens.length() {
+    let token = spec.tokens[id]
+
+    if !ids.containsKey(token) { ids = ids.insert(token, id) }
+    if token.length() > longest { longest = token.length() }
+  }
+
+  for rank in 0..spec.merges.length() {
+    let pair = (spec.merges[rank].left, spec.merges[rank].right)
+
+    if !ranks.containsKey(pair) { ranks = ranks.insert(pair, rank) }
+  }
+
+  for score in spec.scores {
+    if score < worst { worst = score }
+  }
+
+  Lexicon{spec: *spec, traits: traits, ids: ids, ranks: ranks, unknown: ids.get(spec.unkToken), longest: longest, floor: worst - UNKNOWN_PENALTY}
+}
+
+/// Encodes one piece of split text.
+@since("0.1.0")
+export fn encodeWith(words: &Lexicon, piece: Str) -> Array[Int] {
+  if piece.isEmpty() { return [] }
+
+  Option.unwrapOr(ENCODERS.get(words.spec.kind), encodeBpe)(words, piece)
+}
 
 /**
  * Looks up the integer ID of `token` in `spec.tokens`.
@@ -100,20 +169,19 @@ export fn idToToken(spec: &VocabSpec, id: Int) -> Option[Str] {
  */
 
 @since("0.1.0")
-export fn encodePiece(spec: &VocabSpec, piece: Str) -> Array[Int] {
-  if piece.isEmpty() { return [] }
+export fn encodePiece(spec: &VocabSpec, piece: Str) -> Array[Int] { encodeAtomic(&lexicon(spec, PLAIN), piece) }
 
-  // Preserve special tokens atomically without splitting into subwords (stripping leading byte-space if attached).
-  let bare = if piece.startsWith("Ġ") { piece.slice("Ġ".length(), piece.length()) } else { piece }
-  let isSpecial = bare == spec.unkToken || bare == spec.padToken || bare == spec.bosToken || bare == spec.eosToken
+/// Encodes one piece, answering a named special token as itself, with or without a leading byte-level space.
+@since("0.1.0")
+export fn encodeAtomic(words: &Lexicon, piece: Str) -> Array[Int] {
+  let bare = if piece.startsWith("Ġ") { piece.slice(1, piece.length()) } else { piece }
+  let spec = &words.spec
 
-  if isSpecial && !bare.isEmpty() {
-    if let Some(id) = tokenToId(spec, bare) { return [id] }
+  if !bare.isEmpty() && [spec.unkToken, spec.padToken, spec.bosToken, spec.eosToken].contains(bare) {
+    if let Some(id) = words.ids.get(bare) { return [id] }
   }
 
-  let encoder = Option.unwrapOr(ENCODERS.get(spec.kind), encodeBpe)
-
-  encoder(EncodeCall{spec: *spec, piece: piece})
+  encodeWith(words, piece)
 }
 
 /**
@@ -156,166 +224,178 @@ fn decodeWordPiece(pieces: &Array[Str], prefix: Str) -> Str {
   out
 }
 
-/// BPE encoding: splits piece into characters, iteratively applies the highest-priority merge pair.
-fn encodeBpe(call: EncodeCall) -> Array[Int] {
-  let spec = call.spec
-  let unkId = Option.unwrapOr(tokenToId(&spec, spec.unkToken), 0)
-  var symbols = splitChars(call.piece)
-
-  if symbols.isEmpty() { return [] }
-
-  var rankMap: Map[Str, Int] = mapOf([])
-
-  for i in 0..spec.merges.length() {
-    let pair = spec.merges[i]
-
-    rankMap = rankMap.insert(pair.left + "\n" + pair.right, i)
+/// Merges the best ranked pair of neighbours until none is left.
+fn encodeBpe(words: &Lexicon, piece: Str) -> Array[Int] {
+  if words.traits.wholeFirst {
+    if let Some(id) = words.ids.get(piece) { return [id] }
   }
 
-  while symbols.length() > 1 {
-    var bestRank = -1
-    var bestIdx = -1
+  var symbols = splitChars(piece)
+  let last = symbols.length() - 1
 
-    for i in 0..symbols.length() - 1 {
-      let key = symbols[i] + "\n" + symbols[i + 1]
+  symbols[last] = symbols[last] + words.traits.endSuffix
 
-      if let Some(r) = rankMap.get(key) {
-        if bestRank == -1 || r < bestRank {
-          bestRank = r
-          bestIdx = i
-        }
+  // Symbols stay in place. A merge extends the left one and unlinks the right one.
+  var next = (1..symbols.length() + 1).toArray()
+  var before = (0..symbols.length()).toArray().map(|at: Int| at - 1)
+  var open: Heap[Candidate] = Heaps.empty()
+
+  for at in 0..last { open = offered(words, &open, at, symbols[at], symbols[at + 1]) }
+
+  while let Some((best, rest)) = Heaps.pop(&open) {
+    open = rest
+
+    let (at, other) = (best.at, next[best.at])
+
+    // An offer is stale once either of its symbols has changed.
+    if other <= last && symbols[at] == best.left && symbols[other] == best.right {
+      symbols[at] = best.left + best.right
+      symbols[other] = ""
+      next[at] = next[other]
+
+      if next[at] <= last {
+        before[next[at]] = at
+        open = offered(words, &open, at, symbols[at], symbols[next[at]])
       }
+      if before[at] >= 0 { open = offered(words, &open, before[at], symbols[before[at]], symbols[at]) }
     }
-
-    if bestIdx == -1 { break }
-
-    let merged = symbols[bestIdx] + symbols[bestIdx + 1]
-    var next: Array[Str] = []
-    var idx = 0
-
-    while idx < symbols.length() {
-      if idx == bestIdx {
-        next = next.push(merged)
-        idx = idx + 2
-      } else {
-        next = next.push(symbols[idx])
-        idx = idx + 1
-      }
-    }
-
-    symbols = next
   }
 
-  symbols.map(|sym: Str| Option.unwrapOr(tokenToId(&spec, sym), unkId))
+  var ids: Array[Int] = []
+  var wasUnknown = false
+
+  for symbol in symbols {
+    if !symbol.isEmpty() {
+      let (known, unknown) = idsOf(words, symbol)
+
+      if !(unknown && wasUnknown && words.traits.fuseUnknown) { ids = ids.concat(known) }
+
+      wasUnknown = unknown
+    }
+  }
+
+  ids
 }
 
-/// WordPiece greedy longest-match-first encoding with continuation prefix and whole-word unk fallback.
-fn encodeWordPiece(call: EncodeCall) -> Array[Int] {
-  let spec = call.spec
-  let unkId = Option.unwrapOr(tokenToId(&spec, spec.unkToken), 0)
-  let chars = splitChars(call.piece)
-  let n = chars.length()
+fn offered(words: &Lexicon, open: &Heap[Candidate], at: Int, left: Str, right: Str) -> Heap[Candidate] {
+  match words.ranks.get((left, right)) {
+    case Some(rank) => Heaps.push(open, Candidate{rank: rank, at: at, left: left, right: right})
+    case None => *open
+  }
+}
 
-  if n > MAX_WORDPIECE_CHARS { return [unkId] }
+/// The IDs of one symbol, and whether it is unknown. Bytes stand in for it when the model has them.
+fn idsOf(words: &Lexicon, symbol: Str) -> (Array[Int], Bool) {
+  if let Some(id) = words.ids.get(symbol) { return ([id], false) }
+
+  if words.traits.byteFallback {
+    let bytes = Bytes.toArray(&Bytes.fromText(symbol)).map(|octet: UInt8| words.ids.get(byteToken(Option.unwrapOr(convertInteger[Int](octet), 0))))
+
+    if bytes.filter(|id: Option[Int]| Option.isNone(&id)).isEmpty() { return (bytes.map(|id: Option[Int]| Option.unwrapOr(id, 0)), false) }
+  }
+
+  match words.unknown {
+    case Some(id) => ([id], true)
+    case None => ([], true)
+  }
+}
+
+/// The token that stands for one byte, such as `<0x0A>`.
+@since("0.1.0")
+export fn byteToken(value: Int) -> Str { "<0x" + HEX.slice(value / 16, value / 16 + 1) + HEX.slice(value % 16, value % 16 + 1) + ">" }
+
+const HEX: Str = "0123456789ABCDEF"
+
+/// Longest match first, with a continuation prefix. A word with any part unknown is unknown as a whole.
+fn encodeWordPiece(words: &Lexicon, piece: Str) -> Array[Int] {
+  let unknown = match words.unknown {
+    case Some(id) => [id]
+    case None => []
+  }
+  let count = piece.length()
+
+  if count > words.traits.longestWord { return unknown }
 
   var ids: Array[Int] = []
   var start = 0
 
-  while start < n {
-    var end = n
-    var foundId = -1
+  while start < count {
+    var end = if start + words.longest < count { start + words.longest } else { count }
+    var found = -1
 
-    while end > start {
-      let raw = joinSlice(&chars, start, end)
-      let candidate = if start == 0 { raw } else { spec.continuationPrefix + raw }
+    while end > start && found < 0 {
+      let raw = piece.slice(start, end)
 
-      if let Some(id) = tokenToId(&spec, candidate) {
-        foundId = id
-        break
+      match words.ids.get(if start == 0 { raw } else { words.spec.continuationPrefix + raw }) {
+        case Some(id) => found = id
+        case None => end = end - 1
       }
-
-      end = end - 1
     }
 
-    if foundId == -1 { return [unkId] }
+    if found < 0 { return unknown }
 
-    ids = ids.push(foundId)
+    ids = ids.push(found)
     start = end
   }
 
   ids
 }
 
-/// Unigram Viterbi dynamic programming maximizing summed token log-probabilities.
-fn encodeUnigram(call: EncodeCall) -> Array[Int] {
-  let spec = call.spec
-  let unkId = Option.unwrapOr(tokenToId(&spec, spec.unkToken), 0)
-  let chars = splitChars(call.piece)
-  let n = chars.length()
-  var bestScore: Array[Float64] = [0.0]
-  var bestPrev: Array[Int] = [0]
-  var bestTok: Array[Int] = [unkId]
+/// The split into tokens with the highest summed score. A character that is no token itself may be unknown.
+fn encodeUnigram(words: &Lexicon, piece: Str) -> Array[Int] {
+  let count = piece.length()
+  var best = (0..count + 1).toArray().map(|at: Int| if at == 0 { 0.0 } else { -1.0 / 0.0 })
+  var from = (0..count + 1).toArray()
+  var token = from.map(|_at: Int| -1)
 
-  for _ in 0..n {
-    bestScore = bestScore.push(-1e30)
-    bestPrev = bestPrev.push(-1)
-    bestTok = bestTok.push(unkId)
-  }
+  for start in 0..count {
+    let reach = if start + words.longest < count { start + words.longest } else { count }
+    var single = false
 
-  for end in 1..n + 1 {
-    for start in 0..end {
-      let sub = joinSlice(&chars, start, end)
+    for end in start + 1..reach + 1 {
+      if let Some(id) = words.ids.get(piece.slice(start, end)) {
+        let score = best[start] + (if id < words.spec.scores.length() { words.spec.scores[id] } else { 0.0 - UNKNOWN_PENALTY })
 
-      if let Some(id) = tokenToId(&spec, sub) {
-        let score = if id < spec.scores.length() { spec.scores[id] } else { -10.0 }
-        let candidate = bestScore[start] + score
-
-        if bestPrev[start] != -1 || start == 0 {
-          if candidate > bestScore[end] {
-            bestScore[end] = candidate
-            bestPrev[end] = start
-            bestTok[end] = id
-          }
+        if end == start + 1 { single = true }
+        if score > best[end] {
+          best[end] = score
+          from[end] = start
+          token[end] = id
         }
       }
     }
 
-    if bestPrev[end] == -1 {
-      bestScore[end] = bestScore[end - 1] - 20.0
-      bestPrev[end] = end - 1
-      bestTok[end] = unkId
+    if !single && best[start] + words.floor > best[start + 1] {
+      best[start + 1] = best[start] + words.floor
+      from[start + 1] = start
+      token[start + 1] = -1
     }
   }
 
-  var rev: Array[Int] = []
-  var cursor = n
+  var parts: Array[Array[Int]] = []
+  var end = count
 
-  while cursor > 0 {
-    rev = rev.push(bestTok[cursor])
-    cursor = bestPrev[cursor]
+  while end > 0 {
+    var start = from[end]
+
+    if token[end] >= 0 {
+      parts = parts.push([token[end]])
+    } else {
+      // Fused unknown characters answer together, as one token or as all of their bytes.
+      while words.traits.fuseUnknown && start > 0 && token[start] < 0 { start = from[start] }
+
+      parts = parts.push(idsOf(words, piece.slice(start, end))[0])
+    }
+
+    end = start
   }
 
-  var out: Array[Int] = []
-  var idx = rev.length() - 1
+  var ids: Array[Int] = []
 
-  while idx >= 0 {
-    out = out.push(rev[idx])
-    idx = idx - 1
-  }
+  for at in 0..parts.length() { ids = ids.concat(parts[parts.length() - 1 - at]) }
 
-  out
+  ids
 }
 
-/// Splits a string into Unicode character strings.
-fn splitChars(text: Str) -> Array[Str] {
-  text.chars().map(|ch: Char| ch.toText())
-}
-
-/// Joins `chars[start..end]` into a string.
-fn joinSlice(chars: &Array[Str], start: Int, end: Int) -> Str {
-  var out = ""
-
-  for i in start..end { out = out + chars[i] }
-
-  out
-}
+/// Splits a string into its characters.
+fn splitChars(text: Str) -> Array[Str] { text.chars().map(|letter: Char| letter.toText()) }

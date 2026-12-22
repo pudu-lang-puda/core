@@ -15,6 +15,7 @@ tags: [module, tokenizers, pipeline]
 ## Interface
 - `Encoding`, `BatchOptions`, `Tokenizer` (`derives Show, Ord, Encode, Decode`).
 - `create(...)`, `encode(tok, text, opts)`, `encodeBatch(tok, texts, opts)`, `decode(tok, ids, skipSpecial)`.
+- Each `encode` call indexes the vocabulary with `Subword.lexicon(spec, Subword.PLAIN)` and encodes each word with `Subword.encodeAtomic`, so a named special token is answered as itself.
 
 ## Grill Log
 - **Q:** Should `encodeBatch` pad to the longest sequence in the batch when `padToMax` is false?

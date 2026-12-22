@@ -1,0 +1,243 @@
+/** @Kit.Tokenizers.Pipeline.Reader — builds a tokenizer from the common JSON tokenizer file */
+@since("0.1.0")
+module Kit.Tokenizers.Pipeline.Reader
+
+import Std.Io as Io
+import Std.Json {Json}
+import Std.Json as JsonMod
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error {AttemptOn, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Tokenizers.Models.Subword {Lexicon, MergePair, ModelKind, VocabSpec}
+import Kit.Tokenizers.Models.Subword as Subword
+import Kit.Tokenizers.Pipeline.Published {AddedToken, Published}
+import Kit.Tokenizers.Pipeline.Steps as Steps
+
+/// IDs in front of a text and behind it.
+type Frame = { before: Array[Int], after: Array[Int] }
+
+/// The models by their name in the file.
+const MODELS: Map[Str, ModelKind] = mapOf([
+    ("BPE", Subword.Bpe),
+    ("WordPiece", Subword.WordPiece),
+    ("Unigram", Subword.Unigram)
+  ])
+
+/// What each post-processor puts around a text.
+const FRAMES: Map[Str, AttemptOn[Json, Frame]] = mapOf([
+    ("ByteLevel", |_node: &Json| Ok(Frame{before: [], after: []})),
+    ("TemplateProcessing", templateFrame),
+    ("BertProcessing", pairFrame),
+    ("RobertaProcessing", pairFrame)
+  ])
+
+/// Reads the tokenizer file at `path`.
+@since("0.1.0")
+export fn load(path: Str) -> Fallible[Published] {
+  match Io.read(path) {
+    case Ok(text) => parse(text)
+    case Err(problem) => Error.fail(Error.IoFailure, "cannot read the tokenizer file " + path + ": " + problem)
+  }
+}
+
+/// Builds a tokenizer from the text of a tokenizer file, or names the part that cannot be reproduced.
+@since("0.1.0")
+export fn parse(text: Str) -> Fallible[Published] {
+  let file = match JsonMod.decode(text) {
+    case Ok(value) => value
+    case Err(problem) => Error.fail(Error.CorruptArtifact, "a tokenizer file must be JSON: " + JsonMod.explain(&problem))?
+  }
+  var frame = Frame{before: [], after: []}
+
+  for node in Steps.flattened(&Steps.fieldOf(&file, "post_processor"), "processors") {
+    let own = match FRAMES.get(Steps.kindOf(&node)) {
+      case Some(build) => build(&node)?
+      case None => Steps.unsupported("post-processor", Steps.kindOf(&node))?
+    }
+
+    frame = Frame{before: own.before.concat(frame.before), after: frame.after.concat(own.after)}
+  }
+
+  Ok(Published {
+      lexicon: lexiconOf(&Steps.fieldOf(&file, "model"))?,
+      added: addedOf(&Steps.fieldOf(&file, "added_tokens"))?,
+      normalize: Steps.normalizer(&Steps.fieldOf(&file, "normalizer"))?,
+      split: Steps.splitter(&Steps.fieldOf(&file, "pre_tokenizer"))?,
+      join: Steps.joiner(&Steps.fieldOf(&file, "decoder"))?,
+      before: frame.before,
+      after: frame.after
+    })
+}
+
+fn corrupt[T](what: Str) -> Fallible[T] { Error.fail(Error.CorruptArtifact, "the tokenizer file has " + what) }
+
+fn lexiconOf(model: &Json) -> Fallible[Lexicon] {
+  let name = Steps.textAt(model, "type", "BPE")
+  let kind = match MODELS.get(name) {
+    case Some(found) => found
+    case None => Steps.unsupported("model", name)?
+  }
+  let prefix = Steps.textAt(model, "continuing_subword_prefix", "")
+
+  if kind == Subword.Bpe && !prefix.isEmpty() { return Steps.unsupported("continuation prefix", prefix) }
+  if !JsonMod.isNull(&Steps.fieldOf(model, "dropout")) { return Steps.unsupported("merge", "dropout") }
+
+  let (tokens, scores) = if kind == Subword.Unigram { scoredTokens(model)? } else { (numberedTokens(model)?, []) }
+  let unknown = if kind == Subword.Unigram {
+    match JsonMod.asInt(&Steps.fieldOf(model, "unk_id")) {
+      case Some(id) => if id >= 0 && id < tokens.length() { tokens[id] } else { corrupt("an unknown token outside its vocabulary")? }
+      case None => ""
+    }
+  } else { Steps.textAt(model, "unk_token", "") }
+
+  if !unknown.isEmpty() && !tokens.contains(unknown) { return corrupt("no token `" + unknown + "` for unknown text") }
+
+  let spec = VocabSpec {
+    kind: kind,
+    tokens: tokens,
+    merges: mergesOf(model)?,
+    scores: scores,
+    unkToken: unknown,
+    padToken: "",
+    bosToken: "",
+    eosToken: "",
+    continuationPrefix: prefix
+  }
+  let traits = Subword.Traits {
+    wholeFirst: Steps.flagAt(model, "ignore_merges", false),
+    byteFallback: Steps.flagAt(model, "byte_fallback", false),
+    fuseUnknown: kind == Subword.Unigram || Steps.flagAt(model, "fuse_unk", false),
+    endSuffix: Steps.textAt(model, "end_of_word_suffix", ""),
+    longestWord: Option.unwrapOr(JsonMod.asInt(&Steps.fieldOf(model, "max_input_chars_per_word")), 100)
+  }
+
+  Ok(Subword.lexicon(&spec, traits))
+}
+
+/// The vocabulary as a list by ID. An ID without a token stays empty.
+fn numberedTokens(model: &Json) -> Fallible[Array[Str]] {
+  let entries = Option.unwrapOr(JsonMod.asObject(&Steps.fieldOf(model, "vocab")), [])
+  let ids = entries.map(|entry: (Str, Json)| Option.unwrapOr(JsonMod.asInt(&entry[1]), -1))
+  let highest = ids.reduce(|most: Int, id: Int| if id > most { id } else { most }, -1)
+  let lowest = ids.reduce(|least: Int, id: Int| if id < least { id } else { least }, 0)
+
+  if entries.isEmpty() { return corrupt("no vocabulary") }
+  if lowest < 0 || highest >= MOST_TOKENS { return corrupt("a vocabulary entry without a usable ID") }
+
+  var tokens = (0..highest + 1).toArray().map(|_id: Int| "")
+
+  for at in 0..ids.length() { tokens[ids[at]] = entries[at][0] }
+
+  let filled = tokens.filter(|token: Str| !token.isEmpty()).length()
+  let written = entries.filter(|entry: (Str, Json)| !entry[0].isEmpty()).length()
+
+  if filled != written { return corrupt("two tokens with one ID") }
+
+  Ok(tokens)
+}
+
+/// IDs beyond this many tokens are taken for damage.
+const MOST_TOKENS: Int = 16777216
+
+fn scoredTokens(model: &Json) -> Fallible[(Array[Str], Array[Float64])] {
+  let entries = Option.unwrapOr(JsonMod.asList(&Steps.fieldOf(model, "vocab")), [])
+  var tokens: Array[Str] = []
+  var scores: Array[Float64] = []
+
+  if entries.isEmpty() { return corrupt("no vocabulary") }
+
+  for entry in entries {
+    match (JsonMod.at(&entry, 0), numberOf(&Option.unwrapOr(JsonMod.at(&entry, 1), JsonMod.Null))) {
+      case (Some(JsonMod.Text(token)), Some(score)) => {
+        tokens = tokens.push(token)
+        scores = scores.push(score)
+      }
+      case _ => { return corrupt("a vocabulary entry without a text and a score") }
+    }
+  }
+
+  Ok((tokens, scores))
+}
+
+fn numberOf(value: &Json) -> Option[Float64] {
+  match *value {
+    case JsonMod.Number(whole) => Some(F.fromInt(whole))
+    case JsonMod.Fractional(text) => text.toFloat()
+    case _ => None
+  }
+}
+
+/// Merge pairs, written as lists of two or as one text with a space between.
+fn mergesOf(model: &Json) -> Fallible[Array[MergePair]] {
+  var merges: Array[MergePair] = []
+
+  for entry in Option.unwrapOr(JsonMod.asList(&Steps.fieldOf(model, "merges")), []) {
+    let sides = match entry {
+      case JsonMod.Text(line) => line.split(" ")
+      case _ => Option.unwrapOr(JsonMod.asList(&entry), []).map(|side: Json| Option.unwrapOr(JsonMod.asText(&side), ""))
+    }
+
+    if sides.length() != 2 || sides.contains("") { return corrupt("a merge that is not a pair: " + JsonMod.encode(&entry)) }
+
+    merges = merges.push(MergePair{left: sides[0], right: sides[1]})
+  }
+
+  Ok(merges)
+}
+
+fn addedOf(list: &Json) -> Fallible[Array[AddedToken]] {
+  var added: Array[AddedToken] = []
+
+  for node in Option.unwrapOr(JsonMod.asList(list), []) {
+    let content = Steps.textAt(&node, "content", "")
+    let id = Option.unwrapOr(JsonMod.asInt(&Steps.fieldOf(&node, "id")), -1)
+
+    if content.isEmpty() || id < 0 { return corrupt("an added token without a text and an ID") }
+    if Steps.flagAt(&node, "single_word", false) { return Steps.unsupported("whole-word matching of", content) }
+
+    added = added.push(AddedToken {
+        id: id,
+        content: content,
+        special: Steps.flagAt(&node, "special", false),
+        normalized: Steps.flagAt(&node, "normalized", false),
+        takesLeft: Steps.flagAt(&node, "lstrip", false),
+        takesRight: Steps.flagAt(&node, "rstrip", false)
+      })
+  }
+
+  Ok(added)
+}
+
+/// The special tokens that a template puts before and after its one text.
+fn templateFrame(node: &Json) -> Fallible[Frame] {
+  let known = Steps.fieldOf(node, "special_tokens")
+  var frame = Frame{before: [], after: []}
+  var seen = false
+
+  for step in Option.unwrapOr(JsonMod.asList(&Steps.fieldOf(node, "single")), []) {
+    match JsonMod.field(&step, "SpecialToken") {
+      case None => seen = true
+      case Some(token) => {
+        let name = Steps.textAt(&token, "id", "")
+        let ids = Option.unwrapOr(JsonMod.asList(&Steps.fieldOf(&Steps.fieldOf(&known, name), "ids")), []).map(|id: Json| Option.unwrapOr(JsonMod.asInt(&id), -1))
+
+        if ids.isEmpty() || ids.contains(-1) { return corrupt("no ID for the template token `" + name + "`") }
+
+        frame = if seen { Frame{..frame, after: frame.after.concat(ids)} } else { Frame{..frame, before: frame.before.concat(ids)} }
+      }
+    }
+  }
+
+  Ok(frame)
+}
+
+/// One token before the text and one after it.
+fn pairFrame(node: &Json) -> Fallible[Frame] {
+  let idAt = |name: Str| Option.unwrapOr(JsonMod.asInt(&Option.unwrapOr(JsonMod.at(&Steps.fieldOf(node, name), 1), JsonMod.Null)), -1)
+  let (first, last) = (idAt("cls"), idAt("sep"))
+
+  if first < 0 || last < 0 { return corrupt("a post-processor without its two tokens") }
+
+  Ok(Frame{before: [first], after: [last]})
+}

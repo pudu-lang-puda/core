@@ -1,0 +1,57 @@
+/** @Kit.Tokenizers.Text.Bytewise — bytes back to text, with a replacement character for every part that is not text */
+@since("0.1.0")
+module Kit.Tokenizers.Text.Bytewise
+
+import Std.Option as Option
+import Std.Text as Text
+
+/// The character that stands for bytes which are not text.
+@since("0.1.0")
+export const REPLACEMENT: Str = "�"
+
+/// Decodes `octets`. Each longest start of a character that breaks off answers one replacement.
+@since("0.1.0")
+export fn lossyText(octets: &Array[Int]) -> Str {
+  var letters: Array[Char] = []
+  var at = 0
+
+  while at < octets.length() {
+    let (code, end) = nextCode(octets, at)
+
+    letters = letters.push(Option.unwrapOr(charFromCode(code), '�'))
+    at = end
+  }
+
+  Text.fromChars(&letters)
+}
+
+/// The code point that starts at `at`, or the replacement, and where the next one starts.
+fn nextCode(octets: &Array[Int], at: Int) -> (Int, Int) {
+  let first = octets[at]
+
+  if first < 128 { return (first, at + 1) }
+
+  let extra = if first >= 194 && first < 224 { 1 } else if first >= 224 && first < 240 { 2 } else if first >= 240 && first < 245 { 3 } else { 0 }
+
+  if extra == 0 { return (65533, at + 1) }
+
+  var code = first % (if extra == 1 { 32 } else if extra == 2 { 16 } else { 8 })
+  var end = at + 1
+
+  while end <= at + extra {
+    if end >= octets.length() || !continues(first, octets[end], end == at + 1) { return (65533, end) }
+
+    code = code * 64 + octets[end] % 64
+    end = end + 1
+  }
+
+  (code, end)
+}
+
+/// Whether `octet` may follow `first`. The second byte is narrower where a longer form or a surrogate would result.
+fn continues(first: Int, octet: Int, second: Bool) -> Bool {
+  let low = if !second { 128 } else if first == 224 { 160 } else if first == 240 { 144 } else { 128 }
+  let high = if !second { 191 } else if first == 237 { 159 } else if first == 244 { 143 } else { 191 }
+
+  octet >= low && octet <= high
+}
