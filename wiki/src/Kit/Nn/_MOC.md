@@ -28,6 +28,7 @@ The neural unit is layered in seven tiers, lowest first: Init, State, Losses, Mo
 
 - [[Modules/Kit]]: module record, pass/settings, lifecycle, evaluation, commit, run.
 - [[Modules/Compose]]: prefixed and merged state, sequential and residual composition.
+- [[Modules/PerSample]]: gradients of each sample of a batch, stacked per parameter, with each sample run alone.
 
 ## Layers
 

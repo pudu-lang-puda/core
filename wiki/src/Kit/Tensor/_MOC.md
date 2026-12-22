@@ -32,6 +32,7 @@ The tensor unit is layered in six tiers, lowest first: Storage, Layout, Construc
 - [[Order]]: the one total order for floating values, NaN after every number; stable ranking shared by sort, topk, and quantile.
 - [[Scale]]: the power-of-two scale that brings a tensor's largest magnitude into [1, 2), refusing NaN and infinity.
 - [[Signal]]: spectral windows (Hann, Hamming), radix-2 FFT / exact DFT, IFFT, power spectrum, STFT, mel filterbanks, and log-mel spectrograms.
+- [[Mapping]]: a function of several tensors applied once per position of a chosen axis of each, with the answers stacked on one axis.
 
 ## Compose
 

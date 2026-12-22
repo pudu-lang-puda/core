@@ -1,0 +1,88 @@
+/** @Kit.Tensor.Ops.Mapping — a function of several tensors applied along one axis of each */
+@since("0.1.0")
+module Kit.Tensor.Ops.Mapping
+
+import Std.Option as Option
+import Kit.Core.Errors.Error {Attempt, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.Shape as Shape
+import Kit.Tensor.Layout.Transform as Transform
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Tensor.Ops.Mapping.ManyFn — a function of several tensors */
+@since("0.1.0")
+export type ManyFn = Attempt[Array[Tensor], Tensor]
+
+/**
+ * Calls `f` once per position of the mapped axes and joins the answers.
+ *
+ * @param f function that sees every mapped input without its mapped axis
+ * @param inputs arguments of `f`
+ * @param axes for each input the axis to map, or `None` to pass it whole every time
+ * @param joined axis of the answer that counts the calls
+ * @returns the answers of `f`, which must share one shape, stacked along `joined`
+ */
+
+@since("0.1.0")
+export fn over(f: ManyFn, inputs: &Array[Tensor], axes: &Array[Option[Int]], joined: Int) -> Fallible[Tensor] {
+  if inputs.length() != axes.length() {
+    return Error.fail(Error.InvalidArgument, "mapping needs one axis per input, got " + axes.length().toText() + " for " + inputs.length().toText())
+  }
+
+  var count = -1
+  var lanes: Array[Option[Int]] = []
+
+  for at in 0..inputs.length() {
+    match axes[at] {
+      case None => lanes = lanes.push(None)
+      case Some(axis) => {
+        let resolved = Shape.normalizeAxis(axis, Tensors.rank(&inputs[at]))?
+        let extent = inputs[at].shape[resolved]
+
+        if count >= 0 && extent != count { return Error.fail(Error.ShapeMismatch, "mapped axes of " + count.toText() + " and " + extent.toText() + " positions differ") }
+
+        count = extent
+        lanes = lanes.push(Some(resolved))
+      }
+    }
+  }
+
+  if count < 1 { return Error.fail(Error.InvalidArgument, "mapping needs an axis with a position") }
+
+  var answers: Array[Tensor] = []
+
+  for position in 0..count {
+    var parts: Array[Tensor] = []
+
+    for at in 0..inputs.length() { parts = parts.push(partOf(&inputs[at], lanes[at], position)?) }
+
+    answers = answers.push(f(parts)?)
+  }
+
+  stacked(&answers, joined)
+}
+
+/// Equally shaped `parts` counted by a new axis at `joined`.
+fn stacked(parts: &Array[Tensor], joined: Int) -> Fallible[Tensor] {
+  let first = parts[0]
+  var values: Array[Float64] = []
+
+  for part in *parts {
+    if part.shape != first.shape { return Error.fail(Error.ShapeMismatch, "mapped answers of " + Shape.render(&first.shape) + " and " + Shape.render(&part.shape) + " differ") }
+
+    values = values.concat(Tensors.values(&part))
+  }
+
+  Transform.moveaxis(&Tensors.fromValues(&values, &[parts.length()].concat(first.shape), first.dtype)?, 0, joined)
+}
+
+/// `input` at one position of `lane`, without that axis.
+fn partOf(input: &Tensor, lane: Option[Int], position: Int) -> Fallible[Tensor] {
+  if Option.isNone(&lane) { return Ok(*input) }
+
+  let axis = Option.unwrapOr(lane, 0)
+
+  View.reshape(&Transform.narrow(input, axis, position, 1)?, &input.shape.slice(0, axis).concat(input.shape.slice(axis + 1, input.shape.length())))
+}

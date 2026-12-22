@@ -44,5 +44,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/ReplicaTest|ReplicaTest]] | Replicas over uneven parts of a batch equal one model over the whole batch in loss, gradients, and running statistics, the worker count changes nothing, replicas draw their own dropout, and zero replicas, zero workers, and too many replicas are refused. |
 | [[test/Kit/MetricReferenceTest|MetricReferenceTest]] | Classification, ranking, residual, and text metrics match independent values at tolerance `1e-12`, and inputs without a defined metric are refused. |
 | [[test/Kit/DataFeedTest|DataFeedTest]] | Samplers, collation, batches prepared on threads that keep their order, dataset joins, and random image and batch changes hold their claims, and settings that cannot work are refused. |
+| [[test/Kit/FunctionTransformTest|FunctionTransformTest]] | A mapped product is the batched product, any axis is mapped and joined, and per-sample gradients average to the batch gradient and stand alone. |
 
 Source map: [[src/_MOC|Src]]

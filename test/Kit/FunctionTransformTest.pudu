@@ -1,0 +1,199 @@
+/** @Test.Kit.FunctionTransformTest — functions mapped over any axis of several tensors, and gradients of every sample apart */
+module FunctionTransformTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Data.Loader.Dataset {Batch}
+import Kit.Distributed.Parallel.Replicas as Replicas
+import Kit.Distributed.Parallel.Replicas {Replication}
+import Kit.Nn.Layers.Activation as Activation
+import Kit.Nn.Layers.Linear as Linear
+import Kit.Nn.Losses.Regression as Regression
+import Kit.Nn.Modules.Compose as Compose
+import Kit.Nn.Modules.Module {Module}
+import Kit.Nn.Modules.Module as Modules
+import Kit.Nn.Modules.PerSample as PerSample
+import Kit.Nn.Modules.PerSample {Scored}
+import Kit.Nn.State.Store as Stores
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Ops.Mapping as Mapping
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Training.Engine.Trainer {LossInput}
+import PuduLangValidator.Validator as Validator
+
+/// One claim and whether it was seen to hold.
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type TransformFacts = { broken: Array[Str], accepted: Array[Str] }
+
+fn ramp(shape: Array[Int]) -> Fallible[Tensor] {
+  var count = 1
+
+  for extent in shape { count = count * extent }
+
+  Tensors.fromValues(&(0..count).toArray().map(|at: Int| F.sin(F.fromInt(3 * at + 1))), &shape, Dtypes.Float64)
+}
+
+fn close(left: &Tensor, right: &Tensor) -> Bool {
+  let (a, b) = (Tensors.values(left), Tensors.values(right))
+
+  left.shape == right.shape && (0..a.length()).toArray().filter(|at: Int| !(F.abs(a[at] - b[at]) < 1e-12)).isEmpty()
+}
+
+fn product(parts: Array[Tensor]) -> Fallible[Tensor] { Linalg.matmul(&parts[0], &parts[1]) }
+
+/// Mapping a product over leading axes equals the batched product.
+fn mapsPairs() -> Fallible[Bool] {
+  let (a, b) = (ramp([4, 2, 3])?, ramp([4, 3, 5])?)
+
+  Ok(close(&Mapping.over(product, &[a, b], &[Some(0), Some(0)], 0)?, &Linalg.matmul(&a, &b)?))
+}
+
+/// One factor is shared, the other is mapped over its last axis, and answers are joined on a new middle axis.
+fn mapsAnyAxis() -> Fallible[Bool] {
+  let (shared, moved) = (ramp([2, 3])?, ramp([3, 5, 4])?)
+  let found = Mapping.over(product, &[shared, moved], &[None, Some(-1)], 1)?
+  let v = Tensors.values(&found)
+  let (s, m) = (Tensors.values(&shared), Tensors.values(&moved))
+  var same = found.shape == [2, 4, 5]
+
+  for row in 0..2 {
+    for lane in 0..4 {
+      for column in 0..5 {
+        var total = 0.0
+
+        for k in 0..3 { total = total + s[row * 3 + k] * m[(k * 5 + column) * 4 + lane] }
+
+        if !(F.abs(v[(row * 4 + lane) * 5 + column] - total) < 1e-12) { same = false }
+      }
+    }
+  }
+
+  Ok(same)
+}
+
+fn network() -> Fallible[Module] {
+  let (next, first) = Linear.create(&Streams.seeded(2), "in", 3, 4, true, Dtypes.Float64)?
+  let (_, last) = Linear.create(&next, "out", 4, 2, true, Dtypes.Float64)?
+
+  Compose.sequential("net", &[first, Activation.gelu("act"), last])
+}
+
+fn perSample(rows: Int, workers: Int) -> Fallible[PerSample.SampleGradients] {
+  let model = network()?
+
+  PerSample.gradients(&model, &Modules.assemble(&model), &ramp([rows, 3])?, &ramp([rows, 2])?, |given: Scored| Regression.mse(&given.tape, &given.prediction, &given.target), workers, 5)
+}
+
+/// The mean over samples is the gradient of the mean loss, found independently by one replica over the batch.
+fn averagesToBatch() -> Fallible[Bool] {
+  let model = network()?
+  let apart = perSample(5, 1)?
+  let whole = Replicas.step(&model, &Modules.assemble(&model), &Batch{features: ramp([5, 3])?, labels: ramp([5, 2])?, size: 5}, |given: LossInput| Regression.mse(&given.tape, &given.prediction, &given.target), &Replication{replicas: 1, workers: 1, seed: 5})?
+  var same = Stores.names(&apart.gradients) == Stores.names(&whole.gradients)
+
+  for name in Stores.names(&whole.gradients) {
+    let (rows, mean) = (Stores.get(&apart.gradients, name)?, Stores.get(&whole.gradients, name)?)
+    let (each, one) = (Tensors.values(&rows), Tensors.values(&mean))
+
+    if rows.shape != [5].concat(mean.shape) { same = false }
+
+    for at in 0..one.length() {
+      var total = 0.0
+
+      for row in 0..5 { total = total + each[row * one.length() + at] }
+
+      if !(F.abs(total / 5.0 - one[at]) < 1e-12) { same = false }
+    }
+  }
+
+  var loss = 0.0
+
+  for value in apart.losses { loss = loss + value }
+
+  Ok(same && F.abs(loss / 5.0 - whole.loss) < 1e-12)
+}
+
+/// A sample's gradient does not depend on the rest of the batch or on the threads.
+fn standsAlone() -> Fallible[Bool] {
+  let (many, few, threaded) = (perSample(5, 1)?, perSample(1, 1)?, perSample(5, 3)?)
+  let name = Stores.names(&many.gradients)[0]
+  let first = Tensors.values(&Stores.get(&few.gradients, name)?)
+
+  Ok(Tensors.values(&Stores.get(&many.gradients, name)?).slice(0, first.length()) == first && threaded.losses == many.losses && Stores.get(&threaded.gradients, name)? == Stores.get(&many.gradients, name)?)
+}
+
+fn accepted[T](name: Str, found: Fallible[T]) -> Array[Str] {
+  match found {
+    case Ok(_) => [name + " is accepted"]
+    case Err(_) => []
+  }
+}
+
+fn acceptedCalls() -> Fallible[Array[Str]] {
+  let square = ramp([2, 2])?
+
+  Ok(accepted("nothing to map over", Mapping.over(product, &[square, square], &[None, None], 0))
+      .concat(accepted("an axis too few", Mapping.over(product, &[square, square], &[Some(0)], 0)))
+      .concat(accepted("mapped extents that differ", Mapping.over(product, &[ramp([2, 2, 2])?, ramp([3, 2, 2])?], &[Some(0), Some(0)], 0)))
+      .concat(accepted("an axis outside the input", Mapping.over(product, &[square, square], &[Some(2), None], 0)))
+      .concat(accepted("an empty axis", Mapping.over(product, &[ramp([0, 2, 2])?, square], &[Some(0), None], 0)))
+      .concat(accepted("answers of several shapes", Mapping.over(|parts: Array[Tensor]| ramp([if Tensors.values(&parts[0])[0] > 0.5 { 1 } else { 2 }]), &[ramp([2, 1])?], &[Some(0)], 0)))
+      .concat(accepted("no worker", perSample(2, 0))))
+}
+
+fn claims() -> Array[Claim] {
+  [
+    Claim{name: "a mapped product is the batched product", seen: mapsPairs()},
+    Claim{name: "any axis is mapped and joined", seen: mapsAnyAxis()},
+    Claim{name: "sample gradients average to the batch gradient", seen: averagesToBatch()},
+    Claim{name: "a sample stands alone", seen: standsAlone()}
+  ]
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(holds) => if !holds { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn transformSchema() -> Validator.Validator[TransformFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: TransformFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every claim about function transforms holds."),
+      Rules.check("accepted", |f: TransformFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Settings that cannot work are refused.")
+    ])
+}
+
+fn main() -> Int {
+  match acceptedCalls() {
+    case Err(problem) => {
+      let _reported = Io.writeErrorLine("transforms failed: " + problem.message)
+
+      1
+    }
+    case Ok(taken) => {
+      let facts = TransformFacts{broken: broken(), accepted: taken}
+
+      for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+      let ran = Test.run(&Test.suite("FunctionTransform", &[Test.that("functions are mapped and differentiated per sample", Rules.holds(&transformSchema(), facts))]))
+
+      for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+      Test.report(&ran)
+    }
+  }
+}

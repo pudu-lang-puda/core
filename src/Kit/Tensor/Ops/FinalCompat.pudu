@@ -19,6 +19,7 @@ import Kit.Tensor.Layout.View as View
 import Kit.Tensor.Ops.FinalExt as FinalExt
 import Kit.Tensor.Ops.LinalgAdv as LinalgAdv
 import Kit.Tensor.Ops.LinalgComplete as LinalgComplete
+import Kit.Tensor.Ops.Mapping as Mapping
 import Kit.Tensor.Ops.Signal {ComplexPair}
 import Kit.Tensor.Ops.TensorOps {ReduceMode}
 import Kit.Tensor.Storage.Tensor {Tensor}
@@ -340,40 +341,7 @@ export fn einsum(equation: Str, a: &Tensor, b: &Tensor) -> Fallible[Tensor] { Li
 
 @since("0.1.0")
 export fn vmap(f: AttemptOn[Tensor], batch: &Tensor) -> Fallible[Tensor] {
-  if Tensors.rank(batch) != 2 { return Error.fail(Error.ShapeMismatch, "vmap requires a rank-2 batch tensor") }
-
-  let rows = batch.shape[0]
-  let cols = batch.shape[1]
-
-  if rows == 0 { return Error.fail(Error.InvalidArgument, "vmap requires a non-empty batch") }
-
-  let vals = Tensors.values(batch)
-  var out: Array[Float64] = []
-  var rowOutShape: Array[Int] = []
-  var outDtype = batch.dtype
-
-  for r in 0..rows {
-    var rowVals: Array[Float64] = []
-
-    for c in 0..cols { rowVals = rowVals.push(vals[r * cols + c]) }
-
-    let y = f(&Tensors.fromValues(&rowVals, &[cols], batch.dtype)?)?
-
-    if r == 0 {
-      rowOutShape = y.shape
-      outDtype = y.dtype
-    } else if y.shape != rowOutShape {
-      return Error.fail(Error.ShapeMismatch, "vmap row outputs must share identical shapes")
-    }
-
-    for v in Tensors.values(&y) { out = out.push(v) }
-  }
-
-  var fullShape: Array[Int] = [rows]
-
-  for ext in rowOutShape { fullShape = fullShape.push(ext) }
-
-  Tensors.fromValues(&out, &fullShape, outDtype)
+  Mapping.over(|parts: Array[Tensor]| f(&parts[0]), &[*batch], &[Some(0)], 0)
 }
 
 /** Inverse of `View.slice`: writes `src` into a copy of `target` along `dim` at `start..stop` by `step`. */

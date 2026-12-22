@@ -22,8 +22,8 @@ Portable tensor fill, diagonal fill, indexed reduction, axis-excluding norm, inc
   **A**: Every draw takes `stream: &Stream` and threads the updated `Stream` value across elements, returning `Drawn[Tensor]` to match `Kit.Tensor.Construct.Create`.
 - **Q**: How are complex tensors represented without a separate complex storage dtype?
   **A**: Real and imaginary components are carried in `ComplexPair` (`Kit.Tensor.Ops.Signal`), with `viewAsComplex` and `viewAsReal` converting between `ComplexPair` and trailing-dimension `[..., 2]` tensors.
-- **Q**: How does `vmap` stay free of inline function types?
-  **A**: Its callback parameter uses `AttemptOn[Tensor]` from `Kit.Core.Functions.Callback`.
+- **Q**: How does `vmap` run its callback over the rows of a batch?
+  **A**: `vmap` passes each row of the leading axis through `Kit.Tensor.Ops.Mapping.over`, which checks that every answer shares one shape and stacks the answers on axis zero. The callback type is unchanged. _Rationale:_ one mapping path for every per-row call. _Rejected:_ a row loop kept in this module.
 - **Q**: Does `einsum` evaluate any equation?
   **A**: It takes two operands and evaluates the equation through `LinalgAdv.einsum2`, which evaluates it through [[src/Kit/Tensor/Ops/Einsum]]. Every two-operand equation that `Einsum` accepts is accepted here. _Rationale:_ one parser and one evaluation path. _Rejected:_ a second parser in this module. **RESOLVED**
 
@@ -37,3 +37,4 @@ Portable tensor fill, diagonal fill, indexed reduction, axis-excluding norm, inc
 ## Referenced by
 
 - [[src/Kit/Tensor/README]]
+- [[src/Kit/Tensor/Ops/Mapping]]
