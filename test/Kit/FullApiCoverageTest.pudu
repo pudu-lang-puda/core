@@ -6,6 +6,10 @@ import Std.Math.Float as F
 import Std.Result as Result
 import Std.Test as Test
 import Kit.Autograd.Engine.HigherOrder as HigherOrder
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Structure as Structure
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Types.DType as Dtypes
@@ -270,16 +274,20 @@ fn batch3NnOptSchema() -> Validator.Validator[Batch3NnOptFacts] {
     ])
 }
 
-fn quadFn(x: &Tensor) -> Fallible[Float64] {
-  let v = Tensors.values(x)
+/// `x0^2 + 2 x1^2`, whose Hessian is `diag(2, 4)`.
+fn quadFn(pair: (Tape, Var)) -> Taped[Var] {
+  let (first, squares) = Arith.multiply(&pair[0], &pair[1], &pair[1])?
+  let (second, weights) = Tapes.constant(&first, t([1.0, 2.0], [2]))
+  let (third, weighted) = Arith.multiply(&second, &squares, &weights)?
 
-  Ok(v[0] * v[0] + 2.0 * v[1] * v[1])
+  Structure.sum(&third, &weighted)
 }
 
-fn vecFn(x: &Tensor) -> Fallible[Tensor] {
-  let v = Tensors.values(x)
+/// `[2 x0, 3 x1]`.
+fn vecFn(pair: (Tape, Var)) -> Taped[Var] {
+  let (first, weights) = Tapes.constant(&pair[0], t([2.0, 3.0], [2]))
 
-  Tensors.fromValues(&[2.0 * v[0] + v[1], 3.0 * v[1]], &[2], Dtypes.Float64)
+  Arith.multiply(&first, &pair[1], &weights)
 }
 
 fn batch4Facts() -> Batch4Facts {
@@ -307,9 +315,9 @@ fn batch4Facts() -> Batch4Facts {
   let sob = Result.unwrapOr(Spec3d.sobolSequence(4, 3), t([], [0]))
   let spec3dSobolOk = fft3Ok && sob.shape == [4, 3]
   let x0 = t([1.0, 2.0], [2])
-  let jac = valsOf(HigherOrder.jacobian(vecFn, &x0, 1e-5))
-  let hv = valsOf(HigherOrder.hvp(quadFn, &x0, &t([1.0, 1.0], [2]), 1e-4))
-  let ggOk = Result.unwrapOr(HigherOrder.gradgradcheck(quadFn, &x0, &t([2.0, 0.0, 0.0, 4.0], [2, 2]), 1e-4, 1e-4), false)
+  let jac = valsOf(HigherOrder.jacobian(vecFn, &x0))
+  let hv = valsOf(HigherOrder.hvp(quadFn, &x0, &t([1.0, 1.0], [2])))
+  let ggOk = Result.unwrapOr(HigherOrder.gradgradcheck(quadFn, &x0, 1e-4, 1e-4), false)
   let higherOrderOk = jac.length() == 4 && near(jac[0], 2.0, 1e-5) && near(jac[3], 3.0, 1e-5) && hv.length() == 2 && near(hv[0], 2.0, 1e-3) && near(hv[1], 4.0, 1e-3) && ggOk
   let p0 = t([2.0, -2.0], [2])
   let g0 = t([1.0, -1.0], [2])

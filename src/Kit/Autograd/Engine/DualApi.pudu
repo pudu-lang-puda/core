@@ -59,7 +59,7 @@ export fn unpackDual(dual: &Dual) -> UnpackedDual { UnpackedDual{primal: dual.pr
 
 @since("0.1.0")
 export fn getNumericalJacobian(f: VectorFn, x: &Tensor, eps: Float64) -> Fallible[Tensor] {
-  HigherOrder.jacobian(f, x, eps)
+  HigherOrder.numericalJacobian(f, x, eps)
 }
 
 /**

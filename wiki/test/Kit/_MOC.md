@@ -22,5 +22,7 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/KernelReferenceTest|KernelReferenceTest]] | Every native unary and binary kernel agrees with its reference definition on every pair from NaN, both infinities, both zeros, a subnormal, and ordinary values. |
 | [[test/Kit/OrderingTest|OrderingTest]] | Order statistics place NaN after every number and keep ties in order, reductions, sparse conversions, integer ranges, and slice gradients never hide NaN, and slice bounds resolve to the input's shape. |
 | [[test/Kit/FactorTest|FactorTest]] | QR and SVD factors are orthonormal and rebuild their input for deficient, tiny, and huge matrices, known spectra hold, and NaN input or a power iteration without a limit is refused. |
+| [[test/Kit/GradientControlTest|GradientControlTest]] | Hooks on leaves and intermediate variables run in walk order and refuse a shape change, a checkpoint keeps one node and matches the plain gradient, second derivatives and several inputs hold, an unlisted capture is refused, and the custom rule's gradient, second derivative, and shape refusal hold. |
+| [[test/Kit/HigherOrderTest|HigherOrderTest]] | Jacobian, Hessian, and products match closed forms at `1e-12`, linear functions have a zero Hessian, float32 input holds at its precision, and refused steps and shapes are refused. |
 
 Source map: [[src/_MOC|Src]]

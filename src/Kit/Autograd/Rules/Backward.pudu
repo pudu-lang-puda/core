@@ -19,6 +19,7 @@ import Kit.Core.Errors.Error {Attempt}
 import Kit.Core.Errors.Error as Error
 import Kit.Tensor.Construct.Create as Create
 import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Storage.Tensor as Tensors
 
 /** @Kit.Autograd.Rules.Backward.Request — the tape so far, the node being differentiated, and its output gradient */
 @since("0.1.0")
@@ -61,7 +62,8 @@ const RULES: Map[Op, Rule] = mapOf([
     (Ops.Absolute, absoluteRule),
     (Ops.Maximum, maximumRule),
     (Ops.Minimum, minimumRule),
-    (Ops.Choose, chooseRule)
+    (Ops.Choose, chooseRule),
+    (Ops.Custom, customRule)
   ])
 
 /// One gradient per input of `request.node`.
@@ -334,4 +336,23 @@ fn single(outcome: Taped[Var]) -> Taped[Array[Var]] {
   let (tape, grad) = outcome?
 
   Ok((tape, [grad]))
+}
+
+/// Gradients from the rule that the node brought with it, one per input and shaped like it.
+fn customRule(request: Request) -> Taped[Array[Var]] {
+  let Some(rule) = request.node.custom else { return Error.fail(Error.UnsupportedOperation, "a custom node needs its own gradient rule") }
+  let (next, grads) = rule.pull((request.tape, request.node, request.grad))?
+  let inputs = request.node.inputs
+
+  if grads.length() != inputs.length() {
+    return Error.fail(Error.ShapeMismatch, "custom rule answered " + grads.length().toText() + " gradients for " + inputs.length().toText() + " inputs")
+  }
+
+  for index in 0..inputs.length() {
+    if grads[index].value.shape != inputs[index].value.shape {
+      return Error.fail(Error.ShapeMismatch, "custom gradient " + Tensors.describe(&grads[index].value) + " does not match input " + Tensors.describe(&inputs[index].value))
+    }
+  }
+
+  Ok((next, grads))
 }

@@ -29,6 +29,7 @@ export type Op =
   | MatrixProduct | Reshape | Permute | BroadcastTo
   | SumTo | SumAlong | Gather | ScatterAdd
   | SquareRoot | Sine | Cosine | ErrorFunction | Softplus
+  | Absolute | Maximum | Minimum | Choose | Custom
 
 export type OpInfo = { name: Str, arity: Int }
 
@@ -62,6 +63,7 @@ export fn info(op: Op) -> OpInfo
 - `Gather` and `ScatterAdd` carry index lists in params and one tensor input.
 - `SquareRoot`, `Sine`, `Cosine`, `ErrorFunction`, `Softplus`, and `Absolute` have arity one. `Maximum` and `Minimum` have arity two.
 - `Choose` has arity three: a `Bool` mask, then the two branches. The mask is a constant and receives no gradient.
+- `Custom` is variadic and records arity zero, the convention `Concat` follows. The input count comes from the call that records the node. Its gradient comes from the rule stored on the node, not from the rule table, so the table holds one `Custom` entry for every custom node (see [[Tape]]).
 
 ## Depth
 

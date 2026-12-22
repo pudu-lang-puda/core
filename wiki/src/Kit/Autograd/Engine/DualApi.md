@@ -35,6 +35,7 @@ Exposes a clean user-facing API over `Kit.Autograd.Engine.Forward` and `Kit.Auto
 
 - `makeDual` refuses mismatched primal and tangent shapes via `Forward.dual`.
 - `getAnalyticalJacobian` refuses non-rank-1 or empty input tensors.
+- `getNumericalJacobian` delegates to `HigherOrder.numericalJacobian`, so it divides by the step the dtype really took and refuses a step that rounds to zero.
 - `gradcheck` refuses non-positive `eps` or negative tolerances (`atol`, `rtol`), and returns `Ok(false)` on shape mismatch or elementwise tolerance violation.
 
 ## Grill Log
@@ -47,3 +48,4 @@ Exposes a clean user-facing API over `Kit.Autograd.Engine.Forward` and `Kit.Auto
 ## Referenced by
 
 - [[src/Kit/Autograd/_MOC]]
+- [[src/Kit/Autograd/Engine/HigherOrder]]

@@ -288,20 +288,18 @@ fn runForwardControl() -> Fallible[ForwardControlFacts] {
   let (t1, leafX) = Tapes.leaf(&baseTape, tensor([3.0], [1]))
   let (afterNoGrad, _) = Control.noGrad(&t1, |t: Tape| Arith.multiply(&t, &leafX, &leafX))?
   let (t2, sq) = Arith.multiply(&t1, &leafX, &leafX)?
-  let (_, grads) = Engine.backward(&t2, &sq)?
-  let hooks = Control.registerHook(&Control.emptyHooks(), &leafX, |g: Var| {
-      let (_, scaled) = Arith.scale(&t2, &g, 2.0)?
-      Ok(scaled)
-    })
-  let hooked = Control.applyHooks(&grads, &hooks)?
+  let hooks = Control.registerHook(&Control.emptyHooks(), &leafX, |pair: (Tape, Var)| Arith.scale(&pair[0], &pair[1], 2.0))
+  let (_, hooked) = Control.backward(&t2, &sq, &hooks)?
   let Some(hookGx) = Engine.gradOf(&hooked, &leafX) else { return Error.fail(Error.InvalidArgument, "missing hooked grad") }
   let hookVal = Tensors.item(&hookGx.value)?
-  let (t3, ckOut) = Control.checkpoint(&t1, &leafX, |pair: (Tape, Var)| Arith.multiply(&pair[0], &pair[1], &pair[1]))?
+  let (t3, ckOut) = Control.checkpoint(&t1, &[leafX], |call: (Tape, Array[Var])| Arith.multiply(&call[0], &call[1][0], &call[1][0]))?
   let (_, ckGrads) = Engine.backward(&t3, &ckOut)?
   let Some(ckGx) = Engine.gradOf(&ckGrads, &leafX) else { return Error.fail(Error.InvalidArgument, "missing checkpoint grad") }
   let checkpointVal = Tensors.item(&ckGx.value)?
-  let (_, customOut) = Control.customBackward(&t1, &leafX, |pair: (Tape, Var)| Arith.scale(&pair[0], &pair[1], 5.0))?
-  let customVal = Tensors.item(&customOut.value)?
+  let (t4, customOut) = Control.customBackward(&t1, &leafX, tensor([3.0], [1]), |pair: (Tape, Var)| Arith.scale(&pair[0], &pair[1], 5.0))?
+  let (_, customGrads) = Engine.backward(&t4, &customOut)?
+  let Some(customGx) = Engine.gradOf(&customGrads, &leafX) else { return Error.fail(Error.InvalidArgument, "missing custom grad") }
+  let customVal = Tensors.item(&customGx.value)?
 
   Ok(ForwardControlFacts {
       jvpVal: jvpVal,
@@ -328,7 +326,7 @@ fn forwardControlSchema() -> Validator.Validator[ForwardControlFacts] {
       Rules.check("noGradRestored", |f: ForwardControlFacts| f.noGradRestored, Rules.isTrue, "NoGradRestored", "noGrad restores prior recording state."),
       Rules.check("hook", |f: ForwardControlFacts| f.hookVal, |v: Float64| F.abs(v - 12.0) < 1e-12, "Hook", "Registered hook scales gradient by 2."),
       Rules.check("checkpoint", |f: ForwardControlFacts| f.checkpointVal, |v: Float64| F.abs(v - 6.0) < 1e-12, "Checkpoint", "Checkpointed block preserves exact gradient."),
-      Rules.check("custom", |f: ForwardControlFacts| f.customVal, |v: Float64| F.abs(v - 15.0) < 1e-12, "CustomVjp", "Custom VJP computes custom backward output.")
+      Rules.check("custom", |f: ForwardControlFacts| f.customVal, |v: Float64| F.abs(v - 5.0) < 1e-12, "CustomVjp", "The gradient of a custom node comes from its own rule.")
     ])
 }
 
