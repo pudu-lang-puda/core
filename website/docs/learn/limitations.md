@@ -1,6 +1,7 @@
 ---
 title: "Limitations"
 description: "The scope of the package and its known limitations, as stated in the README."
+level: "background"
 ---
 
 # Limitations

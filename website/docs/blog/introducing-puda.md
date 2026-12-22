@@ -31,7 +31,7 @@ fn lossAndGradients(model: &Module, parameters: &Store, x: &Tensor, y: &Tensor) 
   let (t2, target) = Tape.constant(&t1, *y)
 
   // Forward pass.
-  let start = Modules.Pass{tape: t2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(0), prefix: "", updates: []}
+  let start = Modules.begin(&t2, &bound, Modules.TRAINING, Streams.seeded(0))
   let (pass, prediction) = Modules.run(model, &start, &input)?
   let (t3, loss) = Regression.mse(&pass.tape, &prediction, &target)?
 

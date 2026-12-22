@@ -1,6 +1,7 @@
 ---
 title: "Backends"
 description: "The CPU backend, the Metal and Accelerate backend, how to build the native library, and the mode order with fallback."
+level: "background"
 ---
 
 # Backends

@@ -9,13 +9,16 @@ import PuduLangDocgen as Docgen
 import PuduLangDocgen.Navigation.Resolve as Resolve
 import Site.Blog.Post {Post}
 import Site.Constants as Constants
+import Site.Learn.Lesson {Lesson}
 import Site.Publish.Contents {Contents}
 import Site.Publish.Contents as Shelves
+import Site.Publish.Lessons as Lessons
 import Site.Seo as Seo
 import Site.Types {Link}
 import Site.View.Article as Article
 import Site.View.Blog as Blog
 import Site.View.Layout as Layout
+import Site.View.Learn as Learn
 
 /// Where an article is edited.
 const EDIT_URL: Str = Constants.REPOSITORY_URL + "/edit/dev/website/"
@@ -58,7 +61,7 @@ export fn completed(page: Docgen.Page, bodies: &Map[Str, Str]) -> Docgen.Page {
 }
 
 /** @Site.Publish.Documents.Library — what the document of a page is drawn from */
-export type Library = { site: Layout.Site, shelves: Map[Str, Contents], posts: Array[Post] }
+export type Library = { site: Layout.Site, shelves: Map[Str, Contents], posts: Array[Post], lessons: Array[Lesson] }
 
 /** @Site.Publish.Documents.Placed — a page in its frame, with what search engines are told of its place */
 type Placed = { frame: Layout.Frame, content: Html, structured: Json }
@@ -80,8 +83,10 @@ fn editUrl(page: &Docgen.Page) -> Str { if page.kind == "article" && page.source
 /// The address of a page.
 export fn addressOf(page: &Docgen.Page) -> Str { if page.path == "index.html" { "/" } else { "/" + Layout.clean(page.path) } }
 
-/// A page beside its contents.
-fn shelved(page: &Docgen.Page, contents: &Contents, site: &Layout.Site, description: Str) -> Placed {
+/// A page beside its contents. A tutorial opens with its banner, which carries the title.
+fn shelved(page: &Docgen.Page, contents: &Contents, library: &Library, description: Str) -> Placed {
+  let site = library.site
+  let lesson = library.lessons.filter(|held: Lesson| held.path == addressOf(page))
   let (previous, next) = Resolve.neighbors(&contents.items, page.path)
   let trail = Shelves.trailOf(contents, page)
   let article = Article.Article {
@@ -89,14 +94,14 @@ fn shelved(page: &Docgen.Page, contents: &Contents, site: &Layout.Site, descript
     heading: contents.heading,
     entries: contents.entries,
     trail: trail,
-    body: Layout.cleaned(page.body),
+    body: if lesson.isEmpty() { Layout.cleaned(page.body) } else { lesson[0].body },
     sections: sectionsOf(page),
     editUrl: editUrl(page),
     previous: Shelves.neighbour(previous),
     next: Shelves.neighbour(next)
   }
 
-  Placed{frame: Layout.Frame{className: "kind-" + page.kind, preloads: []}, content: Article.page(&article), structured: Seo.article(site.url, page.title, description, addressOf(page), &trail)}
+  Placed{frame: Layout.Frame{className: "kind-" + page.kind, preloads: []}, content: if lesson.isEmpty() { Article.page(&article) } else { Learn.page(&lesson[0], &article) }, structured: Seo.article(site.url, page.title, description, addressOf(page), &trail)}
 }
 
 /// A link to a post.
@@ -128,7 +133,7 @@ fn wide(page: &Docgen.Page, site: &Layout.Site, description: Str) -> Placed {
   if page.path == "index.html" {
     Placed{frame: Layout.Frame{..open("home"), preloads: [Constants.HERO_PATH]}, content: body, structured: Seo.website(site.url)}
   } else {
-    Placed{frame: open("wide"), content: body, structured: Seo.article(site.url, page.title, description, addressOf(page), &trail)}
+    Placed{frame: open(if page.path == Lessons.INDEX { "blogged" } else { "wide" }), content: body, structured: Seo.article(site.url, page.title, description, addressOf(page), &trail)}
   }
 }
 
@@ -137,7 +142,7 @@ fn placed(page: &Docgen.Page, library: &Library, description: Str) -> Placed {
   match posted(page, library) {
     case Some(found) => found
     case None => match library.shelves.get(Shelves.folderOf(page.path)) {
-      case Some(contents) => shelved(page, &contents, &library.site, description)
+      case Some(contents) => if page.path == Lessons.INDEX { wide(page, &library.site, description) } else { shelved(page, &contents, library, description) }
       case None => wide(page, &library.site, description)
     }
   }

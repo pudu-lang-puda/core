@@ -1,0 +1,46 @@
+/** @Site.Publish.Lessons — the tutorials among the published pages, in the order of their contents */
+module Site.Publish.Lessons
+
+import PuduLangDocgen as Docgen
+import PuduLangDocgen.Meta as Meta
+import Site.Learn.Lesson {Draft, Lesson}
+import Site.Learn.Lesson as Lessons
+import Site.Publish.Contents {Contents}
+import Site.View.Layout as Layout
+
+/// The folder tutorials are written in, and the page that lists them.
+export const FOLDER: Str = "learn/"
+export const INDEX: Str = "learn/index.html"
+
+/// Whether a page is a tutorial.
+export fn isLesson(page: &Docgen.Page) -> Bool { page.path.startsWith(FOLDER) && page.path != INDEX }
+
+/// The published paths a table of contents lists, the first one first.
+fn listed(items: &Array[Docgen.TocItem]) -> Array[Str] {
+  var paths: Array[Str] = []
+
+  for item in *items { paths = paths.concat(if item.href.isEmpty() { [] } else { [item.href] }).concat(listed(&item.children)) }
+
+  paths
+}
+
+/// What a tutorial's file declares. Its page opens with the title, so the text does not repeat it.
+fn draft(page: &Docgen.Page) -> Draft {
+  Draft{path: "/" + Layout.clean(page.path), title: page.title, summary: page.summary, level: Meta.textOr(&page.meta, "level", ""), body: Layout.cleaned(Layout.untitled(page.body))}
+}
+
+/// Every tutorial in reading order. One that cannot be read, or that the contents leave out, stops the build.
+export fn read(pages: &Array[Docgen.Page], contents: &Contents) -> Result[Array[Lesson], Str] {
+  let order = listed(&contents.items)
+  var lessons: Array[Lesson] = []
+
+  for page in pages.filter(|held: Docgen.Page| isLesson(&held)) {
+    if !order.contains(page.path) { return Err(page.path + ": the contents of the tutorials do not list it") }
+  }
+
+  for path in order {
+    for page in pages.filter(|held: Docgen.Page| held.path == path && isLesson(&held)) { lessons = lessons.push(Lessons.read(&draft(&page))?) }
+  }
+
+  Ok(lessons)
+}

@@ -11,7 +11,7 @@ aliases: [Article, Contents panel, On this page]
 
 ## Purpose
 
-The article frame: the contents beside the text, the breadcrumb trail, the article body, the neighbours, and the list of sections. Guides, reference pages, unit overviews are framed here, and so are blog posts through [[website/src/Site/View/Blog]].
+The article frame: the contents beside the text, the breadcrumb trail, the article body, the neighbours, and the list of sections. Guides, reference pages, unit overviews are framed here, and so are blog posts through [[website/src/Site/View/Blog]] and tutorials through [[website/src/Site/View/Learn]].
 
 Depends on [[website/src/Site/Types]] and [[website/src/Site/View/Parts]]. [[website/src/Site/View/Blog]], [[website/src/Site/View/Layout]], and [[website/src/Site/Publish/Contents]] use it.
 
@@ -63,5 +63,6 @@ Depends on [[website/src/Site/Types]] and [[website/src/Site/View/Parts]]. [[web
 - [[website/src/Site/Types]]
 - [[website/src/Site/View/Blog]]
 - [[website/src/Site/View/Layout]]
+- [[website/src/Site/View/Learn]]
 - [[website/src/Site/View/Parts]]
 - [[website/test/Site/PublishTest]]

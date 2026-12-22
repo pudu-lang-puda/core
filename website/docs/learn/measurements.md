@@ -1,6 +1,7 @@
 ---
 title: "Measurements"
 description: "The published benchmark table for the Apple Silicon backend and the CPU baseline, with its conditions, notes, and how to reproduce it."
+level: "background"
 ---
 
 # Measurements

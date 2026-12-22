@@ -35,7 +35,7 @@ const MENUS: Array[Menu] = [
       Link{label: "Differentiation", href: "/learn/differentiation"},
       Link{label: "Training", href: "/learn/training"},
       Link{label: "Inference", href: "/learn/inference"},
-      Link{label: "All guides", href: "/learn/"}
+      Link{label: "All tutorials", href: "/learn/"}
     ]
   },
   Menu {
@@ -96,7 +96,7 @@ const MENUS: Array[Menu] = [
 ]
 
 const FOOTER_COLUMNS: Array[(Str, Array[Link])] = [
-  ("Learn", [Link{label: "Get started", href: "/learn/get-started"}, Link{label: "Guides", href: "/learn/"}, Link{label: "Measurements", href: "/learn/measurements"}]),
+  ("Learn", [Link{label: "Get started", href: "/learn/get-started"}, Link{label: "Tutorials", href: "/learn/"}, Link{label: "Measurements", href: "/learn/measurements"}]),
   ("Docs", [Link{label: "API reference", href: "/reference"}, Link{label: "API explorer", href: "/explore"}, Link{label: "Architecture", href: "/learn/architecture"}, Link{label: "Limitations", href: "/learn/limitations"}]),
   ("Project", [Link{label: "GitHub", href: Constants.ORGANIZATION_URL}, Link{label: "Blog", href: "/blog/"}, Link{label: "Take part", href: "/community/"}, Link{label: "Security", href: "/community/security"}, Link{label: "About", href: "/foundation/"}])
 ]
@@ -165,7 +165,7 @@ fn masthead(current: Str, version: Str) -> H.Node {
 const STARTS: Array[(Link, Str)] = [
   (Link{label: "Get started", href: "/learn/get-started"}, "Install from source and run a first program"),
   (Link{label: "API reference", href: "/reference"}, "Every unit, module, and declaration"),
-  (Link{label: "Guides", href: "/learn/"}, "Tensors, gradients, training, and inference"),
+  (Link{label: "Tutorials", href: "/learn/"}, "From a first tensor to adapters and quantized weights"),
   (Link{label: "Blog", href: "/blog/"}, "News and measurements")
 ]
 
@@ -290,4 +290,11 @@ export fn cleaned(markup: Str) -> Str {
 
         if end < 0 { piece } else { clean(piece.take(end)) + piece.drop(end) }
       })).join(" href=\"")
+}
+
+/// A body without the heading the generator puts first, for a page that opens with its title.
+export fn untitled(body: Str) -> Str {
+  let end = body.indexOf("</h1>")
+
+  if end < 0 { body } else { body.drop(end + 5) }
 }

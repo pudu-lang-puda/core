@@ -19,7 +19,7 @@ The browser files of the site and the design they carry. [[website/src/Site/Asse
 - `website/assets/2-frame.css`: the masthead, the footer, and the page frame.
 - `website/assets/3-article.css`: the docs layout, the contents column, the article, and the neighbours.
 - `website/assets/4-views.css`: the home page, the reference, the explorer, the unit overview, and the not-found page.
-- `website/assets/5-blog.css`: the blog index, the cards, the post banner, and the post page.
+- `website/assets/5-blog.css`: the blog index, the cards, the post banner, the post page, and the levels of the tutorials, whose index and banner share the blog's cards.
 - `website/assets/7-search.css`: the search dialog, the explorer's heading, field, kinds, and results, and the letter tiles and kind buttons they share. It is joined before `6-touch.css`, so the touch rules have the last word.
 - `website/assets/6-touch.css`: the rules for touch screens, which apply where the pointer is coarse.
 - `website/assets/site.js`: browser enhancements for the page: menus, the panels, the theme switch, the contents filter, the section marker, the copy buttons, the year, the progress line, and the way back up. Every page works without it.

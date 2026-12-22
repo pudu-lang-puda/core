@@ -1,6 +1,7 @@
 ---
 title: "Inference"
 description: "Train and use a byte-level tokenizer, generate text with a key-value cache, and store weights as a Safetensors archive."
+level: "intermediate"
 ---
 
 # Inference

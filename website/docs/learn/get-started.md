@@ -1,6 +1,7 @@
 ---
 title: "Get started"
 description: "Install the core package, multiply two matrices, and build the program as a native executable."
+level: "basic"
 ---
 
 # Get started

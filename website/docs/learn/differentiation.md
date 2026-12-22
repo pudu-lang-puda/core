@@ -1,6 +1,7 @@
 ---
 title: "Differentiation"
 description: "Compute gradients on a tape, differentiate a second time, and check a gradient against central differences."
+level: "basic"
 ---
 
 # Differentiation

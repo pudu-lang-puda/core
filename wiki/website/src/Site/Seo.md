@@ -43,6 +43,7 @@ Depends on [[website/src/Site/Constants]], [[website/src/Site/Types]], and [[web
 - An address is never guessed. Without `siteUrl`, no address is written.
 - The sitemap lists every page it is given. [[website/programs/Publish]] gives every published page except the not-found page.
 - A `lastmod` is a day that the content records, never the day of the build. For a post, the day is the post's own. For the blog index, it is the newest post's day.
+- The preview image is `/public/banner.png` at 1200 by 630. Its name is new, so link previews that cached the earlier image fetch this one. The width and height in the head are those of the file.
 
 ## Grill Log
 

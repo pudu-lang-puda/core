@@ -1,6 +1,7 @@
 ---
 title: "Architecture"
 description: "How the package is divided into units, which units may use which, and how the dependency check keeps it that way."
+level: "background"
 ---
 
 # Architecture

@@ -65,3 +65,18 @@
   .post .content h2 { font-size: 26px; line-height: 36px; }
 }
 @media print { .post-banner { color: #000; background: none; } .post-banner::before, .post-banner::after { display: none; } }
+
+/* The tutorials: the same cards by level, and the same banner over a page beside its contents. */
+.learn .level { margin-bottom: 64px; scroll-margin-top: 96px; }
+.level h2 { margin-bottom: 8px; color: var(--heading); font: 400 32px/44px var(--font-display); }
+.level-lead { max-width: 720px; margin-bottom: 26px; color: var(--text-soft); font-size: 18px; line-height: 28px; }
+.level-links { display: flex; flex-wrap: wrap; gap: 4px 24px; grid-column: 1 / -1; margin-top: 18px; }
+.level-links a { padding: 8px 0; text-decoration: underline; text-underline-offset: 3px; }
+.card h3 { margin: 8px 0 12px; color: var(--heading); font: 400 24px/36px var(--font-display); }
+.card h3 a { color: inherit; outline: 0; }
+.card h3 a::after { content: ""; position: absolute; inset: 0; z-index: 2; }
+.card:hover h3 a { color: var(--link); text-decoration: none; }
+.learn .cover { aspect-ratio: 16 / 6; }
+.lesson .opening-post { padding-top: 40px; padding-bottom: 44px; }
+.lesson .byline { max-width: 760px; margin-bottom: 14px; }
+@media (max-width: 760px) { .learn .level { margin-bottom: 44px; } .level h2 { font-size: 26px; line-height: 36px; } }

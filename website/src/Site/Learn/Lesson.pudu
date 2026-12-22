@@ -1,0 +1,50 @@
+/** @Site.Learn.Lesson — a tutorial, read from what its Markdown file declares about itself */
+module Site.Learn.Lesson
+
+import Std.Option as Option
+import Std.Order {Ord}
+import Std.Show {Show}
+import Std.Types {Omit, Overwrite}
+import Site.Reading as Reading
+import Site.Types {Table}
+
+/** @Site.Learn.Lesson.Level — what a tutorial expects of its reader */
+export type Level = Basic | Intermediate | Advanced | Background derives Show, Ord
+
+/** @Site.Learn.Lesson.LevelInfo — the key a file names a level by, the name readers see, and what the level holds */
+export type LevelInfo = { key: Str, label: Str, summary: Str }
+
+/** @Site.Learn.Lesson.Lesson — a tutorial; `path` starts with a slash, and `body` is markup */
+export type Lesson = { path: Str, title: Str, summary: Str, level: Level, minutes: Int, body: Str }
+
+/** @Site.Learn.Lesson.Draft — a tutorial as its file declares it, before the level is read */
+export type Draft = Overwrite[Omit[Lesson, #{minutes}], #{level}, {level: Str}]
+
+/// Every level, in teaching order.
+export const LEVELS: Array[Level] = [Basic, Intermediate, Advanced, Background]
+
+/// The facts of each level, prebuilt.
+const INFOS: Table[Level, LevelInfo] = mapOf([
+    (Basic, LevelInfo{key: "basic", label: "Basics", summary: "Start here. Install the package, work with tensors and random numbers, take a gradient, and fit a first model."}),
+    (Intermediate, LevelInfo{key: "intermediate", label: "Building models", summary: "Networks, losses, data, optimizers, and evaluation, each in a program you can run and change."}),
+    (Advanced, LevelInfo{key: "advanced", label: "Going further", summary: "Attention, curvature, quantized weights, adapters, and training over several replicas."}),
+    (Background, LevelInfo{key: "background", label: "Behind the package", summary: "How the package is built, where it runs, how fast it is, and what it does not do."})
+  ])
+
+/// The facts of a level.
+export fn info(level: Level) -> LevelInfo { Option.unwrapOr(INFOS.get(level), LevelInfo{key: "", label: "", summary: ""}) }
+
+/// Levels by the key a file names them by.
+const BY_KEY: Map[Str, Level] = mapOf(LEVELS.map(|level: Level| (info(level).key, level)))
+
+/// The tutorial a draft makes, or what the draft is missing.
+export fn read(draft: &Draft) -> Result[Lesson, Str] {
+  if draft.title.isEmpty() || draft.summary.isEmpty() { return Err(draft.path + ": a tutorial needs a title and a description") }
+
+  let Some(level) = BY_KEY.get(draft.level) else { return Err(draft.path + ": no level is called \"" + draft.level + "\"") }
+
+  Ok(Lesson{path: draft.path, title: draft.title, summary: draft.summary, level: level, minutes: Reading.minutesOf(draft.body), body: draft.body})
+}
+
+/// The tutorials of one level, in the order given.
+export fn at(level: Level, lessons: &Array[Lesson]) -> Array[Lesson] { lessons.filter(|held: Lesson| held.level == level) }

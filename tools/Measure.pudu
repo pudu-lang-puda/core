@@ -1,0 +1,92 @@
+/** @Tools.Measure — the median time of the everyday kernels, for the table on the measurements page
+ *
+ * Run it once with `pudu run` and once built with `--native`: the workloads, their inputs, and the
+ * number of samples are the same, so the two columns can be read side by side. Each sample repeats
+ * a workload enough times to be long against the clock.
+ */
+
+module Measure
+
+import Std.Fmt as Fmt
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Time as Time
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType {Float32}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Linalg as Linalg
+import Kit.Tensor.Storage.Tensor {Tensor}
+
+const SAMPLES: Int = 15
+
+/** @Tools.Measure.Workload — a named call and how often one sample repeats it */
+type Workload = { name: Str, repeats: Int, run: fn() -> Fallible[Tensor] }
+
+/// Values of N(0, 1) in float32.
+fn input(seed: Int, shape: &Array[Int]) -> Fallible[Tensor] {
+  let (_, values) = Create.normal(&Streams.seeded(seed), shape, 0.0, 1.0, Float32)?
+
+  Ok(values)
+}
+
+/// The product of an m by k and a k by n matrix.
+fn product(name: Str, m: Int, k: Int, n: Int, repeats: Int) -> Fallible[Workload] {
+  let a = input(1, &[m, k])?
+  let b = input(2, &[k, n])?
+
+  Ok(Workload{name: name, repeats: repeats, run: || Linalg.matmul(&a, &b)})
+}
+
+fn workloads() -> Fallible[Array[Workload]] {
+  let line = input(3, &[4096])?
+  let other = input(4, &[4096])?
+  let square = input(5, &[64, 64])?
+
+  Ok([
+      Workload{name: "add, 4096 elements", repeats: 100, run: || Elementwise.binary(Elementwise.Add, &line, &other)},
+      Workload{name: "multiply, 4096 elements", repeats: 100, run: || Elementwise.binary(Elementwise.Multiply, &line, &other)},
+      Workload{name: "exp, 4096 elements", repeats: 20, run: || Elementwise.unary(Elementwise.Exp, &line)},
+      Workload{name: "softmax, 64 x 64", repeats: 20, run: || Linalg.softmax(&square, 1)},
+      product("matmul, 64 x 64", 64, 64, 64, 20)?,
+      product("matmul, 128 x 128", 128, 128, 128, 5)?,
+      product("matmul, 256 x 256", 256, 256, 256, 2)?,
+      product("matmul, 512 x 512", 512, 512, 512, 1)?,
+      product("matmul, [4, 576] x [576, 1536]", 4, 576, 1536, 2)?
+    ])
+}
+
+/// The median over the samples of the time of one call, in milliseconds. One sample first warms the caches.
+fn median(workload: &Workload) -> Fallible[Float64] {
+  var samples: Array[Float64] = []
+
+  for sample in 0..SAMPLES + 1 {
+    let start = Time.monotonicNanos()
+
+    for _ in 0..workload.repeats { let _ = workload.run()? }
+
+    let spent = F.fromInt(Time.monotonicNanos() - start) / F.fromInt(workload.repeats) / 1000000.0
+
+    if sample > 0 { samples = samples.push(spent) }
+  }
+
+  Ok(samples.sortBy(|left: Float64, right: Float64| left < right)[SAMPLES / 2])
+}
+
+fn measure() -> Fallible[Int] {
+  for workload in workloads()? { Io.writeLine(Fmt.sprintf("%-32s %s ms", &[workload.name, Fmt.sprintf("%.4f", &[median(&workload)?.toText()])])) }
+
+  Ok(0)
+}
+
+fn main() -> Int {
+  match measure() {
+    case Ok(code) => code
+    case Err(problem) => {
+      Io.writeErrorLine(problem.message)
+
+      1
+    }
+  }
+}

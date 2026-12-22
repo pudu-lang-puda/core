@@ -107,7 +107,10 @@ fn neighbour(held: &Option[Link], relation: Str, label: Str) -> H.Node {
 }
 
 /// The page inside its frame.
-export fn page(article: &Article) -> Html.Html {
+export fn page(article: &Article) -> Html.Html { layout(article).html() }
+
+/// The contents, the text, and the headings of a page, side by side.
+export fn layout(article: &Article) -> H.Node {
   let plain = article.sections.length() < 2
   let around = article.previous != None || article.next != None
 
@@ -119,5 +122,5 @@ export fn page(article: &Article) -> Html.Html {
           H.article().class("content").raw(article.body)
         ]).when(around, H.nav().class("neighbours").label("Next and previous").holding([neighbour(&article.previous, "prev", "Previous"), neighbour(&article.next, "next", "Next")])),
       aside(&article.sections, article.editUrl)
-    ]).html()
+    ])
 }

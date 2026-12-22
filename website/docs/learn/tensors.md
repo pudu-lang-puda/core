@@ -1,6 +1,7 @@
 ---
 title: "Tensors"
 description: "Create tensors, combine them elementwise and by matrix product, read them through views, and handle shapes that do not fit."
+level: "basic"
 ---
 
 # Tensors

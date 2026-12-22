@@ -13,7 +13,7 @@ aliases: [Blog view, Blog index, Post page]
 
 The index of the blog and the page of a post. Both are written inside the same frame as the rest of the site, through [[website/src/Site/View/Article]] for the sections and the trail.
 
-Depends on [[website/src/Site/Assets]], [[website/src/Site/Blog/Post]], [[website/src/Site/Constants]], [[website/src/Site/Types]], and [[website/src/Site/View/Article]]. [[website/src/Site/Publish/Posts]] and [[website/src/Site/Publish/Documents]] use it.
+Depends on [[website/src/Site/Assets]], [[website/src/Site/Blog/Post]], [[website/src/Site/Constants]], [[website/src/Site/Types]], [[website/src/Site/View/Article]], and [[website/src/Site/View/Card]]. [[website/src/Site/Publish/Posts]] and [[website/src/Site/Publish/Documents]] use it.
 
 ## Exports
 
@@ -24,7 +24,7 @@ Depends on [[website/src/Site/Assets]], [[website/src/Site/Blog/Post]], [[websit
 
 ## Behaviour
 
-- **Index.** A header with the title `Blog`, a short lead, and a link to the feed. Then a list of cards. The first card carries `is-first` and is the newest post. Each card shows its banner with the foundation's logo, its category, its title as the one link, its summary, and its date with the reading time.
+- **Index.** A header with the title `Blog`, a short lead, and a link to the feed. Then a list of cards. The first card carries `is-first` and is the newest post. Each card is written by [[website/src/Site/View/Card]], with its banner and the foundation's logo, its category, its title as the one link, its summary, and its date with the reading time.
 - **Page.** The post's header is a banner that holds its category, its title, the author, and the date. The text holds the trail, the summary as the lead, and the body. Neighbouring posts appear as Newer and Older links when there are any. The sections aside comes from [[website/src/Site/View/Article]].
 - The banner is the position-encoding picture from the home page, drawn by the stylesheet. It is the same on every build.
 

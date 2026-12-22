@@ -1,0 +1,44 @@
+/** @Site.View.Card — the banner, and the cards of the blog and the tutorials
+ *
+ * Cards and pages share one banner, the position-encoding matrix of the home page. On a card it
+ * carries the foundation's logo; on a page, which has the logo above it, the title of the page.
+ */
+
+module Site.View.Card
+
+import Std.Html.Build {Building}
+import Std.Html.Build as H
+import Std.Types.Ui {PropsWithChildren}
+import Site.Assets as Assets
+import Site.Constants as Constants
+
+/** @Site.View.Card.Banner — the art behind a logo, or behind the opening of a page */
+export type Banner = PropsWithChildren[{className: Str}, H.Node]
+
+/** @Site.View.Card.Card — something to read; `label` stands over the title, and `notes` under the summary */
+export type Card = { href: Str, title: Str, label: Str, summary: Str, notes: Array[H.Node] }
+
+export fn banner(given: &Banner) -> H.Node { H.div().class("banner " + given.className).holding(given.children) }
+
+/// The logo on the art. The link beside it already names the page, so the picture says nothing.
+fn cover(version: Str) -> H.Node {
+  banner(&Banner{className: "cover", children: [H.img().src(Assets.versioned(Constants.LOCKUP_PATH, version)).alt("").at("width", "204").at("height", "60")]})
+}
+
+/// How long something takes to read.
+export fn minutes(count: Int) -> H.Node { H.span().says(count.toText() + " min read") }
+
+/// A card in a list, under a heading of rank `rank`. The title is the one link, and it covers the whole card.
+export fn card(held: &Card, version: Str, className: Str, rank: Str) -> H.Node {
+  H.li().class(className).holding([
+      H.article().holding([
+          cover(version),
+          H.div().class("card-text").holding([
+              H.p().class("category").says(held.label),
+              H.tag(rank).holding([H.a().href(held.href).says(held.title)]),
+              H.p().class("excerpt").says(held.summary),
+              H.p().class("dated").holding(held.notes)
+            ])
+        ])
+    ])
+}

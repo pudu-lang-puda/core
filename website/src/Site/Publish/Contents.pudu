@@ -16,7 +16,7 @@ export const HOME: Link = Link{label: "Home", href: "/"}
 const REFERENCE: Link = Link{label: "API reference", href: "/reference"}
 
 /// Folders of articles the catalogue lists, with the names of their contents.
-export const GUIDES: Map[Str, Str] = mapOf([("learn/", "Learn"), ("community/", "Community"), ("foundation/", "Foundation")])
+export const GUIDES: Map[Str, Str] = mapOf([("learn/", "Tutorials"), ("community/", "Community"), ("foundation/", "Foundation")])
 
 /// The folder of a published path, with its closing slash.
 export fn folderOf(path: Str) -> Str {
