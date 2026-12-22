@@ -1,6 +1,7 @@
 ---
 title: "Backends"
 description: "The CPU backend, the Metal and Accelerate backend, how to build the native library, and the mode order with fallback."
+level: "background"
 ---
 
 # Backends
@@ -9,13 +10,15 @@ The package runs its numerical kernels on two kinds of backend. The CPU backend 
 
 ## CPU backend
 
-The CPU backend is [Kit.Cpu](../api/compute-cpu/). It runs dense reductions, elementwise maps, and matrix products over packed 64-bit SIMD lanes from `Std.Lanes`. The worker count is checked at configuration time and must be between 1 and 256. Continuous integration runs the CPU path on `ubuntu-24.04`, `macos-14`, and `windows-latest`.
+The CPU backend is [Kit.Cpu](../api/compute-cpu/). It runs dense reductions, elementwise maps, and matrix products over packed 64-bit SIMD lanes from `Std.Lanes`. The worker count is checked at configuration time and must be between 1 and 256. Continuous integration runs the CPU path on `ubuntu-24.04`, `macos-15`, and `windows-latest`.
+
+On macOS a dense product calls the system's matrix routine, `cblas_dgemm` from Accelerate, so the CPU backend and the Accelerate path use the same routine there. On Linux and Windows the dense product runs in the `Std.Lanes` kernels. Those systems are not measured in the [measurements](measurements.md) page.
 
 ## Metal and Accelerate backend
 
 The Metal backend is [Kit.Metal](../api/compute-metal/). It uses `MPSMatrixMultiplication` and SIMD-group compute shaders written in Metal Shading Language, called through Pudu's `foreign` interface. The Accelerate path calls `cblas_dgemm` for matrix products, and the `vDSP` and `vvexp` functions for softmax. Units declare this backend for macOS only.
 
-Resident weights are a key part of the speed. A weight matrix is uploaded to device memory once and reused, which removes the largest transfer cost for repeated inference. The [measurements](measurements.md) page shows the effect.
+Resident weights are the case where the GPU wins. A weight matrix is uploaded to device memory once and reused, which removes the largest transfer cost for repeated inference. For a 512 × 512 product, the GPU takes 0.63 ms with resident FP16 weights, against 4.36 ms on the CPU kernels. With the weights sent on each call it takes 4.50 ms, no faster than the CPU. The [measurements](measurements.md) page has the full tables.
 
 ## Build the native library
 
@@ -44,6 +47,8 @@ The script calls `xcrun` and `clang`, so it needs the macOS developer tools. Thi
 | 3 | `ReferenceSimulation` | Neither is available | The reference path runs instead. |
 
 When the native library or a GPU is unavailable, for example inside a sandbox, on Linux, or on Windows, execution falls back to the next mode with no change to your code. Under `NativeGpu`, matrix products below an empirical threshold of 33,554,432 multiply-adds run on AMX, and larger products run on the GPU.
+
+Small products are the weak case. Below the threshold the Metal backend calls the Accelerate routine through its native library, which takes about twice the time of the CPU kernels: 1.48 ms against 0.84 ms for a 256 × 256 product. The CPU kernels call the same routine directly.
 
 For a run that must use the GPU, call `withStrictGpu()`. It disables the hybrid dispatch and refuses any fallback, so an unavailable GPU is reported as an error.
 

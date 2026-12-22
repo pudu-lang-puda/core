@@ -18,7 +18,7 @@ Builds the published site: the generator's configuration and its unit stubs, the
 - Command `pudu run Publish.pudu`, from the `website/` folder. [[website/build]] runs it last.
 - `SITE_URL`: the address the site is served at. One trailing slash is removed. Without it, pages carry no canonical link, no structured address, and no preview image address; no `sitemap.xml` and no `blog/feed.xml` are written; and the robots file has no `Sitemap:` line.
 - `SITE_VERIFICATION`: the token a search console gives the owner. It is written as a `google-site-verification` meta tag on the home page only. Empty when unset.
-- Reads: `../units.toml`, `site.json`, `docs/` and `pages/` (the generator's content), `template/public/`, `icons/`, `assets/`, `edge/_headers`, `edge/program.mjs`, `assets/search.js`, `assets/links.json`, `assets/theme.js`, and `.build/edge.wasm` and `.build/catalogue.tsv`.
+- Reads: `../units.toml`, `site.json`, `docs/` (with its contents `docs/learn/toc.yml`) and `pages/` (the generator's content), `template/public/`, `icons/`, `assets/`, `edge/_headers`, `edge/program.mjs`, `assets/search.js`, `assets/links.json`, `assets/theme.js`, and `.build/edge.wasm` and `.build/catalogue.tsv`.
 - Writes: `docgen.json` and one stub `pages/api/<unit>/index.md` per unit, both derived. It writes `.build/catalogue.tsv`, then `_site/`: the documents; `assets/site.<name>.css` and `assets/site.<name>.js` (the script is `site.js` and `dialog.js` in that order); `assets/search.<name>.js` (`edge/program.mjs` and `assets/search.js`); `assets/program.<name>.wasm`; `assets/catalogue.<name>.txt`; the icons at the root; `site.webmanifest`; `_headers`; `links.json`; `robots.txt`; `sitemap.xml` and `blog/feed.xml` when `SITE_URL` is set; and the generator's `xrefmap.yml`.
 - Prints the diagnostics of the generator, then `published N pages and M catalogue entries`. On failure it prints `Publish.pudu: ` and the problem and exits with 1.
 
@@ -28,6 +28,7 @@ Builds the published site: the generator's configuration and its unit stubs, the
 - `explore.html` and `404.html` are shells. Each holds only the slot from [[website/src/Site/View/Shell]], which the Worker fills.
 - Each unit's overview at `api/<unit>/index.html` is drawn by [[website/src/Site/View/Unit]].
 - `blog/index.html` is drawn by [[website/src/Site/View/Blog]], and each post by the same view.
+- `learn/index.html` is drawn by [[website/src/Site/View/Learn]] from the tutorials that [[website/src/Site/Publish/Lessons]] reads, one section per level that has tutorials. Each tutorial page is written through [[website/src/Site/Publish/Documents]].
 - Articles and generated API pages keep the generator's bodies.
 - Every page is written as a full document through [[website/src/Site/Publish/Documents]].
 - Tables of contents come from [[website/src/Site/Publish/Contents]]. Declarations and their catalogue entries come from [[website/src/Site/Publish/Declarations]]. Posts and the feed come from [[website/src/Site/Publish/Posts]].
@@ -41,6 +42,7 @@ Entries come from every unit's declarations, every guide under `learn/`, `commun
 - Each shell must hold the slot exactly once. Otherwise the build fails.
 - Each catalogue entry's kind must be one that [[website/src/Site/Catalog/Kind]] knows. Otherwise the build fails.
 - A post with a missing or bad field, an unknown category, or a date that does not exist stops the build, with the file's path.
+- A tutorial missing from `learn/toc.yml`, a contents entry with no page, or a tutorial that cannot be read stops the build, with the file's path. See [[website/src/Site/Publish/Lessons]].
 - `units.toml` must parse and declare at least one layer.
 - Each catalogue line is produced by [[website/src/Site/Catalog/Entry]], so a malformed line cannot be written.
 

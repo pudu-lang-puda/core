@@ -25,7 +25,7 @@ Depends on [[website/src/Site/Assets]], [[website/src/Site/Catalog/Kind]], [[web
 
 ## Masthead and menus
 
-- Six menu entries, each a `Menu` with its key, label, the path starts that belong to it, and its links: Learn, Projects, Docs, Blog, Community, and Foundation. The Blog entry has one link, so it is a direct link to `/blog/` and not a button. Projects links to the repository, the unit overviews, and the reference.
+- Six menu entries, each a `Menu` with its key, label, the path starts that belong to it, and its links: Learn, Projects, Docs, Blog, Community, and Foundation. The Learn menu links Get started, Tensors, Differentiation, Training, Neural networks, Attention, Inference, and All tutorials. The Blog entry has one link, so it is a direct link to `/blog/` and not a button. Projects links to the repository, the unit overviews, and the reference.
 - The menu of the current page is marked `is-current`. A menu is a button that opens its list. A menu with more than eight links (`LONG`) is set in two columns, with the class `is-long`.
 - The masthead holds the logo, the menus, a search form, a search button, the theme switch, and the menu toggle. The menu toggle is its only button that opens a panel. At 1180 pixels and below the search button keeps only its icon. The search form goes to the explorer, so it answers with no script.
 

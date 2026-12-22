@@ -1,0 +1,15 @@
+<!doctype html>
+<!-- The picture link previews show, drawn at 1200 by 630 into template/public/banner.png:
+     chrome --headless=new --hide-scrollbars --allow-file-access-from-files --window-size=1200,630 --screenshot=template/public/banner.png "file://$PWD/icons/banner.html" -->
+<meta charset="utf-8">
+<style>
+  * { margin: 0; }
+  body { position: relative; width: 1200px; height: 630px; overflow: hidden; background: #08142f; }
+  div { position: absolute; inset: 0; }
+  .art { background: url("../template/public/position-encoding.png") right / cover; image-rendering: pixelated; }
+  .shade { background: linear-gradient(90deg, #08142f 30%, #08142fd9 48%, #08142f55 70%, #08142f00 88%); }
+  img { position: absolute; top: 50%; left: 88px; width: 640px; transform: translateY(-50%); }
+</style>
+<div class="art"></div>
+<div class="shade"></div>
+<img src="../template/public/lockup-dark.svg" alt="">

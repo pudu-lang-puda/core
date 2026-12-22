@@ -1,0 +1,19 @@
+/** @Site.Reading — how long a text takes to read */
+module Site.Reading
+
+/// Words an unhurried reader takes in a minute.
+const WORDS_PER_MINUTE: Int = 220
+
+/// The words of some markup, without its tags.
+fn wordsIn(markup: Str) -> Int {
+  let plain = markup.split("<").map(fn(piece: Str) -> Str {
+      let end = piece.indexOf(">")
+
+      if end < 0 { piece } else { piece.drop(end + 1) }
+    }).join(" ").replace("\n", " ")
+
+  plain.split(" ").filter(|word: Str| !word.isEmpty()).length()
+}
+
+/// The minutes some markup takes to read, at least one.
+export fn minutesOf(markup: Str) -> Int { wordsIn(markup) / WORDS_PER_MINUTE + 1 }

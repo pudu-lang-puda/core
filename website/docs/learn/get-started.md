@@ -1,6 +1,7 @@
 ---
 title: "Get started"
 description: "Install the core package, multiply two matrices, and build the program as a native executable."
+level: "basic"
 ---
 
 # Get started
@@ -12,7 +13,7 @@ No release of the core package has been published yet, so the steps below instal
 ## Requirements
 
 - Pudu 0.1.5. The package declares `language = ">=0.1.5 <0.2.0"` in `pudu.toml`.
-- macOS, Linux, or Windows for the CPU backend. Continuous integration runs on `ubuntu-24.04`, `macos-14`, and `windows-latest`.
+- macOS, Linux, or Windows for the CPU backend. Continuous integration runs on `ubuntu-24.04`, `macos-15`, and `windows-latest`.
 - Optional: an Apple Silicon Mac for the Metal and Accelerate backend. See [Backends](backends.md).
 
 ## Create a project and install

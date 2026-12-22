@@ -31,7 +31,7 @@ fn lossAndGradients(model: &Module, parameters: &Store, x: &Tensor, y: &Tensor) 
   let (t2, target) = Tape.constant(&t1, *y)
 
   // Forward pass.
-  let start = Modules.Pass{tape: t2, bound: bound, settings: Modules.TRAINING, stream: Streams.seeded(0), prefix: "", updates: []}
+  let start = Modules.begin(&t2, &bound, Modules.TRAINING, Streams.seeded(0))
   let (pass, prediction) = Modules.run(model, &start, &input)?
   let (t3, loss) = Regression.mse(&pass.tape, &prediction, &target)?
 
@@ -53,7 +53,7 @@ linear.weight = [2.000000000000013]
 linear.bias = [0.9999999999999791]
 ```
 
-The slope and the intercept come back to about fourteen digits, which is what one should expect from noiseless data in double precision. Run it again and the same digits appear, since random numbers come from a seeded stream that is passed along explicitly. The full listing is in the [training guide](../learn/training.md).
+The slope and the intercept come back to about fourteen digits, which is what one should expect from noiseless data in double precision. Run it again and the same digits appear, since random numbers come from a seeded stream that is passed along explicitly. The full listing is in the [training tutorial](../learn/training.md).
 
 ## When something does not fit
 
@@ -61,15 +61,15 @@ Much of the time spent on numerical code goes into finding out why it did not ru
 
 The same principle applies when the package is asked for something it cannot do. If no registered backend supports an operation for a given dtype, the default runtime says so. It does not quietly cast the tensor to another type so the call succeeds, because that would change your results without telling you.
 
-Gradients get a check of their own. The package can compare the gradient it derived with one estimated by nudging every input up and down and measuring the change. For the sum of squares of a 2 by 2 matrix the two agree to within 1e-9. The [differentiation guide](../learn/differentiation.md) shows how to run the same test on a function of your own, and we recommend doing so before trusting any new operation.
+Gradients get a check of their own. The package can compare the gradient it derived with one estimated by nudging every input up and down and measuring the change. For the sum of squares of a 2 by 2 matrix the two agree to within 1e-9. The [differentiation tutorial](../learn/differentiation.md) shows how to run the same test on a function of your own, and we recommend doing so before trusting any new operation.
 
 ## How fast it is today
 
-We measured the package on an Apple M1 with 8 GB of memory, a modest machine and a useful one to measure ourselves against. Multiplying two 256 by 256 matrices takes 49 milliseconds on our portable CPU kernels and 1.0 millisecond through Apple's Accelerate framework. At 512 by 512, with the weights already resident on the GPU in half precision, the time falls from 223 milliseconds to 0.64.
+We measured the package on an Apple M1 with 8 GB of memory, a modest machine and a useful one to measure ourselves against. Multiplying two 256 by 256 matrices takes 47 milliseconds when the program runs in the interpreter and 0.8 milliseconds when it is built natively. At 512 by 512 the CPU kernels take 4.4 milliseconds, and the GPU takes 0.63 milliseconds with the weights already resident in half precision, a ratio of about 7.
 
-That last ratio, close to 350, needs some context. The baseline is our own portable code and not a tuned linear algebra library. The GPU works in half precision. And the cost of moving the weights to the device was paid beforehand. The largest difference between the two results was 6.9e-6. As a statement about this package on this machine, the number is accurate. It would be a mistake to read it as a comparison with anyone else's software.
+That ratio needs some context. On macOS the CPU kernels call the system's matrix routine, so the comparison is already with a tuned routine, and the gain comes mostly from the GPU and from the weights staying on the device. The GPU works in half precision. The cost of moving the weights to the device was paid beforehand, and with the weights sent on each call the GPU takes 4.5 milliseconds, no faster than the CPU. The largest difference between the two results was 6.9e-6. As a statement about this package on this machine, the number is accurate. It would be a mistake to read it as a comparison with anyone else's software.
 
-We have also run pretrained models through the same path. SmolLM2-135M generates about 3.2 tokens per second on that machine, and Qwen2.5-0.5B-Instruct about 3.9. Those are not speeds you would build a product on. What mattered to us at this stage was that the tokens were right. The [measurements](../learn/measurements.md) page records how closely the outputs agree, together with the commands needed to repeat every run.
+We have also run pretrained models through the same path. SmolLM2-135M generates 8 to 9 tokens per second on that machine, and Qwen2.5-0.5B-Instruct about 4. Those are not speeds you would build a product on. What mattered to us at this stage was that the tokens were right. The [measurements](../learn/measurements.md) page records how closely the outputs agree, together with the commands needed to repeat every run.
 
 ## What is missing
 
@@ -79,10 +79,10 @@ There is no support for NVIDIA GPUs. A backend for them would follow the structu
 
 Memory is the limit you are most likely to notice. A tensor declared as 32-bit is rounded to 32-bit values, yet by default it is stored in 64-bit lanes. We chose this so that one set of kernels could be written and verified before we multiplied the work by the number of storage formats. The arithmetic stays correct, but the storage uses more memory than it needs. Compact storage exists for the cases where that matters most. Making it the ordinary case is still work to do.
 
-The distributed unit has a similar status. Its collectives and parallel schedules are implemented and tested inside a single process. Nothing in the package sends a tensor over a network. The [limitations](../learn/limitations.md) page keeps the full list, and we would rather you read it before you start than find out halfway through a project.
+The distributed unit has a similar status. Replicas and the tensor and pipeline schedules run inside one process. Collectives between processes run over sockets on one machine, and they give the same bits as the in-process collectives. Nothing is qualified across several machines. The [limitations](../learn/limitations.md) page keeps the full list, and we would rather you read it before you start than find out halfway through a project.
 
 ## Where to go from here
 
-If you would like to try it, [Get started](../learn/get-started.md) takes you from an empty folder to a running program. The guides on [tensors](../learn/tensors.md), [differentiation](../learn/differentiation.md), and [training](../learn/training.md) build on one another in that order. Every program printed in them was run before it was published, and the output shown is the output it produced.
+If you would like to try it, [Get started](../learn/get-started.md) takes you from an empty folder to a running program. The tutorials on [tensors](../learn/tensors.md), [differentiation](../learn/differentiation.md), and [training](../learn/training.md) build on one another in that order. Every program printed in them was run before it was published, and the output shown is the output it produced.
 
 If you would like to help, the most valuable thing right now is a report of something that broke, with the command you ran and what you saw. The [community](../community/index.md) page explains where to send it and how to propose a change. The design records are public too, so you can read why a decision was made and tell us if the reason no longer holds.

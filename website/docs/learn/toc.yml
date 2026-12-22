@@ -1,18 +1,60 @@
-- name: Get started
-  href: get-started.md
-- name: Tensors
-  href: tensors.md
-- name: Differentiation
-  href: differentiation.md
-- name: Training
-  href: training.md
-- name: Inference
-  href: inference.md
-- name: Backends
-  href: backends.md
-- name: Measurements
-  href: measurements.md
-- name: Architecture
-  href: architecture.md
-- name: Limitations
-  href: limitations.md
+- name: Basics
+  items:
+    - name: Get started
+      href: get-started.md
+    - name: Tensors
+      href: tensors.md
+    - name: Reductions and statistics
+      href: statistics.md
+    - name: Random numbers
+      href: random-numbers.md
+    - name: Linear systems
+      href: linear-systems.md
+    - name: Precision
+      href: precision.md
+    - name: Differentiation
+      href: differentiation.md
+    - name: Training
+      href: training.md
+- name: Building models
+  items:
+    - name: Classification
+      href: classification.md
+    - name: Neural networks
+      href: networks.md
+    - name: Datasets and batches
+      href: data.md
+    - name: Optimizers and schedules
+      href: optimizers.md
+    - name: The training loop
+      href: trainer.md
+    - name: Convolution
+      href: convolution.md
+    - name: Cross-validation
+      href: model-selection.md
+    - name: Saving weights
+      href: saving-models.md
+    - name: Text and inference
+      href: inference.md
+- name: Going further
+  items:
+    - name: Attention
+      href: attention.md
+    - name: Second derivatives
+      href: second-order.md
+    - name: Quantized weights
+      href: quantization.md
+    - name: Low-rank adapters
+      href: low-rank-adapters.md
+    - name: Replicas
+      href: replicas.md
+- name: Behind the package
+  items:
+    - name: Backends
+      href: backends.md
+    - name: Measurements
+      href: measurements.md
+    - name: Architecture
+      href: architecture.md
+    - name: Limitations
+      href: limitations.md

@@ -1,0 +1,140 @@
+/** @Website.Examples — runs every program printed in the tutorials and the blog, and compares what it prints with the page
+ *
+ * Run it from the repository's root: `pudu run website/Examples.pudu`, or with the names of pages
+ * to check only those. A program is a fenced `pudu` block that declares a module, and the next
+ * fenced `text` block is what the page says it prints.
+ */
+
+module Examples
+
+import Std.Env as Env
+import Std.Io as Io
+import Std.Process as Process
+
+/// Where pages with programs are kept, and where the programs are written to be run.
+const FOLDERS: Array[Str] = ["website/docs/learn", "website/docs/blog"]
+const OUT: Str = ".build/examples"
+const FENCE: Str = "```"
+
+/** @Website.Examples.Block — a fenced block */
+type Block = { language: Str, lines: Array[Str] }
+
+/** @Website.Examples.Program — a printed program, and what its page says it prints */
+type Program = { page: Str, name: Str, source: Str, printed: Array[Str] }
+
+/// The fenced blocks of a page, in order.
+fn blocks(lines: &Array[Str]) -> Array[Block] {
+  var found: Array[Block] = []
+  var held: Array[Str] = []
+  var language = ""
+  var inside = false
+
+  for line in *lines {
+    if line.startsWith(FENCE) {
+      if inside { found = found.push(Block{language: language, lines: held}) } else {
+        language = line.drop(FENCE.length()).trim()
+        held = []
+      }
+
+      inside = !inside
+    } else if inside { held = held.push(line) }
+  }
+
+  found
+}
+
+/// The module a block declares, or nothing for a fragment.
+fn declared(block: &Block) -> Option[Str] {
+  let heads = block.lines.filter(|line: Str| line.startsWith("module "))
+
+  if block.language != "pudu" || heads.isEmpty() { None } else { Some(heads[0].drop(7).trim()) }
+}
+
+/// What a page says the program at `at` prints: the first `text` block before the next program.
+fn printedAfter(held: &Array[Block], at: Int) -> Option[Array[Str]] {
+  for next in at + 1..held.length() {
+    if held[next].language == "text" { return Some(held[next].lines) }
+    if held[next].language == "pudu" { return None }
+  }
+
+  None
+}
+
+/// The programs of a page. One without its output is refused.
+fn programs(page: Str, lines: &Array[Str]) -> Result[Array[Program], Str] {
+  let held = blocks(lines)
+  var found: Array[Program] = []
+
+  for at in 0..held.length() {
+    if let Some(name) = declared(&held[at]) {
+      let Some(printed) = printedAfter(&held, at) else { return Err(page + ": " + name + " has no output after it") }
+
+      found = found.push(Program{page: page, name: name, source: held[at].lines.join("\n") + "\n", printed: printed})
+    }
+  }
+
+  Ok(found)
+}
+
+/// Runs a program and compares its output with the page, line by line.
+fn verify(held: &Program) -> Result[(), Str] {
+  let folder = OUT + "/" + held.page.replace(".md", "")
+  let path = folder + "/" + held.name + ".pudu"
+  let label = held.page + ": " + held.name
+
+  if !Io.exists(folder) { Io.makeDirectory(folder)? }
+
+  Io.write(path, held.source)?
+
+  let run = Process.run("pudu", &["run", path])?
+
+  if !Process.isSuccess(&run) { return Err(label + " failed\n" + run.output + run.errors) }
+
+  let seen = Process.trimmedOutput(&run).split("\n")
+  let wanted = held.printed.join("\n").trim().split("\n")
+
+  for at in 0..seen.length() {
+    if at >= wanted.length() || seen[at].trim() != wanted[at].trim() { return Err(label + " prints\n  " + seen[at] + "\nwhere the page has\n  " + (if at < wanted.length() { wanted[at] } else { "nothing" })) }
+  }
+
+  if seen.length() < wanted.length() { Err(label + " stops before\n  " + wanted[seen.length()]) } else { Ok(()) }
+}
+
+/// Checks the pages named, or every page, and answers how many programs were run.
+fn checked(only: &Array[Str]) -> Result[Int, Str] {
+  var count = 0
+
+  for folder in FOLDERS {
+    for page in Io.list(folder)?.filter(|name: Str| name.endsWith(".md") && (only.isEmpty() || only.contains(name.replace(".md", "")))) {
+      for held in programs(page, &Io.readLines(folder + "/" + page)?)? {
+        verify(&held)?
+
+        let _ = Io.writeLine("ok " + page + " " + held.name)
+
+        count = count + 1
+      }
+    }
+  }
+
+  Ok(count)
+}
+
+fn main() -> Int {
+  if !Io.exists(OUT) {
+    let _ = Io.makeDirectory(".build")
+    let _ = Io.makeDirectory(OUT)
+  }
+
+  match checked(&Env.all()) {
+    case Ok(count) => {
+      let _ = Io.writeLine("checked " + count.toText() + " programs")
+
+      if count == 0 { 1 } else { 0 }
+    }
+    case Err(problem) => {
+      let _ = Io.writeErrorLine("Examples.pudu: " + problem)
+
+      1
+    }
+  }
+}

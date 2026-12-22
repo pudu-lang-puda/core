@@ -17,18 +17,11 @@ export const INDEX: Str = "blog/index.html"
 /// Whether a page is a post.
 export fn isPost(page: &Docgen.Page) -> Bool { page.path.startsWith(FOLDER) && page.path != INDEX }
 
-/// A body without the heading the generator puts first: the page of a post opens with its title.
-fn untitled(body: Str) -> Str {
-  let end = body.indexOf("</h1>")
-
-  if end < 0 { body } else { body.drop(end + 5) }
-}
-
 /// What a post's file declares.
 fn draft(page: &Docgen.Page) -> Draft {
   let field = |key: Str| Meta.textOr(&page.meta, key, "")
 
-  Draft{path: "/" + Layout.clean(page.path), title: page.title, summary: page.summary, author: field("author"), category: field("category"), date: field("date"), body: Layout.cleaned(untitled(page.body))}
+  Draft{path: "/" + Layout.clean(page.path), title: page.title, summary: page.summary, author: field("author"), category: field("category"), date: field("date"), body: Layout.cleaned(Layout.untitled(page.body))}
 }
 
 /// Every post, the newest first. One that cannot be read stops the build.

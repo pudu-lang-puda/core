@@ -19,3 +19,6 @@ datasets/
 .research/
 native/metal/libkit_metal.dylib
 native/metal/*.metallib
+
+# Programs printed in the tutorials, written out to be run.
+.build/

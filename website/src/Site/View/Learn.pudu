@@ -1,0 +1,61 @@
+/** @Site.View.Learn — the tutorials by level, and the page of one */
+module Site.View.Learn
+
+import Std.Html.Build {Building}
+import Std.Html.Build as H
+import Std.Html as Html
+import Site.Learn.Lesson {Lesson, Level}
+import Site.Learn.Lesson as Lessons
+import Site.View.Article as Article
+import Site.View.Card {Banner, Card}
+import Site.View.Card as Cards
+
+/// The card of a tutorial, numbered by its place in the level.
+fn card(lesson: &Lesson, place: Int, version: Str) -> H.Node {
+  Cards.card(&Card{href: lesson.path, title: lesson.title, label: Lessons.info(lesson.level).label + " " + place.toText(), summary: lesson.summary, notes: [Cards.minutes(lesson.minutes)]}, version, "card", "h3")
+}
+
+/// One level with its cards, or nothing when it has none.
+fn level(held: Level, lessons: &Array[Lesson], version: Str) -> H.Node {
+  let own = Lessons.at(held, lessons)
+
+  if own.isEmpty() { return H.nothing() }
+
+  let info = Lessons.info(held)
+
+  H.section().class("level").id(info.key).holding([
+      H.h2().says(info.label),
+      H.p().class("level-lead").says(info.summary),
+      H.ul().class("cards").holding((0..own.length()).toArray().map(|place: Int| card(&own[place], place + 1, version)))
+    ])
+}
+
+/// The tutorials, one section to a level.
+export fn index(lessons: &Array[Lesson], version: Str) -> Html.Html {
+  let present = Lessons.LEVELS.filter(|held: Level| !Lessons.at(held, lessons).isEmpty())
+
+  let levels = Lessons.LEVELS.map(|held: Level| level(held, lessons, version))
+
+  H.div().class("blog learn wrap").holding([
+      H.header().class("blog-head").holding([
+          H.h1().says("Tutorials"),
+          H.p().says("From a first tensor to adapters and quantized weights. Every program is complete, and every output shown was printed by the program above it."),
+          H.nav().class("level-links").label("Levels").holding(present.map(|held: Level| H.a().href("#" + Lessons.info(held).key).says(Lessons.info(held).label)))
+        ])
+    ].concat(levels)).html()
+}
+
+/// The page of a tutorial: its banner, then the text between the contents and its own headings.
+export fn page(lesson: &Lesson, article: &Article.Article) -> Html.Html {
+  let opening = H.div().class("wrap opening-post").holding([
+      H.p().class("category").says(Lessons.info(lesson.level).label),
+      H.h1().says(lesson.title),
+      H.p().class("byline").says(lesson.summary),
+      H.p().class("dated").holding([Cards.minutes(lesson.minutes)])
+    ])
+
+  H.div().class("lesson").holding([
+      H.header().holding([Cards.banner(&Banner{className: "post-banner", children: [opening]})]),
+      Article.layout(article)
+    ]).html()
+}

@@ -28,14 +28,17 @@ import Site.Catalog.Store as Stores
 import Site.Constants as Constants
 import Site.Facts.Units {Layer, Unit}
 import Site.Facts.Units as Units
+import Site.Learn.Lesson {Lesson}
 import Site.Publish.Contents as Shelves
 import Site.Publish.Declarations as Declarations
 import Site.Publish.Documents as Documents
+import Site.Publish.Lessons as Course
 import Site.Publish.Posts as Feed
 import Site.Seo as Seo
 import Site.View.Blog as Blog
 import Site.View.Home as Home
 import Site.View.Layout as Layout
+import Site.View.Learn as Learn
 import Site.View.Reference as Reference
 import Site.View.Shell as Shell
 import Site.View.Unit as Overview
@@ -146,14 +149,14 @@ fn addressed(address: Str, pages: &Array[Docgen.Page], posts: &Array[Post]) -> A
 type Setting = { address: Str, year: Str, verification: Str }
 
 /// The plan with this program's documents, assets, and headers in place of the generator's.
-fn planned(built: &Build.Built, pages: &Array[Docgen.Page], posts: &Array[Post], units: &Array[Unit], setting: &Setting) -> Result[Docgen.Plan, Str] {
+fn planned(built: &Build.Built, pages: &Array[Docgen.Page], posts: &Array[Post], lessons: &Array[Lesson], units: &Array[Unit], setting: &Setting) -> Result[Docgen.Plan, Str] {
   let version = versionOf(&built.plan.resources)
   let style = Assets.style(&readAll(&SHEETS)?, version)
   let script = readAll(&SCRIPTS)?.join("\n")
   let theme = Io.read(THEME)?.trim()
   let loaded = searching()?
   let bundle = Assets.Bundle{style: "/assets/site." + Assets.nameOf(style) + ".css", script: "/assets/site." + Assets.nameOf(script) + ".js", theme: theme, version: version, search: loaded.map(|held: Docgen.Resource| "/" + held.path)}
-  let library = Documents.Library{site: Layout.Site{url: setting.address, year: setting.year, verification: setting.verification, assets: bundle}, shelves: Shelves.shelves(&built.books, units), posts: *posts}
+  let library = Documents.Library{site: Layout.Site{url: setting.address, year: setting.year, verification: setting.verification, assets: bundle}, shelves: Shelves.shelves(&built.books, units), posts: *posts, lessons: *lessons}
   let files = [
     Docgen.Artifact{path: bundle.style.drop(1), content: style},
     Docgen.Artifact{path: bundle.script.drop(1), content: script},
@@ -227,7 +230,16 @@ fn publish(address: Str, verification: Str) -> Result[Str, Str] {
     case Err(problems) => { return Err(told(&problems)) }
   }
   let posts = Feed.read(&built.pages)?
-  let pages = built.pages.map(|page: Docgen.Page| if page.path == "index.html" { Docgen.Page{..page, body: H.render(&Home.page(&posts)), headings: [], links: []} } else if page.path == Feed.INDEX { Docgen.Page{..page, body: H.render(&Blog.index(&posts, versionOf(&built.plan.resources)))} } else { page })
+  let Some(contents) = Shelves.shelves(&built.books, &units).get(Course.FOLDER) else { return Err("the tutorials have no contents") }
+  let lessons = Course.read(&built.pages, &contents)?
+  let version = versionOf(&built.plan.resources)
+  let drawings = mapOf([("index.html", H.render(&Home.page(&posts))), (Feed.INDEX, H.render(&Blog.index(&posts, version))), (Course.INDEX, H.render(&Learn.index(&lessons, version)))])
+  let pages = built.pages.map(fn(page: Docgen.Page) -> Docgen.Page {
+      match drawings.get(page.path) {
+        case Some(body) => Docgen.Page{..page, body: body, headings: [], links: []}
+        case None => page
+      }
+    })
   var listed: Array[Entry] = []
 
   for held in declared { listed = listed.concat(Declarations.entries(&held)) }
@@ -241,7 +253,7 @@ fn publish(address: Str, verification: Str) -> Result[Str, Str] {
   // The plan carries the catalogue to browsers, so it is written first.
   place(CATALOGUE, Stores.write(&units.map(|unit: Unit| unit.name), &listed))?
 
-  let plan = planned(&built, &pages, &posts, &units, &Setting{address: address, year: loaded.input.today.take(4), verification: verification})?
+  let plan = planned(&built, &pages, &posts, &lessons, &units, &Setting{address: address, year: loaded.input.today.take(4), verification: verification})?
   let empty = slotless(&plan)
 
   if !empty.isEmpty() { return Err("no slot for the edge host in " + empty.join(", ")) }

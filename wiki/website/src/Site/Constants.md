@@ -29,7 +29,7 @@ The names, addresses, and public paths that more than one module uses. It import
 | `SMALL_ICON_PATH` | `/icon-192.png` |
 | `LARGE_ICON_PATH` | `/icon-512.png` |
 | `MANIFEST_PATH` | `/site.webmanifest` |
-| `SOCIAL_IMAGE_PATH` | `/public/share.png` |
+| `SOCIAL_IMAGE_PATH` | `/public/banner.png`, 1200 by 630, the organization banner's artwork with the logo. |
 | `LOCKUP_PATH` | `/public/lockup-dark.svg` |
 | `FONT_PATH` | `/public/fonts/montserrat.woff2` |
 | `HERO_PATH` | `/public/position-encoding.png` |

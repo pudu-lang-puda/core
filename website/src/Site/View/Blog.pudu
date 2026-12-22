@@ -1,22 +1,16 @@
-/** @Site.View.Blog — the index of the blog and the page of a post
- *
- * Cards and posts share one banner, the position-encoding matrix of the home page. On a card it
- * carries the foundation's logo; on a page, which has the logo above it, the title of the post.
- */
-
+/** @Site.View.Blog — the index of the blog and the page of a post */
 module Site.View.Blog
 
 import Std.Html.Build {Building}
 import Std.Html.Build as H
 import Std.Html as Html
-import Std.Types.Ui {PropsWithChildren}
-import Site.Assets as Assets
 import Site.Blog.Post {Post}
 import Site.Blog.Post as Posts
-import Site.Constants as Constants
 import Site.Types {Link}
 import Site.View.Article as Article
 import Site.View.Article {Section}
+import Site.View.Card {Banner, Card}
+import Site.View.Card as Cards
 
 /// Where the feed is published.
 export const FEED: Str = "/blog/feed.xml"
@@ -24,39 +18,17 @@ export const FEED: Str = "/blog/feed.xml"
 /** @Site.View.Blog.Reading — a post with what surrounds it */
 export type Reading = { post: Post, trail: Array[Link], sections: Array[Section], newer: Option[Link], older: Option[Link], editUrl: Str }
 
-/** @Site.View.Blog.Banner — the art behind a logo, or behind the opening of a post */
-type Banner = PropsWithChildren[{className: Str}, H.Node]
-
-fn banner(given: &Banner) -> H.Node { H.div().class("banner " + given.className).holding(given.children) }
-
-/// The logo on the art. The link beside it already names the post, so the picture says nothing.
-fn cover(version: Str) -> H.Node {
-  banner(&Banner{className: "cover", children: [H.img().src(Assets.versioned(Constants.LOCKUP_PATH, version)).alt("").at("width", "204").at("height", "60")]})
-}
-
 /// When a post was published and how long it takes to read.
-fn dated(post: &Post) -> H.Node { H.p().class("dated").holding([H.time().at("datetime", Posts.dayOf(post)).says(Posts.dateOf(post)), H.span().says(post.minutes.toText() + " min read")]) }
+fn dated(post: &Post) -> Array[H.Node] { [H.time().at("datetime", Posts.dayOf(post)).says(Posts.dateOf(post)), Cards.minutes(post.minutes)] }
 
-/// A post in a list. The title is the one link, and it covers the whole card.
-fn card(post: &Post, version: Str, className: Str) -> H.Node {
-  H.li().class(className).holding([
-      H.article().holding([
-          cover(version),
-          H.div().class("card-text").holding([
-              H.p().class("category").says(Posts.info(post.category).label),
-              H.h2().holding([H.a().href(post.path).says(post.title)]),
-              H.p().class("excerpt").says(post.summary),
-              dated(post)
-            ])
-        ])
-    ])
-}
+/// The card of a post.
+fn cardOf(post: &Post) -> Card { Card{href: post.path, title: post.title, label: Posts.info(post.category).label, summary: post.summary, notes: dated(post)} }
 
 /// The index: the newest post across the page, the others in columns under it.
 export fn index(posts: &Array[Post], version: Str) -> Html.Html {
   var cards: Array[H.Node] = []
 
-  for post in *posts { cards = cards.push(card(&post, version, if cards.isEmpty() { "card is-first" } else { "card" })) }
+  for post in *posts { cards = cards.push(Cards.card(&cardOf(&post), version, if cards.isEmpty() { "card is-first" } else { "card" }, "h2")) }
 
   H.div().class("blog wrap").holding([
       H.header().class("blog-head").holding([
@@ -83,11 +55,11 @@ export fn page(reading: &Reading) -> Html.Html {
       H.p().class("category").says(Posts.info(post.category).label),
       H.h1().says(post.title),
       H.p().class("byline").says("By " + post.author),
-      dated(&post)
+      H.p().class("dated").holding(dated(&post))
     ])
 
   H.article().class("post").holding([
-      H.header().holding([banner(&Banner{className: "post-banner", children: [opening]})]),
+      H.header().holding([Cards.banner(&Banner{className: "post-banner", children: [opening]})]),
       H.div().class("wrap post-body").holding([
           H.div().class("post-text").holding([
               Article.trail(&reading.trail),

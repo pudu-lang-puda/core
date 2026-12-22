@@ -13,7 +13,7 @@ aliases: [Post, Blog post]
 
 A post of the blog, read from what its Markdown file declares about itself: its title, description, author, category, and date. Reading the post also gives its reading time.
 
-Depends on [[website/src/Site/Types]]. [[website/src/Site/Seo]], [[website/src/Site/View/Blog]], [[website/src/Site/Publish/Posts]], and [[website/src/Site/Publish/Documents]] use it.
+Depends on [[website/src/Site/Reading]] and [[website/src/Site/Types]]. [[website/src/Site/Seo]], [[website/src/Site/View/Blog]], [[website/src/Site/Publish/Posts]], and [[website/src/Site/Publish/Documents]] use it.
 
 ## Exports
 
@@ -39,7 +39,7 @@ Depends on [[website/src/Site/Types]]. [[website/src/Site/Seo]], [[website/src/S
 ## Behaviour
 
 - `read` refuses a draft with an empty title, an empty description, or an empty author, with a category key it does not know, and with a date that is not exactly one existing day in `%Y-%m-%d`. A date is accepted only when it renders back to the same text, so `2026-02-30` is refused.
-- The reading time is the number of words in the body, with tags removed, divided by 220, plus one. It is at least one minute.
+- The reading time is `Reading.minutesOf` of the body: the words with tags removed, divided by 220 and rounded up, never less than one minute.
 - `newest` sorts by moment, newest first. Posts of one day keep the order of their titles.
 
 ## Invariants
@@ -66,6 +66,7 @@ Depends on [[website/src/Site/Types]]. [[website/src/Site/Seo]], [[website/src/S
 - [[website/_MOC]]
 - [[website/src/Site/Publish/Documents]]
 - [[website/src/Site/Publish/Posts]]
+- [[website/src/Site/Reading]]
 - [[website/src/Site/Seo]]
 - [[website/src/Site/Types]]
 - [[website/src/Site/View/Blog]]
