@@ -77,7 +77,7 @@ fn runLangScenario() -> Result[LangFacts, KitError] {
       cacheParityErr: maxDiff(&lastFull, &stepVals),
       gemmaOk: gemmaOut.logits.shape == [2, 16],
       bertOk: bertOut.logits.shape == [2, 16],
-      qwen2Ok: qwenOut.logits.shape == [2, 16] && Transformer.familySpec(Spec.Qwen2).qkvBias,
+      qwen2Ok: qwenOut.logits.shape == [2, 16] && Transformer.familySpec(Spec.Qwen2)?.qkvBias,
       t5BucketOk: t5BucketOk,
       yarnOk: yarn.seqLen == 8 && yarn.halfDim == 2
     })

@@ -24,7 +24,8 @@ export fn modelConfigSchema() -> Validator.Validator[ModelConfig] {
       Rules.check("numLayers", |c: ModelConfig| c.numLayers, |v: Int| v > 0, "MDL0103", "Model numLayers must be positive."),
       Rules.check("headDiv", |c: ModelConfig| c, |c: ModelConfig| c.numHeads > 0 && c.hiddenSize % c.numHeads == 0, "MDL0104", "hiddenSize must be divisible by positive numHeads."),
       Rules.check("kvDiv", |c: ModelConfig| c, |c: ModelConfig| c.numKvHeads > 0 && c.numHeads % c.numKvHeads == 0, "MDL0105", "numHeads must be divisible by positive numKvHeads."),
-      Rules.check("eps", |c: ModelConfig| c.rmsNormEps, |e: Float64| F.isFinite(e) && e > 0.0, "MDL0106", "Normalization epsilon must be finite and positive.")
+      Rules.check("eps", |c: ModelConfig| c.rmsNormEps, |e: Float64| F.isFinite(e) && e > 0.0, "MDL0106", "Normalization epsilon must be finite and positive."),
+      Rules.check("maxSeqLen", |c: ModelConfig| c.maxSeqLen, |v: Int| v > 0, "MDL0107", "Model maxSeqLen must be positive.")
     ])
 }
 

@@ -5,7 +5,7 @@ module Kit.Arch.Language.RuntimeForward
 import Std.Lanes as Lanes
 import Std.Math.Float as F
 import Std.Option as Option
-import Kit.Arch.Language.Transformer {ForwardOutput, LayerCache}
+import Kit.Arch.Language.Transformer {FamilySpec, ForwardOutput, LayerCache}
 import Kit.Arch.Language.Transformer as Transformer
 import Kit.Compute.Contracts.Precision as Precision
 import Kit.Compute.Dispatch.Diagnostics as Diag
@@ -112,12 +112,14 @@ export fn forwardHiddenWithRuntime(
   pastCaches: &Array[LayerCache]
 ) -> Result[(Tensor, Array[LayerCache], DispatchReport), KitError] {
   let cfg = ModelSchemas.enforceConfig(*config)?
-  let fSpec = Transformer.familySpec(cfg.family)
+  let fSpec = Transformer.familySpec(cfg.family)?
   let seqLen = tokenIds.length()
 
-  if seqLen == 0 { return Error.fail(Error.InvalidArgument, "RuntimeForward requires at least one token") }
-
   let pastLen = if pastCaches.isEmpty() { 0 } else { pastCaches[0].seqLen }
+
+  Transformer.enforceContext(&cfg, pastLen, seqLen)?
+  enforceRuntimeRules(&cfg, &fSpec, pastLen + seqLen)?
+
   let d = cfg.hiddenSize
   let hDim = Spec.headDim(&cfg)
   let embedW = Stores.get(weights, "embed.weight")?
@@ -149,9 +151,9 @@ export fn forwardHiddenWithRuntime(
     var vFlat = Runtimes.matmul(runtime, &normed1, &wv)?
 
     if fSpec.qkvBias {
-      qFlat = addOptionalBias(runtime, &qFlat, weights, prefix + "attn.bq")?
-      kFlat = addOptionalBias(runtime, &kFlat, weights, prefix + "attn.bk")?
-      vFlat = addOptionalBias(runtime, &vFlat, weights, prefix + "attn.bv")?
+      qFlat = addBias(runtime, &qFlat, weights, prefix + "attn.bq")?
+      kFlat = addBias(runtime, &kFlat, weights, prefix + "attn.bk")?
+      vFlat = addBias(runtime, &vFlat, weights, prefix + "attn.bv")?
     }
 
     rep = logOp(&rep, "attn.wq", &device, &qFlat)
@@ -218,10 +220,23 @@ export fn forwardHiddenWithRuntime(
   Ok((finalHidden, nextCaches, rep))
 }
 
-fn addOptionalBias(runtime: &Runtime, x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitError] {
-  let Ok(bias) = Stores.get(weights, key) else { return Ok(*x) }
+/// Refuses a family whose rules the runtime operations do not implement. A sliding window changes
+/// nothing until the context is longer than the window.
+fn enforceRuntimeRules(config: &ModelConfig, spec: &FamilySpec, totalLen: Int) -> Result[(), KitError] {
+  let implemented = spec.useRope && spec.useRmsNorm && !spec.gemmaNormShift && spec.gatedMlp && !spec.useGeluGate && !spec.parallelResidual
 
-  Runtimes.binary(runtime, Elementwise.Add, x, &bias)
+  if !implemented {
+    return Error.fail(Error.UnsupportedOperation, "family " + show(config.family) + " needs rules the runtime path does not implement")
+  }
+  if spec.slidingWindow > 0 && totalLen > spec.slidingWindow {
+    return Error.fail(Error.UnsupportedOperation, "the runtime path does not implement a context longer than the sliding window of " + spec.slidingWindow.toText())
+  }
+
+  Ok(())
+}
+
+fn addBias(runtime: &Runtime, x: &Tensor, weights: &Store, key: Str) -> Result[Tensor, KitError] {
+  Runtimes.binary(runtime, Elementwise.Add, x, &Stores.get(weights, key)?)
 }
 
 fn logOp(rep: &DispatchReport, op: Str, device: &Device, out: &Tensor) -> DispatchReport {
