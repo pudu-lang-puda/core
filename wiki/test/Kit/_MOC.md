@@ -9,7 +9,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/AutogradTest|AutogradTest]] | Reverse-mode gradients, accumulation, pause, higher-order backward, and gradient checking. |
 | [[test/Kit/NnTest|NnTest]] | Parameter stores, seeded schemes, layers, normalization, composition, attention, recurrence, and losses. |
 | [[test/Kit/OptimTest|OptimTest]] | Schedules, gradient clipping, parameter groups, and optimizer update rules. |
-| [[test/Kit/AutogradPointwiseTest|AutogradPointwiseTest]] | Derivatives of smooth, selection, and activation operations, with success, failure, regression, and diagnostic cases (design). |
 | [[test/Kit/StorageCodecTest|StorageCodecTest]] | Exact element codecs against independent reference bytes, archive file layout, and checkpoint resume. |
 | [[test/Kit/SpecialReferenceTest|SpecialReferenceTest]] | Error function and special functions compared with an independent reference: values, limits, and NaN handling, at relative tolerance 1e-12. |
 | [[test/Kit/RequestRoutingTest|RequestRoutingTest]] | Canary routing over 2000 keys at 0, 10, 50, and 100 percent, key stability, monotone promotion, published FNV-1a digests, and refused shares. |
@@ -19,5 +18,6 @@ Qualification suites for the package. Each suite checks fact records with named 
 | [[test/Kit/PipelineScheduleTest|PipelineScheduleTest]] | Every 1F1B pipeline step appears once, after the steps it needs, with at most `numStages - s` waiting activations per stage, and zero stages or micro-batches are refused with `InvalidArgument`. |
 | [[test/Kit/FamilyRulesTest|FamilyRulesTest]] | A vision family is refused by `familySpec`, `initWeights`, and `forward`, a missing bias is refused, a context past `maxSeqLen` is refused in one call and through caches, the device path refuses Gemma and agrees with the host path for Llama and Mistral, and a Mistral context past its window is refused. |
 | [[test/Kit/PositionTest|PositionTest]] | A repeated token gets different Gpt logits at different positions, cached decoding matches the full pass within `1e-12`, a store without `pos_embed.weight` is refused, and T5 is refused. |
+| [[test/Kit/KernelReferenceTest|KernelReferenceTest]] | Every native unary and binary kernel agrees with its reference definition on every pair from NaN, both infinities, both zeros, a subnormal, and ordinary values. |
 
 Source map: [[src/_MOC|Src]]

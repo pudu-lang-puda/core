@@ -54,7 +54,7 @@ export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Result[T
 
 ## Algorithm
 
-1. **Binary.** Broadcast the two shapes. Materialize each operand as lanes of the common shape (expanded when needed). Promote the dtype. If the binary has a native lane kernel and that kernel succeeds, round and wrap its output. Otherwise walk the operands pairwise with the scalar definition from `BINARY`.
+1. **Binary.** Broadcast the two shapes. Materialize each operand as lanes of the common shape (expanded when needed). Promote the dtype. If the binary has a native lane kernel and that kernel succeeds, round and wrap its output. For `Maximum` and `Minimum`, the native kernel runs only when neither operand holds NaN, which is tested by the NaN test of each operand's sum, and the pairwise reference runs otherwise. Other binaries walk the operands pairwise with the scalar definition from `BINARY`.
 2. **Binary with scalar.** Add, subtract (as addition of the negated value), and multiply use lane kernels directly. Other operations map the scalar definition over the elements.
 3. **Unary.** Use the native lane kernel from `UNARY_LANES` when one exists (negate, absolute, square root, floor, rectifier). Otherwise map the scalar definition from `UNARY` over the elements. A missing table entry returns `UnsupportedOperation`.
 4. **Reference.** `referenceUnary` and `referenceBinary` look up the scalar definition and apply it to one value. Backends are checked against these.
@@ -73,7 +73,8 @@ export fn maskedFill(tensor: &Tensor, mask: &Tensor, value: Float64) -> Result[T
 ## Edge Cases
 
 - Division by zero returns an IEEE infinity or NaN, not an error.
-- `maximumPair` and `minimumPair` propagate NaN by returning the sum, which is NaN when either input is NaN.
+- `maximumPair` and `minimumPair` propagate NaN by returning the sum, which is NaN when either input is NaN. `Maximum` and `Minimum` propagate NaN as a whole: the native kernel is used when neither operand holds NaN, and the reference definition is used otherwise, because the native kernel answers the number when one side is NaN.
+- `Relu` keeps NaN in the native kernel and in the reference, so a NaN input stays NaN.
 - `powerPair` returns NaN where the real power is undefined.
 - `logOne` returns minus infinity at zero and NaN below zero.
 - `sigmoidOne` evaluates on the branch that cannot overflow.
@@ -95,6 +96,9 @@ DEPTH status DEEP. Four operation enums, five dispatch tables, and a small set o
 
 - **Q:** Should a failing native kernel error out?
   **A:** No. A native kernel returning no result falls back to the scalar definition for that operation. _Rationale:_ the scalar path is always correct, so fallback preserves results. _Rejected:_ returning an error (turns a performance path into a correctness path). **Status:** RESOLVED
+
+- **Q:** Why check for NaN before the native maximum and minimum kernels, when the kernel is faster?
+  **A:** The native kernel drops a NaN operand in favour of the other side, so a failed computation would look like a valid number. A check on each operand first sends a NaN input to the reference definition, which propagates it, so the failure stays visible in the result. **RESOLVED**
 
 - **Q:** Should NaN propagate through maximum and minimum?
   **A:** Yes, by returning the sum of the pair when either is NaN. _Rationale:_ a NaN input must not silently disappear in a reduction or clamp. _Rejected:_ choosing the non-NaN operand (hides invalid data). **Status:** RESOLVED

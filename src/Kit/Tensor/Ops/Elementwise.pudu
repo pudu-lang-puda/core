@@ -92,8 +92,8 @@ const BINARY_LANES: Map[Binary, LaneKernel] = mapOf([
     (Subtract, Lanes.subtract),
     (Multiply, Lanes.multiply),
     (Divide, Lanes.divide),
-    (Maximum, Lanes.maximum),
-    (Minimum, Lanes.minimum)
+    (Maximum, maximumLanes),
+    (Minimum, minimumLanes)
   ])
 
 /// Reference definition of every unary operation.
@@ -301,6 +301,24 @@ fn pairwise3(mask: &Lanes.Lanes, a: &Lanes.Lanes, b: &Lanes.Lanes) -> Lanes.Lane
   Lanes.fromArray(&out)
 }
 
+/// Larger of each pair, NaN propagating.
+fn maximumLanes(left: &Lanes.Lanes, right: &Lanes.Lanes) -> Option[Lanes.Lanes] {
+  if mayHoldNan(left) || mayHoldNan(right) { return Some(pairwise(left, right, maximumPair)) }
+
+  Lanes.maximum(left, right)
+}
+
+/// Smaller of each pair, NaN propagating.
+fn minimumLanes(left: &Lanes.Lanes, right: &Lanes.Lanes) -> Option[Lanes.Lanes] {
+  if mayHoldNan(left) || mayHoldNan(right) { return Some(pairwise(left, right, minimumPair)) }
+
+  Lanes.minimum(left, right)
+}
+
+/// Whether a run can hold NaN, which the native extremum kernels drop in favour of the other side.
+/// A sum with NaN is NaN; opposite infinities answer true as well, which only costs time.
+fn mayHoldNan(lanes: &Lanes.Lanes) -> Bool { F.isNan(Lanes.sum(lanes)) }
+
 /// Lane kernel of the rectifier: clamps below at zero.
 fn reluLanes(lanes: &Lanes.Lanes) -> Lanes.Lanes { Lanes.clamp(lanes, 0.0, Precision.infinity()) }
 
@@ -383,7 +401,7 @@ fn sigmoidOne(x: Float64) -> Float64 {
 }
 
 /// Rectifier.
-fn reluOne(x: Float64) -> Float64 { if x > 0.0 { x } else { 0.0 } }
+fn reluOne(x: Float64) -> Float64 { if x <= 0.0 { 0.0 } else { x } }
 
 /// Sigmoid-weighted linear unit, `x * sigmoid(x)`.
 fn siluOne(x: Float64) -> Float64 { x * sigmoidOne(x) }
