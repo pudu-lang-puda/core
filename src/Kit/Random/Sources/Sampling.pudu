@@ -121,3 +121,51 @@ fn rejectArrivals(stream: &Stream, rate: Float64) -> (Stream, Float64) {
 
   (current, rate)
 }
+
+/// A gamma draw with the given shape and rate one.
+/// Squeezes a transformed normal draw, and reaches shapes below one through the next higher shape.
+@since("0.1.0")
+export fn gamma(stream: &Stream, shape: Float64) -> Drawn[Float64] {
+  if !(shape > 0.0) || !F.isFinite(shape) { return Error.fail(Error.InvalidArgument, "a gamma shape must be positive and finite, got " + shape.toText()) }
+
+  if shape < 1.0 {
+    let (next, higher) = gamma(stream, shape + 1.0)?
+    let (after, unit) = Streams.uniform(&next)
+
+    return Ok((after, higher * F.exp(Option.unwrapOr(F.ln(1.0 - unit), 0.0) / shape)))
+  }
+
+  let offset = shape - 1.0 / 3.0
+  let scale = 1.0 / root(9.0 * offset)
+  var current = *stream
+  var found: Option[Float64] = None
+
+  while Option.isNone(&found) {
+    let (next, normal) = Streams.normal(&current)
+    let (after, unit) = Streams.uniform(&next)
+    let base = 1.0 + scale * normal
+    let cube = base * base * base
+
+    current = after
+
+    if cube > 0.0 {
+      let bound = 0.5 * normal * normal + offset - offset * cube + offset * Option.unwrapOr(F.ln(cube), 0.0)
+
+      if Option.unwrapOr(F.ln(1.0 - unit), 0.0) < bound { found = Some(offset * cube) }
+    }
+  }
+
+  Ok((current, Option.unwrapOr(found, 0.0)))
+}
+
+/// A beta draw, as the share that one of two gamma draws has of their sum.
+/// Shapes so small that both draws vanish answer an end of the interval, by their odds.
+@since("0.1.0")
+export fn beta(stream: &Stream, first: Float64, second: Float64) -> Drawn[Float64] {
+  let (next, left) = gamma(stream, first)?
+  let (after, right) = gamma(&next, second)?
+
+  if left + right > 0.0 { return Ok((after, left / (left + right))) }
+
+  bernoulli(&after, first / (first + second))
+}

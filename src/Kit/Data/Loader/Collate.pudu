@@ -1,0 +1,70 @@
+/** @Kit.Data.Loader.Collate — how samples become one batch */
+@since("0.1.0")
+module Kit.Data.Loader.Collate
+
+import Kit.Core.Errors.Error {Attempt, Fallible}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Types.DType as Dtypes
+import Kit.Data.Loader.Dataset {Batch, Sample}
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Data.Loader.Collate.Collate — turns the samples of one batch into tensors */
+@since("0.1.0")
+export type Collate = Attempt[Array[Sample], Batch]
+
+/// Stacks samples that all have one shape.
+@since("0.1.0")
+export fn stacked(samples: Array[Sample]) -> Fallible[Batch] {
+  if samples.isEmpty() { return Error.fail(Error.InvalidArgument, "a batch needs a sample") }
+
+  Ok(Batch{features: Join.stack(&samples.map(|s: Sample| s.features), 0)?, labels: Join.stack(&samples.map(|s: Sample| s.label), 0)?, size: samples.length()})
+}
+
+/// Stacks samples after extending the first axis of features and labels to the longest in the batch.
+@since("0.1.0")
+export fn padded(feature: Float64, label: Float64) -> Collate {
+  |samples: Array[Sample]| {
+    let features = extended(&samples.map(|s: Sample| s.features), feature)?
+    let labels = extended(&samples.map(|s: Sample| s.label), label)?
+
+    stacked((0..samples.length()).toArray().map(|at: Int| Sample{features: features[at], label: labels[at]}))
+  }
+}
+
+/// A `[batch, longest]` mask that is true where a sample had a row before padding.
+@since("0.1.0")
+export fn seen(samples: &Array[Sample]) -> Fallible[Tensor] {
+  let features = samples.map(|s: Sample| s.features)
+  let longest = longestOf(&features)?
+  var marks: Array[Float64] = []
+
+  for feature in features {
+    for at in 0..longest { marks = marks.push(if at < feature.shape[0] { 1.0 } else { 0.0 }) }
+  }
+
+  Tensors.fromValues(&marks, &[samples.length(), longest], Dtypes.Bool)
+}
+
+fn extended(parts: &Array[Tensor], value: Float64) -> Fallible[Array[Tensor]] {
+  let longest = longestOf(parts)?
+  var grown: Array[Tensor] = []
+
+  for part in *parts { grown = grown.push(Join.pad(&part, 0, 0, longest - part.shape[0], value)?) }
+
+  Ok(grown)
+}
+
+fn longestOf(parts: &Array[Tensor]) -> Fallible[Int] {
+  if parts.isEmpty() { return Error.fail(Error.InvalidArgument, "a batch needs a sample") }
+
+  var longest = 0
+
+  for part in *parts {
+    if part.shape.isEmpty() { return Error.fail(Error.ShapeMismatch, "a sample without an axis cannot be padded") }
+    if part.shape[0] > longest { longest = part.shape[0] }
+  }
+
+  Ok(longest)
+}

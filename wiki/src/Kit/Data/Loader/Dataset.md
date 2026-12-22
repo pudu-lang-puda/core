@@ -14,7 +14,9 @@ tags: [module, data, dataset, dataloader, preprocessing]
 
 ## Interface
 - `Sample`, `Dataset`, `Batch`, `StreamingDataset`.
-- `fromSamples`, `length`, `get`, `shuffle`, `filter`, `split`, `take`, `batches`, `batchesForEpoch`, `streamFrom`, `streamNext`, `normalizeImage`, `horizontalFlip`.
+- `fromSamples`, `concat`, `pick`, `length`, `get`, `shuffle`, `filter`, `split`, `take`, `batches`, `batchesForEpoch`, `streamFrom`, `streamNext`, `normalizeImage`, `horizontalFlip`.
+- `concat` joins datasets in order and shares their samples. `pick` answers the visible rows named by an order, which may repeat, and refuses a row outside the dataset with `OutOfBounds`.
+- `shuffle` draws its order from `Kit.Data.Loader.Sampler.shuffled`.
 
 ## Grill Log
 - **Q:** How do `shuffle`, `split`, `take`, and `batchesForEpoch` avoid copying underlying sample tensors and prevent empty splits or repeated epoch shuffles?
@@ -24,4 +26,4 @@ tags: [module, data, dataset, dataloader, preprocessing]
   **A:** It is refused. The changed checks are negated comparisons such as `!(std[ch] > 0.0)`, which is true for NaN, so the call fails instead of passing a NaN value on. Checks changed on this page: `!(std[ch] > 0.0)`. **RESOLVED**
 
 ## Referenced by
-[[src/Kit/Data/_MOC]] · [[test/Kit/DataTokenizersTest]] · [[test/Kit/IssueRegressionTest]]
+[[src/Kit/Data/_MOC]] · [[src/Kit/Data/Loader/Sampler]] · [[test/Kit/DataTokenizersTest]] · [[test/Kit/IssueRegressionTest]] · [[test/Kit/DataFeedTest]]

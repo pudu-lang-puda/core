@@ -1,0 +1,153 @@
+/** @Kit.Data.Loader.Feed — batches prepared on threads while the consumer works
+ *
+ * Worker `w` of `n` prepares batches `w`, `w + n`, `w + 2n`, … into a bounded channel of its own, and the
+ * consumer reads the channels in turn. So batches arrive in order, at most `workers * (held + 1)` of them
+ * exist ahead of the consumer, and each row draws from a stream chosen by its place in the pass.
+ * The number of workers never changes what arrives.
+ */
+
+@since("0.1.0")
+module Kit.Data.Loader.Feed
+
+import Std.Channel {Channel}
+import Std.Channel as Channels
+import Std.Concurrent as Concurrent
+import Std.Concurrent {Task}
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible, KitError}
+import Kit.Core.Functions.Callback {TryBiMapper}
+import Kit.Data.Loader.Collate {Collate}
+import Kit.Data.Loader.Dataset {Batch, Dataset, Sample}
+import Kit.Data.Loader.Dataset as Datasets
+import Kit.Random.Sources.Stream {Stream}
+import Kit.Random.Sources.Stream as Streams
+
+/** @Kit.Data.Loader.Feed.Prepare — changes one sample before collation, with a random stream of its own */
+@since("0.1.0")
+export type Prepare = fn(&Stream, Sample) -> Fallible[Sample]
+
+/** @Kit.Data.Loader.Feed.Consume — folds one batch into a state */
+@since("0.1.0")
+export type Consume[S] = TryBiMapper[S, Batch, S, KitError]
+
+/** @Kit.Data.Loader.Feed.Feed — one pass over a dataset
+ *
+ * @field batches  rows of each batch, as a sampler answers them
+ * @field prepare  change made to every sample
+ * @field collate  how samples become a batch
+ * @field workers  threads that prepare
+ * @field held     finished batches that each worker may keep waiting
+ * @field seed     seed that every row forks its stream from
+ */
+
+@since("0.1.0")
+export type Feed = { dataset: Dataset, batches: Array[Array[Int]], prepare: Prepare, collate: Collate, workers: Int, held: Int, seed: Int }
+
+type Lane = Channel[Fallible[Batch]]
+
+/// Leaves a sample as it is.
+@since("0.1.0")
+export fn unchanged(_stream: &Stream, sample: Sample) -> Fallible[Sample] { Ok(sample) }
+
+/// Folds `consume` over the batches of `feed` in order and stops at the first failure on either side.
+@since("0.1.0")
+export fn fold[S](feed: &Feed, seed: S, consume: Consume[S]) -> Fallible[S] {
+  if feed.workers < 1 || feed.held < 1 {
+    return Error.fail(Error.InvalidArgument, "a feed needs a worker and room for a batch, got " + feed.workers.toText() + " and " + feed.held.toText())
+  }
+
+  let count = if feed.workers < feed.batches.length() { feed.workers } else { feed.batches.length() }
+  let shared = *feed
+  let starts = startsOf(&feed.batches)
+  var lanes: Array[Lane] = []
+  var tasks: Array[Task] = []
+  var refused: Option[Str] = None
+
+  for worker in 0..count {
+    let lane: Lane = Channels.channel(feed.held)
+
+    match Concurrent.start(|| produce(&shared, &starts, worker, count, &lane)) {
+      case Ok(running) => {
+        lanes = lanes.push(lane)
+        tasks = tasks.push(running)
+      }
+      case Err(problem) => refused = Some(show(problem))
+    }
+  }
+
+  let answer = match refused {
+    case Some(reason) => Error.fail(Error.ResourceExhausted, "a feed could not start its workers: " + reason)
+    case None => drained(feed, &lanes, seed, consume)
+  }
+
+  // Closing refuses every later send, so a worker with batches left ends instead of waiting for room.
+  for lane in lanes { let _closed = Channels.close(&lane) }
+  let _joined = Concurrent.joinAll(&tasks)
+
+  answer
+}
+
+fn drained[S](feed: &Feed, lanes: &Array[Lane], seed: S, consume: Consume[S]) -> Fallible[S] {
+  var state = seed
+
+  for at in 0..feed.batches.length() { state = consume(state, received(&lanes[at % lanes.length()], at)?)? }
+
+  Ok(state)
+}
+
+/// The next batch of a lane. A lane that ended early belongs to a worker that crashed.
+fn received(lane: &Lane, at: Int) -> Fallible[Batch] {
+  match Channels.receive(lane) {
+    case Ok(Some(batch)) => batch
+    case _ => Error.fail(Error.UnsupportedOperation, "preparing batch " + at.toText() + " stopped without an answer")
+  }
+}
+
+/// Prepares every batch of one worker, ending when one fails or nobody listens any more.
+fn produce(feed: &Feed, starts: &Array[Int], worker: Int, workers: Int, lane: &Lane) -> () {
+  let (shared, places, out) = (*feed, *starts, *lane)
+  let _ran = Concurrent.attempt(|| {
+      var at = worker
+
+      while at < shared.batches.length() {
+        let batch = prepared(&shared, at, places[at])
+        let failed = isFailure(&batch)
+
+        at = match Channels.send(&out, batch) {
+          case Ok(_) => if failed { shared.batches.length() } else { at + workers }
+          case Err(_) => shared.batches.length()
+        }
+      }
+    })
+  let _closed = Channels.close(lane)
+}
+
+fn isFailure(batch: &Fallible[Batch]) -> Bool {
+  match *batch {
+    case Ok(_) => false
+    case Err(_) => true
+  }
+}
+
+fn prepared(feed: &Feed, at: Int, start: Int) -> Fallible[Batch] {
+  let rows = feed.batches[at]
+  let base = Streams.seeded(feed.seed)
+  var samples: Array[Sample] = []
+
+  for slot in 0..rows.length() { samples = samples.push(feed.prepare(&Streams.fork(&base, start + slot), Datasets.get(&feed.dataset, rows[slot])?)?) }
+
+  feed.collate(samples)
+}
+
+/// The place in the pass of the first row of every batch.
+fn startsOf(batches: &Array[Array[Int]]) -> Array[Int] {
+  var starts: Array[Int] = []
+  var rows = 0
+
+  for batch in *batches {
+    starts = starts.push(rows)
+    rows = rows + batch.length()
+  }
+
+  starts
+}

@@ -3,10 +3,12 @@
 module Kit.Data.Loader.Dataset
 
 import Std.Math.Float as F
+import Std.Option as Option
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
 import Kit.Core.Functions.Callback {Predicate}
 import Kit.Core.Types.DType as Dtypes
+import Kit.Data.Loader.Sampler as Samplers
 import Kit.Data.Schemas.Loader {LoaderConfig}
 import Kit.Data.Schemas.Loader as LoaderSchemas
 import Kit.Random.Sources.Stream as Streams
@@ -68,19 +70,18 @@ export fn streamFrom(samples: Array[Sample], bufferSize: Int, seed: Int) -> Fall
 export fn streamNext(ds: &StreamingDataset) -> (StreamingDataset, Option[Sample]) {
   if ds.buffer.isEmpty() { return (*ds, None) }
 
-  let (nextStream, u) = Streams.uniform(&ds.stream)
-  let pick = clampInt(F.floor(u * F.fromInt(ds.buffer.length())), ds.buffer.length() - 1)
-  let chosenIdx = ds.buffer[pick]
+  let (nextStream, slot) = Streams.below(&ds.stream, ds.buffer.length())
+  let chosenIdx = ds.buffer[slot]
   var nextBuf = ds.buffer
   var nextCursor = ds.cursor
 
   if nextCursor < ds.samples.length() {
-    nextBuf[pick] = nextCursor
+    nextBuf[slot] = nextCursor
     nextCursor = nextCursor + 1
   } else {
     let last = nextBuf.length() - 1
 
-    nextBuf[pick] = nextBuf[last]
+    nextBuf[slot] = nextBuf[last]
     nextBuf = nextBuf.slice(0, last)
   }
 
@@ -103,6 +104,32 @@ export fn fromSamples(samples: Array[Sample]) -> Dataset {
   for i in 0..samples.length() { indices = indices.push(i) }
 
   Dataset{samples: samples, indices: indices}
+}
+
+/// The rows of every dataset, one after another. Samples are shared, not copied.
+@since("0.1.0")
+export fn concat(datasets: &Array[Dataset]) -> Dataset {
+  var samples: Array[Sample] = []
+  var indices: Array[Int] = []
+
+  for dataset in *datasets {
+    let before = samples.length()
+
+    samples = samples.concat(dataset.samples)
+    indices = indices.concat(dataset.indices.map(|at: Int| at + before))
+  }
+
+  Dataset{samples: samples, indices: indices}
+}
+
+/// The visible rows named by `order`, in that order and as often as named.
+@since("0.1.0")
+export fn pick(dataset: &Dataset, order: &Array[Int]) -> Fallible[Dataset] {
+  if !order.filter(|at: Int| at < 0 || at >= dataset.indices.length()).isEmpty() {
+    return Error.fail(Error.OutOfBounds, "a picked row lies outside the " + dataset.indices.length().toText() + " rows of the dataset")
+  }
+
+  Ok(Dataset{..*dataset, indices: order.map(|at: Int| dataset.indices[at])})
 }
 
 /**
@@ -142,28 +169,9 @@ export fn get(dataset: &Dataset, index: Int) -> Fallible[Sample] {
 
 @since("0.1.0")
 export fn shuffle(dataset: &Dataset, seed: Int) -> Dataset {
-  var idx = dataset.indices
-  let n = idx.length()
+  let (_, order) = Samplers.shuffled(dataset.indices.length(), &Streams.seeded(seed))
 
-  if n <= 1 { return *dataset }
-
-  var stream = Streams.seeded(seed)
-  var i = n - 1
-
-  while i > 0 {
-    let (nextStream, u) = Streams.uniform(&stream)
-
-    stream = nextStream
-
-    let j = clampInt(F.floor(u * F.fromInt(i + 1)), i)
-    let tmp = idx[i]
-
-    idx[i] = idx[j]
-    idx[j] = tmp
-    i = i - 1
-  }
-
-  Dataset{..*dataset, indices: idx}
+  Dataset{..*dataset, indices: order.map(|at: Int| dataset.indices[at])}
 }
 
 /**
@@ -202,7 +210,7 @@ export fn split(dataset: &Dataset, trainRatio: Float64, seed: Int) -> Fallible[(
 
   let shuffled = shuffle(dataset, seed)
   let n = shuffled.indices.length()
-  var cut = clampInt(F.floor(F.fromInt(n) * trainRatio), n)
+  var cut = Option.unwrapOr(F.toInt(F.floor(F.fromInt(n) * trainRatio)), 0)
 
   if n >= 2 {
     if cut < 1 { cut = 1 }
@@ -355,12 +363,4 @@ export fn horizontalFlip(image: &Tensor) -> Fallible[Tensor] {
   }
 
   Tensors.fromValues(&out, &[c, h, w], Dtypes.toFloating(image.dtype))
-}
-
-fn clampInt(val: Float64, upper: Int) -> Int {
-  var k = 0
-
-  while k < upper && F.fromInt(k + 1) <= val { k = k + 1 }
-
-  k
 }

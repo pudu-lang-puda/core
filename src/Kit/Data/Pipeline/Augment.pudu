@@ -1,0 +1,251 @@
+/** @Kit.Data.Pipeline.Augment — random changes to images, spectrograms, and whole batches
+ *
+ * An `Augment` is given its stream and hands on the next one, so a change can be repeated from its seed.
+ * Settings are checked when the change runs, before anything is drawn.
+ */
+
+@since("0.1.0")
+module Kit.Data.Pipeline.Augment
+
+import Std.Math.Float as F
+import Std.Option as Option
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Types.Shape as Shape
+import Kit.Data.Loader.Dataset {Batch}
+import Kit.Data.Loader.Sampler as Samplers
+import Kit.Random.Sources.Sampling as Sampling
+import Kit.Random.Sources.Stream {Drawn, Stream}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Compose.Join as Join
+import Kit.Tensor.Layout.Transform as Transform
+import Kit.Tensor.Layout.View as View
+import Kit.Tensor.Ops.Math as Math
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Data.Pipeline.Augment.Augment — one random change to a tensor */
+@since("0.1.0")
+export type Augment = fn(&Stream, Tensor) -> Drawn[Tensor]
+
+/** @Kit.Data.Pipeline.Augment.BatchAugment — one random change that mixes the rows of a batch */
+@since("0.1.0")
+export type BatchAugment = fn(&Stream, Batch) -> Drawn[Batch]
+
+/// A rectangle inside a plane.
+type Box = { top: Int, left: Int, height: Int, width: Int }
+
+/// Every change in turn.
+@since("0.1.0")
+export fn chain(changes: &Array[Augment]) -> Augment {
+  let all = *changes
+
+  |stream: &Stream, input: Tensor| {
+    var current = *stream
+    var value = input
+
+    for change in all {
+      let (next, changed) = change(&current, value)?
+
+      current = next
+      value = changed
+    }
+
+    Ok((current, value))
+  }
+}
+
+/// A window of `height` by `width` from `[C, H, W]`, after adding `border` zeros on every side.
+@since("0.1.0")
+export fn crop(height: Int, width: Int, border: Int) -> Augment {
+  |stream: &Stream, input: Tensor| {
+    requireRank(&input, 3, "a crop")?
+    if border < 0 || height < 1 || width < 1 || height > input.shape[1] + 2 * border || width > input.shape[2] + 2 * border {
+      return Error.fail(Error.InvalidArgument, "a crop of " + height.toText() + " by " + width.toText() + " does not fit " + Shape.render(&input.shape) + " with border " + border.toText())
+    }
+
+    let framed = Join.pad(&Join.pad(&input, 1, border, border, 0.0)?, 2, border, border, 0.0)?
+    let (next, top) = Streams.below(stream, framed.shape[1] - height + 1)
+    let (after, left) = Streams.below(&next, framed.shape[2] - width + 1)
+
+    Ok((after, Transform.narrow(&Transform.narrow(&framed, 1, top, height)?, 2, left, width)?))
+  }
+}
+
+/// Reverses `axis` with probability `chance`.
+@since("0.1.0")
+export fn flip(chance: Float64, axis: Int) -> Augment {
+  |stream: &Stream, input: Tensor| {
+    let (next, turned) = Sampling.bernoulli(stream, chance)?
+
+    Ok((next, if turned == 1.0 { Transform.flip(&input, &[axis])? } else { input }))
+  }
+}
+
+/// With probability `chance`, sets a rectangle of `[C, H, W]` to `value` in every channel.
+/// It covers between `least` and `most` of the area, and its sides differ by a factor of three at most.
+@since("0.1.0")
+export fn erase(chance: Float64, least: Float64, most: Float64, value: Float64) -> Augment {
+  |stream: &Stream, input: Tensor| {
+    requireRank(&input, 3, "erasing")?
+    if !(least > 0.0 && least <= most && most <= 1.0) { return Error.fail(Error.InvalidArgument, "the erased share must lie in (0, 1], got " + least.toText() + " to " + most.toText()) }
+
+    let (next, chosen) = Sampling.bernoulli(stream, chance)?
+
+    if chosen != 1.0 { return Ok((next, input)) }
+
+    let (height, width) = (input.shape[1], input.shape[2])
+    let (sized, area) = Streams.between(&next, least, most)
+    let (shaped, stretch) = Streams.between(&sized, 0.0 - LOG_THREE, LOG_THREE)
+    let pixels = area * F.fromInt(height * width)
+    let (placed, box) = boxOf(&shaped, height, width, root(pixels * F.exp(stretch)), root(pixels / F.exp(stretch)))
+
+    Ok((placed, painted(&input, &box, |_at: Int| value)?))
+  }
+}
+
+/// Multiplies the image by one factor from `[1 - strength, 1 + strength]`.
+@since("0.1.0")
+export fn brightness(strength: Float64) -> Augment {
+  |stream: &Stream, input: Tensor| {
+    let (next, factor) = factorOf(stream, strength)?
+
+    Ok((next, blended(&input, 0.0, factor)?))
+  }
+}
+
+/// Moves every value away from or towards the mean by one factor from `[1 - strength, 1 + strength]`.
+@since("0.1.0")
+export fn contrast(strength: Float64) -> Augment {
+  |stream: &Stream, input: Tensor| {
+    let (next, factor) = factorOf(stream, strength)?
+    var total = 0.0
+
+    for value in Tensors.values(&input) { total = total + value }
+
+    Ok((next, blended(&input, if Tensors.count(&input) == 0 { 0.0 } else { total / F.fromInt(Tensors.count(&input)) }, factor)?))
+  }
+}
+
+/// Clears up to `bands` neighbouring frequencies and up to `times` neighbouring frames of `[frequency, time]`.
+@since("0.1.0")
+export fn maskBands(bands: Int, times: Int) -> Augment {
+  |stream: &Stream, input: Tensor| {
+    requireRank(&input, 2, "masking bands")?
+    if bands < 0 || times < 0 || bands > input.shape[0] || times > input.shape[1] {
+      return Error.fail(Error.InvalidArgument, "masks of " + bands.toText() + " and " + times.toText() + " do not fit " + Shape.render(&input.shape))
+    }
+
+    let (height, width) = (input.shape[0], input.shape[1])
+    let (s1, rows) = Streams.below(stream, bands + 1)
+    let (s2, columns) = Streams.below(&s1, times + 1)
+    let (s3, top) = Streams.below(&s2, height - rows + 1)
+    let (s4, left) = Streams.below(&s3, width - columns + 1)
+    let plane = View.reshape(&input, &[1, height, width])?
+    let low = painted(&plane, &Box{top: top, left: 0, height: rows, width: width}, |_at: Int| 0.0)?
+    let both = painted(&low, &Box{top: 0, left: left, height: height, width: columns}, |_at: Int| 0.0)?
+
+    Ok((s4, View.reshape(&both, &[height, width])?))
+  }
+}
+
+/// Blends every row with another one. The share comes from `Beta(alpha, alpha)` and applies to features and labels alike.
+@since("0.1.0")
+export fn mixup(alpha: Float64) -> BatchAugment {
+  |stream: &Stream, batch: Batch| {
+    requireShares(&batch)?
+
+    let (next, kept) = Sampling.beta(stream, alpha, alpha)?
+    let (after, partners) = Samplers.shuffled(batch.size, &next)
+    let others = Join.indexSelect(&batch.features, 0, &partners)?
+
+    Ok((after, Batch{..batch, features: Math.lerp(&others, &batch.features, kept)?, labels: sharedLabels(&batch.labels, &partners, kept)?}))
+  }
+}
+
+/// Pastes one rectangle of another row into every row of `[N, C, H, W]`. Labels are blended by the area that was kept.
+@since("0.1.0")
+export fn cutmix(alpha: Float64) -> BatchAugment {
+  |stream: &Stream, batch: Batch| {
+    requireShares(&batch)?
+    requireRank(&batch.features, 4, "pasting a rectangle")?
+
+    let (rows, channels, height, width) = (batch.features.shape[0], batch.features.shape[1], batch.features.shape[2], batch.features.shape[3])
+    let (s1, kept) = Sampling.beta(stream, alpha, alpha)?
+    let (s2, partners) = Samplers.shuffled(batch.size, &s1)
+    let side = root(1.0 - kept)
+    let (s3, box) = boxOf(&s2, height, width, side * F.fromInt(height), side * F.fromInt(width))
+    let others = Tensors.values(&Join.indexSelect(&batch.features, 0, &partners)?)
+    let planes = View.reshape(&batch.features, &[rows * channels, height, width])?
+    let pasted = painted(&planes, &box, |at: Int| others[at])?
+    let share = 1.0 - F.fromInt(box.height * box.width) / F.fromInt(height * width)
+
+    Ok((s3, Batch{..batch, features: View.reshape(&pasted, &batch.features.shape)?, labels: sharedLabels(&batch.labels, &partners, share)?}))
+  }
+}
+
+const LOG_THREE: Float64 = 1.0986122886681098
+
+fn root(value: Float64) -> Float64 { Option.unwrapOr(F.sqrt(value), 0.0) }
+
+fn requireRank(input: &Tensor, rank: Int, what: Str) -> Fallible[()] {
+  if Tensors.rank(input) != rank { return Error.fail(Error.ShapeMismatch, what + " needs rank " + rank.toText() + ", got " + Shape.render(&input.shape)) }
+
+  Ok(())
+}
+
+/// Labels can be blended only when they are shares of classes, not class numbers.
+fn requireShares(batch: &Batch) -> Fallible[()] {
+  if Tensors.rank(&batch.labels) < 2 || !Dtypes.isFloating(batch.labels.dtype) || !Dtypes.isFloating(batch.features.dtype) {
+    return Error.fail(Error.InvalidArgument, "mixing rows needs floating features and one share per class as labels, got " + Shape.render(&batch.labels.shape))
+  }
+
+  Ok(())
+}
+
+fn sharedLabels(labels: &Tensor, partners: &Array[Int], kept: Float64) -> Fallible[Tensor] { Math.lerp(&Join.indexSelect(labels, 0, partners)?, labels, kept) }
+
+fn factorOf(stream: &Stream, strength: Float64) -> Drawn[Float64] {
+  if !(strength >= 0.0 && strength <= 1.0) { return Error.fail(Error.InvalidArgument, "a strength must lie in [0, 1], got " + strength.toText()) }
+
+  Ok(Streams.between(stream, 1.0 - strength, 1.0 + strength))
+}
+
+/// `center` plus `factor` times the distance from it.
+fn blended(input: &Tensor, center: Float64, factor: Float64) -> Fallible[Tensor] {
+  Tensors.fromValues(&Tensors.values(input).map(|value: Float64| center + factor * (value - center)), &input.shape, Dtypes.toFloating(input.dtype))
+}
+
+/// A box of about `tall` by `wide`, kept inside the plane, at a random place.
+fn boxOf(stream: &Stream, height: Int, width: Int, tall: Float64, wide: Float64) -> (Stream, Box) {
+  let (rows, columns) = (fitted(tall, height), fitted(wide, width))
+  let (next, top) = Streams.below(stream, height - rows + 1)
+  let (after, left) = Streams.below(&next, width - columns + 1)
+
+  (after, Box{top: top, left: left, height: rows, width: columns})
+}
+
+fn fitted(length: Float64, extent: Int) -> Int {
+  let whole = Option.unwrapOr(F.toInt(F.floor(length + 0.5)), extent)
+
+  if whole > extent { extent } else { whole }
+}
+
+/// `[planes, H, W]` with every value inside `box` taken from `source` at its flat position.
+fn painted(input: &Tensor, box: &Box, source: fn(Int) -> Float64) -> Fallible[Tensor] {
+  let (height, width) = (input.shape[1], input.shape[2])
+  var values = Tensors.values(input)
+
+  for plane in 0..input.shape[0] {
+    for row in box.top..box.top + box.height {
+      for column in box.left..box.left + box.width {
+        let at = (plane * height + row) * width + column
+
+        values[at] = source(at)
+      }
+    }
+  }
+
+  Tensors.fromValues(&values, &input.shape, input.dtype)
+}

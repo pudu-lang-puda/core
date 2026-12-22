@@ -28,11 +28,15 @@ export fn bernoulli(stream: &Stream, p: Float64) -> Drawn[Float64]
 export fn binomial(stream: &Stream, trials: Int, p: Float64) -> Drawn[Float64]
 export fn geometric(stream: &Stream, p: Float64) -> Drawn[Float64]
 export fn poisson(stream: &Stream, rate: Float64) -> Drawn[Float64]
+export fn gamma(stream: &Stream, shape: Float64) -> Drawn[Float64]
+export fn beta(stream: &Stream, first: Float64, second: Float64) -> Drawn[Float64]
 ```
 
 ### Governance
 
 - `Sampler` is the common shape of a one-parameter draw. `Kit.Tensor.Ops.FinalCompat` passes these functions to its per-element draw.
+- `gamma` draws with shape and rate one and refuses a shape that is not positive and finite. A shape below one is drawn through the next higher shape.
+- `beta` is the share that one gamma draw has of the sum of two, and falls back to a Bernoulli draw by the odds when both gamma draws vanish.
 - `REJECTION_RATE` is ten. Poisson draws below it count arrivals, and draws from it on use transformed rejection.
 - Every sampler refuses its parameter with `InvalidArgument`. A refused draw answers no stream.
 
