@@ -100,4 +100,4 @@ DEPTH DEEP. The module owns naming, freezing, binding, and gradient collection. 
 
 ## Referenced by
 
-[[Modules.Kit]] · [[Modules.Compose]] · [[Layers/Linear]] · [[Layers/Embedding]] · [[Layers/Conv]] · [[Layers/Norm]]
+[[Modules.Kit]] · [[Modules.Compose]] · [[Layers/Linear]] · [[Layers/Embedding]] · [[Layers/Conv]] · [[Layers/Norm]] · [[src/Kit/Peft/Adapters/Prefix]]

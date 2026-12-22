@@ -41,6 +41,7 @@ import Kit.Optim.Schedule.Rates as Rates
 import Kit.Peft.Adapters.Lora as Lora
 import Kit.Peft.Adapters.Lora {LoraAdapter}
 import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Peft.Config.Lora as LoraConfigs
 import Kit.Random.Sources.Stream as Streams
 import Kit.Safetensors.Codec.Archive as Archives
 import Kit.Safetensors.Codec.Archive {NamedTensor}
@@ -101,7 +102,7 @@ fn runQualification() -> Fallible[QualFacts] {
   let scenarioB = loadedArchive.length() == 1 && genRes.tokens.length() == 4
 
   // Scenario C: PEFT LoRA Freeze -> Attach -> Reload -> Merge Parity
-  let (frozenW, bundle) = Lora.attach(&weights, LoraConfig{rank: 2, alpha: 4.0, targetSuffixes: ["wq"], freezeBase: true, seed: 4})?
+  let (frozenW, bundle) = Lora.attach(&weights, LoraConfig{rank: 2, alpha: 4.0, rule: LoraConfigs.PerRank, targetSuffixes: ["wq"], freezeBase: true, seed: 4})?
   let ad0 = bundle.adapters[0]
   let wq = Stores.get(&frozenW, ad0.name)?
   let updatedB = tensor([0.1, 0.2, 0.3, 0.4, -0.1, -0.2, 0.1, 0.2, 0.2, 0.1, -0.2, 0.3, 0.1, -0.1, 0.2, 0.1], [2, 8])

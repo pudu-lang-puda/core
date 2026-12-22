@@ -88,4 +88,4 @@ DEPTH MODERATE. Five functions, each one kernel and one rule. Deletion test: wit
 
 ## Referenced by
 
-[[Op]] · [[Pointwise]] · [[Activations]] · [[Region]] · [[test/Kit/AutogradPointwiseTest]]
+[[Op]] · [[Pointwise]] · [[Activations]] · [[Region]] · [[test/Kit/AutogradPointwiseTest]] · [[src/Kit/Nn/Losses/Preference]] · [[src/Kit/Peft/Adapters/Decomposed]]

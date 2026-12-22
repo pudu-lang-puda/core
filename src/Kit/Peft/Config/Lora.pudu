@@ -4,19 +4,52 @@ module Kit.Peft.Config.Lora
 
 import Std.Json {Decode, Encode}
 import Std.Math.Float as F
+import Std.Option as Option
 import Std.Order {Ord}
 import Std.Show {Show}
 
-/** @Kit.Peft.Config.Lora.LoraConfig — low-rank adaptation rank, alpha scaling, target suffixes, and base freeze flag */
+/** @Kit.Peft.Config.Lora.ScalingRule — how the strength of an update follows from alpha and the rank
+ *
+ * Divided by the rank, an update shrinks as the rank grows; divided by its root, it keeps its size.
+ */
+
 @since("0.1.0")
-export type LoraConfig = { rank: Int, alpha: Float64, targetSuffixes: Array[Str], freezeBase: Bool, seed: Int } derives Show, Ord, Encode, Decode
+export type ScalingRule =
+  | PerRank
+  | PerRootRank
+derives Show, Ord, Encode, Decode
+
+/** @Kit.Peft.Config.Lora.LoraConfig — low-rank adaptation rank, alpha, scaling rule, target suffixes, and base freeze flag */
+@since("0.1.0")
+export type LoraConfig = { rank: Int, alpha: Float64, rule: ScalingRule, targetSuffixes: Array[Str], freezeBase: Bool, seed: Int } derives Show, Ord, Encode, Decode
+
+/// What alpha is multiplied by under each rule, given the rank, so that dividing by the rank gives the rule's scaling.
+const FACTORS: Map[ScalingRule, fn(Float64) -> Float64] = mapOf([
+    (PerRank, |_rank: Float64| 1.0),
+    (PerRootRank, |rank: Float64| Option.unwrapOr(F.sqrt(rank), 0.0))
+  ])
 
 /**
- * Computes the rank-normalized scaling factor `alpha / rank`.
+ * The alpha that an adapter stores, so that every reader finds its scaling as `alpha / rank`.
+ *
+ * @param config LoRA configuration
+ * @returns alpha of the adapters made with `config`
+ */
+
+@since("0.1.0")
+export fn adapterAlpha(config: &LoraConfig) -> Float64 {
+  match FACTORS.get(config.rule) {
+    case Some(factor) => config.alpha * factor(F.fromInt(config.rank))
+    case None => config.alpha
+  }
+}
+
+/**
+ * Computes the multiplier of an update: `alpha / rank` or `alpha / sqrt(rank)`, by the scaling rule.
  *
  * @param config LoRA configuration
  * @returns scaling multiplier
  */
 
 @since("0.1.0")
-export fn scaling(config: &LoraConfig) -> Float64 { config.alpha / F.fromInt(config.rank) }
+export fn scaling(config: &LoraConfig) -> Float64 { adapterAlpha(config) / F.fromInt(config.rank) }

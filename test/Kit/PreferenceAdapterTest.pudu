@@ -1,0 +1,300 @@
+/** @Test.Kit.PreferenceAdapterTest — preference losses, scaling rules, weight-decomposed adapters, and learned prefixes */
+module PreferenceAdapterTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Autograd.Check.Gradcheck as Gradcheck
+import Kit.Autograd.Check.Gradcheck {Inputs, Subject}
+import Kit.Autograd.Graph.Tape {Taped, Var}
+import Kit.Autograd.Graph.Tape as Tapes
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Nn.Losses.Preference {Pairs, Prospect}
+import Kit.Nn.Losses.Preference as Preference
+import Kit.Nn.State.Store as Stores
+import Kit.Peft.Adapters.Decomposed as Decomposed
+import Kit.Peft.Adapters.Decomposed {DecomposedAdapter, Factors}
+import Kit.Peft.Adapters.Lora as Lora
+import Kit.Peft.Adapters.Lora {LoraAdapter}
+import Kit.Peft.Adapters.Prefix as Prefix
+import Kit.Peft.Config.Lora as Configs
+import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Random.Sources.Stream as Streams
+import Kit.Tensor.Construct.Create as Create
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type Claim = { name: Str, seen: Fallible[Bool] }
+
+type PreferenceFacts = { broken: Array[Str], accepted: Array[Str] }
+
+/// Log-probabilities of three examples: ties to neither side, and one close to certainty.
+const CHOSEN: Array[Float64] = [-0.7, -2.5, -0.0001]
+
+const REJECTED: Array[Float64] = [-1.9, -0.4, -3.25]
+
+const HELD_CHOSEN: Array[Float64] = [-1.1, -2.0, -0.5]
+
+const HELD_REJECTED: Array[Float64] = [-1.6, -0.9, -3.0]
+
+const BETA: Float64 = 0.3
+
+/// Values computed apart from the package with fifty decimal digits.
+const DIRECT: Float64 = 0.6783267157447955
+
+/// The odds ratio loss where the rejected answer lies within `1e-9` of certainty.
+const CERTAIN: Float64 = 6.379377207492391
+
+const IDENTITY: Float64 = 2.962005558888889
+
+const ODDS: Float64 = 0.33310948206680785
+
+const CONTRASTIVE: Float64 = 1.3
+
+const PROSPECT: Float64 = 0.592399582393722
+
+const MERGED: Array[Float64] = [0.9939400957535557, -1.6929013909154293, 0.18857617985778613, 0.6723712412450524, 3.0633453740374437, -0.8800221726696685]
+
+const LENGTHS: Array[Float64] = [1.0307764064044151, 3.605551275463989, 1.118033988749895]
+
+fn vector(values: Array[Float64]) -> Fallible[Tensor] { Tensors.fromValues(&values, &[values.length()], Dtypes.Float64) }
+
+fn matrix(values: Array[Float64], rows: Int, columns: Int) -> Fallible[Tensor] { Tensors.fromValues(&values, &[rows, columns], Dtypes.Float64) }
+
+fn near(found: Float64, expected: Float64) -> Bool { F.abs(found - expected) <= 1e-12 * (1.0 + F.abs(expected)) }
+
+fn allNear(found: &Tensor, expected: Array[Float64]) -> Bool {
+  let values = Tensors.values(found)
+
+  values.length() == expected.length() && (0..values.length()).toArray().filter(|at: Int| !near(values[at], expected[at])).isEmpty()
+}
+
+fn answers() -> Prospect { Prospect{beta: BETA, divergence: 0.05, gain: 1.5, loss: 0.8} }
+
+/// The four log-probability vectors in the order chosen, rejected, and the same of the reference.
+fn points() -> Fallible[Array[Tensor]] { Ok([vector(CHOSEN)?, vector(REJECTED)?, vector(HELD_CHOSEN)?, vector(HELD_REJECTED)?]) }
+
+fn policyOf(inputs: &Inputs) -> Pairs { Pairs{chosen: inputs.vars[0], rejected: inputs.vars[1]} }
+
+fn heldOf(inputs: &Inputs) -> Pairs { Pairs{chosen: inputs.vars[2], rejected: inputs.vars[3]} }
+
+fn losses() -> Array[(Str, Float64, Subject)] {
+  [
+    ("the direct loss", DIRECT, |i: Inputs| Preference.direct(&i.tape, &policyOf(&i), &heldOf(&i), BETA)),
+    ("the identity loss", IDENTITY, |i: Inputs| Preference.identity(&i.tape, &policyOf(&i), &heldOf(&i), BETA)),
+    ("the odds ratio loss", ODDS, |i: Inputs| Preference.oddsRatio(&i.tape, &policyOf(&i), BETA)),
+    ("the contrastive loss", CONTRASTIVE, |i: Inputs| Preference.contrastive(&i.tape, &policyOf(&i), 1.5)),
+    ("the prospect loss", PROSPECT, |i: Inputs| Preference.prospect(&i.tape, &i.vars[0], &i.vars[2], &[true, false, true], &answers()))
+  ]
+}
+
+fn valueOf(subject: Subject) -> Fallible[Float64] {
+  var tape = Tapes.empty()
+  var vars: Array[Var] = []
+
+  for point in points()? {
+    let (next, made) = Tapes.leaf(&tape, point)
+
+    tape = next
+    vars = vars.push(made)
+  }
+
+  let (_, loss) = subject(Inputs{tape: tape, vars: vars})?
+
+  Tensors.item(&loss.value)
+}
+
+/// The value equals the reference, and the gradient of every input equals its central difference.
+fn lossHolds(expected: Float64, subject: Subject) -> Fallible[Bool] {
+  // The nudge stays below the distance of the largest log-probability from zero.
+  Ok(near(valueOf(subject)?, expected) && Gradcheck.check(subject, &points()?, 1e-7, 1e-5)?.passed)
+}
+
+/// Close to certainty the complement of a probability keeps its digits.
+fn oddsKeepDigits() -> Fallible[Bool] {
+  let (first, chosen) = Tapes.leaf(&Tapes.empty(), vector([-1.0])?)
+  let (second, rejected) = Tapes.leaf(&first, vector([-1e-9])?)
+  let (_, loss) = Preference.oddsRatio(&second, &Pairs{chosen: chosen, rejected: rejected}, BETA)?
+
+  Ok(near(Tensors.item(&loss.value)?, CERTAIN))
+}
+
+fn config(rule: Configs.ScalingRule) -> LoraConfig { LoraConfig{rank: 16, alpha: 8.0, rule: rule, targetSuffixes: ["w"], freezeBase: true, seed: 3} }
+
+/// Both rules at rank sixteen, also in what an attached adapter and a reloaded one compute with.
+fn rulesHold() -> Fallible[Bool] {
+  let rooted = config(Configs.PerRootRank)
+  let store = Stores.insert(&Stores.empty(), "w", Create.fullLike(&matrix((0..6).toArray().map(|_at: Int| 1.0), 2, 3)?, 1.0)?)?
+  let (_, bundle) = Lora.attach(&store, rooted)?
+  let reloaded = Lora.storeToBundle(&Lora.bundleToStore(&bundle)?, rooted)?
+  let strength = |adapter: LoraAdapter| adapter.alpha / F.fromInt(adapter.rank)
+
+  Ok(Configs.scaling(&config(Configs.PerRank)) == 0.5 && Configs.scaling(&rooted) == 2.0 && strength(bundle.adapters[0]) == 2.0 && strength(reloaded.adapters[0]) == 2.0)
+}
+
+fn base() -> Fallible[Tensor] { matrix([1.0, -2.0, 0.5, 0.25, 3.0, -1.0], 2, 3) }
+
+fn update() -> Fallible[LoraAdapter] { Ok(LoraAdapter{name: "w", rank: 2, alpha: 4.0, a: matrix([0.1, 0.2, -0.3, 0.4], 2, 2)?, b: matrix([0.5, -1.0, 2.0, 1.5, 0.25, -0.75], 2, 3)?}) }
+
+fn newAdapterChangesNothing() -> Fallible[Bool] {
+  let weight = base()?
+  let still = LoraAdapter{..update()?, b: matrix([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 2, 3)?}
+  let adapter = Decomposed.decompose(&weight, still)?
+
+  Ok(allNear(&adapter.magnitude, LENGTHS) && allNear(&Decomposed.mergeDecomposed(&weight, &adapter)?, Tensors.values(&weight)))
+}
+
+fn mergedEqualsReference() -> Fallible[Bool] {
+  let adapter = DecomposedAdapter{..Decomposed.decompose(&base()?, update()?)?, magnitude: vector([1.2, 3.5, 0.9])?}
+
+  Ok(allNear(&Decomposed.mergeDecomposed(&base()?, &adapter)?, MERGED))
+}
+
+fn projected(i: Inputs) -> Taped[Var] { Decomposed.project(&i.tape, &i.vars[0], &i.vars[1], &Factors{a: i.vars[2], b: i.vars[3], magnitude: i.vars[4]}, 2.0) }
+
+/// On the identity the recorded layer answers the merged weight, and all of its gradients equal central differences.
+fn projectHolds() -> Fallible[Bool] {
+  let lora = update()?
+  let parts = [matrix([1.0, 0.0, 0.0, 1.0], 2, 2)?, base()?, lora.a, lora.b, vector([1.2, 3.5, 0.9])?]
+  var tape = Tapes.empty()
+  var vars: Array[Var] = []
+
+  for part in parts {
+    let (next, made) = Tapes.leaf(&tape, part)
+
+    tape = next
+    vars = vars.push(made)
+  }
+
+  let (_, answer) = projected(Inputs{tape: tape, vars: vars})?
+
+  Ok(allNear(&answer.value, MERGED) && Gradcheck.check(projected, &parts, 1e-6, 1e-6)?.passed)
+}
+
+/// Each batch entry gets the same rows, and dropping them gives the embeddings back.
+fn prefixHolds() -> Fallible[Bool] {
+  let (first, prefix) = Tapes.leaf(&Tapes.empty(), matrix([9.0, 8.0], 1, 2)?)
+  let (second, batch) = Tapes.leaf(&first, Tensors.fromValues(&[1.0, 2.0, 3.0, 4.0], &[2, 1, 2], Dtypes.Float64)?)
+  let (third, joined) = Prefix.prepend(&second, &prefix, &batch)?
+  let (fourth, dropped) = Prefix.withoutPrefix(&third, &joined, 1)?
+  let (fifth, prompt) = Tapes.leaf(&fourth, matrix([1.0, 2.0], 1, 2)?)
+  let (_, flat) = Prefix.prepend(&fifth, &prefix, &prompt)?
+
+  Ok(joined.value.shape == [2, 2, 2] && Tensors.values(&joined.value) == [9.0, 8.0, 1.0, 2.0, 9.0, 8.0, 3.0, 4.0]
+      && dropped.value.shape == [2, 1, 2] && Tensors.values(&dropped.value) == [1.0, 2.0, 3.0, 4.0] && Tensors.values(&flat.value) == [9.0, 8.0, 1.0, 2.0])
+}
+
+/// Squared, so that a gradient which reached the wrong row would differ.
+fn prefixGradients() -> Fallible[Bool] {
+  let subject = |i: Inputs| match Prefix.prepend(&i.tape, &i.vars[0], &i.vars[1]) {
+    case Ok((tape, joined)) => Arith.multiply(&tape, &joined, &joined)
+    case Err(problem) => Err(problem)
+  }
+
+  Ok(Gradcheck.check(subject, &[matrix([0.3, -0.8], 1, 2)?, Tensors.fromValues(&[1.0, 2.0, 3.0, 4.0], &[2, 1, 2], Dtypes.Float64)?], 1e-6, 1e-6)?.passed)
+}
+
+fn prefixIsDrawn() -> Fallible[Bool] {
+  let (_, store) = Prefix.create(&Streams.seeded(5), "prefix", 64, 64, Dtypes.Float32)?
+  let rows = Stores.get(&store, "prefix")?
+  var squares = 0.0
+
+  for value in Tensors.values(&rows) { squares = squares + value * value }
+
+  // The deviation of 4096 draws is known to within a few percent.
+  Ok(rows.shape == [64, 64] && rows.dtype == Dtypes.Float32 && F.abs(squares / 4096.0 - 0.0004) < 0.00004)
+}
+
+fn claims() -> Array[Claim] {
+  losses().map(|entry: (Str, Float64, Subject)| Claim{name: entry[0], seen: lossHolds(entry[1], entry[2])}).concat([
+      Claim{name: "odds close to certainty", seen: oddsKeepDigits()},
+      Claim{name: "scaling rules", seen: rulesHold()},
+      Claim{name: "a new decomposed adapter changes nothing", seen: newAdapterChangesNothing()},
+      Claim{name: "a merged decomposed weight", seen: mergedEqualsReference()},
+      Claim{name: "a recorded decomposed layer", seen: projectHolds()},
+      Claim{name: "prefix rows", seen: prefixHolds()},
+      Claim{name: "prefix gradients", seen: prefixGradients()},
+      Claim{name: "new prefix rows", seen: prefixIsDrawn()}
+    ])
+}
+
+fn refused[T](name: Str, seen: Fallible[T], kind: Error.ErrorKind, word: Str) -> Array[Str] {
+  match seen {
+    case Ok(_) => ["accepted: " + name]
+    case Err(problem) => if problem.kind == kind && problem.message.contains(word) { [] } else { [name + " was refused with: " + problem.message] }
+  }
+}
+
+fn accepted() -> Fallible[Array[Str]] {
+  let (t1, three) = Tapes.leaf(&Tapes.empty(), vector([-1.0, -2.0, -3.0])?)
+  let (t2, two) = Tapes.leaf(&t1, vector([-1.0, -2.0])?)
+  let (t3, sure) = Tapes.leaf(&t2, vector([-1.0, 0.0, -3.0])?)
+  let (t4, none) = Tapes.leaf(&t3, vector([])?)
+  let (tape, rows) = Tapes.leaf(&t4, matrix([1.0, 2.0], 1, 2)?)
+  let equal = Pairs{chosen: three, rejected: three}
+  let uneven = Pairs{chosen: three, rejected: two}
+  let judged = |options: Prospect| Preference.prospect(&tape, &three, &three, &[true, true, false], &options)
+
+  Ok(refused("beta of zero", Preference.direct(&tape, &equal, &equal, 0.0), Error.InvalidArgument, "beta")
+      .concat(refused("beta without a value", Preference.identity(&tape, &equal, &equal, 0.0 / 0.0), Error.InvalidArgument, "beta"))
+      .concat(refused("uneven pairs", Preference.direct(&tape, &uneven, &equal, 0.1), Error.ShapeMismatch, "rejected"))
+      .concat(refused("an uneven reference", Preference.identity(&tape, &equal, &uneven, 0.1), Error.ShapeMismatch, "reference rejected"))
+      .concat(refused("no examples", Preference.contrastive(&tape, &Pairs{chosen: none, rejected: none}, 1.0), Error.ShapeMismatch, "each example"))
+      .concat(refused("a certain answer", Preference.oddsRatio(&tape, &Pairs{chosen: sure, rejected: three}, 0.1), Error.InvalidArgument, "below zero"))
+      .concat(refused("a negative margin", Preference.contrastive(&tape, &equal, -1.0), Error.InvalidArgument, "margin"))
+      .concat(refused("a negative divergence", judged(Prospect{..answers(), divergence: -1.0}), Error.InvalidArgument, "divergence"))
+      .concat(refused("a negative gain", judged(Prospect{..answers(), gain: -1.0}), Error.InvalidArgument, "gain"))
+      .concat(refused("an endless loss weight", judged(Prospect{..answers(), loss: 1.0 / 0.0}), Error.InvalidArgument, "loss"))
+      .concat(refused("two judgements of three answers", Preference.prospect(&tape, &three, &three, &[true, false], &answers()), Error.ShapeMismatch, "2 judgements"))
+      .concat(refused("no answers", Preference.prospect(&tape, &none, &none, &[], &answers()), Error.ShapeMismatch, "each example"))
+      .concat(refused("factors of another weight", Decomposed.decompose(&matrix([1.0, 2.0], 1, 2)?, update()?), Error.ShapeMismatch, "do not fit"))
+      .concat(refused("a column of zeros", Decomposed.decompose(&matrix([1.0, 0.0, 1.0, 1.0, 0.0, 1.0], 2, 3)?, update()?), Error.InvalidArgument, "column 1"))
+      .concat(refused("a short magnitude", Decomposed.mergeDecomposed(&base()?, &DecomposedAdapter{lora: update()?, magnitude: vector([1.0])?}), Error.ShapeMismatch, "magnitude"))
+      .concat(refused("a prefix without rows", Prefix.create(&Streams.seeded(1), "p", 0, 4, Dtypes.Float32), Error.InvalidArgument, "at least one row"))
+      .concat(refused("a prefix of another width", Prefix.prepend(&tape, &rows, &three), Error.ShapeMismatch, "does not fit"))
+      .concat(refused("dropping every position", Prefix.withoutPrefix(&tape, &rows, 1), Error.InvalidArgument, "no position")))
+}
+
+fn triedRefusals() -> Array[Str] {
+  match accepted() {
+    case Ok(lines) => lines
+    case Err(problem) => ["no refusals were tried: " + problem.message]
+  }
+}
+
+fn broken() -> Array[Str] {
+  var found: Array[Str] = []
+
+  for claim in claims() {
+    match claim.seen {
+      case Ok(good) => if !good { found = found.push("not so: " + claim.name) }
+      case Err(problem) => found = found.push(claim.name + " failed: " + problem.message)
+    }
+  }
+
+  found
+}
+
+fn preferenceSchema() -> Validator.Validator[PreferenceFacts] {
+  Rules.schema([
+      Rules.check("broken", |f: PreferenceFacts| f.broken.isEmpty(), Rules.isTrue, "Claims", "Every loss, rule, and adapter equals its reference."),
+      Rules.check("accepted", |f: PreferenceFacts| f.accepted.isEmpty(), Rules.isTrue, "Accepted", "Unusable arguments are refused by name.")
+    ])
+}
+
+fn main() -> Int {
+  let facts = PreferenceFacts{broken: broken(), accepted: triedRefusals()}
+
+  for problem in facts.broken.concat(facts.accepted) { let _reported = Io.writeErrorLine(problem) }
+
+  let ran = Test.run(&Test.suite("PreferenceAdapter", &[Test.that("losses and adapters equal their references", Rules.holds(&preferenceSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

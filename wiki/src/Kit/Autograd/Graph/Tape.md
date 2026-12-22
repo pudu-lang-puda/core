@@ -107,4 +107,4 @@ DEPTH DEEP. The module owns identities, pruning, and the recording switch. Delet
 
 ## Referenced by
 
-[[Arith]] · [[Structure]] · [[Backward]] · [[Backward engine]] · [[Control]] · [[Region]] · [[Composite functions]] · [[Gradcheck]] · [[test/Kit/GradientControlTest]]
+[[Arith]] · [[Structure]] · [[Backward]] · [[Backward engine]] · [[Control]] · [[Region]] · [[Composite functions]] · [[Gradcheck]] · [[test/Kit/GradientControlTest]] · [[src/Kit/Nn/Losses/Preference]] · [[src/Kit/Peft/Adapters/Decomposed]] · [[src/Kit/Peft/Adapters/Prefix]]

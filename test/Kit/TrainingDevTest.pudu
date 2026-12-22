@@ -25,6 +25,7 @@ import Kit.Peft.Adapters.Lora {LoraAdapter, LoraBundle}
 import Kit.Peft.Adapters.Provider as AdapterProvider
 import Kit.Peft.Adapters.Trainer as LoraTrainer
 import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Peft.Config.Lora as LoraConfigs
 import Kit.Quantization.Engine.Codec as QuantCodec
 import Kit.Quantization.Schemes.Types as QTypes
 import Kit.Quantization.Schemes.Types {QuantConfig}
@@ -81,7 +82,7 @@ fn checkPeftPipeline() -> Fallible[PeftFacts] {
   let baseW = tensor([0.2, -0.3, 0.5, 0.1, -0.4, 0.2, 0.3, 0.6, -0.1, 0.2, 0.4, -0.2], [4, 3])
   let x = tensor([1.0, -0.5, 0.25, 0.8, -0.4, 0.7, 0.3, -0.2], [2, 4])
   let baseStore = Stores.insert(&Stores.empty(), "proj.weight", baseW)?
-  let cfg = LoraConfig{rank: 2, alpha: 4.0, targetSuffixes: ["proj.weight"], freezeBase: true, seed: 5}
+  let cfg = LoraConfig{rank: 2, alpha: 4.0, rule: LoraConfigs.PerRank, targetSuffixes: ["proj.weight"], freezeBase: true, seed: 5}
   let (frozenStore, bundle) = Lora.attach(&baseStore, cfg)?
   let ad0 = bundle.adapters[0]
   let bNonZero = tensor([0.1, -0.2, 0.15, -0.05, 0.2, -0.1], [2, 3])

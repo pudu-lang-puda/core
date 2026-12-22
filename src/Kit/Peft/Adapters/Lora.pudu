@@ -13,6 +13,7 @@ import Kit.Core.Types.Shape as Shape
 import Kit.Nn.Init.Schemes as Schemes
 import Kit.Nn.State.Store {Store, Stored}
 import Kit.Nn.State.Store as Stores
+import Kit.Peft.Config.Lora as Configs
 import Kit.Peft.Config.Lora {LoraConfig}
 import Kit.Peft.Schemas.Lora as LoraSchemas
 import Kit.Quantization.Engine.Codec as QuantCodec
@@ -24,7 +25,7 @@ import Kit.Tensor.Ops.Linalg as Linalg
 import Kit.Tensor.Storage.Tensor {Tensor}
 import Kit.Tensor.Storage.Tensor as Tensors
 
-/** @Kit.Peft.Adapters.Lora.LoraAdapter — one low-rank adapter `(A, B)` attached to a 2D weight matrix */
+/** @Kit.Peft.Adapters.Lora.LoraAdapter — one low-rank adapter `(A, B)` attached to a 2D weight matrix, whose scaling is `alpha / rank` */
 @since("0.1.0")
 export type LoraAdapter = { name: Str, rank: Int, alpha: Float64, a: Tensor, b: Tensor }
 
@@ -77,7 +78,7 @@ export fn attach(baseStore: &Store, config: LoraConfig) -> Stored[LoraBundle] {
 
         let b = Create.zeros(&[cfg.rank, outDim], Dtypes.Float64)?
 
-        adapters = adapters.push(LoraAdapter{name: name, rank: cfg.rank, alpha: cfg.alpha, a: a, b: b})
+        adapters = adapters.push(LoraAdapter{name: name, rank: cfg.rank, alpha: Configs.adapterAlpha(&cfg), a: a, b: b})
       }
     }
   }
@@ -268,7 +269,7 @@ export fn storeToBundle(store: &Store, config: LoraConfig) -> Fallible[LoraBundl
         return Error.fail(Error.ShapeMismatch, "saved LoRA tensors do not match configured rank " + cfg.rank.toText())
       }
 
-      adapters = adapters.push(LoraAdapter{name: baseName, rank: cfg.rank, alpha: cfg.alpha, a: a, b: b})
+      adapters = adapters.push(LoraAdapter{name: baseName, rank: cfg.rank, alpha: Configs.adapterAlpha(&cfg), a: a, b: b})
     }
   }
 

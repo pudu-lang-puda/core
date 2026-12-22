@@ -23,6 +23,7 @@ The neural unit is layered in seven tiers, lowest first: Init, State, Losses, Mo
 - [[Losses/Sequence]]: scaled CTC negative log-likelihood.
 - [[Losses/Metric]]: triplet and contrastive embedding losses.
 - [[Losses/Recorded]]: tape-recorded losses whose values and slopes match their plain twins.
+- [[Losses/Preference]]: preference losses over log-probabilities, with direct, identity, odds-ratio, contrastive, and unpaired prospect forms.
 
 ## Modules
 

@@ -18,6 +18,7 @@ import Kit.Nn.State.Store as Stores
 import Kit.Peft.Adapters.Lora as Lora
 import Kit.Peft.Adapters.Lora {LoraAdapter}
 import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Peft.Config.Lora as LoraConfigs
 import Kit.Quantization.Engine.Codec as QuantCodec
 import Kit.Quantization.Schemes.Types as QTypes
 import Kit.Quantization.Schemes.Types {QuantConfig}
@@ -50,7 +51,7 @@ fn maxDiff(a: &Array[Float64], b: &Array[Float64]) -> Float64 {
 fn runPeftScenario() -> Fallible[PeftFacts] {
   let w = tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0], [4, 4])
   let store0 = Stores.insert(&Stores.empty(), "attn.wq", w)?
-  let cfg = LoraConfig{rank: 2, alpha: 4.0, targetSuffixes: ["wq"], freezeBase: true, seed: 5}
+  let cfg = LoraConfig{rank: 2, alpha: 4.0, rule: LoraConfigs.PerRank, targetSuffixes: ["wq"], freezeBase: true, seed: 5}
   let (frozenStore, bundle) = Lora.attach(&store0, cfg)?
   let trainedB = tensor([0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5], [2, 4])
   let adapter = LoraAdapter{..bundle.adapters[0], b: trainedB}

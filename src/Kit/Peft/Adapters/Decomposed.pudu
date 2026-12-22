@@ -1,0 +1,99 @@
+/** @Kit.Peft.Adapters.Decomposed — adapters that learn the length of every weight column apart from its direction
+ *
+ * A low-rank update turns the columns of the base weight, and a learned magnitude sets how long
+ * each one is. Inputs are rows, so each output of the layer has one column of its weight.
+ */
+
+@since("0.1.0")
+module Kit.Peft.Adapters.Decomposed
+
+import Kit.Autograd.Graph.Tape {Tape, Taped, Var}
+import Kit.Autograd.Ops.Arith as Arith
+import Kit.Autograd.Ops.Smooth as Smooth
+import Kit.Autograd.Ops.Structure as Structure
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.Shape as Shape
+import Kit.Peft.Adapters.Lora as Lora
+import Kit.Peft.Adapters.Lora {LoraAdapter}
+import Kit.Tensor.Ops.Elementwise as Elementwise
+import Kit.Tensor.Ops.Reduce as Reduce
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+
+/** @Kit.Peft.Adapters.Decomposed.DecomposedAdapter — a low-rank update and the length of every output column */
+@since("0.1.0")
+export type DecomposedAdapter = { lora: LoraAdapter, magnitude: Tensor }
+
+/** @Kit.Peft.Adapters.Decomposed.Factors — the trained parts of an adapter as variables */
+@since("0.1.0")
+export type Factors = { a: Var, b: Var, magnitude: Var }
+
+/// `lora` with the column lengths of `baseWeight`, so that an adapter whose update is zero changes nothing.
+@since("0.1.0")
+export fn decompose(baseWeight: &Tensor, lora: LoraAdapter) -> Fallible[DecomposedAdapter] {
+  fitting(&baseWeight.shape, &lora.a.shape, &lora.b.shape)?
+
+  let lengths = columnLengths(baseWeight)?
+
+  Ok(DecomposedAdapter{lora: lora, magnitude: lengths})
+}
+
+/// The weight that the layer computes with, as one matrix.
+@since("0.1.0")
+export fn mergeDecomposed(baseWeight: &Tensor, adapter: &DecomposedAdapter) -> Fallible[Tensor] {
+  fitting(&baseWeight.shape, &adapter.lora.a.shape, &adapter.lora.b.shape)?
+  measured(&baseWeight.shape, &adapter.magnitude.shape)?
+
+  let turned = Lora.merge(baseWeight, &adapter.lora)?
+  let factors = Elementwise.binary(Elementwise.Divide, &adapter.magnitude, &columnLengths(&turned)?)?
+
+  Elementwise.binary(Elementwise.Multiply, &turned, &factors)
+}
+
+/// `input` times the adapted weight, recorded; gradients also pass through the lengths of the columns.
+@since("0.1.0")
+export fn project(tape: &Tape, input: &Var, baseWeight: &Var, factors: &Factors, scale: Float64) -> Taped[Var] {
+  fitting(&baseWeight.value.shape, &factors.a.value.shape, &factors.b.value.shape)?
+  measured(&baseWeight.value.shape, &factors.magnitude.value.shape)?
+
+  let (first, product) = Structure.matmul(tape, &factors.a, &factors.b)?
+  let (second, update) = Arith.scale(&first, &product, scale)?
+  let (third, turned) = Arith.add(&second, baseWeight, &update)?
+  let _lengths = columnLengths(&turned.value)?
+  let (fourth, squared) = Arith.multiply(&third, &turned, &turned)?
+  let (fifth, summed) = Structure.sumAlong(&fourth, &squared, 0, false)?
+  let (sixth, lengths) = Smooth.sqrt(&fifth, &summed)?
+  let (seventh, ratio) = Arith.divide(&sixth, &factors.magnitude, &lengths)?
+  // Scaling the answer's columns is the same as scaling the weight's, and touches fewer elements.
+  let (eighth, answered) = Structure.matmul(&seventh, input, &turned)?
+
+  Arith.multiply(&eighth, &answered, &ratio)
+}
+
+/// The Euclidean length of every column; a column of length zero has no direction and is refused.
+fn columnLengths(weight: &Tensor) -> Fallible[Tensor] {
+  let squared = Elementwise.binary(Elementwise.Multiply, weight, weight)?
+  let lengths = Elementwise.unary(Elementwise.SquareRoot, &Reduce.along(Reduce.Sum, &squared, 0, false)?)?
+  let values = Tensors.values(&lengths)
+
+  for column in 0..values.length() {
+    if values[column] == 0.0 { return Error.fail(Error.InvalidArgument, "column " + column.toText() + " of the weight has length zero, so it has no direction") }
+  }
+
+  Ok(lengths)
+}
+
+fn fitting(weight: &Array[Int], a: &Array[Int], b: &Array[Int]) -> Fallible[()] {
+  if weight.length() != 2 || a.length() != 2 || b.length() != 2 || a[0] != weight[0] || b[1] != weight[1] || a[1] != b[0] {
+    return Error.fail(Error.ShapeMismatch, "factors " + Shape.render(a) + " and " + Shape.render(b) + " do not fit the weight " + Shape.render(weight))
+  }
+
+  Ok(())
+}
+
+fn measured(weight: &Array[Int], magnitude: &Array[Int]) -> Fallible[()] {
+  if *magnitude != [weight[1]] { return Error.fail(Error.ShapeMismatch, "magnitude " + Shape.render(magnitude) + " does not name every column of the weight " + Shape.render(weight)) }
+
+  Ok(())
+}

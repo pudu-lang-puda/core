@@ -24,6 +24,7 @@ import Kit.Peft.Adapters.Lora as Lora
 import Kit.Peft.Adapters.Provider as AdapterProvider
 import Kit.Peft.Adapters.Trainer as LoraTrainer
 import Kit.Peft.Config.Lora {LoraConfig}
+import Kit.Peft.Config.Lora as LoraConfigs
 import Kit.Random.Sources.Stream as Streams
 import Kit.Safetensors.Codec.Binary as BinSt
 import Kit.Tensor.Construct.Create as Create
@@ -139,7 +140,7 @@ fn runProjectA() -> Fallible[Array[Str]] {
   // Attach rank-4 LoRA adapter onto frozen 134.5M SmolLM2 output projection
   let rank = 4
   let alpha = 8.0
-  let loraCfg = LoraConfig{rank: rank, alpha: alpha, targetSuffixes: ["lm_head"], freezeBase: true, seed: 42}
+  let loraCfg = LoraConfig{rank: rank, alpha: alpha, rule: LoraConfigs.PerRank, targetSuffixes: ["lm_head"], freezeBase: true, seed: 42}
   let (_, aInit) = Schemes.draw(
     Schemes.FanInUniform,
     Schemes.Draw{stream: Streams.seeded(42), shape: [cfg.hiddenSize, rank], fanIn: cfg.hiddenSize, fanOut: rank, dtype: Dtypes.Float64}

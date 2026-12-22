@@ -262,8 +262,8 @@ name = "peft"
 module = "Kit.Peft"
 layer = 11
 status = "active"
-summary = "LoRA and QLoRA parameter-efficient fine-tuning with merge/unmerge and independent adapter persistence"
-requires = ["core", "random", "tensor", "nn", "quantization"]
+summary = "Low-rank, quantised, and weight-decomposed adapters and learned prefixes: parameter-efficient fine-tuning with merge/unmerge and independent adapter persistence"
+requires = ["core", "random", "tensor", "autograd", "nn", "quantization"]
 external = ["PuduLangValidator"]
 tiers = ["Config", "Schemas", "Adapters"]
 
