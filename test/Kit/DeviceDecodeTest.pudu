@@ -1,0 +1,244 @@
+/** @Test.Kit.DeviceDecodeTest — device decoding steps agree with separate references, the host kernels, and their own cache */
+module DeviceDecodeTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Arch.Blocks.Attention as Attention
+import Kit.Arch.Blocks.Rope as Rope
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Metal.Backend.Bridge as Bridge
+import Kit.Metal.Backend.Context as Contexts
+import Kit.Metal.Backend.Context {DeviceBuffer, MetalContext}
+import Kit.Metal.Backend.Resident {AttentionPlan}
+import Kit.Metal.Backend.Resident as Resident
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type DecodeFacts = { reference: Array[Str], host: Array[Str], cached: Array[Str], exact: Array[Str], refused: Array[Str] }
+
+const BUDGET: Int = 16777216
+const THETA: Float64 = 10000.0
+
+/// Three rows of four heads of width four, rotated from position five; computed separately in binary64.
+const ROTATED: Array[Float64] = [-0.565597134704005, -0.624218912746854, 0.810347074539434, -0.031236980794174, 0.987635940453951, 0.658579591620445, -0.033730536960456, -0.655403823227365, 0.133357749117075, -0.090535173989442, 0.430512149364483, 0.558673323392751, -0.1713249578848, -0.74281529913739, -0.963160946470408, -0.16232815950238, -0.445158206050317, -0.213396854072608, 0.259729034930759, 0.425469485006756, 0.562956497250879, -0.858434470823443, -0.749657409890025, -0.302018640653315, 0.252108797927409, 0.430541458550181, 0.642653603434694, -0.913326503759462, -0.600106429156479, -0.330676420754578, 0.174634686374329, 0.293198916704925, -0.416673852675775, 0.188187758642979, 0.383008355648185, 0.890342837056003, -0.48330336591763, -0.449542846486597, -0.586977730832005, 0.156440816837319, 0.910752738630668, 0.845481611374556, -0.28405228229454, -0.441946936664894, -0.42878830962884, 0.07223673952851, 0.206647249015423, 0.756906106107151]
+
+/// Those queries over three rows of two rotated key heads, each shared by two query heads; computed separately in binary64.
+const ATTENDED: Array[Float64] = [-0.9375, -0.125, 0.6875, -0.4375, -0.9375, -0.125, 0.6875, -0.4375, 0.375, -0.75, 0.0625, 0.875, 0.375, -0.75, 0.0625, 0.875, -0.790693000656169, 0.021806999343831, -0.07589639658792, -0.290693000656169, -0.78222395840765, 0.03027604159235, -0.119935416280219, -0.28222395840765, 0.599700577800816, -0.525299422199184, 0.287200577800816, -0.293443004564245, 0.497363291312365, -0.627636708687635, 0.184863291312365, 0.238710885175702, -0.641654896449241, 0.170845103550759, -0.309054104063331, -0.141654896449241, -0.677663438102893, 0.134836561897107, -0.217274182122998, -0.177663438102893, 0.267266691328849, -0.448240763045134, 0.364259236954866, -0.284655486539288, 0.026015102048515, -0.467125581001639, 0.345374418998361, 0.03591233815837]
+
+/// Sixteenths in [-15/16, 15/16], which half precision holds exactly.
+fn sixteenths(rows: Int, cols: Int, down: Int, along: Int) -> Fallible[Tensor] {
+  var values: Array[Float64] = []
+
+  for row in 0..rows {
+    for col in 0..cols { values = values.push(F.fromInt((row * down + col * along) % 31 - 15) / 16.0) }
+  }
+
+  Tensors.fromValues(&values, &[rows, cols], Dtypes.Float32)
+}
+
+fn half(ctx: &MetalContext, tensor: &Tensor) -> Fallible[DeviceBuffer] { Contexts.uploadTensor(ctx, tensor, true) }
+
+fn valuesOf(ctx: &MetalContext, buffer: &DeviceBuffer) -> Fallible[Array[Float64]] { Ok(Tensors.values(&Contexts.downloadTensor(ctx, buffer)?)) }
+
+/// Empty when every value of `found` lies within `bound` of `expected`.
+fn apart(label: Str, found: &Array[Float64], expected: &Array[Float64], bound: Float64) -> Array[Str] {
+  if found.length() != expected.length() { return [label + " answered " + show(found.length()) + " values, expected " + show(expected.length())] }
+
+  var worst = 0.0
+
+  for i in 0..found.length() {
+    let gap = F.abs(found[i] - expected[i])
+
+    if !(gap <= worst) { worst = gap }
+  }
+
+  if worst <= bound { [] } else { [label + " differs by " + show(worst)] }
+}
+
+/// Rotation, then grouped causal attention, recorded in one batch.
+fn references() -> Fallible[Array[Str]] {
+  let ctx = Contexts.create(BUDGET)?
+  let q = half(&ctx, &sixteenths(3, 16, 7, 5)?)?
+  let k = half(&ctx, &sixteenths(3, 8, 11, 3)?)?
+  let v = half(&ctx, &sixteenths(3, 8, 5, 13)?)?
+  let turnedQ = Contexts.allocBuffer(&ctx, 3, 16, true)?
+  let turnedK = Contexts.allocBuffer(&ctx, 3, 8, true)?
+  let out = Contexts.allocBuffer(&ctx, 3, 16, true)?
+
+  Contexts.batchBegin(&ctx)?
+  Resident.rotate(&ctx, &q, &turnedQ, 4, 5, THETA)?
+  Resident.rotate(&ctx, &k, &turnedK, 2, 5, THETA)?
+  Resident.attend(&ctx, &turnedQ, &turnedK, &v, &out, AttentionPlan{heads: 4, kvHeads: 2, kvLen: 3, pastLen: 0})?
+  Contexts.batchCommitWait(&ctx)?
+
+  let lines = apart("rotation", &valuesOf(&ctx, &turnedQ)?, &ROTATED, 0.001).concat(apart("attention", &valuesOf(&ctx, &out)?, &ATTENDED, 0.003))
+
+  Contexts.destroy(&ctx)?
+
+  Ok(lines)
+}
+
+/// One and two query rows over caches whose lengths sit on both sides of each split of the keys.
+fn hostAgreement() -> Fallible[Array[Str]] {
+  let ctx = Contexts.create(BUDGET)?
+  var lines: Array[Str] = []
+
+  for headDim in [6, 64] {
+    for kvLen in [2, 15, 16, 17, 33, 200] {
+      for rows in [1, 2] {
+        let past = kvLen - rows
+        let q = sixteenths(rows, 4 * headDim, 7, 5)?
+        let k = sixteenths(kvLen, 2 * headDim, 11, 3)?
+        let v = sixteenths(kvLen, 2 * headDim, 5, 13)?
+        let label = "width " + show(headDim) + " keys " + show(kvLen) + " rows " + show(rows)
+        let table = Rope.buildTable(Rope.RopeConfig{kind: Rope.Default, headDim: headDim, theta: THETA, factor: 1.0, maxSeqLen: 256}, kvLen)?
+        let q3 = Tensors.fromValues(&Tensors.values(&q), &[rows, 4, headDim], Dtypes.Float64)?
+        let k3 = Tensors.fromValues(&Tensors.values(&k), &[kvLen, 2, headDim], Dtypes.Float64)?
+        let v3 = Tensors.fromValues(&Tensors.values(&v), &[kvLen, 2, headDim], Dtypes.Float64)?
+        let deviceQ = half(&ctx, &q)?
+        let deviceK = half(&ctx, &k)?
+        let deviceV = half(&ctx, &v)?
+        let turned = Contexts.allocBuffer(&ctx, rows, 4 * headDim, true)?
+        let out = Contexts.allocBuffer(&ctx, rows, 4 * headDim, true)?
+
+        Resident.rotate(&ctx, &deviceQ, &turned, 4, past, THETA)?
+        Resident.attend(&ctx, &deviceQ, &deviceK, &deviceV, &out, AttentionPlan{heads: 4, kvHeads: 2, kvLen: kvLen, pastLen: past})?
+        lines = lines.concat(apart(label + " rotation", &valuesOf(&ctx, &turned)?, &Tensors.values(&Rope.apply(&q3, &table, past)?), 0.001))
+        lines = lines.concat(apart(label + " attention", &valuesOf(&ctx, &out)?, &Tensors.values(&Attention.groupedAttention(&q3, &k3, &v3, true, past, 0)?), 0.001))
+
+        for buffer in [deviceQ, deviceK, deviceV, turned, out] { Contexts.releaseBuffer(&ctx, &buffer)? }
+      }
+    }
+  }
+
+  Contexts.destroy(&ctx)?
+
+  Ok(lines)
+}
+
+/// Rows appended one at a time to a larger cache answer what the whole pass answers.
+fn cachedAgreement() -> Fallible[Array[Str]] {
+  let ctx = Contexts.create(BUDGET)?
+  let rows = 20
+  let q = half(&ctx, &sixteenths(rows, 32, 7, 5)?)?
+  let k = half(&ctx, &sixteenths(rows, 16, 11, 3)?)?
+  let v = half(&ctx, &sixteenths(rows, 16, 5, 13)?)?
+  let whole = Contexts.allocBuffer(&ctx, rows, 32, true)?
+  let keys = Contexts.allocBuffer(&ctx, 40, 16, true)?
+  let values = Contexts.allocBuffer(&ctx, 40, 16, true)?
+  let row = Contexts.allocBuffer(&ctx, 1, 32, true)?
+  let step = Contexts.allocBuffer(&ctx, 1, 32, true)?
+  let stepped = Contexts.allocBuffer(&ctx, rows, 32, true)?
+
+  Contexts.batchBegin(&ctx)?
+  Resident.attend(&ctx, &q, &k, &v, &whole, AttentionPlan{heads: 4, kvHeads: 2, kvLen: rows, pastLen: 0})?
+
+  for at in 0..rows {
+    Resident.copyRows(&ctx, &q, at, &row, 0, 1)?
+    Resident.copyRows(&ctx, &k, at, &keys, at, 1)?
+    Resident.copyRows(&ctx, &v, at, &values, at, 1)?
+    Resident.attend(&ctx, &row, &keys, &values, &step, AttentionPlan{heads: 4, kvHeads: 2, kvLen: at + 1, pastLen: at})?
+    Resident.copyRows(&ctx, &step, 0, &stepped, at, 1)?
+  }
+
+  Contexts.batchCommitWait(&ctx)?
+
+  let lines = apart("a cached step", &valuesOf(&ctx, &stepped)?, &valuesOf(&ctx, &whole)?, 0.001)
+
+  Contexts.destroy(&ctx)?
+
+  Ok(lines)
+}
+
+/// Whole numbers pass through bias, copies, and the best column unrounded.
+fn exactSteps() -> Fallible[Array[Str]] {
+  let ctx = Contexts.create(BUDGET)?
+  let input = half(&ctx, &Tensors.fromValues(&[1.0, 2.0, 3.0, 9.0, 5.0, 9.0], &[2, 3], Dtypes.Float32)?)?
+  let bias = half(&ctx, &Tensors.fromValues(&[10.0, 20.0, 30.0], &[1, 3], Dtypes.Float32)?)?
+  let sum = Contexts.allocBuffer(&ctx, 2, 3, true)?
+  let moved = Contexts.allocBuffer(&ctx, 4, 3, true)?
+
+  Contexts.batchBegin(&ctx)?
+  Resident.addBias(&ctx, &input, &bias, &sum)?
+  Resident.copyRows(&ctx, &sum, 1, &moved, 2, 1)?
+
+  let best = [Resident.argmaxRow(&ctx, &input, 0)?, Resident.argmaxRow(&ctx, &input, 1)?, Resident.argmaxRow(&ctx, &moved, 2)?]
+
+  Contexts.batchCommitWait(&ctx)?
+
+  let lines = apart("bias", &valuesOf(&ctx, &sum)?, &[11.0, 22.0, 33.0, 19.0, 25.0, 39.0], 0.0)
+    .concat(apart("a moved row", &valuesOf(&ctx, &moved)?, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 19.0, 25.0, 39.0, 0.0, 0.0, 0.0], 0.0))
+    .concat(if best == [2, 0, 2] { [] } else { ["best columns are " + show(best)] })
+
+  Contexts.destroy(&ctx)?
+
+  Ok(lines)
+}
+
+/// Empty when `attempt` was refused with `kind`.
+fn unrefused[T](label: Str, attempt: Fallible[T], kind: Error.ErrorKind) -> Array[Str] {
+  match attempt {
+    case Ok(_) => [label + " was accepted"]
+    case Err(problem) => if problem.kind == kind { [] } else { [label + " answered " + show(problem.kind)] }
+  }
+}
+
+fn refusals() -> Fallible[Array[Str]] {
+  let ctx = Contexts.create(BUDGET)?
+  let q = Contexts.allocBuffer(&ctx, 1, 8, true)?
+  let out = Contexts.allocBuffer(&ctx, 1, 8, true)?
+  let cache = Contexts.allocBuffer(&ctx, 4, 8, true)?
+  let narrow = Contexts.allocBuffer(&ctx, 4, 6, true)?
+  let full = Contexts.allocBuffer(&ctx, 1, 8, false)?
+  let plan = AttentionPlan{heads: 2, kvHeads: 2, kvLen: 4, pastLen: 3}
+  let lines = unrefused("full precision", Resident.rotate(&ctx, &full, &full, 2, 0, THETA), Error.InvalidArgument)
+    .concat(unrefused("an odd head width", Resident.rotate(&ctx, &q, &out, 8, 0, THETA), Error.InvalidArgument))
+    .concat(unrefused("a cache length past the capacity", Resident.attend(&ctx, &q, &cache, &cache, &out, AttentionPlan{..plan, kvLen: 5}), Error.InvalidArgument))
+    .concat(unrefused("heads that do not group", Resident.attend(&ctx, &q, &cache, &cache, &out, AttentionPlan{..plan, kvHeads: 3}), Error.InvalidArgument))
+    .concat(unrefused("an answer written over its keys", Resident.attend(&ctx, &cache, &cache, &cache, &cache, AttentionPlan{..plan, pastLen: 0}), Error.InvalidArgument))
+    .concat(unrefused("a narrow cache", Resident.attend(&ctx, &q, &narrow, &narrow, &out, plan), Error.ShapeMismatch))
+    .concat(unrefused("a bias of another width", Resident.addBias(&ctx, &narrow, &q, &narrow), Error.ShapeMismatch))
+    .concat(unrefused("rows past the end", Resident.copyRows(&ctx, &q, 0, &cache, 4, 1), Error.InvalidArgument))
+    .concat(unrefused("a row past the end", Resident.argmaxRow(&ctx, &q, 1), Error.InvalidArgument))
+
+  Contexts.destroy(&ctx)?
+
+  Ok(lines)
+}
+
+fn linesOf(outcome: Fallible[Array[Str]]) -> Array[Str] {
+  match outcome {
+    case Ok(lines) => lines
+    case Err(problem) => ["scenario failed: " + problem.message]
+  }
+}
+
+fn decodeSchema() -> Validator.Validator[DecodeFacts] {
+  Rules.schema([
+      Rules.check("reference", |f: DecodeFacts| f.reference, |v: Array[Str]| v.isEmpty(), "Reference", "Rotation and attention match separately computed values."),
+      Rules.check("host", |f: DecodeFacts| f.host, |v: Array[Str]| v.isEmpty(), "Host", "Rotation and attention match the host kernels."),
+      Rules.check("cached", |f: DecodeFacts| f.cached, |v: Array[Str]| v.isEmpty(), "Cached", "A cached step answers what the whole pass answers."),
+      Rules.check("exact", |f: DecodeFacts| f.exact, |v: Array[Str]| v.isEmpty(), "Exact", "Bias, copies, and the best column are exact."),
+      Rules.check("refused", |f: DecodeFacts| f.refused, |v: Array[Str]| v.isEmpty(), "Refused", "Steps that cannot run are refused by kind.")
+    ])
+}
+
+fn main() -> Int {
+  if !Bridge.isGpuAvailable() {
+    return Test.report(&Test.run(&Test.suite("DeviceDecode", &[Test.that("a context without a device is refused by name", unrefused("a context", Contexts.create(BUDGET), Error.DeviceUnavailable).isEmpty())])))
+  }
+
+  let facts = DecodeFacts{reference: linesOf(references()), host: linesOf(hostAgreement()), cached: linesOf(cachedAgreement()), exact: linesOf(exactSteps()), refused: linesOf(refusals())}
+  let ran = Test.run(&Test.suite("DeviceDecode", &[Test.that("device decoding steps hold their references", Rules.holds(&decodeSchema(), facts))]))
+
+  for line in facts.reference.concat(facts.host).concat(facts.cached).concat(facts.exact).concat(facts.refused) { let _shown = Io.writeErrorLine(line) }
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}

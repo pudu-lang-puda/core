@@ -61,6 +61,10 @@ export fn loadBf16File(ctx: &MetalContext, path: Str, byteOffset: Int, rows: Int
 export fn gatherRow(ctx: &MetalContext, buf: &DeviceBuffer, rowIdx: Int) -> Fallible[Tensor]
 /// Executes `left [m, k] @ residentB^T [n, k]` on GPU and returns the last-row argmax column index.
 export fn matmulResidentTArgmax(ctx: &MetalContext, left: &Tensor, bufB: &DeviceBuffer) -> Fallible[Int]
+/// The refusal kind of a native status.
+export fn errorKindFor(code: Int) -> Error.ErrorKind
+/// Refuses a native status other than success, naming the operation `op`.
+export fn checkCode(rc: Int32, op: Str) -> Fallible[()]
 ```
 
 ## Contract
@@ -92,4 +96,5 @@ export fn matmulResidentTArgmax(ctx: &MetalContext, left: &Tensor, bufB: &Device
 - [[src/_MOC]]
 - [[src/Kit/Metal/Backend/Bridge]]
 - [[src/Kit/Compute/Memory/Residency]]
+- [[src/Kit/Metal/Backend/Resident]]
 - [[test/Kit/DeviceRowProductTest]]

@@ -419,7 +419,9 @@ fn u64ToInt(v: UInt64) -> Int {
   }
 }
 
-fn errorKindFor(code: Int) -> Error.ErrorKind {
+/// The refusal kind of a native status.
+@since("0.1.0")
+export fn errorKindFor(code: Int) -> Error.ErrorKind {
   if code == -7 || code == -3 {
     Error.ResourceExhausted
   } else if code == -8 {
@@ -431,7 +433,9 @@ fn errorKindFor(code: Int) -> Error.ErrorKind {
   }
 }
 
-fn checkCode(rc: Int32, op: Str) -> Fallible[()] {
+/// Refuses a native status other than success, naming the operation `op`.
+@since("0.1.0")
+export fn checkCode(rc: Int32, op: Str) -> Fallible[()] {
   let code = Sys.i32ToInt(rc)
 
   if code == 0 { return Ok(()) }

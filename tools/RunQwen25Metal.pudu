@@ -4,41 +4,74 @@ module RunQwen25Metal
 import Std.Io as Io
 import Std.Json {Decode}
 import Std.Json as Json
-import Std.Lanes as Lanes
 import Std.Math.Float as F
-import Std.Option as Option
 import Std.Time as Time
-import Kit.Compute.Contracts.Backend {Backend}
 import Kit.Core.Errors.Error as Error
 import Kit.Core.Errors.Error {Fallible}
-import Kit.Core.Types.DType as Dtypes
 import Kit.Metal.Backend.Context {DeviceBuffer, MetalContext}
 import Kit.Metal.Backend.Context as MtlCtx
-import Kit.Metal.Backend.Metal as Metal
-import Kit.Tensor.Layout.View as View
-import Kit.Tensor.Ops.Linalg as Linalg
-import Kit.Tensor.Storage.Tensor {Tensor}
-import Kit.Tensor.Storage.Tensor as Tensors
+import Kit.Metal.Backend.Resident {AttentionPlan}
+import Kit.Metal.Backend.Resident as Resident
 
 type WeightOffset = { name: Str, rows: Int, cols: Int, offset: Int } derives Decode
 type QwenMeta = { safetensorsPath: Str, promptIds: Array[Int], eosTokenId: Int, entries: Array[WeightOffset] } derives Decode
-type KvCache = { keys: Tensor, values: Tensor, seqLen: Int }
+
+/** @Tools.RunQwen25Metal.Layer — one block's resident weights and its key and value caches */
+type Layer = {
+  norm1: DeviceBuffer,
+  q: DeviceBuffer,
+  qBias: DeviceBuffer,
+  k: DeviceBuffer,
+  kBias: DeviceBuffer,
+  v: DeviceBuffer,
+  vBias: DeviceBuffer,
+  o: DeviceBuffer,
+  norm2: DeviceBuffer,
+  gate: DeviceBuffer,
+  up: DeviceBuffer,
+  down: DeviceBuffer,
+  keys: DeviceBuffer,
+  values: DeviceBuffer
+}
+
+type Model = { embed: DeviceBuffer, norm: DeviceBuffer, layers: Array[Layer] }
+
+/** @Tools.RunQwen25Metal.Scratch — the buffers one pass writes, sized for `rows` tokens and reused by every layer */
+type Scratch = {
+  rows: Int,
+  hidden: DeviceBuffer,
+  normed: DeviceBuffer,
+  q: DeviceBuffer,
+  qTurned: DeviceBuffer,
+  k: DeviceBuffer,
+  kTurned: DeviceBuffer,
+  v: DeviceBuffer,
+  attended: DeviceBuffer,
+  projected: DeviceBuffer,
+  middle: DeviceBuffer,
+  gate: DeviceBuffer,
+  up: DeviceBuffer,
+  active: DeviceBuffer,
+  last: DeviceBuffer,
+  logits: DeviceBuffer
+}
+
+const WIDTH: Int = 896
+const HEADS: Int = 14
+const KV_HEADS: Int = 2
+const KV_WIDTH: Int = 128
+const INNER: Int = 4864
+const LAYERS: Int = 24
+const EPSILON: Float64 = 0.000001
+const THETA: Float64 = 1000000.0
+
+/// Tokens the caches hold.
+const CAPACITY: Int = 512
+
+/// Tokens decoded after the first.
+const NEW_TOKENS: Int = 23
 
 fn elapsedMs(startNs: Int) -> Float64 { F.fromInt(Time.monotonicNanos() - startNs) / 1000000.0 }
-
-fn addRowBias(x: &Tensor, bias: &Tensor) -> Fallible[Tensor] {
-  let rows = x.shape[0]
-  let cols = x.shape[1]
-  let xv = Tensors.values(x)
-  let bv = Tensors.values(bias)
-  var out: Array[Float64] = []
-
-  for r in 0..rows {
-    for c in 0..cols { out = out.push(xv[r * cols + c] + bv[c]) }
-  }
-
-  Tensors.fromValues(&out, &[rows, cols], Dtypes.Float32)
-}
 
 fn getBuf(bufs: &Map[Str, DeviceBuffer], name: Str) -> Fallible[DeviceBuffer] {
   match bufs.get(name) {
@@ -47,128 +80,99 @@ fn getBuf(bufs: &Map[Str, DeviceBuffer], name: Str) -> Fallible[DeviceBuffer] {
   }
 }
 
-fn getHost(host: &Map[Str, Tensor], name: Str) -> Fallible[Tensor] {
-  match host.get(name) {
-    case Some(t) => Ok(t)
-    case None => Error.fail(Error.InvalidArgument, "missing host weight " + name)
-  }
+fn layerOf(ctx: &MetalContext, bufs: &Map[Str, DeviceBuffer], index: Int) -> Fallible[Layer] {
+  let p = "model.layers." + index.toText() + "."
+
+  Ok(Layer {
+      norm1: getBuf(bufs, p + "input_layernorm.weight")?,
+      q: getBuf(bufs, p + "self_attn.q_proj.weight")?,
+      qBias: getBuf(bufs, p + "self_attn.q_proj.bias")?,
+      k: getBuf(bufs, p + "self_attn.k_proj.weight")?,
+      kBias: getBuf(bufs, p + "self_attn.k_proj.bias")?,
+      v: getBuf(bufs, p + "self_attn.v_proj.weight")?,
+      vBias: getBuf(bufs, p + "self_attn.v_proj.bias")?,
+      o: getBuf(bufs, p + "self_attn.o_proj.weight")?,
+      norm2: getBuf(bufs, p + "post_attention_layernorm.weight")?,
+      gate: getBuf(bufs, p + "mlp.gate_proj.weight")?,
+      up: getBuf(bufs, p + "mlp.up_proj.weight")?,
+      down: getBuf(bufs, p + "mlp.down_proj.weight")?,
+      keys: MtlCtx.allocBuffer(ctx, CAPACITY, KV_WIDTH, true)?,
+      values: MtlCtx.allocBuffer(ctx, CAPACITY, KV_WIDTH, true)?
+    })
 }
 
-fn concatKv(prev: &Tensor, cur: &Tensor) -> Fallible[Tensor] {
-  let combined = Linalg.concatAll(&[Tensors.lanes(prev), Tensors.lanes(cur)])
+fn modelOf(ctx: &MetalContext, bufs: &Map[Str, DeviceBuffer]) -> Fallible[Model] {
+  var layers: Array[Layer] = []
 
-  Ok(Tensors.wrap(combined, [prev.shape[0] + cur.shape[0], prev.shape[1], prev.shape[2]], Dtypes.Float32))
+  for index in 0..LAYERS { layers = layers.push(layerOf(ctx, bufs, index)?) }
+
+  Ok(Model{embed: getBuf(bufs, "model.embed_tokens.weight")?, norm: getBuf(bufs, "model.norm.weight")?, layers: layers})
 }
 
-fn forwardStep(
-  ctx: &MetalContext,
-  gpu: &Metal.Metal,
-  devBufs: &Map[Str, DeviceBuffer],
-  host1d: &Map[Str, Tensor],
-  tokenIds: &Array[Int],
-  pastCaches: &Array[KvCache]
-) -> Fallible[(Int, Array[KvCache])] {
-  let seqLen = tokenIds.length()
-  let pastLen = if pastCaches.isEmpty() { 0 } else { pastCaches[0].seqLen }
-  let d = 896
-  let numHeads = 14
-  let numKvHeads = 2
-  let headDim = 64
-  let eps = 1e-6
-  let theta = 1000000.0
-  let embedBuf = getBuf(devBufs, "model.embed_tokens.weight")?
-  var embPieces: Array[Lanes.Lanes] = []
+fn scratchOf(ctx: &MetalContext, rows: Int, vocabulary: Int) -> Fallible[Scratch] {
+  Ok(Scratch {
+      rows: rows,
+      hidden: MtlCtx.allocBuffer(ctx, rows, WIDTH, true)?,
+      normed: MtlCtx.allocBuffer(ctx, rows, WIDTH, true)?,
+      q: MtlCtx.allocBuffer(ctx, rows, WIDTH, true)?,
+      qTurned: MtlCtx.allocBuffer(ctx, rows, WIDTH, true)?,
+      k: MtlCtx.allocBuffer(ctx, rows, KV_WIDTH, true)?,
+      kTurned: MtlCtx.allocBuffer(ctx, rows, KV_WIDTH, true)?,
+      v: MtlCtx.allocBuffer(ctx, rows, KV_WIDTH, true)?,
+      attended: MtlCtx.allocBuffer(ctx, rows, WIDTH, true)?,
+      projected: MtlCtx.allocBuffer(ctx, rows, WIDTH, true)?,
+      middle: MtlCtx.allocBuffer(ctx, rows, WIDTH, true)?,
+      gate: MtlCtx.allocBuffer(ctx, rows, INNER, true)?,
+      up: MtlCtx.allocBuffer(ctx, rows, INNER, true)?,
+      active: MtlCtx.allocBuffer(ctx, rows, INNER, true)?,
+      last: MtlCtx.allocBuffer(ctx, 1, WIDTH, true)?,
+      logits: MtlCtx.allocBuffer(ctx, 1, vocabulary, true)?
+    })
+}
 
-  for tok in *tokenIds {
-    let row = MtlCtx.gatherRow(ctx, &embedBuf, tok)?
+/// Records one block: `s.hidden` in, `s.hidden` out, the new keys and values appended at `past`.
+fn recordLayer(ctx: &MetalContext, layer: &Layer, s: &Scratch, past: Int) -> Fallible[()] {
+  let plan = AttentionPlan{heads: HEADS, kvHeads: KV_HEADS, kvLen: past + s.rows, pastLen: past}
 
-    embPieces = embPieces.push(Tensors.lanes(&row))
-  }
+  MtlCtx.devRmsNorm(ctx, &s.hidden, &layer.norm1, &s.normed, EPSILON)?
+  MtlCtx.devMatmul(ctx, &s.normed, &layer.q, &s.q, true)?
+  MtlCtx.devMatmul(ctx, &s.normed, &layer.k, &s.k, true)?
+  MtlCtx.devMatmul(ctx, &s.normed, &layer.v, &s.v, true)?
+  Resident.addBias(ctx, &s.q, &layer.qBias, &s.q)?
+  Resident.addBias(ctx, &s.k, &layer.kBias, &s.k)?
+  Resident.addBias(ctx, &s.v, &layer.vBias, &s.v)?
+  Resident.rotate(ctx, &s.q, &s.qTurned, HEADS, past, THETA)?
+  Resident.rotate(ctx, &s.k, &s.kTurned, KV_HEADS, past, THETA)?
+  Resident.copyRows(ctx, &s.kTurned, 0, &layer.keys, past, s.rows)?
+  Resident.copyRows(ctx, &s.v, 0, &layer.values, past, s.rows)?
+  Resident.attend(ctx, &s.qTurned, &layer.keys, &layer.values, &s.attended, plan)?
+  MtlCtx.devMatmul(ctx, &s.attended, &layer.o, &s.projected, true)?
+  MtlCtx.devBinary(ctx, 0, &s.hidden, &s.projected, &s.middle)?
+  MtlCtx.devRmsNorm(ctx, &s.middle, &layer.norm2, &s.normed, EPSILON)?
+  MtlCtx.devMatmul(ctx, &s.normed, &layer.gate, &s.gate, true)?
+  MtlCtx.devMatmul(ctx, &s.normed, &layer.up, &s.up, true)?
+  MtlCtx.devSwiglu(ctx, &s.gate, &s.up, &s.active)?
+  MtlCtx.devMatmul(ctx, &s.active, &layer.down, &s.projected, true)?
 
-  var hidden = Tensors.wrap(Linalg.concatAll(&embPieces), [seqLen, d], Dtypes.Float32)
-  var nextCaches: Array[KvCache] = []
-  let n1Buf = MtlCtx.allocBuffer(ctx, seqLen, d, true)?
-  let qBuf = MtlCtx.allocBuffer(ctx, seqLen, d, true)?
-  let kBuf = MtlCtx.allocBuffer(ctx, seqLen, numKvHeads * headDim, true)?
-  let vBuf = MtlCtx.allocBuffer(ctx, seqLen, numKvHeads * headDim, true)?
-  let oBuf = MtlCtx.allocBuffer(ctx, seqLen, d, true)?
-  let n2Buf = MtlCtx.allocBuffer(ctx, seqLen, d, true)?
-  let gBuf = MtlCtx.allocBuffer(ctx, seqLen, 4864, true)?
-  let uBuf = MtlCtx.allocBuffer(ctx, seqLen, 4864, true)?
-  let aBuf = MtlCtx.allocBuffer(ctx, seqLen, 4864, true)?
-  let dBuf = MtlCtx.allocBuffer(ctx, seqLen, d, true)?
-  let outBuf = MtlCtx.allocBuffer(ctx, seqLen, d, true)?
+  MtlCtx.devBinary(ctx, 0, &s.middle, &s.projected, &s.hidden)
+}
 
-  for layer in 0..24 {
-    let p = "model.layers." + layer.toText() + "."
-    let hInBuf = MtlCtx.uploadTensor(ctx, &hidden, true)?
+/// The next token after `tokens`, whose positions start at `past`. The whole pass is one submission and one wait.
+fn nextToken(ctx: &MetalContext, model: &Model, s: &Scratch, tokens: &Array[Int], past: Int) -> Fallible[Int] {
+  MtlCtx.batchBegin(ctx)?
 
-    MtlCtx.batchBegin(ctx)?
-    MtlCtx.devRmsNorm(ctx, &hInBuf, &getBuf(devBufs, p + "input_layernorm.weight")?, &n1Buf, eps)?
-    MtlCtx.devMatmul(ctx, &n1Buf, &getBuf(devBufs, p + "self_attn.q_proj.weight")?, &qBuf, true)?
-    MtlCtx.devMatmul(ctx, &n1Buf, &getBuf(devBufs, p + "self_attn.k_proj.weight")?, &kBuf, true)?
-    MtlCtx.devMatmul(ctx, &n1Buf, &getBuf(devBufs, p + "self_attn.v_proj.weight")?, &vBuf, true)?
-    MtlCtx.batchCommitWait(ctx)?
+  for i in 0..tokens.length() { Resident.copyRows(ctx, &model.embed, tokens[i], &s.hidden, i, 1)? }
+  for layer in model.layers { recordLayer(ctx, &layer, s, past)? }
 
-    let qLin = addRowBias(&MtlCtx.downloadTensor(ctx, &qBuf)?, &getHost(host1d, p + "self_attn.q_proj.bias")?)?
-    let kLin = addRowBias(&MtlCtx.downloadTensor(ctx, &kBuf)?, &getHost(host1d, p + "self_attn.k_proj.bias")?)?
-    let vLin = addRowBias(&MtlCtx.downloadTensor(ctx, &vBuf)?, &getHost(host1d, p + "self_attn.v_proj.bias")?)?
-    let qRot = gpu.rope(&View.reshape(&qLin, &[seqLen, numHeads, headDim])?, pastLen, theta)?
-    let kRot = gpu.rope(&View.reshape(&kLin, &[seqLen, numKvHeads, headDim])?, pastLen, theta)?
-    let v3d = View.reshape(&vLin, &[seqLen, numKvHeads, headDim])?
-    let (fullK, fullV) = if layer < pastCaches.length() {
-      let prev = pastCaches[layer]
+  MtlCtx.devRmsNorm(ctx, &s.hidden, &model.norm, &s.normed, EPSILON)?
+  Resident.copyRows(ctx, &s.normed, s.rows - 1, &s.last, 0, 1)?
+  MtlCtx.devMatmul(ctx, &s.last, &model.embed, &s.logits, true)?
 
-      (concatKv(&prev.keys, &kRot)?, concatKv(&prev.values, &v3d)?)
-    } else {
-      (kRot, v3d)
-    }
+  let token = Resident.argmaxRow(ctx, &s.logits, 0)?
 
-    nextCaches = nextCaches.push(KvCache{keys: fullK, values: fullV, seqLen: fullK.shape[0]})
+  MtlCtx.batchCommitWait(ctx)?
 
-    let attnOut = gpu.sdpaCausal(&qRot, &fullK, &fullV, pastLen, true)?
-    let attnFlat = View.reshape(&attnOut, &[seqLen, d])?
-    let attnInBuf = MtlCtx.uploadTensor(ctx, &attnFlat, true)?
-    let norm2W = getBuf(devBufs, p + "post_attention_layernorm.weight")?
-
-    MtlCtx.batchBegin(ctx)?
-    MtlCtx.devMatmul(ctx, &attnInBuf, &getBuf(devBufs, p + "self_attn.o_proj.weight")?, &oBuf, true)?
-    MtlCtx.devBinary(ctx, 0, &hInBuf, &oBuf, &n1Buf)?
-    MtlCtx.devRmsNorm(ctx, &n1Buf, &norm2W, &n2Buf, eps)?
-    MtlCtx.devMatmul(ctx, &n2Buf, &getBuf(devBufs, p + "mlp.gate_proj.weight")?, &gBuf, true)?
-    MtlCtx.devMatmul(ctx, &n2Buf, &getBuf(devBufs, p + "mlp.up_proj.weight")?, &uBuf, true)?
-    MtlCtx.devSwiglu(ctx, &gBuf, &uBuf, &aBuf)?
-    MtlCtx.devMatmul(ctx, &aBuf, &getBuf(devBufs, p + "mlp.down_proj.weight")?, &dBuf, true)?
-    MtlCtx.devBinary(ctx, 0, &n1Buf, &dBuf, &outBuf)?
-    MtlCtx.batchCommitWait(ctx)?
-    hidden = MtlCtx.downloadTensor(ctx, &outBuf)?
-
-    let _rh = MtlCtx.releaseBuffer(ctx, &hInBuf)
-    let _ra = MtlCtx.releaseBuffer(ctx, &attnInBuf)
-  }
-
-  let _r1 = MtlCtx.releaseBuffer(ctx, &n1Buf)
-  let _r2 = MtlCtx.releaseBuffer(ctx, &qBuf)
-  let _r3 = MtlCtx.releaseBuffer(ctx, &kBuf)
-  let _r4 = MtlCtx.releaseBuffer(ctx, &vBuf)
-  let _r5 = MtlCtx.releaseBuffer(ctx, &oBuf)
-  let _r6 = MtlCtx.releaseBuffer(ctx, &n2Buf)
-  let _r7 = MtlCtx.releaseBuffer(ctx, &gBuf)
-  let _r8 = MtlCtx.releaseBuffer(ctx, &uBuf)
-  let _r9 = MtlCtx.releaseBuffer(ctx, &aBuf)
-  let _r10 = MtlCtx.releaseBuffer(ctx, &dBuf)
-  let _r11 = MtlCtx.releaseBuffer(ctx, &outBuf)
-
-  let finalW = getHost(host1d, "model.norm.weight")?
-  let finalH = gpu.rmsNorm(&hidden, &finalW, eps)?
-  let hLanes = Tensors.lanes(&finalH)
-  let Some(lastRow) = Lanes.slice(&hLanes, (seqLen - 1) * d, d) else {
-    return Error.fail(Error.OutOfBounds, "final hidden row slice")
-  }
-  let lastH = Tensors.wrap(lastRow, [1, d], Dtypes.Float32)
-  let nextTok = MtlCtx.matmulResidentTArgmax(ctx, &lastH, &embedBuf)?
-
-  Ok((nextTok, nextCaches))
+  Ok(token)
 }
 
 fn runQwen() -> Fallible[Array[Str]] {
@@ -176,49 +180,42 @@ fn runQwen() -> Fallible[Array[Str]] {
   let Ok(raw) = Io.read(metaPath) else { return Error.fail(Error.CorruptArtifact, "cannot read " + metaPath) }
   let Ok(val) = Json.decode(raw) else { return Error.fail(Error.CorruptArtifact, "invalid JSON") }
   let Ok(meta) = QwenMeta.decode(&val) else { return Error.fail(Error.CorruptArtifact, "invalid QwenMeta") }
-  let tLoad = Time.monotonicNanos()
   let ctx = MtlCtx.create(2048 * 1024 * 1024)?
-  let gpu = Metal.withStrictGpu()
+  let outcome = generate(&ctx, &meta)
+  let released = MtlCtx.destroy(&ctx)
+  let lines = outcome?
+
+  released?
+
+  Ok(lines)
+}
+
+/// Loads the weights and decodes; the caller owns `ctx` and frees it whether this succeeds or not.
+fn generate(ctx: &MetalContext, meta: &QwenMeta) -> Fallible[Array[Str]] {
+  let tLoad = Time.monotonicNanos()
   var devBufs: Map[Str, DeviceBuffer] = mapOf([])
-  var host1d: Map[Str, Tensor] = mapOf([])
 
-  for e in meta.entries {
-    if e.rows == 1 {
-      let tmp = MtlCtx.loadBf16File(&ctx, meta.safetensorsPath, e.offset, 1, e.cols, false)?
-      let t2d = MtlCtx.downloadTensor(&ctx, &tmp)?
-      let t1d = View.reshape(&t2d, &[e.cols])?
-      let _rel = MtlCtx.releaseBuffer(&ctx, &tmp)
+  for e in meta.entries { devBufs = devBufs.insert(e.name, MtlCtx.loadBf16File(ctx, meta.safetensorsPath, e.offset, e.rows, e.cols, true)?) }
 
-      host1d = host1d.insert(e.name, t1d)
-      if e.name.contains("layernorm") {
-        let f16W = MtlCtx.loadBf16File(&ctx, meta.safetensorsPath, e.offset, 1, e.cols, true)?
-
-        devBufs = devBufs.insert(e.name, f16W)
-      }
-    } else {
-      let buf = MtlCtx.loadBf16File(&ctx, meta.safetensorsPath, e.offset, e.rows, e.cols, true)?
-
-      devBufs = devBufs.insert(e.name, buf)
-    }
-  }
-
+  let model = modelOf(ctx, &devBufs)?
   let loadMs = elapsedMs(tLoad)
-  let resMb = MtlCtx.stats(&ctx).residentBytes / (1024 * 1024)
+  let resMb = MtlCtx.stats(ctx).residentBytes / (1024 * 1024)
   let tPre = Time.monotonicNanos()
-  let (firstTok, preCaches) = forwardStep(&ctx, &gpu, &devBufs, &host1d, &meta.promptIds, &[])?
+  let prompt = meta.promptIds.length()
+
+  if prompt + NEW_TOKENS > CAPACITY { return Error.fail(Error.InvalidArgument, "the prompt and new tokens exceed the cache of " + CAPACITY.toText()) }
+
+  let firstTok = nextToken(ctx, &model, &scratchOf(ctx, prompt, model.embed.rows)?, &meta.promptIds, 0)?
   let preMs = elapsedMs(tPre)
-  var caches = preCaches
+  let single = scratchOf(ctx, 1, model.embed.rows)?
   var generated: Array[Int] = [firstTok]
   var curTok = firstTok
   let tDec = Time.monotonicNanos()
 
-  for _ in 0..23 {
+  for step in 0..NEW_TOKENS {
     if curTok == meta.eosTokenId { break }
 
-    let (nt, nextC) = forwardStep(&ctx, &gpu, &devBufs, &host1d, &[curTok], &caches)?
-
-    caches = nextC
-    curTok = nt
+    curTok = nextToken(ctx, &model, &single, &[curTok], prompt + step)?
 
     if curTok == meta.eosTokenId { break }
 
@@ -228,9 +225,7 @@ fn runQwen() -> Fallible[Array[Str]] {
   let decMs = elapsedMs(tDec)
   let decToks = generated.length() - 1
   let tokPerSec = if decMs > 0.0 && decToks > 0 { F.fromInt(decToks) * 1000.0 / decMs } else { 0.0 }
-  let gpuOps = MtlCtx.stats(&ctx).gpuOps
-
-  MtlCtx.destroy(&ctx)?
+  let gpuOps = MtlCtx.stats(ctx).gpuOps
 
   var idStr = ""
 

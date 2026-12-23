@@ -375,16 +375,10 @@ kernel void kit_add_bias_f16(
     device const half *x [[buffer(0)]],
     device const half *bias [[buffer(1)]],
     device half *out [[buffer(2)]],
-    constant uint &rows [[buffer(3)]],
-    constant uint &cols [[buffer(4)]],
-    constant uint &rowStride [[buffer(5)]],
-    uint tid [[thread_position_in_grid]]) {
-  uint total = rows * cols;
-  if (tid >= total) return;
-  uint r = tid / cols;
-  uint c = tid % cols;
-  uint idx = r * rowStride + c;
-  out[idx] = half(float(x[idx]) + float(bias[c]));
+    constant uint *dims [[buffer(3)]],
+    uint2 at [[thread_position_in_grid]]) {
+  uint idx = at.y * dims[1] + at.x;
+  out[idx] = half(float(x[idx]) + float(bias[at.x]));
 }
 
 kernel void kit_swiglu_f16(
@@ -432,5 +426,91 @@ kernel void kit_rmsnorm_f16(
   float scale = shared[0];
   for (uint c = tid; c < cols; c += tgSize) {
     out[off + c] = half(float(x[off + c]) * scale * float(w[c]));
+  }
+}
+
+/* Rotary positions on half rows of [rows, heads * headDim], pairing element i with i + headDim / 2. */
+kernel void kit_rope_f16(
+    device const half *x [[buffer(0)]],
+    device half *out [[buffer(1)]],
+    constant uint *dims [[buffer(2)]],
+    constant float *reals [[buffer(3)]],
+    uint3 at [[thread_position_in_grid]]) {
+  uint headDim = dims[0];
+  uint base = at.z * dims[1] + at.y * headDim + at.x;
+  uint halfDim = headDim / 2u;
+  float angle = float(at.z + dims[2]) * pow(reals[0], -2.0f * float(at.x) / float(headDim));
+  float c = cos(angle);
+  float s = sin(angle);
+  float x0 = float(x[base]);
+  float x1 = float(x[base + halfDim]);
+  out[base] = half(x0 * c - x1 * s);
+  out[base + halfDim] = half(x0 * s + x1 * c);
+}
+
+constant uint KIT_MAX_PARTS = 8u;
+constant uint KIT_MAX_HEAD_DIM = 256u;
+
+/*
+ * Causal grouped-query attention, one threadgroup per query row and head. Each SIMD group keeps a running
+ * softmax over its share of the keys, and the first group merges the shares, so a key is scored once per head.
+ */
+kernel void kit_attend_f16(
+    device const half *q [[buffer(0)]],
+    device const half *keys [[buffer(1)]],
+    device const half *values [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    constant uint *dims [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint part [[simdgroup_index_in_threadgroup]],
+    uint parts [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint lanes [[threads_per_simdgroup]]) {
+  threadgroup float peaks[KIT_MAX_PARTS];
+  threadgroup float totals[KIT_MAX_PARTS];
+  threadgroup float shares[KIT_MAX_PARTS * KIT_MAX_HEAD_DIM];
+
+  uint headDim = dims[0];
+  uint kvStride = dims[2];
+  uint visible = min(dims[3], dims[4] + group.y + 1u);
+  device const half *query = q + group.y * dims[1] + group.x * headDim;
+  uint kvBase = (group.x / dims[5]) * headDim;
+  float scale = rsqrt(float(headDim));
+  float peak = -INFINITY;
+  float total = 0.0f;
+  threadgroup float *share = shares + part * KIT_MAX_HEAD_DIM;
+
+  for (uint d = lane; d < headDim; d += lanes) share[d] = 0.0f;
+
+  for (uint i = part; i < visible; i += parts) {
+    device const half *key = keys + i * kvStride + kvBase;
+    device const half *value = values + i * kvStride + kvBase;
+    float partial = 0.0f;
+    for (uint d = lane; d < headDim; d += lanes) partial += float(query[d]) * float(key[d]);
+    float score = simd_sum(partial) * scale;
+    float next = max(peak, score);
+    float keep = exp(peak - next);
+    float weight = exp(score - next);
+    total = total * keep + weight;
+    peak = next;
+    for (uint d = lane; d < headDim; d += lanes) share[d] = share[d] * keep + weight * float(value[d]);
+  }
+
+  if (lane == 0u) {
+    peaks[part] = peak;
+    totals[part] = total;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (part != 0u) return;
+
+  float top = -INFINITY;
+  for (uint p = 0u; p < parts; ++p) top = max(top, peaks[p]);
+  float sum = 0.0f;
+  for (uint p = 0u; p < parts; ++p) sum += totals[p] * exp(peaks[p] - top);
+  device half *target = out + group.y * dims[1] + group.x * headDim;
+  for (uint d = lane; d < headDim; d += lanes) {
+    float acc = 0.0f;
+    for (uint p = 0u; p < parts; ++p) acc += shares[p * KIT_MAX_HEAD_DIM + d] * exp(peaks[p] - top);
+    target[d] = half(acc / sum);
   }
 }

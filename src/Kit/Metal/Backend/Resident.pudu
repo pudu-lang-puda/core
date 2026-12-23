@@ -1,0 +1,88 @@
+/** @Kit.Metal.Backend.Resident — decoding steps over device-resident half-precision buffers, so one token needs one wait */
+@since("0.1.0")
+module Kit.Metal.Backend.Resident
+
+import Std.Json {Decode, Encode}
+import Std.Order {Ord}
+import Std.Show {Show}
+import Std.Sys.Native as Sys
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Metal.Backend.Bridge as Bridge
+import Kit.Metal.Backend.Context as Contexts
+import Kit.Metal.Backend.Context {DeviceBuffer, MetalContext}
+
+foreign "native/metal/libkit_metal.dylib" {
+  fn copyRowsRaw symbol "kit_metal_dev_copy_rows" (ctx: Int32, source: Int32, sourceRow: Int32, target: Int32, targetRow: Int32, count: Int32) -> Int32
+  fn addBiasRaw symbol "kit_metal_dev_add_bias" (ctx: Int32, input: Int32, bias: Int32, result: Int32) -> Int32
+  fn rotateRaw symbol "kit_metal_dev_rope" (ctx: Int32, input: Int32, result: Int32, heads: Int32, startPos: Int32, theta: Float64) -> Int32
+  fn attendRaw symbol "kit_metal_dev_attend" (ctx: Int32, queries: Int32, keys: Int32, values: Int32, result: Int32, heads: Int32, kvHeads: Int32, kvLen: Int32, pastLen: Int32) -> Int32
+  fn argmaxRowRaw symbol "kit_metal_buf_argmax_row" (ctx: Int32, buffer: Int32, row: Int32) -> Int32
+}
+
+/** @Kit.Metal.Backend.Resident.AttentionPlan — how a pass reads its key and value caches
+ *
+ * @field heads    query heads
+ * @field kvHeads  key and value heads, a divisor of `heads`
+ * @field kvLen    rows of the caches that hold keys and values
+ * @field pastLen  rows held before the first query row
+ */
+
+@since("0.1.0")
+export type AttentionPlan = { heads: Int, kvHeads: Int, kvLen: Int, pastLen: Int } derives Show, Ord, Encode, Decode
+
+/// Copies `count` whole rows of `source` from `sourceRow` into `target` at `targetRow`.
+@since("0.1.0")
+export fn copyRows(ctx: &MetalContext, source: &DeviceBuffer, sourceRow: Int, target: &DeviceBuffer, targetRow: Int, count: Int) -> Fallible[()] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = copyRowsRaw(Sys.intToI32(ctx.handle), Sys.intToI32(source.handle), Sys.intToI32(sourceRow), Sys.intToI32(target.handle), Sys.intToI32(targetRow), Sys.intToI32(count)) }
+
+  Contexts.checkCode(rc, "copy_rows")
+}
+
+/// Records `out = input + bias`, with the `[1, cols]` bias added to every row.
+@since("0.1.0")
+export fn addBias(ctx: &MetalContext, input: &DeviceBuffer, bias: &DeviceBuffer, out: &DeviceBuffer) -> Fallible[()] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = addBiasRaw(Sys.intToI32(ctx.handle), Sys.intToI32(input.handle), Sys.intToI32(bias.handle), Sys.intToI32(out.handle)) }
+
+  Contexts.checkCode(rc, "add_bias")
+}
+
+/// Records the rotary positions `startPos`, `startPos + 1`, ... on the rows of `[seqLen, heads * headDim]`.
+@since("0.1.0")
+export fn rotate(ctx: &MetalContext, input: &DeviceBuffer, out: &DeviceBuffer, heads: Int, startPos: Int, theta: Float64) -> Fallible[()] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) { rc = rotateRaw(Sys.intToI32(ctx.handle), Sys.intToI32(input.handle), Sys.intToI32(out.handle), Sys.intToI32(heads), Sys.intToI32(startPos), theta) }
+
+  Contexts.checkCode(rc, "rotate")
+}
+
+/// Records causal grouped-query attention over the first `plan.kvLen` rows of the key and value caches.
+@since("0.1.0")
+export fn attend(ctx: &MetalContext, queries: &DeviceBuffer, keys: &DeviceBuffer, values: &DeviceBuffer, out: &DeviceBuffer, plan: AttentionPlan) -> Fallible[()] {
+  var rc: Int32 = -1i32
+
+  unsafe(foreign) {
+    rc = attendRaw(Sys.intToI32(ctx.handle), Sys.intToI32(queries.handle), Sys.intToI32(keys.handle), Sys.intToI32(values.handle), Sys.intToI32(out.handle), Sys.intToI32(plan.heads), Sys.intToI32(plan.kvHeads), Sys.intToI32(plan.kvLen), Sys.intToI32(plan.pastLen))
+  }
+
+  Contexts.checkCode(rc, "attend")
+}
+
+/// Submits the recorded work, then answers the first largest column of `row`.
+@since("0.1.0")
+export fn argmaxRow(ctx: &MetalContext, buffer: &DeviceBuffer, row: Int) -> Fallible[Int] {
+  var best: Int32 = -1i32
+
+  unsafe(foreign) { best = argmaxRowRaw(Sys.intToI32(ctx.handle), Sys.intToI32(buffer.handle), Sys.intToI32(row)) }
+
+  let column = Sys.i32ToInt(best)
+
+  if column < 0 { return Error.fail(Contexts.errorKindFor(column), "argmax_row: " + Bridge.errorMessage(column)) }
+
+  Ok(column)
+}
