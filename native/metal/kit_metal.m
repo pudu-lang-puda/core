@@ -127,6 +127,14 @@ typedef struct {
 } KitMpsCacheEntry;
 
 typedef struct {
+  int32_t valid;
+  int32_t k;
+  int32_t n;
+  int32_t transposeB;
+  MPSMatrixVectorMultiplication *gemv;
+} KitMpsRowCacheEntry;
+
+typedef struct {
   int32_t inUse;
   uint32_t generation;
   pthread_mutex_t lock;
@@ -149,6 +157,8 @@ typedef struct {
   KitResidentBuffer resident[KIT_MAX_RESIDENT_BUFFERS];
   KitMpsCacheEntry mpsCache[KIT_MAX_MPS_CACHE];
   int32_t mpsCacheNext;
+  KitMpsRowCacheEntry mpsRowCache[KIT_MAX_MPS_CACHE];
+  int32_t mpsRowCacheNext;
   uint64_t residentBudgetBytes;
   uint64_t residentBytes;
   uint64_t peakResidentBytes;
@@ -364,6 +374,61 @@ static KitResidentBuffer *lookup_resident(KitMetalContext *ctx, int32_t handle) 
   return rb;
 }
 
+/* The product of one row with a k by n matrix, or with a transposed n by k one, read as op(B)^T applied to a vector. */
+static MPSMatrixVectorMultiplication *cached_mps_gemv(KitMetalContext *ctx, int32_t k, int32_t n, int32_t transposeB) {
+  for (int32_t i = 0; i < KIT_MAX_MPS_CACHE; ++i) {
+    KitMpsRowCacheEntry *e = &ctx->mpsRowCache[i];
+    if (e->valid && e->k == k && e->n == n && e->transposeB == transposeB) return e->gemv;
+  }
+  MPSMatrixVectorMultiplication *gemv = [[MPSMatrixVectorMultiplication alloc] initWithDevice:g_shared.device
+                                                                                    transpose:(transposeB == 0)
+                                                                                         rows:(NSUInteger)n
+                                                                                      columns:(NSUInteger)k
+                                                                                        alpha:1.0
+                                                                                         beta:0.0];
+  int32_t slot = ctx->mpsRowCacheNext % KIT_MAX_MPS_CACHE;
+  ctx->mpsRowCacheNext = (slot + 1) % KIT_MAX_MPS_CACHE;
+  ctx->mpsRowCache[slot].valid = 1;
+  ctx->mpsRowCache[slot].k = k;
+  ctx->mpsRowCache[slot].n = n;
+  ctx->mpsRowCache[slot].transposeB = transposeB;
+  ctx->mpsRowCache[slot].gemv = gemv;
+  return gemv;
+}
+
+/*
+ * Records out [m, n] = a [m, k] times b, or times b^T when transposeB is set, all in one precision.
+ * One half-precision row goes to the matrix-vector routine: on it the matrix-matrix routine reads
+ * memory several times slower. Full precision keeps the matrix-matrix routine, which is as fast there.
+ */
+static void encode_product_locked(
+    KitMetalContext *ctx,
+    id<MTLCommandBuffer> cmd,
+    id<MTLBuffer> a,
+    size_t rowBytesA,
+    const KitResidentBuffer *b,
+    id<MTLBuffer> out,
+    size_t rowBytesOut,
+    int32_t m,
+    int32_t k,
+    int32_t n,
+    int32_t transposeB) {
+  MPSDataType dt = b->isFp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+  MPSMatrixDescriptor *descB = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)b->rows columns:(NSUInteger)b->cols rowBytes:b->rowBytes dataType:dt];
+  MPSMatrix *matB = [[MPSMatrix alloc] initWithBuffer:b->buffer descriptor:descB];
+  if (m == 1 && b->isFp16) {
+    MPSVector *vecA = [[MPSVector alloc] initWithBuffer:a descriptor:[MPSVectorDescriptor vectorDescriptorWithLength:(NSUInteger)k dataType:dt]];
+    MPSVector *vecOut = [[MPSVector alloc] initWithBuffer:out descriptor:[MPSVectorDescriptor vectorDescriptorWithLength:(NSUInteger)n dataType:dt]];
+    [cached_mps_gemv(ctx, k, n, transposeB) encodeToCommandBuffer:cmd inputMatrix:matB inputVector:vecA resultVector:vecOut];
+    return;
+  }
+  MPSMatrixDescriptor *descA = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)k rowBytes:rowBytesA dataType:dt];
+  MPSMatrixDescriptor *descOut = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:rowBytesOut dataType:dt];
+  MPSMatrix *matA = [[MPSMatrix alloc] initWithBuffer:a descriptor:descA];
+  MPSMatrix *matOut = [[MPSMatrix alloc] initWithBuffer:out descriptor:descOut];
+  [cached_mps_gemm(ctx, 1, m, k, n, transposeB) encodeToCommandBuffer:cmd leftMatrix:matA rightMatrix:matB resultMatrix:matOut];
+}
+
 static void write_f64_to_buf(KitMetalContext *ctx, const double *src, void *dst, int32_t rows, int32_t cols, size_t rowBytes, int32_t isFp16) {
   size_t count = (size_t)rows * (size_t)cols;
   if (isFp16) {
@@ -573,6 +638,8 @@ int32_t kit_metal_ctx_destroy(int32_t ctxHandle) {
   for (int32_t i = 0; i < KIT_MAX_MPS_CACHE; ++i) {
     ctx->mpsCache[i].valid = 0;
     ctx->mpsCache[i].gemm = nil;
+    ctx->mpsRowCache[i].valid = 0;
+    ctx->mpsRowCache[i].gemv = nil;
   }
   ctx->bufA = nil;
   ctx->bufB = nil;
@@ -870,19 +937,11 @@ int32_t kit_metal_dev_matmul(int32_t ctxHandle, int32_t hA, int32_t hB, int32_t 
     pthread_mutex_unlock(&ctx->lock);
     return KIT_ERR_SHAPE;
   }
-  MPSDataType dt = a->isFp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
   int32_t rc = KIT_OK;
   @autoreleasepool {
-    MPSMatrixDescriptor *descA = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)a->rows columns:(NSUInteger)a->cols rowBytes:a->rowBytes dataType:dt];
-    MPSMatrixDescriptor *descB = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)b->rows columns:(NSUInteger)b->cols rowBytes:b->rowBytes dataType:dt];
-    MPSMatrixDescriptor *descC = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)c->rows columns:(NSUInteger)c->cols rowBytes:c->rowBytes dataType:dt];
-    MPSMatrix *matA = [[MPSMatrix alloc] initWithBuffer:a->buffer descriptor:descA];
-    MPSMatrix *matB = [[MPSMatrix alloc] initWithBuffer:b->buffer descriptor:descB];
-    MPSMatrix *matC = [[MPSMatrix alloc] initWithBuffer:c->buffer descriptor:descC];
-    MPSMatrixMultiplication *gemm = cached_mps_gemm(ctx, 1, m, k, n, transposeB ? 1 : 0);
     int isBatched = 0;
     id<MTLCommandBuffer> cmd = active_cmd_locked(ctx, &isBatched);
-    [gemm encodeToCommandBuffer:cmd leftMatrix:matA rightMatrix:matB resultMatrix:matC];
+    encode_product_locked(ctx, cmd, a->buffer, a->rowBytes, b, c->buffer, c->rowBytes, m, k, n, transposeB ? 1 : 0);
     ctx->gpuOps += 1;
     if (!isBatched) {
       [cmd commit];
@@ -1262,19 +1321,10 @@ int32_t kit_metal_matmul_resident(int32_t handleB, int32_t m, int32_t k, int32_t
     return KIT_ERR_ALLOC;
   }
   write_f64_to_buf(ctx, ctx->inAF64, [ctx->bufA contents], m, k, rowBytesA, rb->isFp16);
-
-  MPSDataType dt = rb->isFp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
   int32_t rc = KIT_OK;
   @autoreleasepool {
-    MPSMatrixDescriptor *descA = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)k rowBytes:rowBytesA dataType:dt];
-    MPSMatrixDescriptor *descB = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)k columns:(NSUInteger)n rowBytes:rb->rowBytes dataType:dt];
-    MPSMatrixDescriptor *descC = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:rowBytesC dataType:dt];
-    MPSMatrix *matA = [[MPSMatrix alloc] initWithBuffer:ctx->bufA descriptor:descA];
-    MPSMatrix *matB = [[MPSMatrix alloc] initWithBuffer:rb->buffer descriptor:descB];
-    MPSMatrix *matC = [[MPSMatrix alloc] initWithBuffer:ctx->bufC descriptor:descC];
-    MPSMatrixMultiplication *gemm = cached_mps_gemm(ctx, 1, m, k, n, 0);
     id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    [gemm encodeToCommandBuffer:cmd leftMatrix:matA rightMatrix:matB resultMatrix:matC];
+    encode_product_locked(ctx, cmd, ctx->bufA, rowBytesA, rb, ctx->bufC, rowBytesC, m, k, n, 0);
     [cmd commit];
     [cmd waitUntilCompleted];
     ctx->gpuOps += 1;
@@ -1324,19 +1374,10 @@ int32_t kit_metal_matmul_resident_argmax(int32_t handleB, int32_t m, int32_t k, 
     return KIT_ERR_ALLOC;
   }
   write_f64_to_buf(ctx, ctx->inAF64, [ctx->bufA contents], m, k, rowBytesA, rb->isFp16);
-
-  MPSDataType dt = rb->isFp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
   int32_t rc = KIT_OK;
   @autoreleasepool {
-    MPSMatrixDescriptor *descA = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)k rowBytes:rowBytesA dataType:dt];
-    MPSMatrixDescriptor *descB = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)k columns:(NSUInteger)n rowBytes:rb->rowBytes dataType:dt];
-    MPSMatrixDescriptor *descC = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:rowBytesC dataType:dt];
-    MPSMatrix *matA = [[MPSMatrix alloc] initWithBuffer:ctx->bufA descriptor:descA];
-    MPSMatrix *matB = [[MPSMatrix alloc] initWithBuffer:rb->buffer descriptor:descB];
-    MPSMatrix *matC = [[MPSMatrix alloc] initWithBuffer:ctx->bufC descriptor:descC];
-    MPSMatrixMultiplication *gemm = cached_mps_gemm(ctx, 1, m, k, n, 0);
     id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    [gemm encodeToCommandBuffer:cmd leftMatrix:matA rightMatrix:matB resultMatrix:matC];
+    encode_product_locked(ctx, cmd, ctx->bufA, rowBytesA, rb, ctx->bufC, rowBytesC, m, k, n, 0);
     [cmd commit];
     [cmd waitUntilCompleted];
     ctx->gpuOps += 1;
@@ -2120,18 +2161,10 @@ int32_t kit_metal_ctx_matmul_t_argmax(int32_t ctxHandle, int32_t handleB, int32_
     return KIT_ERR_ALLOC;
   }
   write_f64_to_buf(ctx, ctx->inAF64, [ctx->bufA contents], m, k, rowBytesA, rb->isFp16);
-  MPSDataType dt = rb->isFp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
   int32_t rc = KIT_OK;
   @autoreleasepool {
-    MPSMatrixDescriptor *descA = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)k rowBytes:rowBytesA dataType:dt];
-    MPSMatrixDescriptor *descB = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)n columns:(NSUInteger)k rowBytes:rb->rowBytes dataType:dt];
-    MPSMatrixDescriptor *descC = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:rowBytesC dataType:dt];
-    MPSMatrix *matA = [[MPSMatrix alloc] initWithBuffer:ctx->bufA descriptor:descA];
-    MPSMatrix *matB = [[MPSMatrix alloc] initWithBuffer:rb->buffer descriptor:descB];
-    MPSMatrix *matC = [[MPSMatrix alloc] initWithBuffer:ctx->bufC descriptor:descC];
-    MPSMatrixMultiplication *gemm = cached_mps_gemm(ctx, 1, m, k, n, 1);
     id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    [gemm encodeToCommandBuffer:cmd leftMatrix:matA rightMatrix:matB resultMatrix:matC];
+    encode_product_locked(ctx, cmd, ctx->bufA, rowBytesA, rb, ctx->bufC, rowBytesC, m, k, n, 1);
     [cmd commit];
     [cmd waitUntilCompleted];
     ctx->gpuOps += 1;

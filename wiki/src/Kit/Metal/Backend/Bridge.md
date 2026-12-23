@@ -84,4 +84,4 @@ export fn sdpaCausalGpu(
 
 ## Resident GPU weights
 
-`uploadResident` and `releaseResident` manage FP16/FP32 shared-memory weight handles. `matmulResidentGpu` and `matmulResidentArgmaxGpu` multiply against them without re-uploading weights. `swigluGpu` and `ropeGpu` expose the fused compute shaders.
+`uploadResident` and `releaseResident` manage FP16/FP32 shared-memory weight handles. `matmulResidentGpu` and `matmulResidentArgmaxGpu` multiply against them without re-uploading weights. A product of one half-precision row runs on the system's matrix-vector routine, as described in [[src/Kit/Metal/Backend/Context]]. `swigluGpu` and `ropeGpu` expose the fused compute shaders.
