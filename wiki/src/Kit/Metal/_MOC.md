@@ -13,3 +13,4 @@ Apple Silicon Metal backend in four tiers: Config, Schemas, Shaders, Backend.
 - [[Shaders/Library]]: MSL kernel catalog and 32-thread SIMD-group dispatch grid.
 - [[Backend/Metal]]: `Backend` trait implementation with unified-memory handoff and CPU numerical parity.
 - [[Backend/Kernels]]: request records and the reference, host, and device kernel tables behind `Metal`.
+- [[Backend/Resident]]: decoding steps over device-resident half-precision buffers: row copies, bias, rotary positions, grouped causal attention, and the greedy token choice.

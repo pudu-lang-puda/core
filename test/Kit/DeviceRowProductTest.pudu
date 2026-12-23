@@ -1,0 +1,183 @@
+/** @Test.Kit.DeviceRowProductTest — device products of one row and of several rows agree with the exact sum */
+module DeviceRowProductTest
+
+import Std.Io as Io
+import Std.Math.Float as F
+import Std.Test as Test
+import Kit.Core.Errors.Error as Error
+import Kit.Core.Errors.Error {Fallible}
+import Kit.Core.Functions.Callback {BiMapper}
+import Kit.Core.Types.DType as Dtypes
+import Kit.Core.Validation.Rules as Rules
+import Kit.Metal.Backend.Bridge as Bridge
+import Kit.Metal.Backend.Context as Contexts
+import Kit.Metal.Backend.Context {MetalContext}
+import Kit.Tensor.Storage.Tensor {Tensor}
+import Kit.Tensor.Storage.Tensor as Tensors
+import PuduLangValidator.Validator as Validator
+
+type ProductFacts = { compared: Int, exact: Array[Str], bounded: Array[Str], best: Array[Str], refused: Array[Str] }
+
+/** @Test.Kit.DeviceRowProductTest.Case — one product: `rows` by `inner` times `inner` by `cols`, the weight stored transposed or not */
+type Case = { rows: Int, inner: Int, cols: Int, transposed: Bool, half: Bool }
+
+type Entry = BiMapper[Int, Int, Float64]
+
+const BUDGET: Int = 4194304
+
+/// One unit roundoff of half precision.
+const HALF_ROUNDOFF: Float64 = 0.00048828125
+
+/// Whole numbers small enough that every sum is exact in half precision.
+fn wholeLeft(row: Int, inner: Int) -> Float64 { F.fromInt((row * 5 + inner * 7) % 5 - 2) }
+
+fn wholeWeight(inner: Int, col: Int) -> Float64 { F.fromInt((inner * 3 + col * 11) % 7 - 3) }
+
+/// Fractions that half precision holds exactly, so only the product rounds.
+fn partLeft(row: Int, inner: Int) -> Float64 { F.fromInt((row * 131 + inner * 37) % 255 - 127) / 128.0 }
+
+fn partWeight(inner: Int, col: Int) -> Float64 { F.fromInt((inner * 59 + col * 101) % 255 - 127) / 1024.0 }
+
+fn grid(rows: Int, cols: Int, value: Entry) -> Fallible[Tensor] {
+  var values: Array[Float64] = []
+
+  for row in 0..rows {
+    for col in 0..cols { values = values.push(value(row, col)) }
+  }
+
+  Tensors.fromValues(&values, &[rows, cols], Dtypes.Float32)
+}
+
+/// The device's product for `item`, read back.
+fn product(ctx: &MetalContext, item: Case, left: Entry, weight: Entry) -> Fallible[Array[Float64]] {
+  let stored = if item.transposed { grid(item.cols, item.inner, |col: Int, inner: Int| weight(inner, col))? } else { grid(item.inner, item.cols, weight)? }
+  let a = Contexts.uploadTensor(ctx, &grid(item.rows, item.inner, left)?, item.half)?
+  let b = Contexts.uploadTensor(ctx, &stored, item.half)?
+  let out = Contexts.allocBuffer(ctx, item.rows, item.cols, item.half)?
+
+  Contexts.devMatmul(ctx, &a, &b, &out, item.transposed)?
+
+  let values = Tensors.values(&Contexts.downloadTensor(ctx, &out)?)
+
+  Contexts.releaseBuffer(ctx, &a)?
+  Contexts.releaseBuffer(ctx, &b)?
+  Contexts.releaseBuffer(ctx, &out)?
+
+  Ok(values)
+}
+
+/// Cells of `item` further from the exact sum than `roundoffs` times the sum of the terms' magnitudes.
+fn misses(ctx: &MetalContext, item: Case, left: Entry, weight: Entry, roundoffs: Float64) -> Fallible[Array[Str]] {
+  let found = product(ctx, item, left, weight)?
+  var lines: Array[Str] = []
+
+  for row in 0..item.rows {
+    for col in 0..item.cols {
+      var exact = 0.0
+      var size = 0.0
+
+      for inner in 0..item.inner {
+        let term = left(row, inner) * weight(inner, col)
+
+        exact = exact + term
+        size = size + F.abs(term)
+      }
+
+      let value = found[row * item.cols + col]
+
+      if !(F.abs(value - exact) <= roundoffs * HALF_ROUNDOFF * size) {
+        lines = lines.push(show(item.rows) + " by " + show(item.inner) + " by " + show(item.cols) + " transposed=" + show(item.transposed) + " half=" + show(item.half) + " at " + show(row) + "," + show(col) + " is " + show(value) + ", expected " + show(exact))
+      }
+    }
+  }
+
+  Ok(lines)
+}
+
+/// The best column of one whole-number row, which must be the first largest exact sum.
+fn bestColumn(ctx: &MetalContext, half: Bool) -> Fallible[Array[Str]] {
+  let inner = 37
+  let cols = 53
+  let weight = Contexts.uploadTensor(ctx, &grid(cols, inner, |col: Int, k: Int| if col == 41 { wholeLeft(0, k) } else { 0.0 })?, half)?
+  let best = Contexts.matmulResidentTArgmax(ctx, &grid(1, inner, wholeLeft)?, &weight)?
+
+  Contexts.releaseBuffer(ctx, &weight)?
+
+  Ok(if best == 41 { [] } else { ["half=" + show(half) + " answered column " + show(best)] })
+}
+
+fn mismatch(ctx: &MetalContext, half: Bool) -> Fallible[Array[Str]] {
+  let a = Contexts.uploadTensor(ctx, &grid(1, 5, wholeLeft)?, half)?
+  let b = Contexts.uploadTensor(ctx, &grid(6, 3, wholeWeight)?, half)?
+  let out = Contexts.allocBuffer(ctx, 1, 3, half)?
+
+  match Contexts.devMatmul(ctx, &a, &b, &out, false) {
+    case Ok(_) => Ok(["unmatched widths were accepted"])
+    case Err(problem) => Ok(if problem.kind == Error.ShapeMismatch { [] } else { ["unmatched widths answered " + show(problem.kind)] })
+  }
+}
+
+/// Whether asking for a context without a device answers `DeviceUnavailable`.
+fn refusedAbsent() -> Bool {
+  match Contexts.create(BUDGET) {
+    case Ok(_) => false
+    case Err(problem) => problem.kind == Error.DeviceUnavailable
+  }
+}
+
+fn runProducts() -> Fallible[ProductFacts] {
+  let ctx = Contexts.create(BUDGET)?
+  var facts = ProductFacts{compared: 0, exact: [], bounded: [], best: [], refused: []}
+
+  for half in [true, false] {
+    for transposed in [false, true] {
+      for rows in [1, 3] {
+        for sizes in [(5, 3), (37, 53), (130, 65)] {
+          let item = Case{rows: rows, inner: sizes[0], cols: sizes[1], transposed: transposed, half: half}
+
+          facts = ProductFacts {
+            ..facts,
+            compared: facts.compared + 1,
+            exact: facts.exact.concat(misses(&ctx, item, wholeLeft, wholeWeight, 0.0)?),
+            bounded: facts.bounded.concat(misses(&ctx, item, partLeft, partWeight, 1.0)?)
+          }
+        }
+      }
+    }
+
+    facts = ProductFacts{..facts, best: facts.best.concat(bestColumn(&ctx, half)?), refused: facts.refused.concat(mismatch(&ctx, half)?)}
+  }
+
+  Contexts.destroy(&ctx)?
+
+  Ok(facts)
+}
+
+fn productSchema() -> Validator.Validator[ProductFacts] {
+  Rules.schema([
+      Rules.check("compared", |f: ProductFacts| f.compared, |n: Int| n == 24, "Compared", "Every precision, orientation, row count, and size was compared."),
+      Rules.check("exact", |f: ProductFacts| f.exact, |v: Array[Str]| v.isEmpty(), "Exact", "Whole-number products are exact."),
+      Rules.check("bounded", |f: ProductFacts| f.bounded, |v: Array[Str]| v.isEmpty(), "Bounded", "Fractional products stay within one unit roundoff of their terms."),
+      Rules.check("best", |f: ProductFacts| f.best, |v: Array[Str]| v.isEmpty(), "Best", "The best column is the exact one."),
+      Rules.check("refused", |f: ProductFacts| f.refused, |v: Array[Str]| v.isEmpty(), "Refused", "Unmatched widths are refused by shape.")
+    ])
+}
+
+fn main() -> Int {
+  if !Bridge.isGpuAvailable() {
+    return Test.report(&Test.run(&Test.suite("DeviceRowProduct", &[Test.that("a context without a device is refused by name", refusedAbsent())])))
+  }
+
+  let facts = match runProducts() {
+    case Ok(found) => found
+    case Err(problem) => ProductFacts{compared: 0, exact: [problem.message], bounded: [], best: [], refused: []}
+  }
+
+  for line in facts.exact.concat(facts.bounded).concat(facts.best).concat(facts.refused) { let _shown = Io.writeErrorLine(line) }
+
+  let ran = Test.run(&Test.suite("DeviceRowProduct", &[Test.that("device products agree with the exact sum", Rules.holds(&productSchema(), facts))]))
+
+  for failure in Test.failuresOf(&ran) { let _reported = Io.writeErrorLine(failure) }
+
+  Test.report(&ran)
+}
