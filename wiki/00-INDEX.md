@@ -31,6 +31,7 @@ The front door to the vault. Start here, then follow the Maps of Content (MOCs).
 | [[CHANGELOG]] | Dated ledger of logic deltas. |
 | [[handoffs/2026-12-16-foundation|Foundation handoff]] | The foundation continuity page and its exact next action. |
 | [[handoffs/2026-12-21-website|Website handoff]] | The active continuity page for the website and its exact next action. |
+| [[handoffs/2026-12-22-serving-parity|Serving parity handoff]] | The blocked serving-parity page: design done, source change not written, and its exact next action. |
 
 ## Reading order for a new contributor
 
